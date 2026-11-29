@@ -37,6 +37,7 @@ from xhealpixify import HealpyGridInfo, HealpyRegridder
 import pangeo_fish.distributions as distrib
 from pangeo_fish.acoustic import emission_probability
 from pangeo_fish.cf import bounds_to_bins
+from pangeo_fish.dggs import canonical_ellipsoid
 from pangeo_fish.diff import diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
@@ -210,6 +211,10 @@ def to_healpix(ds: xr.Dataset) -> xr.Dataset:
         for (k, v) in cell_ids_attrs.items()
         if k in attrs_to_keep and v is not None
     }
+
+    if "ellipsoid" in attrs:
+        # a name or, with xdggs 0.7, the parameters of the ellipsoid
+        attrs["ellipsoid"] = canonical_ellipsoid(attrs["ellipsoid"])
 
     if "indexing_scheme" not in attrs.keys():
         attrs["indexing_scheme"] = "nested"

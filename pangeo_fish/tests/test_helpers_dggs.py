@@ -7,6 +7,7 @@ import zarr
 from pint_xarray import unit_registry as ureg
 
 from pangeo_fish import helpers
+from pangeo_fish.dggs import canonical_ellipsoid
 
 
 def _healpix_dataset(level=2, ellipsoid="sphere"):
@@ -51,7 +52,8 @@ def test_to_healpix_keeps_ellipsoid():
     decoded = helpers.to_healpix(_healpix_dataset(ellipsoid="WGS84"))
 
     assert decoded.dggs.grid_info.level == 2
-    assert decoded.dggs.grid_info.ellipsoid == "WGS84"
+    # xdggs 0.6 keeps the name, xdggs 0.7 resolves it to its parameters
+    assert canonical_ellipsoid(decoded.dggs.grid_info.ellipsoid) == "WGS84"
     assert decoded["cell_ids"].attrs["ellipsoid"] == "WGS84"
 
 
@@ -68,7 +70,8 @@ def test_save_zarr_writes_dggs_attrs(tmp_path):
     assert attrs["ellipsoid"] == "WGS84"
 
     reopened = xr.open_zarr(path + ".zarr")
-    assert helpers.to_healpix(reopened).dggs.grid_info.ellipsoid == "WGS84"
+    reread = helpers.to_healpix(reopened).dggs.grid_info.ellipsoid
+    assert canonical_ellipsoid(reread) == "WGS84"
 
 
 def test_save_zarr_without_dggs_index(tmp_path):
