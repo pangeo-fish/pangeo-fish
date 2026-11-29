@@ -477,23 +477,28 @@ def buffer_points(
     pangeo_fish.healpy.geographic_to_astronomic
     pangeo_fish.healpy.astronomic_to_cartesian
     """
+    ellipsoid = cell_ids.attrs.get("ellipsoid") or "sphere"
     if sphere_radius is None:
-        sphere_radius = ellipsoid_radius(cell_ids.attrs.get("ellipsoid"))
+        sphere_radius = ellipsoid_radius(ellipsoid)
 
     def _buffer_masks(cell_ids, vector, nside, radius, factor=4, intersect=False):
-        ## replacement
         radius_deg = np.degrees(radius)
         depth = int(np.log2(nside))
-        vector_ang = hpg.cartesian_to_lonlat(
-            vector[0], vector[1], vector[2], ellipsoid=cell_ids.attrs.get("ellipsoid")
-        )
-        vector_ang = [vector_ang[0][0], vector_ang[1][0]]
+        # the position vectors are built from the longitude and latitude on the unit
+        # sphere, so these are read back directly (the latitude is already the one
+        # expected by ``healpix_geo`` on an ellipsoid)
+        x, y, z = (float(v) for v in vector)
+        norm = np.sqrt(x * x + y * y + z * z)
+        vector_ang = [
+            np.degrees(np.arctan2(y, x)),
+            np.degrees(np.arcsin(np.clip(z / norm, -1.0, 1.0))),
+        ]
         selected_cells, _, _ = hpg.nested.cone_coverage(
             vector_ang,
             radius_deg,
             depth,
             delta_depth=0,
-            ellipsoid=cell_ids.attrs.get("ellipsoid"),
+            ellipsoid=ellipsoid,
             flat=True,
         )
         return np.isin(cell_ids, selected_cells, assume_unique=True)

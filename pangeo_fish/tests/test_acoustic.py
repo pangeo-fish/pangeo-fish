@@ -274,3 +274,41 @@ def test_astronomic_to_cartesian_is_unit_vector():
     norm = np.sqrt((cartesian**2).sum("cartesian"))
 
     np.testing.assert_allclose(norm, 1.0, rtol=1e-12)
+
+
+@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+def test_buffer_points_selects_the_cells_around_the_position(ellipsoid):
+    import healpix_geo.nested as hgn
+
+    from pangeo_fish.healpy import buffer_points
+
+    level = 10
+    lon, lat = np.meshgrid(np.linspace(-5, -4, 40), np.linspace(47.5, 48.6, 40))
+    cell_ids = hgn.lonlat_to_healpix(
+        lon.ravel(), lat.ravel(), level, ellipsoid=ellipsoid
+    ).reshape(lon.shape)
+    cell_ids = xr.DataArray(
+        cell_ids, dims=["x", "y"], name="cell_ids", attrs={"ellipsoid": ellipsoid}
+    )
+
+    station_lon, station_lat = np.radians(-4.5), np.radians(48.0)
+    positions = xr.DataArray(
+        [
+            [
+                np.cos(station_lat) * np.cos(station_lon),
+                np.cos(station_lat) * np.sin(station_lon),
+                np.sin(station_lat),
+            ]
+        ],
+        dims=["deployment_id", "cartesian"],
+    )
+
+    masks = buffer_points(
+        cell_ids, positions, buffer_size=5000.0, nside=2**level
+    ).squeeze("deployment_id")
+
+    station_cell = hgn.lonlat_to_healpix(
+        np.array([-4.5]), np.array([48.0]), level, ellipsoid=ellipsoid
+    )[0]
+    assert masks.sum() > 0
+    assert station_cell in cell_ids.values[masks.values]
