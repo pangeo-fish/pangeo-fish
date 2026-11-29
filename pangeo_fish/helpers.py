@@ -62,12 +62,12 @@ from pangeo_fish.io import (
 from pangeo_fish.pdf import combine_emission_pdf, normal
 from pangeo_fish.storage import _with_dggs_attrs
 from pangeo_fish.tags import adapt_model_time, reshape_by_bins, to_time_slice
+from pangeo_fish.utils import ellipsoid_params as _ellipsoid_params
 from pangeo_fish.utils import (
     ellipsoid_radius,
     haversine_distance,
     temporal_resolution,
 )
-from pangeo_fish.utils import ellipsoid_params as _ellipsoid_params
 from pangeo_fish.visualization import filter_by_states, plot_map, render_frame
 
 __all__ = [

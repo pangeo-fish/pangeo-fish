@@ -74,10 +74,9 @@ def astronomic_to_cartesian(theta, phi, dim="receiver_id"):
     )
     # normalize by the radius of the sphere the coordinates were computed on, so
     # that the result is exactly a unit vector
-    cartesian = (
-        xr.concat([x, y, z], dim="cartesian").assign_coords(cartesian=["x", "y", "z"])
-        / ellipsoid_radius("sphere")
-    )
+    cartesian = xr.concat([x, y, z], dim="cartesian").assign_coords(
+        cartesian=["x", "y", "z"]
+    ) / ellipsoid_radius("sphere")
     return cartesian.assign_coords(cartesian=["x", "y", "z"])
 
 
