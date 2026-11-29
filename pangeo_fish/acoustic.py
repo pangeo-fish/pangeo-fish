@@ -12,11 +12,6 @@ from xhealpixify.conversions import geographic_to_cartesian
 
 from pangeo_fish import utils
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.healpy import (
-    astronomic_to_cartesian,
-    astronomic_to_cell_ids,
-    geographic_to_astronomic,
-)
 
 # en haut de acoustic.py
 _WGS84_E2 = 0.00669437999014  # excentricité² de WGS84
@@ -124,7 +119,7 @@ def deployment_reception_masks(
     stations,
     grid,
     buffer_size,
-    method="recompute",
+    method="keep",
     dims=["cells"],
     ellipsoid=None,
 ):
@@ -137,28 +132,21 @@ def deployment_reception_masks(
         "lat": grid["cell_ids"].attrs.get("lat", 0),
         "lon": grid["cell_ids"].attrs.get("lon", 0),
     }
-    if method == "recompute":
-        phi, theta = geographic_to_astronomic(
-            lon=grid["longitude"], lat=grid["latitude"], rot=rot
+    if method != "keep":
+        raise ValueError(
+            f"method must be 'keep', got {method!r}: 'recompute' rebuilt the cell ids "
+            "from the rotated (x, y) grid of the legacy healpy grids and cannot work "
+            "with the HEALPix cells grids"
         )
 
-        cell_ids = astronomic_to_cell_ids(
-            nside=grid.attrs["nside"], theta=theta, phi=phi
-        ).assign_attrs(grid["cell_ids"].attrs)
+    cell_ids = grid["cell_ids"]
 
-        phi, theta = geographic_to_astronomic(
-            lon=stations["deploy_longitude"], lat=stations["deploy_latitude"], rot=rot
-        )
-        positions = astronomic_to_cartesian(theta=theta, phi=phi, dim="deployment_id")
-    elif method == "keep":
-        cell_ids = grid["cell_ids"]
-
-        positions = geographic_to_cartesian(
-            lon=stations["deploy_longitude"],
-            lat=stations["deploy_latitude"],
-            rot=rot,
-            dim="deployment_id",
-        )
+    positions = geographic_to_cartesian(
+        lon=stations["deploy_longitude"],
+        lat=stations["deploy_latitude"],
+        rot=rot,
+        dim="deployment_id",
+    )
 
     if dims == ["cells"]:
         masks = buffer_points_cells(
@@ -308,14 +296,11 @@ def emission_probability(
 
         - "mask": set the buffer around stations without detections to ``0``.
         - "ignore": all valid pixels are equally probable.
-    cell_ids : {"recompute", "keep"}, default: "keep"
-        How to deal with model cell ids for the computation of reception masks.
-
-    cell_ids : {"recompute", "keep"}, default: "recompute"
+    cell_ids : {"keep"}, default: "keep"
         How to deal with model cell ids for the computation of reception masks:
-
-        - "keep": use the cell ids given by the model. This is the more correct method.
-        - "recompute": recompute the cell ids based on the rotated lat / lon coords.
+        the cell ids given by the model are used. ``"recompute"`` (rebuilding the
+        cell ids from rotated lat / lon coordinates) is not supported on HEALPix
+        cells grids any more and raises a ``ValueError``.
 
     dims : list of str, default: None
         Dimensions to use: either ["x", "y"] or ["cells"]

@@ -230,3 +230,73 @@ def test_count_detections_keeps_sub_unit_times(bins_unit):
 
     counts = actual["count"].transpose("deployment_id", "time").values.tolist()
     assert counts == [[0, 1, 0]]
+
+
+def _reception_inputs(ellipsoid="sphere"):
+    import healpix_geo.nested as hgn
+
+    from pangeo_fish.helpers import to_healpix
+
+    level = 10
+    lon, lat = np.meshgrid(np.linspace(-5, -4, 60), np.linspace(47.5, 48.6, 60))
+    ids = np.unique(
+        hgn.lonlat_to_healpix(lon.ravel(), lat.ravel(), level, ellipsoid=ellipsoid)
+    ).astype("int64")
+    cell_lon, cell_lat = hgn.healpix_to_lonlat(
+        ids.astype("uint64"), level, ellipsoid=ellipsoid
+    )
+    grid = to_healpix(
+        xr.Dataset(
+            coords={
+                "cell_ids": (
+                    "cells",
+                    ids,
+                    {
+                        "grid_name": "healpix",
+                        "level": level,
+                        "indexing_scheme": "nested",
+                        "ellipsoid": ellipsoid,
+                    },
+                ),
+                "longitude": ("cells", cell_lon),
+                "latitude": ("cells", cell_lat),
+            }
+        )
+    )
+    stations = xr.Dataset(
+        {
+            "deploy_longitude": ("deployment_id", [-4.5]),
+            "deploy_latitude": ("deployment_id", [48.0]),
+        },
+        coords={"deployment_id": ["r1"]},
+    )
+    return stations, grid
+
+
+def test_deployment_reception_masks_defaults_to_the_model_cell_ids():
+    from pint_xarray import unit_registry as ureg
+
+    from pangeo_fish.acoustic import deployment_reception_masks
+
+    stations, grid = _reception_inputs()
+
+    default = deployment_reception_masks(stations, grid, ureg.Quantity(5000.0, "m"))
+    keep = deployment_reception_masks(
+        stations, grid, ureg.Quantity(5000.0, "m"), method="keep"
+    )
+
+    assert int(default.sum()) > 0
+    xr.testing.assert_equal(default, keep)
+
+
+def test_deployment_reception_masks_rejects_recompute():
+    from pint_xarray import unit_registry as ureg
+
+    from pangeo_fish.acoustic import deployment_reception_masks
+
+    stations, grid = _reception_inputs()
+
+    with pytest.raises(ValueError, match="recompute"):
+        deployment_reception_masks(
+            stations, grid, ureg.Quantity(5000.0, "m"), method="recompute"
+        )
