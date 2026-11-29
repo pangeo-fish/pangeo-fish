@@ -230,3 +230,47 @@ def test_count_detections_keeps_sub_unit_times(bins_unit):
 
     counts = actual["count"].transpose("deployment_id", "time").values.tolist()
     assert counts == [[0, 1, 0]]
+
+
+def _buffer_selection(ellipsoid, buffer_size, **kwargs):
+    from pangeo_fish.acoustic import buffer_points_cells
+
+    level = 9
+    cell_ids = xr.DataArray(
+        np.arange(12 * 4**level, dtype="uint64"), dims="cells", name="cell_ids"
+    )
+    positions = xr.DataArray([[1.0, 0.0, 0.0]], dims=["deployment_id", "cartesian"])
+    masks = buffer_points_cells(
+        cell_ids,
+        positions,
+        buffer_size=buffer_size,
+        nside=2**level,
+        ellipsoid=ellipsoid,
+        **kwargs,
+    )
+    return int(masks.sum())
+
+
+def test_buffer_points_cells_radius_follows_ellipsoid():
+    # a larger semi-major axis means a smaller angle for the same distance
+    sphere = _buffer_selection("sphere", 500_000.0)
+    wgs84 = _buffer_selection("WGS84", 500_000.0)
+    assert 0 < wgs84 < sphere
+
+
+def test_buffer_points_cells_explicit_radius_overrides_ellipsoid():
+    a = _buffer_selection("WGS84", 500_000.0, sphere_radius=6370997.0)
+    b = _buffer_selection("sphere", 500_000.0)
+    assert a == b
+
+
+def test_astronomic_to_cartesian_is_unit_vector():
+    from pangeo_fish.healpy import astronomic_to_cartesian
+
+    theta = xr.DataArray([30.0, 75.0], dims="receiver_id")
+    phi = xr.DataArray([-4.0, 12.0], dims="receiver_id")
+
+    cartesian = astronomic_to_cartesian(theta, phi)
+    norm = np.sqrt((cartesian**2).sum("cartesian"))
+
+    np.testing.assert_allclose(norm, 1.0, rtol=1e-12)

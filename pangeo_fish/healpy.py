@@ -13,6 +13,8 @@ import numpy as np
 import sparse
 import xarray as xr
 
+from pangeo_fish.utils import ellipsoid_radius
+
 
 def geographic_to_astronomic(lat, lon, rot):
     """transform geographic coordinates to astronomic coordinates
@@ -70,10 +72,11 @@ def astronomic_to_cartesian(theta, phi, dim="receiver_id"):
         input_core_dims=[[dim], [dim]],
         output_core_dims=[[dim], [dim], [dim]],
     )
-    earth_radius = 6371e3
+    # normalize by the radius of the sphere the coordinates were computed on, so
+    # that the result is exactly a unit vector
     cartesian = (
         xr.concat([x, y, z], dim="cartesian").assign_coords(cartesian=["x", "y", "z"])
-        / earth_radius
+        / ellipsoid_radius("sphere")
     )
     return cartesian.assign_coords(cartesian=["x", "y", "z"])
 
@@ -438,7 +441,7 @@ def buffer_points(
     *,
     buffer_size,
     nside,
-    sphere_radius=6371e3,
+    sphere_radius=None,
     factor=4,
     intersect=False,
 ):
@@ -454,9 +457,10 @@ def buffer_points(
         The size of the circular buffer.
     nside : int
         The resolution of the healpix grid.
-    sphere_radius : float, default: 6371000
-        The radius of the underlying sphere, used to convert `radius` to radians. By
-        default, this is the standard earth's radius in meters.
+    sphere_radius : float, optional
+        The radius (in meters) used to convert `buffer_size` to radians. By default,
+        it is derived from the ``ellipsoid`` attribute of ``cell_ids``, see
+        :py:func:`pangeo_fish.utils.ellipsoid_radius`.
     factor : int, default: 4
         The increased resolution for the buffer search.
     intersect : bool, default: False
@@ -474,6 +478,8 @@ def buffer_points(
     pangeo_fish.healpy.geographic_to_astronomic
     pangeo_fish.healpy.astronomic_to_cartesian
     """
+    if sphere_radius is None:
+        sphere_radius = ellipsoid_radius(cell_ids.attrs.get("ellipsoid"))
 
     def _buffer_masks(cell_ids, vector, nside, radius, factor=4, intersect=False):
         ## replacement
