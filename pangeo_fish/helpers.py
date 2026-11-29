@@ -918,6 +918,48 @@ def _open_parquet_model(parquet_url: str, remote_options=None):
     return reference_ds
 
 
+def _open_zarr_model(zarr_url: str, remote_options=None, variable_names=None):
+    """Open a ``.zarr`` store holding a reference model on a regular lat/lon grid.
+
+    Parameters
+    ----------
+    zarr_url : str
+        Path or URL of the ``.zarr`` store
+    remote_options : dict, optional
+        Options passed to the filesystem (``storage_options``) for remote stores.
+    variable_names : mapping of str to str, optional
+        Maps the names used in the store to ``"TEMP"``, ``"XE"`` and ``"H0"``
+        (see :func:`pangeo_fish.io.prepare_dataset`). By default, the store must use
+        the Copernicus Marine names ``thetao``, ``zos`` and ``deptho``.
+
+    Returns
+    -------
+    model : xarray.Dataset
+        The dataset, with the variables ``TEMP``, ``XE`` and ``H0``.
+
+    Notes
+    -----
+    If the store has a boolean variable named ``land``, the bathymetry is set to
+    NaN where it is ``True`` (so that land is excluded from the ocean mask), and
+    ``land`` is dropped.
+    """
+    ds = xr.open_zarr(zarr_url, storage_options=remote_options or None)
+    # the encoding of a zarr v3 store (serializer, ...) would make a later
+    # ``to_zarr(zarr_format=2)`` fail
+    ds = ds.drop_encoding()
+
+    if variable_names is None:
+        variable_names = {"thetao": "TEMP", "zos": "XE", "deptho": "H0"}
+    h0 = next((k for k, v in variable_names.items() if v == "H0"), None)
+    if "land" in ds.variables and h0 in ds.variables:
+        ds[h0] = ds[h0].where(~ds["land"])
+        ds = ds.drop_vars("land")
+
+    # depending on the zarr version, the time may be opened as ``datetime64[us]``
+    ds = ds.assign_coords(time=ds["time"].astype("datetime64[ns]"))
+    return prepare_dataset(ds, names=variable_names)
+
+
 def load_model(
     *,
     uri: str = None,
@@ -929,15 +971,17 @@ def load_model(
     copernicus_model_name: str = "cmems_mod_glo_phy_my_0.083deg_P1D-m",
     Username=None,
     Password=None,
+    variable_names: dict[str, str] | None = None,
 ) -> xr.Dataset:
     """Load and prepare a reference model.
 
     Parameters
     ----------
     uri : str, optional
-        Path to the data — either an intake catalog (ending with ``.yaml``) or a
-        parquet array (ending with ``.parq``). If ``None``, the model is fetched
-        directly from the Copernicus Marine Service using ``copernicus_model_name``.
+        Path to the data — an intake catalog (ending with ``.yaml``), a
+        parquet array (ending with ``.parq``) or a ``.zarr`` store. If ``None``, the
+        model is fetched directly from the Copernicus Marine Service using
+        ``copernicus_model_name``.
     tag_log : xarray.Dataset
         The DST data
     time_slice : slice
@@ -949,6 +993,12 @@ def load_model(
         Chunk size for the time dimension
     copernicus_model_name : str, default: ``"cmems_mod_glo_phy_my_0.083deg_P1D-m"``
         Copernicus Marine ``dataset_id`` used when ``uri`` is ``None``.
+    variable_names : mapping of str to str, optional
+        Only for a ``.zarr`` store. Maps the names of the temperature, sea surface
+        height and bathymetry variables of the store to ``"TEMP"``, ``"XE"`` and
+        ``"H0"``, e.g. ``{"temp": "TEMP", "elev": "XE", "bathymetry": "H0"}``.
+        By default, the store must use the Copernicus Marine names (``thetao``,
+        ``zos`` and ``deptho``).
 
     Returns
     -------
@@ -972,12 +1022,13 @@ def load_model(
     elif uri.rstrip("/").endswith((".parq", ".parquet", ".json")):
         reference_ds = _open_parquet_model(uri, remote_options=remote_options)
         model = prepare_dataset(reference_ds)
+    elif uri.rstrip("/").endswith(".zarr"):
+        model = _open_zarr_model(
+            uri, remote_options=remote_options, variable_names=variable_names
+        )
     else:
         raise ValueError(
-            'Only intake catalogs, "parquet" data or `uri=None` (Copernicus Marine) can be loaded.'
-        )
-        raise ValueError(
-            'Only intake catalogs, "parquet" data or `uri=None` (Copernicus Marine) can be loaded.'
+            'Only intake catalogs, "parquet" data, ".zarr" stores or `uri=None` (Copernicus Marine) can be loaded.'
         )
 
     # Sub-daily Copernicus data are already bounded by the requested timestamps.

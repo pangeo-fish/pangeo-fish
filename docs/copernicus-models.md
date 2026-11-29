@@ -71,8 +71,8 @@ model's vertical coordinate, and is chosen automatically from
 
 Levels that would still lie above the surface are treated as being at the
 surface. This applies when the model is loaded with `copernicus_model_name`;
-models opened from an intake catalogue or a parquet file (`uri`) keep
-`depth + XE`. The chosen coordinate is stored in `model.attrs["vertical_coordinate"]`.
+models opened from an intake catalogue, a parquet file or a `.zarr` store (`uri`)
+keep `depth + XE`. The chosen coordinate is stored in `model.attrs["vertical_coordinate"]`.
 Sources: IBI QUIDs (CMEMS-IBI-QUID-005-001 and 005-002) describe z\* levels,
 while the IBI PUM speaks of geopotential levels; NWS PUM 3.0 describes the
 surface layer and the interpolation to fixed depths. The global products'
@@ -131,3 +131,27 @@ vertical coordinate has not been checked against their documentation.
   - global vs North-West Shelf daily: −0.38 °C on average (2025).
 
   Keep this in mind when choosing the temperature tolerance (`differences_std`).
+
+## Using a model from a `.zarr` store
+
+A model that is not on Copernicus Marine (for example a regional model run by a
+partner institute) can be read from a `.zarr` store, local or remote, by passing
+its path as `uri`. The store must hold a temperature `(time, depth, lat, lon)`,
+a sea surface height `(time, lat, lon)` and a bathymetry `(lat, lon)` on a regular
+lat/lon grid. The names default to the Copernicus ones (`thetao`, `zos`,
+`deptho`); use `variable_names` for others:
+
+```python
+reference_model = load_model(
+    uri="s3://my-bucket/model.zarr",
+    remote_options={"anon": False},  # passed to the filesystem
+    variable_names={"temp": "TEMP", "elev": "XE", "bathymetry": "H0"},
+    tag_log=tag_log,
+    time_slice=time_slice,
+    bbox=bbox | {"max_depth": tag_log["pressure"].max()},
+)
+```
+
+If the store has a boolean variable `land`, the bathymetry is set to NaN where it
+is `True`. The `time` labels are used as they are, so for a daily mean, label it
+with the middle of the day (12:00).
