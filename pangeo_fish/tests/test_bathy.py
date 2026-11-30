@@ -461,12 +461,12 @@ def test_complete_demo_writes_the_bathymetry_term(tmp_path, rerun):
         / "pangeo-fish-complete-demo.ipynb"
     )
     cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
-    source = next(
+    sources = [
         "".join(cell["source"])
         for cell in cells
         if "runstore.write_step(" in "".join(cell["source"])
         and '"bathy"' in "".join(cell["source"])
-    )
+    ]
     coords = {
         "cell_ids": (
             "cells",
@@ -489,18 +489,25 @@ def test_complete_demo_writes_the_bathymetry_term(tmp_path, rerun):
     )
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     runstore.write_step(emission, run, "emission")
-    if rerun:  # a bathymetry term written earlier is replaced
-        runstore.write_step(new_bathy * 0 + 1 / 3, run, "bathy")
-    exec(
-        source,
-        {
-            "runstore": runstore,
-            "bathy_pdf": new_bathy,
-            "target_root": run,
-            "storage_options": None,
-        },
-    )
+    expected = new_bathy
+    if rerun:  # a bathymetry term written earlier is kept: a run is only added to
+        expected = new_bathy * 0 + 1 / 3
+        runstore.write_step(expected, run, "bathy")
+    namespace = {
+        "runstore": runstore,
+        "bathy_pdf": new_bathy,
+        "target_root": run,
+        "storage_options": None,
+    }
+    first, merged = sources  # the optional save, and the save before merging
+    if rerun:
+        with pytest.raises(runstore.RunExistsError, match="pdf_bathy"):
+            exec(first, namespace)
+    else:
+        exec(first, namespace)
+    namespace["current_total"] = runstore.open_terms(run)
+    exec(merged, namespace)  # does not write the term again
     terms = runstore.open_terms(run).load()
-    np.testing.assert_allclose(terms["pdf_bathy"].values, new_bathy["pdf_bathy"].values)
+    np.testing.assert_allclose(terms["pdf_bathy"].values, expected["pdf_bathy"].values)
     np.testing.assert_allclose(terms["pdf"].values, emission["pdf"].values)
     assert "pdf_bathy" in terms.attrs["sources"]

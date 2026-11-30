@@ -112,13 +112,15 @@ def test_steps_into_one_group(tmp_path):
     assert consolidated["pdf_temperature"]["attributes"]["units"] == "1"
 
 
-def test_rerun_replaces_and_mismatch_refused(tmp_path):
+def test_rerun_is_refused_and_mismatch_refused(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    runstore.write_step(_healpix(["states"]), run, "states")
-    new = _healpix(["states"])
-    new["states"] = new["states"] * 0 + 0.5
-    runstore.write_step(new, run, "states")
-    assert float(runstore.open_step(run, "states")["states"].mean()) == 0.5
+    old = _healpix(["states"])
+    runstore.write_step(old, run, "states")
+    with pytest.raises(runstore.RunExistsError, match=r"\['states'\].*delete_run"):
+        runstore.write_step(old.assign(states=old["states"] * 0 + 0.5), run, "states")
+    np.testing.assert_allclose(
+        runstore.open_step(run, "states")["states"].values, old["states"].values
+    )
 
     other_time = pd.date_range("2025-01-01", periods=3, freq="1D")
     with pytest.raises(ValueError, match="differ from the run"):
@@ -301,13 +303,7 @@ def test_first_step_keeps_children_and_attrs(tmp_path):
     runstore.write_step(_healpix(["diff", "XE", "H0", "ocean_mask"]), run, "diff")
     assert runstore.open_source(run, "model_grid") is not None
     assert runstore.read_resampling_info(run) == {"refinement_level": 2}
-    # a reset keeps them as well, and accepts other times
-    other = pd.date_range("2025-01-01", periods=4, freq="1D")
-    runstore.write_step(_healpix(["diff"], time=other), run, "diff", reset=True)
-    assert runstore.open_source(run, "model_grid") is not None
-    assert runstore.read_resampling_info(run) == {"refinement_level": 2}
-    assert runstore.open_run(run).sizes["time"] == 4
-    assert "XE" not in runstore.open_run(run)
+    assert runstore.RUN_ATTR in runstore.read_run_attrs(run)
 
 
 def test_open_step_needs_its_primary_variable(tmp_path):
@@ -318,18 +314,34 @@ def test_open_step_needs_its_primary_variable(tmp_path):
     assert "pdf" in runstore.open_step(run, "emission")
 
 
-def test_rewritten_variable_takes_the_new_dtype_and_chunks(tmp_path):
+def test_shared_variables_with_the_same_values_are_not_rewritten(tmp_path):
+    # emission and combined both have initial, final and mask
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     emission = _healpix(["pdf", "initial", "final"], n_time=4)
     emission["mask"] = ("cells", np.ones(emission.sizes["cells"], dtype=bool))
     runstore.write_step(emission, run, "emission")
-    combined = _healpix(["pdf", "initial", "final", "mask"], n_time=4)
-    combined["mask"] = combined["mask"] * 0 + 0.5
+    mask_file = tmp_path / "p.zarr" / "T" / "e" / "mask" / "zarr.json"
+    before = mask_file.read_text()
+    combined = emission.assign(pdf=emission["pdf"] * 2)
     runstore.write_step(combined, run, "combined", time_chunk=2)
+    assert mask_file.read_text() == before  # not written again
     back = runstore.open_step(run, "combined")
-    assert back["mask"].dtype == float and float(back["mask"].mean()) == 0.5
     assert back["pdf"].encoding["chunks"] == (2, 64)
-    assert "pdf" in runstore.open_step(run, "emission")  # pdf_temperature kept
+    np.testing.assert_allclose(back["pdf"].values, emission["pdf"].values * 2)
+    assert back["mask"].dtype == bool
+
+
+def test_shared_variables_with_other_values_are_refused(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    emission = _healpix(["pdf", "initial", "final", "mask"], n_time=4)
+    runstore.write_step(emission, run, "emission")
+    combined = emission.assign(mask=emission["mask"] * 0 + 0.5)
+    with pytest.raises(runstore.RunExistsError, match=r"\['mask'\]"):
+        runstore.write_step(combined, run, "combined")
+    assert "pdf_combined" not in runstore.open_run(run)  # nothing written
+    np.testing.assert_allclose(
+        runstore.open_run(run)["mask"].values, emission["mask"].values
+    )
 
 
 def test_variants_are_siblings_in_the_tree(tmp_path):
@@ -399,34 +411,31 @@ def test_lazy_combined_from_the_same_run_keeps_its_data(tmp_path):
     )
 
 
-def test_large_variable_written_back_to_itself(tmp_path):
+def test_lazy_variable_written_back_to_itself_is_refused(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     combined = _healpix(["pdf", "initial", "final", "mask"], n_time=4)
     runstore.write_step(combined, run, "combined")
     lazy = runstore.open_step(run, "combined", chunks={})
-    runstore.write_step(lazy.assign(pdf=lazy["pdf"] * 2), run, "combined")
-    back = runstore.open_step(run, "combined").load()
-    np.testing.assert_allclose(back["pdf"].values, combined["pdf"].values * 2)
-    np.testing.assert_allclose(back["mask"].values, combined["mask"].values)
-
-
-def test_reset_with_lazy_variables_of_the_same_run(tmp_path):
-    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    diff = _healpix(["diff", "XE", "H0", "ocean_mask"], n_time=4)
-    runstore.write_step(diff, run, "diff")
-    lazy = runstore.open_step(run, "diff", chunks={})
-    runstore.write_step(lazy.assign(diff=lazy["diff"] + 1), run, "diff", reset=True)
-    back = runstore.open_step(run, "diff").load()
-    np.testing.assert_allclose(back["diff"].values, diff["diff"].values + 1)
-    np.testing.assert_allclose(back["ocean_mask"].values, diff["ocean_mask"].values)
-    np.testing.assert_allclose(back["H0"].values, diff["H0"].values)
+    with pytest.raises(runstore.RunExistsError, match="pdf_combined"):
+        runstore.write_step(lazy.assign(pdf=lazy["pdf"] * 2), run, "combined")
+    np.testing.assert_allclose(
+        runstore.open_step(run, "combined")["pdf"].values, combined["pdf"].values
+    )
+    # the recomputation goes to a new run, read lazily from the old one
+    fit = runstore.variant_path(run, "doubled")
+    runstore.write_step(lazy.assign(pdf=lazy["pdf"] * 2), fit, "combined")
+    np.testing.assert_allclose(
+        runstore.open_step(fit, "combined")["pdf"].values, combined["pdf"].values * 2
+    )
+    np.testing.assert_allclose(
+        runstore.open_step(run, "combined")["pdf"].values, combined["pdf"].values
+    )
 
 
 def test_lazy_reads_of_other_groups_are_not_loaded(tmp_path, monkeypatch):
-    # the regridded diff is computed from model_grid/diff: a reset of the run
-    # must not load it into memory (only arrays of the run itself matter)
+    # the regridded diff is computed from model_grid/diff: writing it must not
+    # load the source into memory
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    runstore.write_step(_healpix(["diff"], n_time=4), run, "diff")
     runstore.write_source(_healpix(["diff"], n_time=4), run, "model_grid")
     source = runstore.open_source(run, "model_grid", chunks={"time": 1})
     loaded = []
@@ -437,7 +446,7 @@ def test_lazy_reads_of_other_groups_are_not_loaded(tmp_path, monkeypatch):
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(xr.DataArray, "load", spy)
-    runstore.write_step(source[["diff"]] + 1, run, "diff", reset=True)
+    runstore.write_step(source[["diff"]] + 1, run, "diff")
     assert "diff" not in loaded
     np.testing.assert_allclose(
         runstore.open_step(run, "diff")["diff"].values,
@@ -445,18 +454,18 @@ def test_lazy_reads_of_other_groups_are_not_loaded(tmp_path, monkeypatch):
     )
 
 
-def test_source_written_back_to_itself(tmp_path):
+def test_source_written_again_is_refused(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     tide = _healpix(["pdf", "tide_found"], level=3, n_time=4)
     runstore.write_source(tide, run, "sources/tide")
     lazy = runstore.open_source(run, "sources/tide", chunks={"time": 1})
-    runstore.write_source(lazy.assign(pdf=lazy["pdf"] * 2), run, "sources/tide")
+    with pytest.raises(runstore.RunExistsError, match="sources/tide"):
+        runstore.write_source(lazy.assign(pdf=lazy["pdf"] * 2), run, "sources/tide")
     back = runstore.open_source(run, "sources/tide").load()
-    np.testing.assert_allclose(back["pdf"].values, tide["pdf"].values * 2)
-    np.testing.assert_allclose(back["tide_found"].values, tide["tide_found"].values)
+    np.testing.assert_allclose(back["pdf"].values, tide["pdf"].values)
 
 
-def test_reset_removes_the_tracks_of_the_previous_computation(tmp_path):
+def test_delete_run_then_recompute_on_other_times(tmp_path):
     mpd = pytest.importorskip("movingpandas")
     import geopandas as gpd
 
@@ -464,17 +473,110 @@ def test_reset_removes_the_tracks_of_the_previous_computation(tmp_path):
     run = runstore.run_path(project, "T", "e")
     ds = _healpix(["diff"])
     runstore.write_step(ds, run, "diff")
+    runstore.write_parameters(run, {"sigma": [0.1]})
     gdf = gpd.GeoDataFrame(
         {"time": ds.time.to_index()},
         geometry=gpd.points_from_xy([1.0, 2.0, 3.0], [40.0, 41.0, 42.0]),
         crs="EPSG:4326",
     ).set_index("time")
     runstore.write_tracks(mpd.TrajectoryCollection([mpd.Trajectory(gdf, "mean")]), run)
+    sibling = runstore.variant_path(run, "two_sigma")
+    runstore.write_step(_healpix(["states"]), sibling, "states")
+    runstore.index_project(project)
+
+    runstore.delete_run(run)
+    assert sorted(os.listdir(project / "T")) == ["e__two_sigma", "zarr.json"]
+    for consolidated in (False, True):  # the index of the project is updated
+        tree = runstore.open_project(project, consolidated=consolidated)
+        assert set(tree["T"].children) == {"e__two_sigma"}
     other = pd.date_range("2025-01-01", periods=5, freq="1D")
-    runstore.write_step(_healpix(["diff"], time=other), run, "diff", reset=True)
-    tree = runstore.open_project(project)  # no stale track on the old time
+    runstore.write_step(_healpix(["diff"], time=other), run, "diff")
+    tree = runstore.open_project(project)
     assert "tracks" not in tree["T/e"].children
     assert tree["T/e"].ds.sizes["time"] == 5
+    with pytest.raises(FileNotFoundError):
+        runstore.read_parameters(run)
+    assert "states" in runstore.open_run(sibling)  # the sibling is untouched
+
+
+def test_delete_run_refuses_anything_else(tmp_path):
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    folder = tmp_path / "folder"
+    runstore.write_step(_healpix(["states"]), str(folder), "states")
+    zarr.open_group(str(project), path="T/other", mode="a", zarr_format=3)
+    nested = f"{run}/inner"  # a run inside a run (target_root of a child path)
+    runstore.write_step(_healpix(["states"]), nested, "states")
+    for target, error in (
+        (str(folder), "not a run of a project store"),  # plain folder
+        (str(project), "not a run of a project store"),  # the project root
+        (f"{project}/T", "not a run written"),  # a tag group
+        (f"{project}/T/other", "not a run written"),  # a group of someone else
+        (run, "holds other runs"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            runstore.delete_run(target)
+    with pytest.raises(FileNotFoundError):
+        runstore.delete_run(f"{project}/T/missing")
+    assert "states" in runstore.open_run(run)
+    assert "states" in runstore.open_run(str(folder))
+    runstore.delete_run(nested)
+    runstore.delete_run(run)  # nothing inside any more
+
+
+def test_prepare_run(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    assert runstore.prepare_run(run, overwrite=True) == run  # no run yet: nothing to do
+    runstore.write_step(_healpix(["states"]), run, "states")
+    runstore.prepare_run(run)  # default: nothing deleted (a notebook resumed)
+    assert "states" in runstore.open_run(run)
+    runstore.prepare_run(run, overwrite=True)
+    assert runstore.open_step(run, "states") is None
+    runstore.write_step(_healpix(["states"]), run, "states")  # from the top again
+    with pytest.raises(ValueError, match="not a run of a project store"):
+        runstore.prepare_run(str(tmp_path / "folder"), overwrite=True)
+
+
+def test_run_attributes_are_added_not_replaced(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_parameters(run, {"sigma": [0.1, np.float64(0.2)]})
+    runstore.write_parameters(run, {"sigma": [0.1, 0.2]})  # the same value again
+    with pytest.raises(runstore.RunExistsError, match="parameters"):
+        runstore.write_parameters(run, {"sigma": [0.3]})
+    assert runstore.read_parameters(run) == {"sigma": [0.1, 0.2]}
+    # the attributes of a step do not replace those of the run
+    runstore.write_step(
+        _healpix(["states"]).assign_attrs(parameters="from the step"), run, "states"
+    )
+    assert runstore.read_parameters(run) == {"sigma": [0.1, 0.2]}
+
+
+def test_tracks_are_added_not_replaced(tmp_path):
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = _healpix(["states"])
+    runstore.write_step(ds, run, "states")
+
+    def track(name, lon):
+        gdf = gpd.GeoDataFrame(
+            {"time": ds.time.to_index()},
+            geometry=gpd.points_from_xy([lon] * 3, [40.0, 41.0, 42.0]),
+            crs="EPSG:4326",
+        ).set_index("time")
+        return mpd.Trajectory(gdf, name)
+
+    runstore.write_tracks(mpd.TrajectoryCollection([track("mean", 1.0)]), run)
+    with pytest.raises(runstore.RunExistsError, match="'mean'"):
+        runstore.write_tracks(
+            mpd.TrajectoryCollection([track("mode", 5.0), track("mean", 5.0)]), run
+        )
+    tree = runstore.open_project(tmp_path / "p.zarr")
+    assert set(tree["T/e/tracks"].children) == {"mean"}  # mode not written either
+    df = runstore.read_tracks(["mean"], run).trajectories[0].df
+    assert (df.geometry.x == 1.0).all()
 
 
 def _legacy_folder(path):
@@ -518,7 +620,7 @@ def test_default_target_root_keeps_the_working_directory(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("opener", ["open_dataset", "open_datatree"])
-def test_non_dask_lazy_data_written_back(tmp_path, opener):
+def test_non_dask_lazy_data_written_to_a_new_run(tmp_path, opener):
     # review B-2 (r4): lazy arrays that are not dask (chunks=None)
     project = tmp_path / "p.zarr"
     run = runstore.run_path(project, "T", "e")
@@ -531,10 +633,12 @@ def test_non_dask_lazy_data_written_back(tmp_path, opener):
         ds = ds["T/e"].to_dataset()
     ds = ds[["pdf_combined", "mask"]].rename(pdf_combined="pdf")
     ds["pdf"].attrs["note"] = "edited"
-    runstore.write_step(ds, run, "combined")
-    back = runstore.open_step(run, "combined")
+    edited = runstore.variant_path(run, "edited")
+    runstore.write_step(ds, edited, "combined")
+    back = runstore.open_step(edited, "combined")
     np.testing.assert_allclose(back["pdf"].values, ref["pdf"].values)
     assert back["pdf"].attrs["note"] == "edited"
+    assert runstore.INCOMPLETE_ATTR not in back["pdf"].attrs
 
 
 def _failing(ds, name):
@@ -553,40 +657,42 @@ def _failing(ds, name):
     return bad
 
 
-def test_failure_midway_keeps_the_old_data(tmp_path):
-    # review B-3 (r3b): the old states stay if the new ones cannot be computed
+def test_failure_midway_keeps_the_other_data(tmp_path):
+    # review B-3 (r3b): a step that cannot be computed leaves the run as it was
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    old = _healpix(["states"])
-    runstore.write_step(old, run, "states")
-    with pytest.raises(RuntimeError, match="worker died"):
-        runstore.write_step(_failing(old, "states"), run, "states")
-    np.testing.assert_allclose(
-        runstore.open_step(run, "states")["states"].values, old["states"].values
-    )
-    assert runstore.STAGING not in os.listdir(tmp_path / "p.zarr" / "T" / "e")
-    # a failing reset leaves the run as it was, too
-    with pytest.raises(RuntimeError, match="worker died"):
-        runstore.write_step(_failing(old, "states"), run, "states", reset=True)
-    np.testing.assert_allclose(
-        runstore.open_step(run, "states")["states"].values, old["states"].values
-    )
-
-
-def test_failure_of_a_new_step_leaves_no_empty_array(tmp_path):
-    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    runstore.write_step(_healpix(["diff"]), run, "diff")
+    old = _healpix(["diff"])
+    runstore.write_step(old, run, "diff")
     with pytest.raises(RuntimeError, match="worker died"):
         runstore.write_step(_failing(_healpix(["states"]), "states"), run, "states")
-    assert runstore.open_step(run, "states") is None
-    assert "states" not in runstore.open_run(run)
+    np.testing.assert_allclose(
+        runstore.open_step(run, "diff")["diff"].values, old["diff"].values
+    )
+    assert sorted(os.listdir(tmp_path / "p.zarr" / "T" / "e")) == [
+        "cell_ids",
+        "diff",
+        "time",
+        "zarr.json",
+    ]
+    runstore.write_step(_healpix(["states"]), run, "states")  # nothing in the way
 
 
-def test_failure_of_a_source_keeps_the_old_one(tmp_path):
+def test_failure_of_a_first_step_leaves_no_array(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    tide = _healpix(["pdf"], level=3, n_time=4)
-    runstore.write_source(tide, run, "sources/tide")
     with pytest.raises(RuntimeError, match="worker died"):
-        runstore.write_source(_failing(tide, "pdf"), run, "sources/tide")
+        runstore.write_step(_failing(_healpix(["states"]), "states"), run, "states")
+    assert sorted(os.listdir(tmp_path / "p.zarr" / "T" / "e")) == ["zarr.json"]
+    runstore.write_step(_healpix(["states"]), run, "states")
+
+
+def test_failure_of_a_source_leaves_no_child(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    tide = _healpix(["pdf"], level=3, n_time=4)
+    for step in (None, 2):  # in one write, or by blocks of time steps
+        with pytest.raises(RuntimeError, match="worker died"):
+            runstore.write_source(_failing(tide, "pdf"), run, "sources/tide", step=step)
+        assert runstore.open_source(run, "sources/tide") is None
+    runstore.write_source(tide, run, "sources/tide")
     np.testing.assert_allclose(
         runstore.open_source(run, "sources/tide")["pdf"].values, tide["pdf"].values
     )
@@ -621,17 +727,14 @@ def test_only_the_own_evidence_flag_of_a_step_is_stored(tmp_path):
         has_pdf=("time", flags), has_pdf_bathy=("time", [0, 0, 0])
     )
     runstore.write_step(combined, run, "combined")
-    np.testing.assert_array_equal(runstore.open_run(run)["has_pdf_bathy"], [1, 0, 1])
-    # the bathymetry recomputed with its own flag replaces the stored one
-    runstore.write_step(
-        bathy.assign_coords(has_pdf_bathy=("time", [1, 1, 1])), run, "bathy"
-    )
-    np.testing.assert_array_equal(runstore.open_terms(run)["has_pdf_bathy"], [1, 1, 1])
-    # ... and recomputed without a flag, the stale one goes
-    runstore.write_step(bathy.drop_vars("has_pdf_bathy"), run, "bathy")
     terms = runstore.open_terms(run)
-    assert "has_pdf_bathy" not in terms.variables
+    np.testing.assert_array_equal(terms["has_pdf_bathy"], [1, 0, 1])
     np.testing.assert_array_equal(terms["has_pdf"], flags)
+    # a step's flag, like its term, is not replaced
+    with pytest.raises(runstore.RunExistsError, match="has_pdf_bathy"):
+        runstore.write_step(
+            _healpix([]).assign_coords(has_pdf_bathy=("time", [1, 1, 1])), run, "bathy"
+        )
 
 
 def test_tracks_have_no_evidence_flags(tmp_path):
@@ -663,105 +766,6 @@ def test_open_terms_includes_the_terms_of_a_study(tmp_path):
     assert sorted(terms.attrs["sources"]) == ["pdf", "pdf_wave"]
 
 
-def _fail_on_call(monkeypatch, nth):
-    """Make the nth call of storage.write_healpix_zarr fail (a lost connection)."""
-    original = storage.write_healpix_zarr
-    calls = {"n": 0}
-
-    def writer(*args, **kwargs):
-        calls["n"] += 1
-        if calls["n"] == nth:
-            raise OSError("network error during copy")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(storage, "write_healpix_zarr", writer)
-    return lambda: monkeypatch.setattr(storage, "write_healpix_zarr", original)
-
-
-def test_interrupted_copy_is_kept_and_recovered(tmp_path, monkeypatch):
-    # re-review N1 (r12a): after a failed copy, the next write must not delete
-    # the staged data; recover_run finishes the write
-    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    old = _healpix(["states"])
-    runstore.write_step(old, run, "states")
-    runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")
-    restore = _fail_on_call(monkeypatch, 2)  # 1: staging, 2: the copy
-    with pytest.raises(runstore.RunWriteError, match="recover_run"):
-        runstore.write_step(old.assign(states=old["states"] * 0 + 2.0), run, "states")
-    restore()
-    with pytest.raises(runstore.RunBusyError, match="recover_run"):
-        runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")
-    with pytest.warns(RuntimeWarning, match="interrupted"):
-        runstore.open_run(run)
-    assert runstore.open_project(tmp_path / "p.zarr") is not None  # still a tree
-    done = runstore.recover_run(run)
-    assert len(done["finished"]) == 1 and not done["discarded"]
-    assert float(runstore.open_step(run, "states")["states"].mean()) == 2.0
-    assert runstore.STAGING not in os.listdir(tmp_path / "p.zarr" / "T" / "e")
-    runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")  # writable again
-
-
-def test_interrupted_reset_on_other_times_is_recovered(tmp_path, monkeypatch):
-    # re-review N1 (r12c): the staged data are on other times
-    project = tmp_path / "p.zarr"
-    run = runstore.run_path(project, "T", "e")
-    runstore.write_step(_healpix(["diff"]), run, "diff")
-    other = pd.date_range("2025-01-01", periods=6, freq="1D")
-    restore = _fail_on_call(monkeypatch, 2)
-    with pytest.raises(runstore.RunWriteError):
-        runstore.write_step(_healpix(["diff"], time=other), run, "diff", reset=True)
-    restore()
-    runstore.open_project(project)  # the staging dims do not break the tree
-    runstore.recover_run(run)
-    assert runstore.open_run(run).sizes["time"] == 6
-
-
-def test_killed_write_is_discarded_by_recover(tmp_path):
-    # a staging group without its completion mark: the old data were not touched
-    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    old = _healpix(["states"])
-    runstore.write_step(old, run, "states")
-    loc = runstore.run_location(run)
-    entry = runstore._begin_write(loc, loc.group, None, {"kind": "step", "target": loc.group})
-    assert entry.startswith("T/e/_staging/")
-    with pytest.raises(runstore.RunBusyError):
-        runstore.write_step(old, run, "states")
-    done = runstore.recover_run(run)
-    assert done["discarded"] == [entry] and not done["finished"]
-    np.testing.assert_allclose(
-        runstore.open_step(run, "states")["states"].values, old["states"].values
-    )
-
-
-def test_concurrent_write_to_the_same_run_is_refused(tmp_path, monkeypatch):
-    # re-review N2 (r12b): job B writes while job A is between staging and swap
-    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    runstore.write_step(_healpix(["states"]), run, "states")
-    runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")
-    original = runstore._finish_write
-    seen = {}
-
-    def finish(*args, **kwargs):
-        with pytest.raises(runstore.RunBusyError) as error:  # job B
-            runstore.write_step(_healpix(["pdf_bathy"]) * 0 + 5.0, run, "bathy")
-        seen["b"] = error.value
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(runstore, "_finish_write", finish)
-    new = _healpix(["states"])
-    runstore.write_step(new.assign(states=new["states"] * 0 + 2.0), run, "states")
-    assert "b" in seen
-    assert float(runstore.open_step(run, "states")["states"].mean()) == 2.0
-    assert float(runstore.open_step(run, "bathy")["pdf_bathy"].mean()) != 5.0
-    # write_source takes the same lock
-    entry = runstore._begin_write(
-        runstore.run_location(run), "T/e", None, {"kind": "step", "target": "T/e"}
-    )
-    with pytest.raises(runstore.RunBusyError):
-        runstore.write_source(_healpix(["pdf"], level=3), run, "sources/tide")
-    runstore._end_write(runstore.run_location(run), "T/e", entry, None)
-
-
 @pytest.mark.parametrize(
     "entry", ["states_dir", "time_file", "empty_cell_ids_dir"], ids=str
 )
@@ -784,13 +788,87 @@ def test_entries_of_the_user_named_like_arrays_are_refused(tmp_path, entry):
         assert (run / "states" / "notes.txt").read_text() == "keep me"
 
 
-def test_own_flag_alone_replaces_the_stored_one(tmp_path):
-    # re-review N7: only the step's flag is replaced, nothing else
-    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
-    bathy = _healpix(["pdf_bathy"])
-    runstore.write_step(bathy.assign_coords(has_pdf_bathy=("time", [1, 0, 1])), run, "bathy")
-    runstore.write_step(_healpix(["states"]), run, "states")
-    # a step dataset with the flag only (its term unchanged is not in it)
-    flag_only = _healpix([]).assign_coords(has_pdf_bathy=("time", [1, 1, 1]))
-    runstore.write_step(flag_only, run, "bathy")
-    np.testing.assert_array_equal(runstore.open_run(run)["has_pdf_bathy"], [1, 1, 1])
+class _Killed(BaseException):
+    """The process dies: no cleanup, no consolidation."""
+
+
+def _killed(monkeypatch):
+    """Kill the next write after its data are written, before they are marked complete."""
+
+    def die(*args, **kwargs):
+        raise _Killed()
+
+    monkeypatch.setattr(runstore, "_mark_complete", die)
+    return lambda: monkeypatch.undo()
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["first step", "later step"])
+def test_killed_write_is_left_out_and_replaced(tmp_path, monkeypatch, first):
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    if not first:
+        runstore.write_step(_healpix(["diff"]), run, "diff")
+    restore = _killed(monkeypatch)
+    with pytest.raises(_Killed):
+        runstore.write_step(_healpix(["states"]) * 0 + 7.0, run, "states")
+    restore()
+    # another step is written (and the run consolidated) after the kill
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")
+    with pytest.warns(RuntimeWarning, match="not completely written"):
+        assert runstore.open_step(run, "states") is None
+    with pytest.warns(RuntimeWarning, match="not completely written"):
+        assert "states" not in runstore.open_run(run)
+    with pytest.warns(RuntimeWarning, match="interrupted write"):
+        tree = runstore.open_project(project)
+    assert "states" not in tree["T/e"].ds
+    assert "pdf_bathy" in tree["T/e"].ds
+    # the next write of the step replaces the rubbish, without "already exists"
+    with pytest.warns(RuntimeWarning, match="left by an interrupted write"):
+        runstore.write_step(_healpix(["states"]), run, "states")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        back = runstore.open_step(run, "states")
+        runstore.open_project(project)
+    np.testing.assert_allclose(back["states"].values, _healpix(["states"])["states"].values)
+
+
+def test_killed_source_and_track_are_left_out_and_replaced(tmp_path, monkeypatch):
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    ds = _healpix(["states"])
+    runstore.write_step(ds, run, "states")
+    tide = _healpix(["pdf"], level=3, n_time=4)
+    gdf = gpd.GeoDataFrame(
+        {"time": ds.time.to_index()},
+        geometry=gpd.points_from_xy([1.0, 2.0, 3.0], [40.0, 41.0, 42.0]),
+        crs="EPSG:4326",
+    ).set_index("time")
+    tracks = mpd.TrajectoryCollection([mpd.Trajectory(gdf, "mean")])
+    restore = _killed(monkeypatch)
+    with pytest.raises(_Killed):
+        runstore.write_source(tide, run, "sources/tide", step=2)
+    with pytest.raises(_Killed):
+        runstore.write_tracks(tracks, run)
+    restore()
+    runstore.consolidate_run(run)  # e.g. by a later write
+    with pytest.warns(RuntimeWarning, match="not completely written"):
+        assert runstore.open_source(run, "sources/tide") is None
+    with pytest.raises(ValueError, match="not completely written"):
+        runstore.read_tracks(["mean"], run)
+    with pytest.warns(RuntimeWarning, match="interrupted write"):
+        tree = runstore.open_project(project)
+    assert set(tree["T/e"].children) == set()
+    with pytest.warns(RuntimeWarning, match="interrupted write"):
+        runstore.write_source(tide, run, "sources/tide", step=2)
+    with pytest.warns(RuntimeWarning, match="interrupted write"):
+        runstore.write_tracks(tracks, run)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        tree = runstore.open_project(project)
+        assert set(tree["T/e"].children) == {"sources", "tracks"}
+        assert len(runstore.read_tracks(["mean"], run).trajectories[0].df) == 3

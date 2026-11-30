@@ -32,7 +32,8 @@ def main():
     cells.append(
         nbformat.v4.new_code_cell(
             'assert tag_name == "A18828"\n'
-            'assert target_root == "./overridden-results/A18828"\n'
+            "assert target_root == "
+            '"./overridden-results/pangeo-fish-demo.zarr/A18828/level10__temp_acoustic"\n'
             'assert receiver_buffer.to("m").magnitude == 1500\n'
             'assert maximum_speed.to("km/day").magnitude == 33\n'
             'print("papermill-test-password")'

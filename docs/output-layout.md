@@ -74,10 +74,36 @@ files of an earlier version) are not deleted, and the stores of an earlier
 version are still read.
 
 The id of an experiment is `<grid>__<evidence>[__<variant>]`. The settings of the
-run go to its attributes, not to the id. A rerun writes over the same group: the
-regridded `diff`, the first step of a run, deletes the variables of the earlier
-computation and its `tracks` (`write_step(..., reset=True)`); the attributes,
-`model_grid` and `sources` stay. A run with other settings that should be kept gets a new id.
+run go to its attributes, not to the id.
+
+A run is **only added to**: a step, child group, track or attribute the run
+already has is refused with {py:class}`~pangeo_fish.runstore.RunExistsError`
+(nothing is written then), so stored results are never replaced in place. A
+recomputation goes to a new run (another id, or a variant, below), or the old run
+is deleted first with {py:func}`~pangeo_fish.runstore.delete_run`. To run a
+notebook from the top again for the same run, set `overwrite = True` in its
+parameter cell; its first cells then call
+
+```python
+target_root = runstore.prepare_run(
+    runstore.run_path("s3://bucket/project.zarr", "A19124", experiment),
+    overwrite=overwrite,  # True: delete the run first if it exists
+    storage_options=storage_options,
+)
+```
+
+and the variant runs the notebook writes are prepared the same way
+(`hand_test_parameter(..., overwrite=overwrite)`). With `overwrite = False` (the
+default) nothing is deleted, so a notebook resumed in the middle reads what is
+stored.
+
+{py:func}`~pangeo_fish.runstore.delete_run` deletes one run of a project store
+(the group `<tag>/<experiment>` with its arrays and child groups) and refuses
+anything else: the root of a store or a plain folder, a group without the
+`pangeo_fish_run` attribute that the run store sets on its runs, or a group with
+other runs inside. Sibling runs, the tag group and the project root are not
+touched (the consolidated metadata of the parents that list the run is
+rewritten); the files folder of the run is kept.
 
 A refit or a hand-picked sigma of a run is a sibling run, not a child group:
 `runstore.variant_path(target_root, "two_sigma")` gives
@@ -113,26 +139,28 @@ indexing scheme and ellipsoid: a step on another ellipsoid is refused); a datase
 on another grid or period is written as a child group with
 {py:func}`~pangeo_fish.runstore.write_source`.
 
-The dataset written may be read lazily from the same run, as in the example
-above, however it was opened: the variables that replace stored ones are first
-written to a staging group of the write (`_staging/<id>`), and the old arrays are
-deleted only once that write is complete. If the computation fails, the run is
-left as it was (no empty array is left behind). No `.compute()` is needed.
+`initial`, `final` and `mask` are written by `emission` and by `combined`: the
+second step may write them again with the same values (they are not rewritten);
+other values are refused. Coordinates come again the same way.
 
-The staging group is also a lock: **one write at a time per run**. A write to a
-run that has another write in progress, or an interrupted one, is refused with
-{py:class}`~pangeo_fish.runstore.RunBusyError`; nothing of the other write is
-deleted. If a write stops after its new data were complete (e.g. the connection
-was lost while they were copied in place), it raises
-{py:class}`~pangeo_fish.runstore.RunWriteError` and keeps them;
-{py:func}`~pangeo_fish.runstore.recover_run` finishes such a write, or discards
-an incomplete one (whose old data were not touched). Opening a run in this state
-warns. In a plain folder, a file or folder of the user named like an array of
-the step (`states`, `time`, ...) is refused, not overwritten.
+Since nothing stored is changed, the dataset written may be read lazily from the
+same run, as in the example above; no `.compute()` is needed.
+
+Every array a write creates is marked with the attribute `pangeo_fish_incomplete`
+until the write is complete. If the computation fails, the arrays it created are
+deleted, and the run is left as it was. If the process is killed, the marked
+arrays stay: {py:func}`~pangeo_fish.runstore.open_run`,
+{py:func}`~pangeo_fish.runstore.open_step`,
+{py:func}`~pangeo_fish.runstore.open_terms` and
+{py:func}`~pangeo_fish.runstore.open_project` leave them out (with a warning),
+and the next write of the same step replaces them. A child group or track is
+marked the same way, as a whole. In a plain folder, a file or folder of the user
+named like an array of the step (`states`, `time`, ...) is refused, not
+overwritten.
 
 A step stores only the evidence flag of its own term (`has_pdf` for the
-temperature, `has_acoustic`, `has_pdf_bathy`, `has_pdf_light`, `has_pdf_tide`),
-which replaces the stored one; flags of other terms carried by a dataset (e.g.
+temperature, `has_acoustic`, `has_pdf_bathy`, `has_pdf_light`, `has_pdf_tide`);
+flags of other terms carried by a dataset (e.g.
 inferred from NaN when the terms were combined) are not stored. Terms of a study
 (`pdf_<name>`, e.g. `pdf_wave`) written to the run are returned by
 {py:func}`~pangeo_fish.runstore.open_terms` with the others.
@@ -145,7 +173,8 @@ tree = runstore.open_project("s3://bucket/project.zarr", storage_options=storage
 ```
 
 Each write consolidates the metadata of its run only, so different runs can be
-computed by parallel jobs (the steps of one run are written one after the other). When all runs are written, {py:func}`~pangeo_fish.runstore.index_project`
+computed by parallel jobs. One run is written by one job at a time: nothing
+prevents two jobs from writing the same run, and their writes may then mix. When all runs are written, {py:func}`~pangeo_fish.runstore.index_project`
 consolidates the whole store (needed to open the root over plain HTTPS).
 
 ## Runs of earlier versions

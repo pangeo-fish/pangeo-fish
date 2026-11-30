@@ -314,9 +314,9 @@ Outputs of a run
    index_project
    open_project
    variant_path
-   recover_run
-   RunBusyError
-   RunWriteError
+   prepare_run
+   delete_run
+   RunExistsError
 
 HEALPix Zarr stores
 -------------------

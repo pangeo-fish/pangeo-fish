@@ -45,6 +45,12 @@ def test_hand_sigma_copy_rechunked_multisigma_data(tmp_path, emissions):
     # The run store adds CF attributes (standard_name) to time.
     np.testing.assert_array_equal(actual.time.values, source.time.values)
     assert runstore.read_parameters(manual)["sigma"] == [0.03]
+    # the same variant again is refused (a run is only added to)
+    with pytest.raises(runstore.RunExistsError):
+        hand_test_parameter(
+            target_root=str(tmp_path), saving_root="/manual", sigma_tested=[0.05]
+        )
+    assert runstore.read_parameters(manual)["sigma"] == [0.03]
 
 
 class MatrixPredictor:

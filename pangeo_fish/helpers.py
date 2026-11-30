@@ -163,17 +163,13 @@ def _save_zarr(ds: xr.Dataset, path: str, storage_options=None):
         )
 
 
-def _save_step(ds, target_root, step, storage_options=None, time_chunk=None, reset=False):
-    """Write one workflow step to the run ``target_root``; warn in case of failure.
+def _save_step(ds, target_root, step, storage_options=None, time_chunk=None):
+    """Add one workflow step to the run ``target_root``; warn in case of failure.
 
-    A run with a write in progress or an interrupted one raises
-    (:py:class:`pangeo_fish.runstore.RunBusyError`,
-    :py:class:`~pangeo_fish.runstore.RunWriteError`; see
-    :py:func:`pangeo_fish.runstore.recover_run`).
-
-    ``reset=True`` (the regridded ``diff``, the first step of a run) deletes the
-    variables of an earlier computation of the run first, so that a run
-    recomputed with other settings (other cells or times) can be written.
+    A step the run already has raises
+    (:py:class:`pangeo_fish.runstore.RunExistsError`): a run is only added to, so
+    a recomputation goes to a new run, or the run is deleted first
+    (:py:func:`pangeo_fish.runstore.delete_run`).
     """
     try:
         runstore.write_step(
@@ -182,11 +178,9 @@ def _save_step(ds, target_root, step, storage_options=None, time_chunk=None, res
             step,
             storage_options=storage_options,
             time_chunk=time_chunk,
-            reset=reset,
         )
-    except (runstore.RunBusyError, runstore.RunWriteError):
-        # the run needs attention (another write, or an interrupted one): the
-        # next saves must not go on as if this one had been skipped
+    except runstore.RunExistsError:
+        # the next steps must not go on with the results stored earlier
         raise
     except Exception as error:
         warnings.warn(
@@ -1148,6 +1142,8 @@ def compute_diff(
             runstore.write_source(
                 diff, target_root, "model_grid", storage_options=storage_options
             )
+        except runstore.RunExistsError:
+            raise
         except Exception as error:
             warnings.warn(
                 f'An error occurred when saving the model-grid diff to "{target_root}": {error}',
@@ -1410,11 +1406,13 @@ def regrid_dataset_hpresample(
         "ellipsoid": ellipsoid,
     }
     if save:
-        _save_step(new_ds, target_root, "diff", storage_options, reset=True)
+        _save_step(new_ds, target_root, "diff", storage_options)
         try:
             runstore.write_resampling_info(
                 target_root, resampling_info, storage_options=storage_options
             )
+        except runstore.RunExistsError:
+            raise
         except Exception as error:
             warnings.warn(
                 f'An error occurred when saving the resampling info to "{target_root}": {error}',
@@ -1492,7 +1490,7 @@ def regrid_dataset(
         reshaped["cell_ids"].attrs["indexing_scheme"] = "nested"
 
     if save:
-        _save_step(reshaped, target_root, "diff", storage_options, reset=True)
+        _save_step(reshaped, target_root, "diff", storage_options)
 
     figure = False
     if plot:
@@ -2521,6 +2519,8 @@ def _save_parameters(params, target_root, storage_options=None):
     """Store ``params`` as the ``parameters`` attribute of the run; warn on failure."""
     try:
         runstore.write_parameters(target_root, params, storage_options=storage_options)
+    except runstore.RunExistsError:
+        raise
     except Exception as error:
         warnings.warn(
             f'An error occurred when saving the parameters to "{target_root}": {error}',
@@ -2960,6 +2960,8 @@ def decode_trajectories(
             runstore.write_tracks(
                 trajectories, target_root, storage_options=storage_options
             )
+        except runstore.RunExistsError:
+            raise
         except Exception as error:
             warnings.warn(
                 f'An error occurred when saving the tracks to "{target_root}": {error}',
@@ -3765,6 +3767,7 @@ def hand_test_parameter(
     saving_root: str = "/hand_sigma",
     default_chunk_dims=None,
     storage_options=None,
+    overwrite=False,
 ):
     """
     Load an emission dataset, save it under a dedicated sub-folder, and
@@ -3807,6 +3810,10 @@ def hand_test_parameter(
     storage_options : dict, optional
         Storage options for remote stores (e.g. S3), used both when
         opening the input zarr and when writing the output zarr.
+    overwrite : bool, default: False
+        Delete the run ``<target_root>__<saving_root>`` first if it exists
+        (:py:func:`pangeo_fish.runstore.prepare_run`). Without it, a run written
+        earlier is refused (:py:class:`pangeo_fish.runstore.RunExistsError`).
 
     Returns
     -------
@@ -3829,11 +3836,13 @@ def hand_test_parameter(
         )
         if emission is None:
             raise FileNotFoundError(f"{target_root} has no combined emission")
-    saving_run = runstore.variant_path(target_root, saving_root)
-    # a fresh run: the emission first, then the parameters
-    runstore.write_step(
-        emission, saving_run, "combined", storage_options=storage_options, reset=True
+    saving_run = runstore.prepare_run(
+        runstore.variant_path(target_root, saving_root),
+        overwrite=overwrite,
+        storage_options=storage_options,
     )
+    # a new run: the emission first, then the parameters
+    runstore.write_step(emission, saving_run, "combined", storage_options=storage_options)
 
     n_steps = emission.sizes["time"]
     params = create_parameters(

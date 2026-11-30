@@ -27,9 +27,19 @@ Child groups other than ``tracks/`` have their own dimension names (prefixed wit
 the group name, e.g. ``model_grid_time``), so that a child never conflicts with the
 dimensions of its run (a DataTree requires equal sizes for equal names).
 
-Every write consolidates the metadata of the run group only, so runs can be written
-by parallel jobs. :py:func:`index_project` consolidates the whole store, once, when
-all runs are written (needed to open the root over plain HTTPS).
+A run is only added to: a step, child group, track or attribute the run already
+has is refused (:py:class:`RunExistsError`), so stored results are never replaced
+in place. A recomputation goes to a new run (another experiment id, or
+:py:func:`variant_path`), or the run is deleted first with :py:func:`delete_run`
+(in a notebook: :py:func:`prepare_run` with ``overwrite=True``). What a write
+creates is marked incomplete (:py:data:`INCOMPLETE_ATTR`) until it is written;
+readers leave out what an interrupted write left, and the next write of the same
+name replaces it.
+
+Every write consolidates the metadata of the run group only, so different runs
+can be written by parallel jobs; one run is written by one job at a time.
+:py:func:`index_project` consolidates the whole store, once, when all runs are
+written (needed to open the root over plain HTTPS).
 """
 
 from __future__ import annotations
@@ -268,9 +278,43 @@ STEP_FLAGS = {
     "tide": "has_pdf_tide",
 }
 
-#: Child group where :py:func:`write_step` and :py:func:`write_source` write the
-#: new data before the old data are deleted.
-STAGING = "_staging"
+#: Attribute of a run group: the group is a run written by this module
+#: (:py:func:`delete_run` deletes nothing else).
+RUN_ATTR = "pangeo_fish_run"
+
+#: Attribute of an array, or of a child group, while it is being written. It is
+#: removed once the write is complete: an array or group that still has it was
+#: left by an interrupted write. Readers leave it out (with a warning) and the
+#: next write of the same name deletes it first.
+INCOMPLETE_ATTR = "pangeo_fish_incomplete"
+
+#: Variables written by more than one step (``emission`` and ``combined``). A
+#: step may write them again with the same values (they are then not
+#: rewritten); other values are refused like any stored variable.
+SHARED = ("initial", "final", "mask")
+
+#: Coordinates every step of a run shares (checked by :py:func:`_check_same_coords`).
+_GRID_COORDS = ("time", "cell_ids", "zuniq")
+
+
+class RunExistsError(ValueError):
+    """The run already has the variables, child group, track or attribute written.
+
+    Runs are only added to: a result is never replaced in place. Write the
+    recomputation to a new run (another experiment id, or
+    :py:func:`variant_path`), or delete the run first (:py:func:`delete_run`,
+    or :py:func:`prepare_run` with ``overwrite=True``).
+    """
+
+
+def _exists_message(what, target_root):
+    return (
+        f"{target_root} already has {what}: a run is only added to, its results are"
+        " never replaced. Write the new results to a new run (another experiment"
+        " id, or pangeo_fish.runstore.variant_path), or delete this run first with"
+        " pangeo_fish.runstore.delete_run(target_root) (in a notebook:"
+        " runstore.prepare_run(target_root, overwrite=True) in the first cells)"
+    )
 
 
 def _evidence_flags(ds):
@@ -283,15 +327,22 @@ def _step_flags(ds, step):
     return ds.drop_vars([n for n in _evidence_flags(ds) if n != own])
 
 
-def _delete_arrays(loc, group, names, storage_options):
+def _open_zarr_group(loc, group, storage_options, mode="r"):
     import zarr
 
+    return zarr.open_group(
+        storage.zarr_store(loc.store, storage_options, read_only=mode == "r"),
+        path=group or "",
+        mode=mode,
+        use_consolidated=False,
+    )
+
+
+def _delete_arrays(loc, group, names, storage_options):
     if not names:
         return
     with _quiet_zarr():
-        root = zarr.open_group(
-            storage.zarr_store(loc.store, storage_options), path=group or "", mode="a"
-        )
+        root = _open_zarr_group(loc, group, storage_options, mode="a")
         existing = set(root.array_keys())
         for name in names:
             if name in existing:
@@ -299,36 +350,41 @@ def _delete_arrays(loc, group, names, storage_options):
 
 
 def _delete_group(loc, group, storage_options):
-    import zarr
-
     parent, _, name = group.rpartition("/")
     if not _group_exists(loc, group, storage_options):
         return
     with _quiet_zarr():
-        root = zarr.open_group(
-            storage.zarr_store(loc.store, storage_options), path=parent, mode="a"
-        )
+        root = _open_zarr_group(loc, parent, storage_options, mode="a")
         del root[name]
 
 
-def _ensure_group(loc, group, storage_options):
+def _ensure_group(loc, group, storage_options, *, run=False):
     """Create the group (and its parents) if needed, without deleting anything.
 
     A plain folder used as ``target_root`` becomes a Zarr group in place: the
     files already in it (e.g. the stores and JSON files of an earlier version)
-    stay where they are.
+    stay where they are. With ``run=True`` the group is marked as a run
+    (:py:data:`RUN_ATTR`).
     """
     import zarr
 
-    if _group_exists(loc, group, storage_options):
-        return
-    with _quiet_zarr():
-        store = storage.zarr_store(loc.store, storage_options)
-        parts = (group or "").split("/") if group else []
-        for i in range(len(parts) + 1):
-            zarr.open_group(
-                store, path="/".join(parts[:i]), mode="a", zarr_format=storage.ZARR_FORMAT
-            )
+    if not _group_exists(loc, group, storage_options):
+        with _quiet_zarr():
+            store = storage.zarr_store(loc.store, storage_options)
+            parts = (group or "").split("/") if group else []
+            for i in range(len(parts) + 1):
+                zarr.open_group(
+                    store,
+                    path="/".join(parts[:i]),
+                    mode="a",
+                    zarr_format=storage.ZARR_FORMAT,
+                )
+    if run and RUN_ATTR not in storage.get_group_attrs(
+        loc.store, group=group, storage_options=storage_options
+    ):
+        storage.set_group_attrs(
+            loc.store, {RUN_ATTR: {"layout": 1}}, group=group, storage_options=storage_options
+        )
 
 
 def _quiet_zarr():
@@ -336,184 +392,48 @@ def _quiet_zarr():
     return storage.quiet_legacy_entries()
 
 
-class RunBusyError(RuntimeError):
-    """The run has a write in progress, or an interrupted one (see :py:func:`recover_run`)."""
-
-
-class RunWriteError(RuntimeError):
-    """A write failed after the old data were deleted; :py:func:`recover_run` finishes it."""
-
-
-def _staging_entries(loc, run_group, storage_options):
-    import zarr
-
-    parent = _group(RunLocation(loc.store, run_group), STAGING)
-    if not _group_exists(loc, parent, storage_options):
-        return []
+def _incomplete_arrays(loc, group, storage_options):
+    """The arrays of the group left by an interrupted write."""
     with _quiet_zarr():
-        g = zarr.open_group(
-            storage.zarr_store(loc.store, storage_options, read_only=True),
-            path=parent,
-            mode="r",
-            use_consolidated=False,
-        )
-        return sorted(f"{parent}/{name}" for name in g.group_keys())
+        root = _open_zarr_group(loc, group, storage_options)
+        return [
+            name
+            for name in root.array_keys()
+            if INCOMPLETE_ATTR in root[name].attrs
+        ]
 
 
-def _busy_message(target, entries):
-    return (
-        f"the run {target} has a write in progress or an interrupted one"
-        f" ({', '.join(entries)}): wait for it to end, or call"
-        " pangeo_fish.runstore.recover_run() to finish it (if its new data were"
-        " complete) or discard it (if not; the old data are then intact)"
+def _group_incomplete(loc, group, storage_options):
+    return INCOMPLETE_ATTR in storage.get_group_attrs(
+        loc.store, group=group, storage_options=storage_options
     )
 
 
-def _begin_write(loc, run_group, storage_options, marker):
-    """Take the run for this write: a staging group of its own, which is also the lock.
-
-    Refuses (:py:class:`RunBusyError`) if another staging group exists, whether
-    another write is running or an earlier one was interrupted: nothing of it is
-    deleted.
-    """
-    import uuid
-
-    target = "/".join(p for p in (loc.store, run_group) if p)
-    if entries := _staging_entries(loc, run_group, storage_options):
-        raise RunBusyError(_busy_message(target, entries))
-    entry = f"{_group(RunLocation(loc.store, run_group), STAGING)}/{uuid.uuid4().hex[:12]}"
-    _ensure_group(loc, entry, storage_options)
-    storage.set_group_attrs(
-        loc.store, marker | {"complete": False}, group=entry, storage_options=storage_options
-    )
-    others = [e for e in _staging_entries(loc, run_group, storage_options) if e != entry]
-    if others:  # another writer started at the same time: both back off
-        _end_write(loc, run_group, entry, storage_options)
-        raise RunBusyError(_busy_message(target, others))
-    return entry
+def _mark_complete(loc, group, names, storage_options):
+    """Remove :py:data:`INCOMPLETE_ATTR` from the arrays (or, without names, the group)."""
+    with _quiet_zarr():
+        root = _open_zarr_group(loc, group, storage_options, mode="a")
+        targets = [root[name] for name in names] if names is not None else [root]
+        for target in targets:
+            if INCOMPLETE_ATTR in target.attrs:
+                del target.attrs[INCOMPLETE_ATTR]
 
 
-def _end_write(loc, run_group, entry, storage_options):
-    _delete_group(loc, entry, storage_options)
-    parent = _group(RunLocation(loc.store, run_group), STAGING)
-    if not _staging_entries(loc, run_group, storage_options):
-        _delete_group(loc, parent, storage_options)
-
-
-def _stage(loc, entry, data, storage_options, time_chunk):
-    """Write the new data of a write to ``<entry>/data``, with ``staging_`` dimensions.
-
-    The own dimension names keep the project openable as a DataTree while a
-    staging group exists.
-    """
-    data = _prefixed(data, "staging")
-    writer = (
-        storage.write_healpix_zarr
-        if storage.grid_kind(data) is not None
-        else storage.write_plain_zarr
-    )
-    writer(
-        data,
-        loc.store,
-        group=f"{entry}/data",
-        storage_options=storage_options,
-        mode="w",
-        time_chunk=time_chunk,
-        consolidated=False,
-    )
-
-
-def _finish_write(loc, entry, storage_options):
-    """Swap a complete staging group in: delete the old data, copy the new ones.
-
-    Returns the attributes written to the target group.
-    """
-    marker = storage.get_group_attrs(loc.store, group=entry, storage_options=storage_options)
-    target = marker["target"] or None
-    kind = marker["kind"]
-    kept = (
-        storage.get_group_attrs(loc.store, group=target, storage_options=storage_options)
-        if kind == "step"
-        else {}
-    )
-    if kind == "step":
-        _delete_arrays(loc, target, marker.get("delete", []), storage_options)
-        if marker.get("reset"):
-            # decoded from the previous computation (and maybe on its time)
-            _delete_group(loc, _group(RunLocation(loc.store, target), "tracks"), storage_options)
-    else:
-        _delete_group(loc, target, storage_options)
-    written_attrs = {}
-    data_group = f"{entry}/data"
-    if _group_exists(loc, data_group, storage_options):
-        staged = _unprefixed(
-            _open_group_dataset(loc, data_group, storage_options), "staging"
-        )
-        writer = (
-            storage.write_healpix_zarr
-            if storage.grid_kind(staged) is not None
-            else storage.write_plain_zarr
-        )
-        written = writer(
-            staged,
-            loc.store,
-            group=target,
-            storage_options=storage_options,
-            mode="a" if kind == "step" else "w",
-            time_chunk=marker.get("time_chunk"),
-            consolidated=False,
-        )
-        written_attrs.update(written.attrs)
-        staged.close()
-    if kind == "step":
-        restore = {k: v for k, v in kept.items() if k not in written_attrs}
-        storage.set_group_attrs(
-            loc.store, restore, group=target, storage_options=storage_options
-        )
-    return written_attrs
-
-
-def recover_run(target_root, *, storage_options=None):
-    """Finish or discard the interrupted writes of a run.
-
-    A write first puts its new data in a staging group of the run
-    (``_staging/<id>``); if it stops before the swap, the run refuses further
-    writes (:py:class:`RunBusyError`). For each staging group: if its new data
-    were complete (the old data may already be deleted), the swap is finished;
-    otherwise the staging group is discarded (the old data were not touched).
-    Run it only when no other write to the run is in progress.
-
-    Returns
-    -------
-    dict
-        ``{"finished": [...], "discarded": [...]}``: the staging groups handled.
-    """
-    loc = run_location(target_root)
-    group = _group(loc)
-    done = {"finished": [], "discarded": []}
-    for entry in _staging_entries(loc, group, storage_options):
-        marker = storage.get_group_attrs(
-            loc.store, group=entry, storage_options=storage_options
-        )
-        if marker.get("complete"):
-            _finish_write(loc, entry, storage_options)
-            done["finished"].append(entry)
-        else:
-            done["discarded"].append(entry)
-        _end_write(loc, group, entry, storage_options)
-    consolidate_run(target_root, storage_options=storage_options)
-    return done
-
-
-def _warn_if_interrupted(loc, group, storage_options):
+def _without_incomplete(ds, where):
+    """Leave out the variables of ``ds`` left by an interrupted write (warns)."""
     import warnings
 
-    if entries := _staging_entries(loc, group, storage_options):
-        warnings.warn(
-            _busy_message("/".join(p for p in (loc.store, group) if p), entries),
-            RuntimeWarning,
-            stacklevel=3,
-        )
+    bad = [n for n, v in ds.variables.items() if INCOMPLETE_ATTR in v.attrs]
+    if not bad:
+        return ds
+    warnings.warn(
+        f"{where}: {sorted(map(str, bad))} were not completely written (an"
+        " interrupted write) and are left out; writing the same step again"
+        " replaces them",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    return ds.drop_vars(bad)
 
 
 def _check_names_free(loc, group, names, stored, storage_options):
@@ -538,33 +458,37 @@ def _check_names_free(loc, group, names, stored, storage_options):
         )
 
 
-def write_step(
-    ds,
-    target_root,
-    step,
-    *,
-    storage_options=None,
-    time_chunk=None,
-    reset=False,
-):
-    """Write the variables of one workflow step to the run group.
+def _same_values(a, b):
+    """Whether two variables hold the same values (NaN equal to NaN; loads them)."""
+    return a.dims == b.dims and a.shape == b.shape and a.variable.equals(b.variable)
+
+
+def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
+    """Add the variables of one workflow step to the run group.
 
     The variables are renamed as in :py:data:`STEPS` (variables not listed there
     keep their name). The first step creates the group (in a plain folder, in
     place: nothing in the folder is deleted); the next ones add their variables,
-    which must be on the same ``time``, cells and grid (level, ellipsoid). Writing a
-    step again replaces its variables (a new dtype or chunking is fine). The
-    attributes and child groups of the run (``model_grid``, ``sources``,
-    ``tracks``) are kept. The run group's metadata is consolidated.
+    which must be on the same ``time``, cells and grid (level, indexing scheme,
+    ellipsoid). The attributes and child groups of the run are kept, and the
+    run group's metadata is consolidated.
 
-    The dataset may be read lazily from the run itself (e.g. ``open_terms`` ->
-    ``normalize_pdf``): the variables that replace stored ones are first written
-    to the child group ``_staging``, and the old arrays are deleted only once that
-    write has succeeded. If it fails, the run is left as it was.
+    A run is only added to: a variable the run already has is refused
+    (:py:class:`RunExistsError`), nothing is written then. Write a recomputation
+    to a new run, or delete the run first (:py:func:`delete_run`,
+    :py:func:`prepare_run` with ``overwrite=True``). Exceptions: ``initial``,
+    ``final`` and ``mask`` (:py:data:`SHARED`, written by ``emission`` and
+    ``combined``) and the coordinates may come again with the same values; they
+    are then not rewritten. Since nothing stored is changed, the dataset may be
+    read lazily from the run itself (e.g. ``open_terms`` -> ``normalize_pdf``).
+
+    Each new array is marked (:py:data:`INCOMPLETE_ATTR`) until the write is
+    complete. If the write fails, the arrays it created are deleted; if the
+    process is killed, the marked arrays stay, readers leave them out (with a
+    warning) and the next write of the same step replaces them.
 
     Only the evidence flag of the step's own term (:py:data:`STEP_FLAGS`) is
-    stored; it replaces the stored one, and a stored flag the new dataset does
-    not have is deleted.
+    stored.
 
     Parameters
     ----------
@@ -577,15 +501,11 @@ def write_step(
     storage_options : dict, optional
     time_chunk : int, optional
         Time steps per storage chunk; default ``pangeo_fish.storage.DEFAULT_TIME_CHUNK`` (1).
-    reset : bool, default: False
-        Replace all the variables and coordinates of the run group and delete its
-        ``tracks`` (its attributes, ``model_grid`` and ``sources`` stay), e.g. when
-        the run is recomputed with other settings that change its ``time`` or cells.
 
     Returns
     -------
     xarray.Dataset
-        The dataset as written (store names, lazy).
+        The variables of the step as stored (store names, lazy).
     """
     if step not in STEPS:
         raise ValueError(f"unknown step {step!r}; one of {sorted(STEPS)}")
@@ -599,101 +519,128 @@ def write_step(
         ds = ds.assign_attrs(
             sources=[store_names.get(str(n), str(n)) for n in ds.attrs["sources"]]
         )
+    step_vars = list(ds.data_vars)
     loc = run_location(target_root)
     group = _group(loc)
     exists = _group_exists(loc, group, storage_options)
     stored = _array_names(loc, group, storage_options) if exists else []
+    leftovers = _incomplete_arrays(loc, group, storage_options) if exists else []
+    complete = [n for n in stored if n not in leftovers]
     # before anything is created: a plain folder may hold entries of the user
     _check_names_free(loc, group, list(ds.variables), stored, storage_options)
-    _ensure_group(loc, group, storage_options)
+    same = []  # stored with the same values: not rewritten
+    if complete:
+        existing = _open_group_dataset(loc, group, storage_options)
+        existing = existing.drop_vars([n for n in leftovers if n in existing.variables])
+        try:
+            _check_same_coords(existing, ds)
+            taken = []
+            for name in ds.variables:
+                if name not in complete:
+                    continue
+                if name in _GRID_COORDS or (
+                    (name in ds.coords or name in SHARED)
+                    and name in existing.variables
+                    and _same_values(existing[name], ds[name])
+                ):
+                    same.append(name)
+                else:
+                    taken.append(name)
+        finally:
+            existing.close()
+        if taken:
+            raise RunExistsError(_exists_message(f"the variables {taken}", target_root))
+    # the grid coordinates already stored stay in the dataset (to prepare its
+    # metadata and chunks) but are not written again
+    keep = [n for n in same if n in _GRID_COORDS or n in ds.dims]
+    to_write = ds.drop_vars([n for n in same if n not in keep])
+    created = [n for n in to_write.variables if n not in keep]
+    if not created:
+        return open_run(target_root, storage_options=storage_options)[step_vars]
+    _ensure_group(loc, group, storage_options, run=True)
+    replaced = [n for n in to_write.variables if n in leftovers]
+    if replaced:
+        import warnings
+
+        warnings.warn(
+            f"{target_root}: {sorted(map(str, replaced))} were left by an interrupted"
+            " write; they are replaced",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        _delete_arrays(loc, group, replaced, storage_options)
     # xarray replaces the group attributes: keep those of the run
     kept_attrs = storage.get_group_attrs(
         loc.store, group=group, storage_options=storage_options
     )
-    flag = STEP_FLAGS.get(step)
-    if reset:
-        replaced, delete = list(ds.data_vars), stored
-    else:
-        coords = set()
-        if stored:
-            existing = _open_group_dataset(loc, group, storage_options)
-            _check_same_coords(existing, ds)
-            coords = set(existing.coords)
-            existing.close()
-        replaced = [n for n in ds.data_vars if n in stored and n not in coords]
-        delete = list(replaced)
-        if flag is not None and flag in stored:
-            delete.append(flag)  # replaced by the new flag, or stale
-    new = [n for n in ds.data_vars if n not in replaced]
-    # the own flag is written with the staged data when it replaces a stored one
-    stage_flag = flag is not None and flag in ds.coords and flag in delete
-    entry = _begin_write(
-        loc,
-        group,
-        storage_options,
-        {
-            "kind": "step",
-            "step": step,
-            "target": group or "",
-            "delete": delete,
-            "reset": bool(reset),
-            "time_chunk": time_chunk,
-        },
-    )
-    created = []
-    written_attrs = {}
     try:
-        if replaced or stage_flag:
-            # 1. the replacing variables to the staging group: computed while the
-            #    old arrays (which lazy variables may read) still exist
-            if replaced:
-                to_stage = ds[replaced]
-            else:
-                to_stage = ds[[]].assign_coords(
-                    {c: ds[c] for c in ("time", "cell_ids", "zuniq") if c in ds.coords}
-                )
-            if stage_flag:
-                to_stage = to_stage.assign_coords({flag: ds[flag]})
-            _stage(loc, entry, to_stage, storage_options, time_chunk)
-        if new:
-            # 2. the new variables, still before anything is deleted
-            new_ds = ds[new]
-            if stage_flag and flag in new_ds.coords:
-                new_ds = new_ds.drop_vars(flag)
-            created = [n for n in new if n not in stored]
-            written = storage.write_healpix_zarr(
-                new_ds,
-                loc.store,
-                group=group,
-                storage_options=storage_options,
-                mode="a",
-                time_chunk=time_chunk,
-                consolidated=False,
-            )
-            written_attrs.update(written.attrs)
+        written_attrs = _write_arrays(
+            loc, group, to_write, keep, time_chunk, storage_options
+        )
     except BaseException:
         _delete_arrays(loc, group, created, storage_options)
-        _end_write(loc, group, entry, storage_options)
+        storage.set_group_attrs(
+            loc.store, kept_attrs, group=group, storage_options=storage_options
+        )
         consolidate_run(target_root, storage_options=storage_options)
         raise
-    # 3. the new data are complete: swap them in (resumable by recover_run)
-    storage.set_group_attrs(
-        loc.store, {"complete": True}, group=entry, storage_options=storage_options
-    )
-    try:
-        written_attrs.update(_finish_write(loc, entry, storage_options))
-    except BaseException as error:
-        consolidate_run(target_root, storage_options=storage_options)
-        raise RunWriteError(
-            f"writing the step {step!r} to {target_root} failed after its staging"
-            f" was complete; the new data are kept in {loc.store}/{entry}: call"
-            " pangeo_fish.runstore.recover_run() to finish the write"
-        ) from error
-    _end_write(loc, group, entry, storage_options)
-    kept = {k: v for k, v in kept_attrs.items() if k not in written_attrs}
-    storage.set_group_attrs(loc.store, kept, group=group, storage_options=storage_options)
+    _mark_complete(loc, group, created, storage_options)
+    _restore_run_attrs(loc, group, kept_attrs, written_attrs, storage_options)
     consolidate_run(target_root, storage_options=storage_options)
-    return open_run(target_root, storage_options=storage_options)[list(ds.data_vars)]
+    return open_run(target_root, storage_options=storage_options)[step_vars]
+
+
+#: Group attributes of a run that the attributes of a step never replace.
+_RUN_LEVEL_ATTRS = (RUN_ATTR, PARAMETERS_ATTR, RESAMPLING_ATTR, EXPERIMENT_ATTR)
+
+
+def _restore_run_attrs(loc, group, kept, written, storage_options):
+    restore = {
+        k: v for k, v in kept.items() if k not in written or k in _RUN_LEVEL_ATTRS
+    }
+    storage.set_group_attrs(loc.store, restore, group=group, storage_options=storage_options)
+
+
+def _write_arrays(loc, group, ds, skip, time_chunk, storage_options):
+    """Write the variables of ``ds`` but ``skip`` as new arrays, each marked incomplete.
+
+    ``skip``: grid coordinates already stored with the same values; a HEALPix
+    dataset needs them to prepare its metadata and chunks, so they are dropped
+    only when written.
+    """
+    def marked(data):
+        data = data.copy(deep=False)
+        for name in data.variables:
+            if name not in skip:
+                data[name].attrs[INCOMPLETE_ATTR] = True
+        return data
+
+    if storage.grid_kind(ds) is None:
+        prepared = storage.write_plain_zarr(
+            marked(ds).drop_vars(skip),
+            loc.store,
+            group=group,
+            storage_options=storage_options,
+            mode="a",
+            time_chunk=time_chunk,
+            consolidated=False,
+        )
+        return dict(prepared.attrs)
+    # marked after the preparation, which sets the attributes of the grid coordinates
+    prepared = marked(storage.prepare_dggs_zarr(ds, time_chunk=time_chunk))
+    with _quiet_zarr():
+        prepared.drop_vars(skip).to_zarr(
+            loc.store,
+            group=group,
+            mode="a",
+            storage_options=storage_options,
+            zarr_format=storage.ZARR_FORMAT,
+            consolidated=False,
+        )
+    storage.set_group_attrs(
+        loc.store, prepared.attrs, group=group, storage_options=storage_options
+    )
+    return dict(prepared.attrs)
 
 
 def _array_names(loc, group, storage_options):
@@ -709,10 +656,6 @@ def _array_names(loc, group, storage_options):
         return list(root.array_keys())
 
 
-def _has_arrays(loc, group, storage_options):
-    return bool(_array_names(loc, group, storage_options))
-
-
 def open_step(target_root, step, *, storage_options=None, chunks=None):
     """Open the variables of one step of a run, with their working names.
 
@@ -726,10 +669,7 @@ def open_step(target_root, step, *, storage_options=None, chunks=None):
     loc = run_location(target_root)
     group = _group(loc)
     if _group_exists(loc, group, storage_options):
-        _warn_if_interrupted(loc, group, storage_options)
-        run = storage.open_healpix_zarr(
-            loc.store, group=group, storage_options=storage_options, chunks=chunks
-        )
+        run = _open_run_group(loc, group, storage_options, chunks, target_root)
         wanted = {v: k for k, v in STEPS[step].items() if v in run.data_vars}
         if PRIMARY[step] in run.data_vars:
             return run[list(wanted)].rename(
@@ -772,10 +712,7 @@ def open_terms(target_root, *, storage_options=None, chunks=None):
     loc = run_location(target_root)
     group = _group(loc)
     if _group_exists(loc, group, storage_options):
-        _warn_if_interrupted(loc, group, storage_options)
-        run = storage.open_healpix_zarr(
-            loc.store, group=group, storage_options=storage_options, chunks=chunks
-        )
+        run = _open_run_group(loc, group, storage_options, chunks, target_root)
         names = {k: v for k, v in TERMS.items() if k in run.data_vars}
         for name in run.data_vars:  # terms of a study (e.g. pdf_wave)
             if str(name).startswith("pdf_") and name != "pdf_combined":
@@ -793,12 +730,20 @@ def open_terms(target_root, *, storage_options=None, chunks=None):
 
 
 def open_run(target_root, *, storage_options=None, chunks=None):
-    """Open the run group as one dataset (store names), without its child groups."""
+    """Open the run group as one dataset (store names), without its child groups.
+
+    Arrays left by an interrupted write (:py:data:`INCOMPLETE_ATTR`) are left
+    out, with a warning.
+    """
     loc = run_location(target_root)
-    _warn_if_interrupted(loc, _group(loc), storage_options)
-    return storage.open_healpix_zarr(
-        loc.store, group=_group(loc), storage_options=storage_options, chunks=chunks
+    return _open_run_group(loc, _group(loc), storage_options, chunks, target_root)
+
+
+def _open_run_group(loc, group, storage_options, chunks, where):
+    run = storage.open_healpix_zarr(
+        loc.store, group=group, storage_options=storage_options, chunks=chunks
     )
+    return _without_incomplete(run, where)
 
 
 def _dim_prefix(name):
@@ -835,6 +780,11 @@ def write_source(
     datasets get the DGGS metadata. Used for ``model_grid`` (the temperature
     difference on the ocean model grid) and ``sources/tide``. With ``step``, a
     HEALPix dataset is written by blocks of ``step`` time steps (to bound memory).
+
+    A child group the run already has is refused (:py:class:`RunExistsError`),
+    as in :py:func:`write_step`. The child is marked incomplete until it is
+    written; a failed write deletes it, and one left by a killed process is
+    replaced by the next write.
     """
     loc = run_location(target_root)
     group = _group(loc, _child_group(name))
@@ -842,7 +792,6 @@ def write_source(
     if isinstance(ds, xr.DataArray):
         ds = ds.to_dataset()
     ds = _prefixed(ds, prefix)
-    _ensure_group(loc, _group(loc), storage_options)
 
     def write_to(data, path):
         if step is not None and storage.grid_kind(data) is not None:
@@ -876,49 +825,59 @@ def write_source(
             consolidated=False,
         )
 
-    run_group = _group(loc)
-    entry = _begin_write(
-        loc,
-        run_group,
-        storage_options,
-        {"kind": "source", "source": name, "target": group, "time_chunk": time_chunk},
-    )
-    if not _group_exists(loc, group, storage_options):
-        try:
-            written = write_to(ds, group)
-        except BaseException:
-            _delete_group(loc, group, storage_options)  # no partial child left
-            _end_write(loc, run_group, entry, storage_options)
-            consolidate_run(target_root, storage_options=storage_options)
-            raise
-    else:
-        # the child is replaced: the new data go to the staging group first (they
-        # may be read lazily from the child itself), then the child is swapped
-        try:
-            _stage(loc, entry, ds, storage_options, time_chunk)
-        except BaseException:
-            _end_write(loc, run_group, entry, storage_options)
-            consolidate_run(target_root, storage_options=storage_options)
-            raise
-        storage.set_group_attrs(
-            loc.store, {"complete": True}, group=entry, storage_options=storage_options
-        )
-        try:
-            _finish_write(loc, entry, storage_options)
-        except BaseException as error:
-            consolidate_run(target_root, storage_options=storage_options)
-            raise RunWriteError(
-                f"writing {name!r} to {target_root} failed after its staging was"
-                f" complete; the new data are kept in {loc.store}/{entry}: call"
-                " pangeo_fish.runstore.recover_run() to finish the write"
-            ) from error
-        written = None
-    _end_write(loc, run_group, entry, storage_options)
+    _check_child_free(loc, group, f"the child group {name!r}", target_root, storage_options)
+    _ensure_group(loc, _group(loc), storage_options, run=True)
+    written = _write_child(loc, group, ds, write_to, target_root, storage_options)
     consolidate_run(target_root, storage_options=storage_options)
-    if written is None:
-        written = _prefixed(
-            open_source(target_root, name, storage_options=storage_options), prefix
+    written.attrs.pop(INCOMPLETE_ATTR, None)
+    return written
+
+
+def _check_child_free(loc, group, what, target_root, storage_options):
+    """Refuse a child group the run already has (complete), or an entry of the user.
+
+    A child left by an interrupted write is accepted: :py:func:`_write_child`
+    replaces it.
+    """
+    import fsspec
+
+    if _group_exists(loc, group, storage_options):
+        if not _group_incomplete(loc, group, storage_options):
+            raise RunExistsError(_exists_message(what, target_root))
+        return
+    # in a plain folder, a file or folder of the user may have the child's name
+    fs, root = fsspec.core.url_to_fs(str(loc.store).rstrip("/"), **(storage_options or {}))
+    parts = group.split("/")
+    for i in range(len(parts)):
+        path = "/".join(parts[: i + 1])
+        if fs.exists(f"{root.rstrip('/')}/{path}") and not _group_exists(
+            loc, path, storage_options
+        ):
+            raise ValueError(
+                f"{loc.store}/{path} exists and is not a group of the run: move it,"
+                " or use another target_root"
+            )
+
+
+def _write_child(loc, group, ds, write_to, target_root, storage_options):
+    """Write ``ds`` as the new child group ``group``, marked incomplete until written."""
+    import warnings
+
+    if _group_exists(loc, group, storage_options):  # left by an interrupted write
+        warnings.warn(
+            f"{loc.store}/{group} was left by an interrupted write; it is replaced",
+            RuntimeWarning,
+            stacklevel=3,
         )
+        _delete_group(loc, group, storage_options)
+    ds = ds.assign_attrs({INCOMPLETE_ATTR: True})
+    try:
+        written = write_to(ds, group)
+    except BaseException:
+        _delete_group(loc, group, storage_options)  # no partial child left
+        consolidate_run(target_root, storage_options=storage_options)
+        raise
+    _mark_complete(loc, group, None, storage_options)
     return written
 
 
@@ -927,12 +886,23 @@ def open_source(target_root, name, *, storage_options=None, chunks=None, legacy=
 
     ``legacy`` names the store of earlier versions to read instead when the
     child group does not exist (e.g. ``"diff.zarr"``). Returns ``None`` if
-    neither exists.
+    neither exists, or (with a warning) if the child was left by an interrupted
+    write.
     """
+    import warnings
+
     loc = run_location(target_root)
     group = _group(loc, _child_group(name))
     prefix = _dim_prefix(name)
     if _group_exists(loc, group, storage_options):
+        if _group_incomplete(loc, group, storage_options):
+            warnings.warn(
+                f"{target_root}: {name!r} was not completely written (an interrupted"
+                " write); writing it again replaces it",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return None
         ds = storage.open_healpix_zarr(
             loc.store, group=group, storage_options=storage_options
         )
@@ -951,11 +921,25 @@ def open_source(target_root, name, *, storage_options=None, chunks=None, legacy=
 
 
 def write_run_attrs(target_root, attrs, *, storage_options=None):
-    """Add attributes to the run group (e.g. ``parameters``, ``experiment``)."""
+    """Add attributes to the run group (e.g. ``parameters``, ``experiment``).
+
+    An attribute the run already has may be written again with the same value
+    (nothing changes); another value is refused (:py:class:`RunExistsError`).
+    """
     loc = run_location(target_root)
-    storage.set_group_attrs(
-        loc.store, attrs, group=_group(loc), storage_options=storage_options
-    )
+    group = _group(loc)
+    attrs = storage._json_safe(attrs)
+    stored = storage.get_group_attrs(loc.store, group=group, storage_options=storage_options)
+    taken = [k for k, v in attrs.items() if k in stored and stored[k] != v]
+    if taken:
+        raise RunExistsError(
+            _exists_message(f"the attributes {taken} with other values", target_root)
+        )
+    new = {k: v for k, v in attrs.items() if k not in stored}
+    if not new:
+        return
+    _ensure_group(loc, group, storage_options, run=True)
+    storage.set_group_attrs(loc.store, new, group=group, storage_options=storage_options)
     consolidate_run(target_root, storage_options=storage_options)
 
 
@@ -1066,18 +1050,25 @@ def write_tracks(trajectories, target_root, *, storage_options=None):
     has no position), so a viewer can show it with the maps; otherwise (or if the
     run has no ``time`` yet) on its own dimension ``track_time``, so that the
     project still opens as a DataTree.
+
+    A track the run already has is refused (:py:class:`RunExistsError`), before
+    any track is written.
     """
     loc = run_location(target_root)
+    tracks = list(getattr(trajectories, "trajectories", [trajectories]))
+    groups = [_group(loc, f"tracks/{traj.id}") for traj in tracks]
+    for traj, group in zip(tracks, groups):
+        _check_child_free(loc, group, f"the track {traj.id!r}", target_root, storage_options)
+    _ensure_group(loc, _group(loc), storage_options, run=True)
     time = _run_time(loc, storage_options)
-    for traj in getattr(trajectories, "trajectories", [trajectories]):
-        ds = _track_dataset(traj, time)
-        storage.write_plain_zarr(
-            ds,
-            loc.store,
-            group=_group(loc, f"tracks/{traj.id}"),
-            storage_options=storage_options,
-            consolidated=False,
+
+    def write_to(data, path):
+        return storage.write_plain_zarr(
+            data, loc.store, group=path, storage_options=storage_options, consolidated=False
         )
+
+    for traj, group in zip(tracks, groups):
+        _write_child(loc, group, _track_dataset(traj, time), write_to, target_root, storage_options)
     consolidate_run(target_root, storage_options=storage_options)
 
 
@@ -1098,6 +1089,11 @@ def read_tracks(names, target_root, *, storage_options=None):
         if not _group_exists(loc, group, storage_options):
             return read_trajectories(
                 names, loc.path, storage_options=storage_options, format="parquet"
+            )
+        if _group_incomplete(loc, group, storage_options):
+            raise ValueError(
+                f"the track {name!r} of {target_root} was not completely written (an"
+                " interrupted write): decode the tracks again"
             )
         track = _open_group_dataset(loc, group, storage_options)
         if TRACK_TIME in track.dims:
@@ -1167,12 +1163,147 @@ def open_project(project_store, *, storage_options=None, consolidated=False):
     ``consolidated=False`` (default) lists the store; use ``True`` over plain
     HTTPS (needs :py:func:`index_project`). Zarr may still use the consolidated
     metadata of a group that has it, so rerun :py:func:`index_project` after
-    runs are added to be sure the tree is complete.
+    runs are added to be sure the tree is complete. Arrays and child groups left
+    by an interrupted write (:py:data:`INCOMPLETE_ATTR`) are left out, with a
+    warning.
     """
-    return xr.open_datatree(
+    import warnings
+
+    tree = xr.open_datatree(
         project_store,
         engine="zarr",
         chunks={},
         storage_options=storage_options,
         consolidated=consolidated,
     )
+    bad_groups = [n.path for n in tree.subtree if INCOMPLETE_ATTR in n.attrs]
+    bad_vars = {
+        n.path: [k for k, v in n.variables.items() if INCOMPLETE_ATTR in v.attrs]
+        for n in tree.subtree
+    }
+    bad_vars = {p: v for p, v in bad_vars.items() if v}
+    if not bad_groups and not bad_vars:
+        return tree
+    warnings.warn(
+        f"{project_store}: left out what an interrupted write left"
+        f" (groups {bad_groups}, arrays {bad_vars}); writing it again replaces it",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+
+    def dropped(path):
+        return any(path == g or path.startswith(f"{g}/") for g in bad_groups)
+
+    nodes = {}
+    for node in tree.subtree:
+        if dropped(node.path):
+            continue
+        ds = node.to_dataset(inherit=False)
+        nodes[node.path] = ds.drop_vars(
+            [v for v in bad_vars.get(node.path, []) if v in ds.variables]
+        )
+    # an empty parent of a group left out (e.g. ``tracks``) goes too
+    for group in bad_groups:
+        parent = group.rpartition("/")[0]
+        while parent and parent in nodes and not nodes[parent].variables and not any(
+            p.startswith(f"{parent}/") for p in nodes
+        ):
+            del nodes[parent]
+            parent = parent.rpartition("/")[0]
+    return xr.DataTree.from_dict(nodes)
+
+
+def _is_run(loc, group, storage_options):
+    return RUN_ATTR in storage.get_group_attrs(
+        loc.store, group=group, storage_options=storage_options
+    )
+
+
+def delete_run(target_root, *, storage_options=None):
+    """Delete a run of a project store: its group, with its arrays and child groups.
+
+    The only way the results of a run are deleted. Refuses (``ValueError``)
+    anything else: the root of a store or a plain folder (``target_root``
+    without a group in a ``.zarr`` store), a group that is not a run written by
+    :py:mod:`pangeo_fish.runstore`, or a group with other runs inside. The
+    sibling runs (e.g. the variants ``<experiment>__<variant>``), the tag group
+    and the project root are not touched, and neither is the files folder of the
+    run (:py:func:`files_root`). Do not delete a run while it is written.
+
+    Raises ``FileNotFoundError`` if the run does not exist.
+    """
+    loc = run_location(target_root)
+    group = _group(loc)
+    if not group:
+        raise ValueError(
+            f"{target_root} is not a run of a project store"
+            " (<project>.zarr/<tag>/<experiment>): delete_run deletes only such"
+            " runs, never a store or a folder"
+        )
+    if not _group_exists(loc, group, storage_options):
+        raise FileNotFoundError(f"no run at {target_root}")
+    if not _is_run(loc, group, storage_options):
+        raise ValueError(
+            f"{target_root} is not a run written by pangeo_fish.runstore (no"
+            f" {RUN_ATTR!r} attribute): not deleted"
+        )
+    inner = [
+        child
+        for child in _child_groups(loc, group, storage_options)
+        if _is_run(loc, child, storage_options)
+    ]
+    if inner:
+        raise ValueError(f"{target_root} holds other runs ({inner}): not deleted")
+    parent, _, name = group.rpartition("/")
+    with _quiet_zarr():
+        root = _open_zarr_group(loc, parent, storage_options, mode="a")
+        del root[name]
+    # the consolidated metadata of the parents (index_project) must not list it
+    for ancestor in _ancestors(parent):
+        meta = _consolidated_entries(loc, ancestor, storage_options)
+        if meta is not None and any(
+            k == _relative(group, ancestor) or k.startswith(f"{_relative(group, ancestor)}/")
+            for k in meta
+        ):
+            storage.consolidate(loc.store, group=ancestor or None, storage_options=storage_options)
+
+
+def _ancestors(group):
+    """``"a/b"`` -> ``["a/b", "a", ""]``."""
+    parts = group.split("/") if group else []
+    return ["/".join(parts[:i]) for i in range(len(parts), -1, -1)]
+
+
+def _relative(group, ancestor):
+    return group[len(ancestor) + 1 :] if ancestor else group
+
+
+def _consolidated_entries(loc, group, storage_options):
+    """The names in the consolidated metadata of a group (``None`` if it has none)."""
+    import fsspec
+
+    path = "/".join(p for p in (str(loc.store).rstrip("/"), group) if p) + "/zarr.json"
+    try:
+        with fsspec.open(path, mode="r", **(storage_options or {})) as f:
+            meta = json.load(f)
+    except FileNotFoundError:
+        return None
+    consolidated = meta.get("consolidated_metadata")
+    return None if consolidated is None else consolidated.get("metadata", {})
+
+
+def prepare_run(target_root, *, overwrite=False, storage_options=None):
+    """Return ``target_root``; with ``overwrite=True``, delete the run first if it exists.
+
+    For the first cells of a notebook that is run from the top again: a run is
+    only added to (:py:func:`write_step` refuses a variable the run already has),
+    so a recomputation either goes to a new run or deletes the old one with
+    ``overwrite=True`` (:py:func:`delete_run`, with its guards). With
+    ``overwrite=False`` (default) nothing is deleted, so a notebook resumed in
+    the middle reads what is stored.
+    """
+    if overwrite:
+        loc = run_location(target_root)
+        if not loc.group or _group_exists(loc, loc.group, storage_options):
+            delete_run(target_root, storage_options=storage_options)
+    return target_root
