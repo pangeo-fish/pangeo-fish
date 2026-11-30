@@ -182,9 +182,10 @@ def test_neutralize_keeps_partial_nan_day():
         ("acoustic", "has_pdf_acoustic", "has_acoustic"),
     ],
 )
-def test_flag_names_and_former_names(term, flag, legacy):
+def test_flag_names(term, flag, legacy):
     # the flag of a term is has_<term>, except pdf -> has_pdf_temperature and
-    # acoustic -> has_pdf_acoustic; the former names are still read, with a warning
+    # acoustic -> has_pdf_acoustic; the names used before (has_pdf, has_acoustic) are
+    # not read: they are unknown has_* coordinates, like any other
     values = np.array([[0.5, 0.3, 0.2, np.nan]] * 3)[..., None]
     base = xr.Dataset(
         {
@@ -206,11 +207,12 @@ def test_flag_names_and_former_names(term, flag, legacy):
     )
 
     old_ds = base.assign_coords({legacy: ("time", [1, 0, 1])})
-    with pytest.warns(UserWarning, match=f"'{legacy}' is the former name of '{flag}'"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing to say about the old name
         actual = neutralize_missing_terms(old_ds, sparse_terms=())
-    np.testing.assert_array_equal(
-        actual[term].isel(longitude=0, latitude=0).values, [0.5, 1.0, 0.5]
-    )
+    # not read as the flag of the term: nothing is neutralised
+    xr.testing.assert_equal(actual[term], old_ds[term])
+    # and left as it is
     np.testing.assert_array_equal(actual[legacy], [1, 0, 1])
 
 

@@ -169,7 +169,7 @@ Nothing changes unless you ask for it.
   A term can come with a time coordinate `has_<term>` written by its producer (1 = evidence, 0 = none): `compute_emission_pdf` writes `has_pdf_temperature` for the temperature term `pdf` (the difference is defined on at least one ocean cell), and `acoustic.emission_probability` writes `has_pdf_acoustic` for the acoustic term (with `nondetections="mask"` every time step is evidence, with `"ignore"` only a time step with a detection is).
   The other terms use `has_<term>`, for example `has_pdf_bathy`.
   Without a flag, a term has no evidence where it is `NaN` on every ocean cell.
-  Flags written under the former names `has_pdf` and `has_acoustic` are still read, with a warning (recompute the term to get the new name); flags inferred from `NaN` are not stored in the result, because saved next to the terms they would be read later as if the producer had written them.
+  Flags inferred from `NaN` are not stored in the result, because saved next to the terms they would be read later as if the producer had written them.
 - **Sparse terms.**
   The acoustic term is expected to have evidence on a few time steps only.
   Its flag is trusted: no warning, and no limit on the missing fraction.
