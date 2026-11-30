@@ -50,6 +50,19 @@ def normal(samples, mean, std, *, dims):
     return result.rename("pdf").drop_attrs(deep=False)
 
 
+# The evidence flag of a term is ``has_<term>``, except for the terms whose variable
+# name does not say what they are: ``pdf`` is the temperature term, ``acoustic`` is
+# written by ``acoustic.emission_probability`` as the ``pdf_acoustic`` term.
+_FLAG_NAMES = {"pdf": "has_pdf_temperature", "acoustic": "has_pdf_acoustic"}
+# Names written before the flags were renamed (stores computed with those versions).
+_LEGACY_FLAG_NAMES = {"pdf": "has_pdf", "acoustic": "has_acoustic"}
+
+
+def _flag_name(name):
+    """Name of the evidence flag of the term ``name``."""
+    return _FLAG_NAMES.get(name, f"has_{name}")
+
+
 def _usable_mask(raw, term, mask_var):
     """Boolean ocean mask of ``term`` (cells where a value is expected).
 
@@ -85,10 +98,13 @@ def neutralize_missing_terms(
     (cells outside ``mask``) is left untouched.
 
     The evidence of a term comes from the producer of the term: a time coordinate
-    (or variable) named ``has_<term>`` (1 = the time step carries evidence). Without
-    it, and when ``infer`` is true, a time step has no evidence when the term is NaN
-    on every ocean cell. Terms in ``infer_exclude`` (by default ``"acoustic"``)
-    are never inferred: for them an all-NaN time step is a contradiction (e.g. a
+    (or variable) named ``has_<term>`` (1 = the time step carries evidence), except
+    for the temperature term ``pdf`` (``has_pdf_temperature``) and the acoustic term
+    ``acoustic`` (``has_pdf_acoustic``). Flags written under the names used before
+    (``has_pdf``, ``has_acoustic``) are still read, with a warning. Without a flag,
+    and when ``infer`` is true, a time step has no evidence when the term is NaN on
+    every ocean cell. Terms in ``infer_exclude`` (by default ``"acoustic"``) are
+    never inferred: for them an all-NaN time step is a contradiction (e.g. a
     detection by a receiver without any grid cell in range), not a missing day.
 
     Parameters
@@ -136,14 +152,15 @@ def neutralize_missing_terms(
     ------
     ValueError
         When a term is missing at more than ``max_missing_fraction`` of the time
-        steps, or when the terms never have evidence at the same time step (their
-        time axes do not overlap: a sparse term counts wherever its flag is
-        defined). Both look like a misalignment, not like missing data.
+        steps: that looks like a misalignment, not like missing data.
 
     Warns
     -----
     UserWarning
-        With the number of neutralised time steps for each term.
+        With the number of neutralised time steps for each term, and when the terms
+        never have evidence at the same time step (their time axes do not overlap: a
+        sparse term counts wherever its flag is defined). The computation goes on:
+        each term is neutralised where it has no evidence.
     """
     exclude = set(more_itertools.always_iterable(exclude))
     sparse_terms = set(more_itertools.always_iterable(sparse_terms))
@@ -155,7 +172,21 @@ def neutralize_missing_terms(
         if name in exclude or name.startswith("has_") or "time" not in term.dims:
             continue
 
-        flag_name = f"has_{name}"
+        flag_name = _flag_name(name)
+        legacy_name = _LEGACY_FLAG_NAMES.get(name)
+        if (
+            flag_name not in raw.variables
+            and legacy_name is not None
+            and legacy_name in raw.variables
+        ):
+            warnings.warn(
+                f"neutralize_missing_terms: '{legacy_name}' is the former name of "
+                f"'{flag_name}'; it is read as such. Recompute the term to write "
+                "the new name.",
+                UserWarning,
+                stacklevel=3,
+            )
+            flag_name = legacy_name
         spatial = [d for d in term.dims if d != "time"]
         mask = _usable_mask(raw, term, mask_var)
         from_producer = flag_name in raw.variables
@@ -176,22 +207,33 @@ def neutralize_missing_terms(
         # a sparse term is combinable wherever its flag is defined, the others
         # wherever they have evidence
         combinable = ~unaligned if (sparse and from_producer) else has
-        info[name] = (term, mask, from_producer, sparse, has, unaligned, combinable)
+        info[name] = (
+            term,
+            mask,
+            from_producer,
+            sparse,
+            has,
+            unaligned,
+            combinable,
+            flag_name,
+        )
 
     # 2. terms that never meet in time are misaligned, not missing
     if len(info) > 1:
-        together = xr.concat([v[-1] for v in info.values()], dim="term").all("term")
+        together = xr.concat([v[-2] for v in info.values()], dim="term").all("term")
         if not bool(together.any()):
-            raise ValueError(
-                f"The terms {sorted(info)} never have evidence at the same time "
-                "step: their time axes do not overlap. Check that they were computed "
-                "for the same time steps."
+            warnings.warn(
+                f"neutralize_missing_terms: the terms {sorted(info)} never have "
+                "evidence at the same time step: their time axes do not overlap. "
+                "Check that they were computed for the same time steps.",
+                UserWarning,
+                stacklevel=2,
             )
 
     # 3. neutralise, with a warning for what is not expected
     out = raw
-    for name, (term, mask, from_producer, sparse, has, unaligned, _) in info.items():
-        flag_name = f"has_{name}"
+    for name, entry in info.items():
+        term, mask, from_producer, sparse, has, unaligned, _, flag_name = entry
         n_missing = int((~has).sum())
         n_time = has.sizes["time"]
         if sparse and from_producer:
@@ -349,7 +391,7 @@ def combine_emission_pdf(
     normalized = pdf.pipe(normalize, spatial_dims).rename("pdf_normalized")
     # The product describes all its terms at once: the evidence flags of the terms
     # (``has_<term>``, whatever their names) do not describe it. Carried along, they
-    # would be read as the flags of the product, e.g. a ``has_pdf`` of the
+    # would be read as the flags of the product, e.g. a ``has_pdf_temperature`` of the
     # temperature alone would neutralise the whole product in a later combine.
     normalized = normalized.drop_vars(
         [c for c in normalized.coords if str(c).startswith("has_")]

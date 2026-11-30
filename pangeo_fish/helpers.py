@@ -1827,7 +1827,7 @@ def compute_emission_pdf(
         .any(dim=dims)
         .astype(int)
     )
-    emission_pdf = emission_pdf.assign_coords(has_pdf=has_evidence)
+    emission_pdf = emission_pdf.assign_coords(has_pdf_temperature=has_evidence)
     attrs = diff_ds.attrs.copy() | _get_package_versions()
     attrs.update(
         {

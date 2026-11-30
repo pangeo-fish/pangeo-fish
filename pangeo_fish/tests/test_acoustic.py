@@ -201,7 +201,7 @@ def tag_in_grid(dummy_tag, dummy_grid):
 
 @pytest.mark.parametrize("nondetections", ["ignore", "mask"])
 def test_emission_probability_evidence_flag(nondetections, tag_in_grid, dummy_grid):
-    """``has_acoustic`` tells ``combine_emission_pdf(missing="neutral")`` which time
+    """``has_pdf_acoustic`` tells ``combine_emission_pdf(missing="neutral")`` which time
     steps carry evidence: with "mask" a non-detection is evidence (excluded cells),
     with "ignore" only a detection is."""
     actual = emission_probability(
@@ -214,7 +214,7 @@ def test_emission_probability_evidence_flag(nondetections, tag_in_grid, dummy_gr
         dims=["cells"],
     ).compute()
 
-    flag = actual["has_acoustic"]
+    flag = actual["has_pdf_acoustic"]
     assert flag.dims == ("time",)
     assert set(np.unique(flag.values)) <= {0, 1}
     ocean = dummy_grid["mask"].values
@@ -241,10 +241,10 @@ def test_emission_probability_evidence_flag(nondetections, tag_in_grid, dummy_gr
 
 
 def test_emission_probability_carries_only_its_own_flag(tag_in_grid, dummy_grid):
-    """The flags of other terms on the grid (``has_pdf`` of the emission it comes
+    """The flags of other terms on the grid (``has_pdf_temperature`` of the emission it comes
     from) must not end up in the acoustic dataset: saved next to a recomputed
     emission they would conflict."""
-    grid = dummy_grid.assign_coords(has_pdf=("time", [1, 0, 1, 1, 1]))
+    grid = dummy_grid.assign_coords(has_pdf_temperature=("time", [1, 0, 1, 1, 1]))
     actual = emission_probability(
         tag=tag_in_grid,
         grid=grid,
@@ -255,9 +255,9 @@ def test_emission_probability_carries_only_its_own_flag(tag_in_grid, dummy_grid)
         dims=["cells"],
     ).compute()
 
-    assert [c for c in actual.coords if str(c).startswith("has_")] == ["has_acoustic"]
+    assert [c for c in actual.coords if str(c).startswith("has_")] == ["has_pdf_acoustic"]
 
-    other = grid[["mask"]].assign_coords(has_pdf=("time", [1, 1, 1, 1, 1]))
+    other = grid[["mask"]].assign_coords(has_pdf_temperature=("time", [1, 1, 1, 1, 1]))
     xr.merge([other, actual])  # no MergeError
 
 

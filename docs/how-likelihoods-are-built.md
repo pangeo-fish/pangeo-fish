@@ -166,15 +166,17 @@ Land (outside `mask`) is not touched.
 Nothing changes unless you ask for it.
 
 - **What counts as evidence.**
-  A term can come with a time coordinate `has_<term>` written by its producer (1 = evidence, 0 = none): `compute_emission_pdf` writes `has_pdf` for the temperature (the difference is defined on at least one ocean cell), and `acoustic.emission_probability` writes `has_acoustic` (with `nondetections="mask"` every time step is evidence, with `"ignore"` only a time step with a detection is).
+  A term can come with a time coordinate `has_<term>` written by its producer (1 = evidence, 0 = none): `compute_emission_pdf` writes `has_pdf_temperature` for the temperature term `pdf` (the difference is defined on at least one ocean cell), and `acoustic.emission_probability` writes `has_pdf_acoustic` for the acoustic term (with `nondetections="mask"` every time step is evidence, with `"ignore"` only a time step with a detection is).
+  The other terms use `has_<term>`, for example `has_pdf_bathy`.
   Without a flag, a term has no evidence where it is `NaN` on every ocean cell.
-  A flag found on the terms is used as it is, whatever its name; flags inferred from `NaN` are not stored in the result, because saved next to the terms they would be read later as if the producer had written them.
+  Flags written under the former names `has_pdf` and `has_acoustic` are still read, with a warning (recompute the term to get the new name); flags inferred from `NaN` are not stored in the result, because saved next to the terms they would be read later as if the producer had written them.
 - **Sparse terms.**
   The acoustic term is expected to have evidence on a few time steps only.
   Its flag is trusted: no warning, and no limit on the missing fraction.
   Its evidence is never inferred from `NaN` either, since an all-`NaN` acoustic step with a detection is a contradiction (a receiver without a grid cell in range), not a missing day.
 - **Checks.**
-  `neutralize_missing_terms` raises a `ValueError` when a term has no evidence at more than `max_missing_fraction` (0.5) of the time steps, or when the terms never have evidence at the same time step: both look like a time axis that does not match (a shift, another year), not like missing days.
+  `neutralize_missing_terms` raises a `ValueError` when a term has no evidence at more than `max_missing_fraction` (0.5) of the time steps, which looks like a time axis that does not match (a shift, another year), not like missing days.
+  It only warns when the terms never have evidence at the same time step (their time axes do not overlap), and goes on.
   A flag that is undefined (`NaN`, after a join with another time axis) counts as missing, and a sparse term without evidence anywhere warns.
   Each neutralised term gets a `UserWarning` with the number of time steps.
   With `missing="neutral"`, `combine_emission_pdf` also reports the time steps whose product has no mass although every term had evidence (the terms contradict each other); `on_contradiction="error"` makes that an error.
