@@ -68,7 +68,10 @@ target_root = runstore.run_path("s3://bucket/project.zarr", "A19124", experiment
 ```
 
 `target_root` may also be a plain folder (e.g. `results/A19124`): that folder is
-then the run's own store, and the HTML files are written next to it.
+then the run's own store, and the HTML files are written next to it. The folder
+becomes a Zarr group in place: the files already in it (e.g. the stores and JSON
+files of an earlier version) are not deleted, and the stores of an earlier
+version are still read.
 
 The id of an experiment is `<grid>__<evidence>[__<variant>]`. The settings of the
 run go to its attributes, not to the id. A rerun writes over the same group: the
@@ -105,14 +108,23 @@ runstore.write_step(combined, target_root, "combined")
 | `"combined"` | `pdf_combined`, `initial`, `final`, `mask`, `predictor_index`    |
 | `"states"`   | `states`                                                         |
 
-The variables of a step must be on the run's `time` and cells; a dataset on
-another grid or period is written as a child group with
+The variables of a step must be on the run's `time`, cells and grid (level,
+indexing scheme and ellipsoid: a step on another ellipsoid is refused); a dataset
+on another grid or period is written as a child group with
 {py:func}`~pangeo_fish.runstore.write_source`.
 
 The dataset written may be read lazily from the same run, as in the example
-above: `write_step` loads what it needs before it replaces arrays (the small
-variables without a time dimension, such as `initial` and `mask`, and a variable
-that reads the array it replaces), so no `.compute()` is needed.
+above, however it was opened: the variables that replace stored ones are first
+written to the child group `_staging`, and the old arrays are deleted only once
+that write has succeeded. If the computation fails, the run is left as it was
+(no empty array is left behind). No `.compute()` is needed.
+
+A step stores only the evidence flag of its own term (`has_pdf` for the
+temperature, `has_acoustic`, `has_pdf_bathy`, `has_pdf_light`, `has_pdf_tide`),
+which replaces the stored one; flags of other terms carried by a dataset (e.g.
+inferred from NaN when the terms were combined) are not stored. Terms of a study
+(`pdf_<name>`, e.g. `pdf_wave`) written to the run are returned by
+{py:func}`~pangeo_fish.runstore.open_terms` with the others.
 
 Open a run, or the whole project:
 

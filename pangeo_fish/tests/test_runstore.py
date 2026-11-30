@@ -1,4 +1,6 @@
 import json
+import os
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -473,3 +475,189 @@ def test_reset_removes_the_tracks_of_the_previous_computation(tmp_path):
     tree = runstore.open_project(project)  # no stale track on the old time
     assert "tracks" not in tree["T/e"].children
     assert tree["T/e"].ds.sizes["time"] == 5
+
+
+def _legacy_folder(path):
+    """A run folder of an earlier version: JSON, HTML and a Zarr 2 store."""
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "parameters.json").write_text(json.dumps({"sigma": [0.1]}))
+    (path / "trajectories.html").write_text("<html/>")
+    combined = _healpix(["pdf", "initial", "final", "mask"])
+    combined.to_zarr(path / "combined.zarr", zarr_format=2, mode="w")
+    return combined
+
+
+def test_plain_folder_keeps_its_files(tmp_path):
+    # review C-1 (r1): a plain folder with the outputs of an earlier version
+    run = tmp_path / "legacy_run"
+    combined = _legacy_folder(run)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no "not recognized" warning either
+        runstore.write_step(_healpix(["states"]), str(run), "states")
+    assert {"parameters.json", "trajectories.html", "combined.zarr"} <= set(
+        os.listdir(run)
+    )
+    assert not (run / "combined.zarr" / "zarr.json").exists()  # left as it was
+    assert runstore.read_parameters(str(run)) == {"sigma": [0.1]}
+    np.testing.assert_allclose(
+        runstore.open_step(str(run), "combined")["pdf"].values, combined["pdf"].values
+    )
+    assert "states" in runstore.open_step(str(run), "states")
+
+
+def test_default_target_root_keeps_the_working_directory(tmp_path, monkeypatch):
+    # review C-1 (r1c): target_root="." (the default of the helpers)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "analysis.ipynb").write_text("{}")
+    (tmp_path / "notebooks").mkdir()
+    (tmp_path / "notebooks" / "x.py").write_text("")
+    runstore.write_step(_healpix(["pdf"]), ".", "emission")
+    assert (tmp_path / "analysis.ipynb").read_text() == "{}"
+    assert (tmp_path / "notebooks" / "x.py").exists()
+    assert "pdf" in runstore.open_step(".", "emission")
+
+
+@pytest.mark.parametrize("opener", ["open_dataset", "open_datatree"])
+def test_non_dask_lazy_data_written_back(tmp_path, opener):
+    # review B-2 (r4): lazy arrays that are not dask (chunks=None)
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    ref = _healpix(["pdf", "mask"])
+    runstore.write_step(ref, run, "combined")
+    if opener == "open_dataset":
+        ds = xr.open_dataset(run, engine="zarr")
+    else:
+        ds = xr.open_datatree(project, engine="zarr", consolidated=False)
+        ds = ds["T/e"].to_dataset()
+    ds = ds[["pdf_combined", "mask"]].rename(pdf_combined="pdf")
+    ds["pdf"].attrs["note"] = "edited"
+    runstore.write_step(ds, run, "combined")
+    back = runstore.open_step(run, "combined")
+    np.testing.assert_allclose(back["pdf"].values, ref["pdf"].values)
+    assert back["pdf"].attrs["note"] == "edited"
+
+
+def _failing(ds, name):
+    import dask.array as da
+
+    def boom(block):
+        raise RuntimeError("worker died")
+
+    bad = ds.copy()
+    bad[name] = (
+        ds[name].dims,
+        da.ones(ds[name].shape, chunks=(1, ds.sizes["cells"])).map_blocks(
+            boom, dtype=float
+        ),
+    )
+    return bad
+
+
+def test_failure_midway_keeps_the_old_data(tmp_path):
+    # review B-3 (r3b): the old states stay if the new ones cannot be computed
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    old = _healpix(["states"])
+    runstore.write_step(old, run, "states")
+    with pytest.raises(RuntimeError, match="worker died"):
+        runstore.write_step(_failing(old, "states"), run, "states")
+    np.testing.assert_allclose(
+        runstore.open_step(run, "states")["states"].values, old["states"].values
+    )
+    assert runstore.STAGING not in os.listdir(tmp_path / "p.zarr" / "T" / "e")
+    # a failing reset leaves the run as it was, too
+    with pytest.raises(RuntimeError, match="worker died"):
+        runstore.write_step(_failing(old, "states"), run, "states", reset=True)
+    np.testing.assert_allclose(
+        runstore.open_step(run, "states")["states"].values, old["states"].values
+    )
+
+
+def test_failure_of_a_new_step_leaves_no_empty_array(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["diff"]), run, "diff")
+    with pytest.raises(RuntimeError, match="worker died"):
+        runstore.write_step(_failing(_healpix(["states"]), "states"), run, "states")
+    assert runstore.open_step(run, "states") is None
+    assert "states" not in runstore.open_run(run)
+
+
+def test_failure_of_a_source_keeps_the_old_one(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    tide = _healpix(["pdf"], level=3, n_time=4)
+    runstore.write_source(tide, run, "sources/tide")
+    with pytest.raises(RuntimeError, match="worker died"):
+        runstore.write_source(_failing(tide, "pdf"), run, "sources/tide")
+    np.testing.assert_allclose(
+        runstore.open_source(run, "sources/tide")["pdf"].values, tide["pdf"].values
+    )
+
+
+@pytest.mark.parametrize(
+    "change", [{"ellipsoid": "WGS84"}, {"level": 3}, {"indexing_scheme": "ring"}]
+)
+def test_steps_on_another_grid_are_refused(tmp_path, change):
+    # review A-1 (r11): a run holds one grid and one ellipsoid
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["diff"], ellipsoid="sphere"), run, "diff")
+    other = _healpix(["acoustic"], ellipsoid="sphere")
+    other["cell_ids"].attrs.update(change)
+    with pytest.raises(ValueError, match="grid of the new variables"):
+        runstore.write_step(other, run, "acoustic")
+    assert "pdf_acoustic" not in runstore.open_run(run)
+
+
+def test_only_the_own_evidence_flag_of_a_step_is_stored(tmp_path):
+    # review A-3 (r5): a flag inferred when combining must not stay in the run
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    flags = np.array([1, 0, 1])
+    emission = _healpix(["pdf", "initial", "final", "mask"]).assign_coords(
+        has_pdf=("time", flags)
+    )
+    runstore.write_step(emission, run, "emission")
+    bathy = _healpix(["pdf_bathy"]).assign_coords(has_pdf_bathy=("time", [1, 0, 1]))
+    runstore.write_step(bathy, run, "bathy")
+    # the combined step carries flags of the terms (here an inferred one)
+    combined = _healpix(["pdf", "initial", "final", "mask"]).assign_coords(
+        has_pdf=("time", flags), has_pdf_bathy=("time", [0, 0, 0])
+    )
+    runstore.write_step(combined, run, "combined")
+    np.testing.assert_array_equal(runstore.open_run(run)["has_pdf_bathy"], [1, 0, 1])
+    # the bathymetry recomputed with its own flag replaces the stored one
+    runstore.write_step(
+        bathy.assign_coords(has_pdf_bathy=("time", [1, 1, 1])), run, "bathy"
+    )
+    np.testing.assert_array_equal(runstore.open_terms(run)["has_pdf_bathy"], [1, 1, 1])
+    # ... and recomputed without a flag, the stale one goes
+    runstore.write_step(bathy.drop_vars("has_pdf_bathy"), run, "bathy")
+    terms = runstore.open_terms(run)
+    assert "has_pdf_bathy" not in terms.variables
+    np.testing.assert_array_equal(terms["has_pdf"], flags)
+
+
+def test_tracks_have_no_evidence_flags(tmp_path):
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = _healpix(["states"])
+    runstore.write_step(ds, run, "states")
+    gdf = gpd.GeoDataFrame(
+        {"time": ds.time.to_index(), "has_pdf": [1, 0, 1]},
+        geometry=gpd.points_from_xy([1.0, 2.0, 3.0], [40.0, 41.0, 42.0]),
+        crs="EPSG:4326",
+    ).set_index("time")
+    runstore.write_tracks(mpd.TrajectoryCollection([mpd.Trajectory(gdf, "mode")]), run)
+    tree = runstore.open_project(tmp_path / "p.zarr")
+    assert "has_pdf" not in tree["T/e/tracks/mode"].ds.variables
+
+
+def test_open_terms_includes_the_terms_of_a_study(tmp_path):
+    # review E-3: a custom term written to the run is part of the product
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["pdf", "initial", "final", "mask"]), run, "emission")
+    runstore.write_step(_healpix(["pdf_wave"]), run, "light")  # any step name
+    runstore.write_step(_healpix(["pdf", "initial", "final", "mask"]), run, "combined")
+    terms = runstore.open_terms(run)
+    assert {"pdf", "pdf_wave"} <= set(terms.data_vars)
+    assert "pdf_combined" not in terms.data_vars
+    assert sorted(terms.attrs["sources"]) == ["pdf", "pdf_wave"]

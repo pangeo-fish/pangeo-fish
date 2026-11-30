@@ -54,6 +54,26 @@ _DGGS_CONVENTION = {
 
 from pangeo_fish.dggs import canonical_ellipsoid
 
+#: zarr lists the stores of earlier versions (Zarr 2) and other files next to a
+#: run group as "not recognized as a component of a Zarr hierarchy".
+_NOT_RECOGNIZED = ".*not recognized as a component of a Zarr hierarchy.*"
+
+
+def _quiet(func):
+    """Run ``func`` without the warnings of :py:data:`_NOT_RECOGNIZED`."""
+    import functools
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=_NOT_RECOGNIZED)
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
 
 def zarr_store(store, storage_options=None, *, read_only=False):
     """Return ``store`` as an object that Zarr-Python opens (path, URL or store).
@@ -82,6 +102,7 @@ def _clear_encodings(ds):
     return ds
 
 
+@_quiet
 def write_time_blocks(
     ds,
     store,
@@ -351,6 +372,7 @@ def prepare_dggs_zarr(
     return ds.chunk(chunks)
 
 
+@_quiet
 def write_healpix_zarr(
     ds,
     store,
@@ -413,6 +435,7 @@ def write_healpix_zarr(
     return prepared
 
 
+@_quiet
 def write_plain_zarr(
     ds,
     store,
@@ -452,6 +475,7 @@ def write_plain_zarr(
     return ds
 
 
+@_quiet
 def set_group_attrs(store, attrs, *, group=None, storage_options=None):
     """Update (not replace) the attributes of a group of a Zarr store."""
     import zarr
@@ -464,6 +488,7 @@ def set_group_attrs(store, attrs, *, group=None, storage_options=None):
     root.attrs.update(_json_safe(attrs))
 
 
+@_quiet
 def get_group_attrs(store, *, group=None, storage_options=None):
     """Return the attributes of a group of a Zarr store (an empty dict if absent)."""
     import zarr
@@ -493,6 +518,7 @@ def consolidate(store, *, group=None, storage_options=None):
         # "Consolidated metadata is currently not part in the Zarr format 3
         # specification": expected, and read by xarray, zarr-python and GridLook.
         warnings.filterwarnings("ignore", message=".*[Cc]onsolidated metadata.*")
+        warnings.filterwarnings("ignore", message=_NOT_RECOGNIZED)
         zarr.consolidate_metadata(
             zarr_store(store, storage_options), path=group or None, zarr_format=ZARR_FORMAT
         )
@@ -511,6 +537,25 @@ def _json_default(value):
     if isinstance(value, np.ndarray):
         return value.tolist()
     return str(value)
+
+
+class quiet_legacy_entries:
+    """Silence zarr about entries that are not part of the hierarchy.
+
+    The stores of earlier versions (Zarr 2) and other files next to a run group
+    are listed by zarr as "not recognized as a component of a Zarr hierarchy".
+    """
+
+    def __enter__(self):
+        import warnings
+
+        self._catch = warnings.catch_warnings()
+        self._catch.__enter__()
+        warnings.filterwarnings("ignore", message=_NOT_RECOGNIZED)
+        return self
+
+    def __exit__(self, *exc):
+        return self._catch.__exit__(*exc)
 
 
 def group_as_root(store, group):
@@ -550,14 +595,15 @@ def open_healpix_zarr(
     import xarray as xr
 
     store, group = group_as_root(store, group)
-    ds = xr.open_dataset(
-        store,
-        engine="zarr",
-        group=group,
-        chunks={},
-        storage_options=storage_options,
-        **({"inline_array": True} | kwargs),
-    )
+    with quiet_legacy_entries():
+        ds = xr.open_dataset(
+            store,
+            engine="zarr",
+            group=group,
+            chunks={},
+            storage_options=storage_options,
+            **({"inline_array": True} | kwargs),
+        )
     if chunks:
         ds = ds.chunk({dim: size for dim, size in chunks.items() if dim in ds.dims})
     return with_grid_attrs(ds)
