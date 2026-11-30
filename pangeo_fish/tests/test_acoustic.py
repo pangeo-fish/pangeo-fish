@@ -137,13 +137,19 @@ def dummy_tag():
     return tag
 
 
+@pytest.mark.parametrize("cf_time", [False, True])
 @pytest.mark.parametrize("detections", [False, True])
-def test_emission_probability(detections, dummy_tag, dummy_grid):
+def test_emission_probability(detections, cf_time, dummy_tag, dummy_grid):
     """
     Test of the ``emission_probability`` function using small datasets (10 time steps).
+
+    ``cf_time``: a grid whose ``time`` has CF attributes (``standard_name="time"``,
+    ``axis="T"``, as in model data) makes cf_xarray list its bounds under two keys.
     """
     # Set receiver buffer size to 1000 m
     receiver_buffer = ureg.Quantity(1000, "m")
+    if cf_time:
+        dummy_grid["time"].attrs = {"standard_name": "time", "axis": "T"}
 
     dummy_grid.cell_ids.attrs["lat"] = 0
     dummy_grid.cell_ids.attrs["lon"] = 0
@@ -230,6 +236,92 @@ def test_count_detections_keeps_sub_unit_times(bins_unit):
 
     counts = actual["count"].transpose("deployment_id", "time").values.tolist()
     assert counts == [[0, 1, 0]]
+
+
+@pytest.mark.parametrize(
+    "ellipsoid",
+    [
+        "sphere",
+        "WGS84",
+        {"name": "sphere", "radius": 6370997.0},
+        {
+            "name": "WGS84",
+            "semimajor_axis": 6378137.0,
+            "inverse_flattening": 298.257223563,
+        },
+    ],
+)
+@pytest.mark.parametrize("lon, lat", [(-4.5, 48.0), (4.0, 51.4), (150.0, -33.0)])
+def test_unit_vector_gives_back_the_station_coordinates(lon, lat, ellipsoid):
+    """The station latitude is geodetic and must not be converted a second time.
+
+    On WGS84 the position used to be moved about 20 km towards the pole at
+    mid-latitudes. The ellipsoid may be a name or the dictionary of xdggs 0.7.
+    """
+    from pangeo_fish.acoustic import _unit_vector_to_lonlat
+
+    lon_r, lat_r = np.radians(lon), np.radians(lat)
+    vector = np.array(
+        [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)]
+    )
+
+    actual = _unit_vector_to_lonlat(vector, ellipsoid)
+
+    np.testing.assert_allclose(actual, (lon, lat), rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+def test_reception_mask_is_centred_on_the_station(ellipsoid):
+    """The cells selected around a station contain the cell of the station."""
+    import healpix_geo.nested as hgn
+
+    from pangeo_fish.acoustic import deployment_reception_masks
+    from pangeo_fish.helpers import to_healpix
+
+    level = 10
+    lon, lat = np.meshgrid(np.linspace(-5, -4, 60), np.linspace(47.5, 48.6, 60))
+    ids = np.unique(
+        hgn.lonlat_to_healpix(lon.ravel(), lat.ravel(), level, ellipsoid=ellipsoid)
+    ).astype("int64")
+    cell_lon, cell_lat = hgn.healpix_to_lonlat(
+        ids.astype("uint64"), level, ellipsoid=ellipsoid
+    )
+    grid = to_healpix(
+        xr.Dataset(
+            coords={
+                "cell_ids": (
+                    "cells",
+                    ids,
+                    {
+                        "grid_name": "healpix",
+                        "level": level,
+                        "indexing_scheme": "nested",
+                        "ellipsoid": ellipsoid,
+                    },
+                ),
+                "longitude": ("cells", cell_lon),
+                "latitude": ("cells", cell_lat),
+            }
+        )
+    )
+    stations = xr.Dataset(
+        {
+            "deploy_longitude": ("deployment_id", [-4.5]),
+            "deploy_latitude": ("deployment_id", [48.0]),
+        },
+        coords={"deployment_id": ["r1"]},
+    )
+
+    mask = deployment_reception_masks(
+        stations, grid, ureg.Quantity(2000, "m"), method="keep"
+    ).isel(deployment_id=0)
+
+    selected = mask.values.astype(bool)
+    station_cell = hgn.lonlat_to_healpix(
+        np.array([-4.5]), np.array([48.0]), level, ellipsoid=ellipsoid
+    )[0]
+    assert selected.any()
+    assert station_cell in ids[selected]
 
 
 def _reception_inputs(ellipsoid="sphere"):
