@@ -193,9 +193,30 @@ def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset)
         predictor = UpDownGaussian1DHealpix(
             cell_ids=sample_dataset["cell_ids"].data,
             grid_info=sample_dataset.dggs.grid_info,
-            sigma=0.001,
+            sigma=0.05,
         )
     assert predictor.ellipsoid == "WGS84"
+
+    # the default is the explicit WGS84 predictor, not something else
+    explicit = UpDownGaussian1DHealpix(
+        cell_ids=sample_dataset["cell_ids"].data,
+        grid_info=sample_dataset.dggs.grid_info,
+        sigma=0.05,
+        ellipsoid="WGS84",
+    )
+    state = sample_dataset["initial"].values
+    np.testing.assert_array_equal(predictor.predict(state), explicit.predict(state))
+
+
+def test_updown_predictor_on_a_sphere_conserves_the_mass(sample_dataset):
+    from pangeo_fish.hmm.prediction import UpDownGaussian1DHealpix
+
+    predictor = UpDownGaussian1DHealpix(
+        cell_ids=sample_dataset["cell_ids"].data,
+        grid_info=sample_dataset.dggs.grid_info,
+        sigma=0.05,
+        ellipsoid="sphere",
+    )
     state = sample_dataset["initial"].values
     np.testing.assert_allclose(predictor.predict(state).sum(), 1.0, rtol=1e-3)
 

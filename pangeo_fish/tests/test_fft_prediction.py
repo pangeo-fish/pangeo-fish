@@ -118,9 +118,12 @@ def test_explicit_kernel_size_is_used():
 
 
 def test_numpy_cell_ids_without_ellipsoid():
-    predictor = FFTGaussian1DHealpix(
-        cell_ids=np.asarray(_patch(8).data),
-        grid_info=HealpixInfo(level=8, indexing_scheme="nested"),
-        sigma=0.02,
-    )
-    assert predictor.ellipsoid == "sphere"
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    with pytest.warns(MissingEllipsoidWarning):
+        predictor = FFTGaussian1DHealpix(
+            cell_ids=np.asarray(_patch(8).data),
+            grid_info=HealpixInfo(level=8, indexing_scheme="nested"),
+            sigma=0.02,
+        )
+    assert predictor.ellipsoid == "WGS84"

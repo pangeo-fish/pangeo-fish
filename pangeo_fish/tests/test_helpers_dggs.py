@@ -172,5 +172,6 @@ def test_to_healpix_without_an_ellipsoid_decodes_with_the_default_one():
         decoded = helpers.to_healpix(ds)
 
     # xdggs would read a missing ellipsoid as a sphere
-    assert decoded.dggs.grid_info.ellipsoid == "WGS84"
+    # a name with xdggs 0.6, the parameters of the ellipsoid with xdggs 0.7
+    assert canonical_ellipsoid(decoded.dggs.grid_info.ellipsoid) == "WGS84"
     assert decoded["cell_ids"].attrs["ellipsoid"] == "WGS84"
