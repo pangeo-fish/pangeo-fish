@@ -221,7 +221,7 @@ class OldUpDownGaussian1DHealpix(Predictor):
             self.kernel_sz = 2 * radius + 1
         if self.ellipsoid is None:
             # as in FFTGaussian1DHealpix: numpy cell ids have no attrs, and a
-            # grid without an ellipsoid is a sphere
+            # grid without an ellipsoid gets the default one
             attrs = getattr(self.cell_ids, "attrs", {})
             self.ellipsoid = attrs.get("ellipsoid") or None
         self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
@@ -479,7 +479,7 @@ class UpDownGaussian1DHealpix(Predictor):
 
         if self.ellipsoid is None:
             # as in FFTGaussian1DHealpix: numpy cell ids have no attrs, and a
-            # grid without an ellipsoid is a sphere
+            # grid without an ellipsoid gets the default one
             attrs = getattr(self.cell_ids, "attrs", {})
             self.ellipsoid = attrs.get("ellipsoid") or None
         self.ellipsoid = canonical_ellipsoid(self.ellipsoid)

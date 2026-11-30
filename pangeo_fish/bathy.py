@@ -18,6 +18,8 @@ import xarray as xr
 from numba import njit, prange
 from tqdm import tqdm
 
+from pangeo_fish.dggs import resolve_ellipsoid
+
 #: Number of depth bins kept above the sea surface.
 _ABOVE_BINS = 10
 #: Format of the histogram; older histograms (shifted bins) are refused.
@@ -324,7 +326,7 @@ def _grid(ds):
     return {
         "level": int(attrs["level"]),
         "indexing_scheme": attrs.get("indexing_scheme", "nested"),
-        "ellipsoid": attrs.get("ellipsoid", "sphere"),
+        "ellipsoid": resolve_ellipsoid(attrs.get("ellipsoid"), stacklevel=3),
     }
 
 

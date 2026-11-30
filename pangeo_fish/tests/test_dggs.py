@@ -1,6 +1,11 @@
 import pytest
 
-from pangeo_fish.dggs import canonical_ellipsoid
+from pangeo_fish.dggs import (
+    DEFAULT_ELLIPSOID,
+    MissingEllipsoidWarning,
+    canonical_ellipsoid,
+    resolve_ellipsoid,
+)
 
 WGS84 = {
     "name": "WGS84",
@@ -12,7 +17,6 @@ WGS84 = {
 @pytest.mark.parametrize(
     "ellipsoid, expected",
     [
-        (None, "sphere"),
         ("WGS84", "WGS84"),
         ("wgs84", "WGS84"),
         ("sphere", "sphere"),
@@ -68,3 +72,19 @@ def test_wgs84_only_predictors_read_the_ellipsoid_of_xdggs_0_7(ellipsoid, expect
     from pangeo_fish.hmm.prediction import _is_wgs84
 
     assert _is_wgs84(ellipsoid) is expected
+
+
+def test_the_default_ellipsoid_is_wgs84():
+    assert DEFAULT_ELLIPSOID == "WGS84"
+
+
+@pytest.mark.parametrize("function", [canonical_ellipsoid, resolve_ellipsoid])
+def test_a_missing_ellipsoid_gives_the_default_and_warns(function):
+    with pytest.warns(MissingEllipsoidWarning, match="not recorded"):
+        assert function(None) == DEFAULT_ELLIPSOID
+
+
+@pytest.mark.parametrize("ellipsoid", ["sphere", "wgs84", WGS84])
+def test_a_recorded_ellipsoid_does_not_warn(ellipsoid, recwarn):
+    assert resolve_ellipsoid(ellipsoid) == canonical_ellipsoid(ellipsoid)
+    assert not [w for w in recwarn if issubclass(w.category, MissingEllipsoidWarning)]

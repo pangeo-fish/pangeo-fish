@@ -139,7 +139,7 @@ def test_viterbi_skips_sigma_used_only_at_final_step(
         return build_transitions(cell_ids, level, sigmas, **kwargs)
 
     monkeypatch.setattr(decode, "build_transitions", record_transitions)
-    actual = viterbi_healpix(emission, [0.02, 0.15], level=level)
+    actual = viterbi_healpix(emission, [0.02, 0.15], level=level, ellipsoid="WGS84")
 
     assert built_sigmas == expected_sigmas
     np.testing.assert_array_equal(actual.cell_ids, [5] * len(indices))
@@ -161,4 +161,4 @@ def test_viterbi_rejects_out_of_range_final_index():
         coords={"cell_ids": ("cells", cells), "time": np.arange(3)},
     )
     with pytest.raises(ValueError, match="out of range"):
-        viterbi_healpix(emission, [0.02, 0.15], level=level)
+        viterbi_healpix(emission, [0.02, 0.15], level=level, ellipsoid="WGS84")

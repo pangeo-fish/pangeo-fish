@@ -37,7 +37,7 @@ from xhealpixify import HealpyGridInfo, HealpyRegridder
 import pangeo_fish.distributions as distrib
 from pangeo_fish.acoustic import emission_probability
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.dggs import canonical_ellipsoid
+from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.diff import diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
@@ -222,9 +222,9 @@ def to_healpix(ds: xr.Dataset) -> xr.Dataset:
         if k in attrs_to_keep and v is not None
     }
 
-    if "ellipsoid" in attrs:
-        # a name or, with xdggs 0.7, the parameters of the ellipsoid
-        attrs["ellipsoid"] = canonical_ellipsoid(attrs["ellipsoid"])
+    # a name or, with xdggs 0.7, the parameters of the ellipsoid. xdggs reads a
+    # missing ellipsoid as a sphere: give it the default one explicitly.
+    attrs["ellipsoid"] = resolve_ellipsoid(attrs.get("ellipsoid"))
 
     if "indexing_scheme" not in attrs.keys():
         attrs["indexing_scheme"] = "nested"
@@ -1782,6 +1782,7 @@ def compute_acoustic_pdf(
             ellipsoid = emission_ds.dggs.grid_info.ellipsoid
         except ValueError:
             ellipsoid = emission_ds["cell_ids"].attrs.get("ellipsoid")
+        ellipsoid = resolve_ellipsoid(ellipsoid)
 
     if dims == ["cells"]:
         lat = emission_ds["cell_ids"].attrs.get("lat", 0)
@@ -2108,7 +2109,8 @@ def earth_radius_from_ellipsoid(ellipsoid=None) -> pint.Quantity:
     ----------
     ellipsoid : str, dict, xdggs.ellipsoid.Sphere or xdggs.ellipsoid.Ellipsoid, optional
         The ellipsoid the grid was built on, as stored in the DGGS grid
-        attributes. ``None`` is taken as ``"sphere"``. Named ellipsoids are
+        attributes. ``None`` is taken as ``"WGS84"`` (with a
+        :py:class:`pangeo_fish.dggs.MissingEllipsoidWarning`). Named ellipsoids are
         resolved with :py:func:`healpix_geo.ellipsoid.resolve`.
 
     Returns
@@ -3282,7 +3284,7 @@ def multiplot_healpix(
     """
     plots = []
     for ds, variables in datasets:
-        ellipsoid = ds["cell_ids"].attrs.get("ellipsoid")
+        ellipsoid = resolve_ellipsoid(ds["cell_ids"].attrs.get("ellipsoid"))
         for var_name in variables:
             plot = (
                 ds[var_name]

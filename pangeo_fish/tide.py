@@ -9,6 +9,7 @@ import zarr
 from numpy.linalg import lstsq
 from tqdm import tqdm
 
+from pangeo_fish.dggs import DEFAULT_ELLIPSOID, resolve_ellipsoid
 from pangeo_fish.helpers import _with_dggs_attrs, regrid_dataset_hpresample
 from pangeo_fish.storage import write_time_blocks
 from pangeo_fish.tide_healpix import _step_ns, _window_labels
@@ -976,8 +977,9 @@ def merge_tide_with_total(target_root, storage_options=None):
         tide_value = daily.cell_ids.attrs.get(name)
         total_value = total.cell_ids.attrs.get(name)
         if name == "ellipsoid":
-            tide_value = "sphere" if tide_value is None else tide_value
-            total_value = "sphere" if total_value is None else total_value
+            # a store that does not record its ellipsoid gets the default one
+            tide_value = resolve_ellipsoid(tide_value)
+            total_value = resolve_ellipsoid(total_value)
         if (
             tide_value is not None
             and total_value is not None
@@ -1053,9 +1055,9 @@ def merge_tide_with_total(target_root, storage_options=None):
     )
     merged.attrs = total.attrs.copy()
     if "ellipsoid" not in merged.cell_ids.attrs:
-        # older total stores without the attribute use the spherical grid (checked
-        # above): write the ellipsoid explicitly, as the tide store does
-        ellipsoid = daily.cell_ids.attrs.get("ellipsoid", "sphere")
+        # older total stores without the attribute get the default ellipsoid, as
+        # checked above: write it explicitly, as the tide store does
+        ellipsoid = daily.cell_ids.attrs.get("ellipsoid", DEFAULT_ELLIPSOID)
         merged = merged.assign_coords(
             cell_ids=merged.cell_ids.assign_attrs(ellipsoid=ellipsoid)
         )

@@ -19,6 +19,8 @@ Old ``tide.py`` logic (main 2cefe3c) that these tests would reject:
   with geodetic source latitudes (0.125 degrees, ~14 km, offset at 51 N).
 """
 
+import contextlib
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -486,8 +488,9 @@ def test_writer_roundtrip_with_merge(tmp_path, synthetic_astronomy):
         (2, "WGS84", "WGS84", None),
         (3, "WGS84", "WGS84", "level"),
         (2, "WGS84", "sphere", "ellipsoid"),
-        (2, "WGS84", None, "ellipsoid"),
-        (2, "sphere", None, None),
+        # a store that records no ellipsoid is read with the default one (WGS84)
+        (2, "WGS84", None, None),
+        (2, "sphere", None, "ellipsoid"),
     ],
 )
 def test_merge_tide_matches_cell_ids_and_grid(
@@ -525,12 +528,21 @@ def test_merge_tide_matches_cell_ids_and_grid(
         encoding={"pdf_bathy": {"chunks": (2, 2)}},
     )
 
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    expected_warning = (
+        pytest.warns(MissingEllipsoidWarning)
+        if total_ellipsoid is None
+        else contextlib.nullcontext()
+    )
     if mismatch:
-        with pytest.raises(ValueError, match=f"grid mismatch for {mismatch}"):
-            merge_tide_with_total(tmp_path)
+        with expected_warning:
+            with pytest.raises(ValueError, match=f"grid mismatch for {mismatch}"):
+                merge_tide_with_total(tmp_path)
         return
 
-    merged, _, _ = merge_tide_with_total(tmp_path)
+    with expected_warning:
+        merged, _, _ = merge_tide_with_total(tmp_path)
     np.testing.assert_array_equal(merged.cell_ids, total.cell_ids)
     np.testing.assert_array_equal(merged.pdf, total.pdf)
     np.testing.assert_array_equal(merged.pdf_tide, likelihood.pdf[:, ::-1])

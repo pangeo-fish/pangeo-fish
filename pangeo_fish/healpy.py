@@ -13,6 +13,7 @@ import numpy as np
 import sparse
 import xarray as xr
 
+from pangeo_fish.dggs import DEFAULT_ELLIPSOID, resolve_ellipsoid
 from pangeo_fish.utils import ellipsoid_radius
 
 
@@ -80,7 +81,7 @@ def astronomic_to_cartesian(theta, phi, dim="receiver_id"):
     return cartesian.assign_coords(cartesian=["x", "y", "z"])
 
 
-def astronomic_to_cell_ids(nside, phi, theta, ellipsoid="sphere"):
+def astronomic_to_cell_ids(nside, phi, theta, ellipsoid=DEFAULT_ELLIPSOID):
     """Compute cell ids from astronomic coordinates
 
     Parameters
@@ -131,7 +132,7 @@ def _compute_indices(nside):
     return xx, yy
 
 
-def _compute_coords(nside, ellipsoid="sphere"):
+def _compute_coords(nside, ellipsoid=DEFAULT_ELLIPSOID):
     lidx = np.arange(nside**2)
     depth = int(np.log2(nside))
     lon, lat = hpg.nested.healpix_to_lonlat(lidx, depth, ellipsoid=ellipsoid)
@@ -217,7 +218,12 @@ def _get_interp_weights_geo(lon, lat, depth, ellipsoid):
 
 
 def _compute_weights(
-    source_lat, source_lon, *, nside, rot={"lat": 0, "lon": 0}, ellipsoid="sphere"
+    source_lat,
+    source_lon,
+    *,
+    nside,
+    rot={"lat": 0, "lon": 0},
+    ellipsoid=DEFAULT_ELLIPSOID,
 ):
     theta = (90.0 - (source_lat - rot["lat"])) / 180.0 * np.pi
     phi = -(source_lon - rot["lon"]) / 180.0 * np.pi
@@ -477,7 +483,7 @@ def buffer_points(
     pangeo_fish.healpy.geographic_to_astronomic
     pangeo_fish.healpy.astronomic_to_cartesian
     """
-    ellipsoid = cell_ids.attrs.get("ellipsoid") or "sphere"
+    ellipsoid = resolve_ellipsoid(cell_ids.attrs.get("ellipsoid"))
     if sphere_radius is None:
         sphere_radius = ellipsoid_radius(ellipsoid)
 

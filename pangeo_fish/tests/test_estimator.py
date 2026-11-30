@@ -184,16 +184,18 @@ def test_removed_predictor_reported_before_converting_the_emission(
         _build_estimator(sample_dataset, str(tmp_path), None)
 
 
-def test_updown_predictor_without_ellipsoid_uses_a_sphere(sample_dataset):
-    """Numpy cell ids and a grid without an ellipsoid: treated as a sphere."""
+def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset):
+    """Numpy cell ids and a grid without an ellipsoid: the default ellipsoid."""
+    from pangeo_fish.dggs import MissingEllipsoidWarning
     from pangeo_fish.hmm.prediction import UpDownGaussian1DHealpix
 
-    predictor = UpDownGaussian1DHealpix(
-        cell_ids=sample_dataset["cell_ids"].data,
-        grid_info=sample_dataset.dggs.grid_info,
-        sigma=0.001,
-    )
-    assert predictor.ellipsoid == "sphere"
+    with pytest.warns(MissingEllipsoidWarning):
+        predictor = UpDownGaussian1DHealpix(
+            cell_ids=sample_dataset["cell_ids"].data,
+            grid_info=sample_dataset.dggs.grid_info,
+            sigma=0.001,
+        )
+    assert predictor.ellipsoid == "WGS84"
     state = sample_dataset["initial"].values
     np.testing.assert_allclose(predictor.predict(state).sum(), 1.0, rtol=1e-3)
 

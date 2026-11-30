@@ -7,7 +7,7 @@ import zarr
 from pint_xarray import unit_registry as ureg
 
 from pangeo_fish import helpers
-from pangeo_fish.dggs import canonical_ellipsoid
+from pangeo_fish.dggs import MissingEllipsoidWarning, canonical_ellipsoid
 
 
 def _healpix_dataset(level=2, ellipsoid="sphere"):
@@ -31,7 +31,6 @@ def _healpix_dataset(level=2, ellipsoid="sphere"):
     (
         ("sphere", 6370.997),
         ("WGS84", 6378.137),
-        (None, 6370.997),
         ({"radius": 6371000.0}, 6371.0),
         ({"semimajor_axis": 6378137.0, "inverse_flattening": 298.257223563}, 6378.137),
     ),
@@ -139,3 +138,39 @@ def test_compute_acoustic_pdf_writes_dggs_attrs():
     assert attrs["level"] == 1
     assert attrs["indexing_scheme"] == "nested"
     assert attrs["ellipsoid"] == "WGS84"
+
+
+def test_earth_radius_from_a_missing_ellipsoid_is_the_default_one():
+    with pytest.warns(MissingEllipsoidWarning):
+        radius = helpers.earth_radius_from_ellipsoid(None)
+
+    assert radius.magnitude == pytest.approx(6378.137)
+
+
+@pytest.mark.parametrize(
+    "ellipsoid",
+    (
+        "wgs84",
+        {
+            "name": "WGS84",
+            "semi_major_axis": 6378137.0,
+            "inverse_flattening": 298.257223563,
+        },
+    ),
+)
+def test_earth_radius_accepts_every_spelling_of_an_ellipsoid(ellipsoid):
+    radius = helpers.earth_radius_from_ellipsoid(ellipsoid)
+
+    assert radius.magnitude == pytest.approx(6378.137)
+
+
+def test_to_healpix_without_an_ellipsoid_decodes_with_the_default_one():
+    ds = _healpix_dataset()
+    del ds["cell_ids"].attrs["ellipsoid"]
+
+    with pytest.warns(MissingEllipsoidWarning):
+        decoded = helpers.to_healpix(ds)
+
+    # xdggs would read a missing ellipsoid as a sphere
+    assert decoded.dggs.grid_info.ellipsoid == "WGS84"
+    assert decoded["cell_ids"].attrs["ellipsoid"] == "WGS84"

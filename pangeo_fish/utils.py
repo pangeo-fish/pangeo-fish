@@ -123,15 +123,19 @@ def progress_status(sequence):
 
 
 def ellipsoid_params(ellipsoid=None) -> dict:
-    """Parameters of a HEALPix ``ellipsoid`` (name, mapping or xdggs object)."""
+    """Parameters of a HEALPix ``ellipsoid`` (name, mapping or xdggs object).
+
+    The ellipsoid is read with :py:func:`pangeo_fish.dggs.resolve_ellipsoid`: names
+    in any case and the parameter spellings of xdggs 0.7 are accepted, and ``None``
+    gives the default ellipsoid.
+    """
     import healpix_geo as hg
 
-    if ellipsoid is None:
-        ellipsoid = "sphere"
+    from pangeo_fish.dggs import resolve_ellipsoid
+
+    ellipsoid = resolve_ellipsoid(ellipsoid, stacklevel=3)
     if isinstance(ellipsoid, str):
         return hg.ellipsoid.resolve(ellipsoid)
-    elif hasattr(ellipsoid, "to_dict"):
-        return ellipsoid.to_dict()
     return dict(ellipsoid)
 
 
@@ -141,7 +145,8 @@ def ellipsoid_radius(ellipsoid=None) -> float:
     Parameters
     ----------
     ellipsoid : str, dict, xdggs.ellipsoid.Sphere or xdggs.ellipsoid.Ellipsoid, optional
-        The ellipsoid the grid was built on. ``None`` is taken as ``"sphere"``.
+        The ellipsoid the grid was built on. ``None`` is taken as ``"WGS84"``, with a
+        :py:class:`pangeo_fish.dggs.MissingEllipsoidWarning`.
 
     Returns
     -------
