@@ -254,7 +254,7 @@ def test_tag_time_steps_must_be_in_the_model(tmp_path):
     hist, reference, tag = _pdf_inputs(tmp_path)
     write_healpix_zarr(reference, str(tmp_path / "diff-regridded.zarr"))
     tag = tag.assign_coords(time=tag.time + pd.Timedelta("365D"))
-    with pytest.raises(ValueError, match="not in diff-regridded"):
+    with pytest.raises(ValueError, match="not in the regridded diff"):
         batch_compute_pdf_bathy(hist, tag, str(tmp_path))
 
 
@@ -451,8 +451,10 @@ def test_pressure_on_other_cells_is_refused():
         compute_pdf_bathy_batch_numba(chunk, tag, model)
 
 
-@pytest.mark.parametrize("after_tide", [False, True])
-def test_complete_demo_replaces_saved_bathymetry_likelihood(tmp_path, after_tide):
+@pytest.mark.parametrize("rerun", [False, True])
+def test_complete_demo_writes_the_bathymetry_term(tmp_path, rerun):
+    from pangeo_fish import runstore
+
     notebook = (
         Path(__file__).resolve().parents[2]
         / "notebooks"
@@ -462,41 +464,43 @@ def test_complete_demo_replaces_saved_bathymetry_likelihood(tmp_path, after_tide
     source = next(
         "".join(cell["source"])
         for cell in cells
-        if "merged_pdf.to_zarr" in "".join(cell["source"])
-        and '"bathymetry"' in "".join(cell["source"])
+        if "runstore.write_step(" in "".join(cell["source"])
+        and '"bathy"' in "".join(cell["source"])
     )
-    old = xr.Dataset(
+    coords = {
+        "cell_ids": (
+            "cells",
+            np.array([10, 11, 12], dtype="uint64"),
+            {"grid_name": "healpix", "level": 1, "indexing_scheme": "nested"},
+        ),
+        "time": pd.date_range("2024-01-01", periods=2),
+    }
+    emission = xr.Dataset(
         {
             "pdf": (("time", "cells"), [[0.3, 0.4, 0.3], [0.2, 0.4, 0.4]]),
-            "pdf_bathy": (("time", "cells"), np.full((2, 3), 1 / 3)),
+            "initial": ("cells", [1.0, 0.0, 0.0]),
+            "mask": ("cells", [True, True, True]),
         },
-        coords={
-            "cell_ids": ("cells", [10, 11, 12]),
-            "time": pd.date_range("2024-01-01", periods=2),
+        coords=coords,
+    )
+    new_bathy = xr.Dataset(
+        {"pdf_bathy": (("time", "cells"), [[0.5, 0.3, 0.2], [0.8, 0.15, 0.05]])},
+        coords=coords,
+    )
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(emission, run, "emission")
+    if rerun:  # a bathymetry term written earlier is replaced
+        runstore.write_step(new_bathy * 0 + 1 / 3, run, "bathy")
+    exec(
+        source,
+        {
+            "runstore": runstore,
+            "bathy_pdf": new_bathy,
+            "target_root": run,
+            "storage_options": None,
         },
-        attrs={"sources": ["temperature", "bathymetry"]},
     )
-    new_bathy = old[["pdf_bathy"]].assign(
-        pdf_bathy=(("time", "cells"), [[0.5, 0.3, 0.2], [0.8, 0.15, 0.05]])
-    )
-    if after_tide:
-        old = old.isel(time=[1], cells=[2, 0])
-        old["pdf_tide"] = (("time", "cells"), [[0.1, 0.9]])
-        old.attrs["sources"].append("pdf_tide")
-        expected = old.assign(pdf_bathy=(("time", "cells"), [[0.05, 0.8]]))
-    else:
-        expected = old.assign(pdf_bathy=new_bathy.pdf_bathy)
-    store = tmp_path / "total_pdf.zarr"
-    write_healpix_zarr(old, store)
-    with xr.open_zarr(store) as current:
-        exec(
-            source,
-            {
-                "current_total": current,
-                "bathy_pdf": new_bathy.set_xindex("cell_ids"),
-                "target_root": str(tmp_path),
-                "storage_options": None,
-            },
-        )
-    with xr.open_zarr(store) as saved:
-        xr.testing.assert_identical(saved.load(), expected)
+    terms = runstore.open_terms(run).load()
+    np.testing.assert_allclose(terms["pdf_bathy"].values, new_bathy["pdf_bathy"].values)
+    np.testing.assert_allclose(terms["pdf"].values, emission["pdf"].values)
+    assert "pdf_bathy" in terms.attrs["sources"]

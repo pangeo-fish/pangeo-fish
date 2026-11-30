@@ -1,0 +1,128 @@
+# Outputs of a run
+
+All the results of a geolocation run (the intermediate fields, every emission term,
+the combined emission, the fitted parameters, the state probabilities and the
+tracks) are written to **one group of a Zarr store**. The runs of one project are
+groups of the same store, which opens as one {py:class}`xarray.DataTree`.
+
+## Layout
+
+```
+<project>.zarr/                       one store = one project = one sharing rule
+├── grids/<grid>/                     shared by all tags (optional)
+└── <tag>/
+    └── <experiment>/                 one run (target_root)
+        ├── diff, XE, H0, ocean_mask            regridded difference (time, cells)
+        ├── pdf_temperature                     temperature term
+        ├── pdf_bathy                           bathymetry term
+        ├── pdf_acoustic                        acoustic term
+        ├── pdf_light                           light term
+        ├── pdf_tide, tide_found, tide_has_likelihood, tide_behav_found
+        ├── pdf_combined                        normalised product of the terms used
+        ├── initial, final, mask                release, recapture, ocean mask (cells)
+        ├── states                              state probabilities (time, cells)
+        ├── tracks/<mean|mode|viterbi>/         longitude, latitude (time)
+        ├── model_grid/                         diff, XE, H0, ocean_mask on the model grid
+        └── sources/tide/                       daily tide store on its own cells and days
+<project>-files/<tag>/<experiment>/   tags.html, trajectories.html, videos
+```
+
+- The run's attributes hold `parameters` (the fitted parameters, formerly
+  `parameters.json`), `resampling_info` and, if the study sets it, `experiment`
+  (the settings of the run).
+- Every group with HEALPix variables carries the CF attributes and the
+  [Zarr DGGS convention](https://github.com/zarr-conventions/dggs/blob/v1/README.md)
+  (`dggs` and `zarr_conventions` attributes), for fixed-level (`cell_ids`) and
+  mixed-level (`zuniq`) grids. The stores are **Zarr format 3**.
+- Each run group has its own coordinates and its own consolidated metadata, so a
+  viewer such as GridLook can open it alone, e.g.
+  `https://grid4earth.eu/gridlook-preview/#https://<endpoint>/<bucket>/shad.zarr/A19845/o15_hyb__temp`.
+- Child groups other than `tracks/` have their own dimension names
+  (`model_grid_time`, `tide_cells`, ...): a DataTree requires a dimension name to
+  have one size in a group and its children.
+- The storage chunks hold **one time step** by default, so a viewer reads one map
+  per request. Set `pangeo_fish.storage.DEFAULT_TIME_CHUNK` (e.g. in the parameter
+  cell of a notebook) to group more time steps.
+
+Inside the workflow the variables keep their working names (`pdf`, `acoustic`,
+`states`, ...): {py:mod}`pangeo_fish.runstore` renames them when a step is written
+and back when it is read.
+
+## The run as `target_root`
+
+The workflow functions take the run as `target_root`:
+
+```python
+from pangeo_fish import runstore
+
+experiment = runstore.experiment_id("level12", "temp_acoustic")  # "level12__temp_acoustic"
+target_root = runstore.run_path("s3://bucket/project.zarr", "A19124", experiment)
+```
+
+`target_root` may also be a plain folder (e.g. `results/A19124`): that folder is
+then the run's own store, and the HTML files are written next to it.
+
+The id of an experiment is `<grid>__<evidence>[__<variant>]`. The settings of the
+run go to its attributes, not to the id. A rerun writes over the same group: the
+regridded `diff`, the first step of a run, deletes the variables of the earlier
+computation (`write_step(..., reset=True)`), and the attributes and child groups
+stay. A run with other settings that should be kept gets a new id.
+
+A refit or a hand-picked sigma of a run is a sibling run, not a child group:
+`runstore.variant_path(target_root, "two_sigma")` gives
+`<tag>/<experiment>__two_sigma`, so the runs of a project stay flat.
+
+## Writing and reading
+
+The workflow functions write their step when `save=True`
+({py:func}`~pangeo_fish.helpers.compute_emission_pdf`,
+{py:func}`~pangeo_fish.helpers.compute_states`, ...). The steps computed in a
+notebook are written with {py:func}`pangeo_fish.runstore.write_step`:
+
+```python
+runstore.write_step(pdf_bathy, target_root, "bathy")
+terms = runstore.open_terms(target_root)  # pdf, pdf_bathy, acoustic, ... side by side
+combined = normalize_pdf(ds=terms, chunks=chunks)[0]
+runstore.write_step(combined, target_root, "combined")
+```
+
+| step         | written as                                                       |
+| ------------ | ---------------------------------------------------------------- |
+| `"diff"`     | `diff`, `XE`, `H0`, `ocean_mask`                                 |
+| `"emission"` | `pdf_temperature`, `initial`, `final`, `mask`                    |
+| `"bathy"`    | `pdf_bathy`                                                      |
+| `"acoustic"` | `pdf_acoustic`                                                   |
+| `"light"`    | `pdf_light`                                                      |
+| `"tide"`     | `pdf_tide`, `tide_found`, `tide_has_likelihood`, `tide_behav_found` |
+| `"combined"` | `pdf_combined`, `initial`, `final`, `mask`, `predictor_index`    |
+| `"states"`   | `states`                                                         |
+
+The variables of a step must be on the run's `time` and cells; a dataset on
+another grid or period is written as a child group with
+{py:func}`~pangeo_fish.runstore.write_source`.
+
+Open a run, or the whole project:
+
+```python
+run = runstore.open_run(target_root)  # one dataset, store names
+tree = runstore.open_project("s3://bucket/project.zarr", storage_options=storage_options)
+```
+
+Each write consolidates the metadata of its run only, so runs can be computed by
+parallel jobs. When all runs are written, {py:func}`~pangeo_fish.runstore.index_project`
+consolidates the whole store (needed to open the root over plain HTTPS).
+
+## Runs of earlier versions
+
+Runs written by earlier versions (one store per step: `diff.zarr`,
+`diff-regridded.zarr`, `emission.zarr`, `acoustic.zarr`, `total_pdf.zarr`,
+`combined.zarr`, `states.zarr`, `tide_pdf_healpix.zarr`, `parameters.json`,
+`resampling_info.json`, `<track>.parquet`) are still read by the same functions.
+They are not converted.
+
+## Where to write
+
+pangeo-fish only receives the URL of the store and `storage_options`. Where a
+project writes (a public or private bucket, an HPC file system) and what is
+published is decided by the study, not by the library. A store holds one sharing
+rule: data that must not be public go to a separate store with the same paths.

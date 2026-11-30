@@ -1,0 +1,332 @@
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+import zarr
+
+from pangeo_fish import runstore, storage
+
+
+def _healpix(names, level=2, n_time=3, ellipsoid="WGS84", time=None):
+    nside = 2**level
+    cell_ids = np.arange(12 * nside**2, dtype="uint64")[::3]
+    time = (
+        pd.date_range("2024-01-01", periods=n_time, freq="1D") if time is None else time
+    )
+    rng = np.random.default_rng(0)
+    data = {}
+    for name in names:
+        if name in ("initial", "final", "mask", "ocean_mask", "H0"):
+            data[name] = ("cells", rng.random(cell_ids.size))
+        else:
+            data[name] = (("time", "cells"), rng.random((time.size, cell_ids.size)))
+    ds = xr.Dataset(data, coords={"cell_ids": ("cells", cell_ids), "time": time})
+    ds["cell_ids"].attrs.update(
+        grid_name="healpix", level=level, indexing_scheme="nested", ellipsoid=ellipsoid
+    )
+    return ds
+
+
+def _root_json(path):
+    return json.loads((path / "zarr.json").read_text())
+
+
+@pytest.mark.parametrize(
+    ["target_root", "store", "group"],
+    (
+        ("s3://b/shad.zarr/A19845/o15__temp", "s3://b/shad.zarr", "A19845/o15__temp"),
+        ("/data/shad.zarr/A1/e1/", "/data/shad.zarr", "A1/e1"),
+        ("results/A19845", "results/A19845", None),
+        ("results/run.zarr", "results/run.zarr", None),
+    ),
+)
+def test_run_location(target_root, store, group):
+    loc = runstore.run_location(target_root)
+    assert (loc.store, loc.group) == (store, group)
+
+
+def test_experiment_id():
+    assert runstore.experiment_id("o15_hyb", "temp_depthtide") == "o15_hyb__temp_depthtide"
+    assert (
+        runstore.experiment_id("level11", "temp_bathy", "sigma_opt")
+        == "level11__temp_bathy__sigma_opt"
+    )
+    for bad in ("a__b", "a/b", ""):
+        with pytest.raises(ValueError):
+            runstore.experiment_id(bad, "temp")
+
+
+def test_files_root():
+    assert runstore.files_root("s3://b/p.zarr/T/e") == "s3://b/p-files/T/e"
+    assert runstore.files_root("results/T") == "results/T"
+
+
+def test_steps_into_one_group(tmp_path):
+    run = runstore.run_path(tmp_path / "proj.zarr", "TAG1", "lvl2__temp")
+    diff = _healpix(["diff", "XE", "H0", "ocean_mask"])
+    runstore.write_step(diff, run, "diff")
+    runstore.write_step(_healpix(["pdf", "initial", "final", "mask"]), run, "emission")
+    runstore.write_step(_healpix(["acoustic"]), run, "acoustic")
+    combined = _healpix(["pdf", "initial", "final", "mask"])
+    runstore.write_step(combined, run, "combined")
+    runstore.write_step(_healpix(["states"]), run, "states")
+
+    ds = runstore.open_run(run)
+    assert set(ds.data_vars) == {
+        "diff",
+        "XE",
+        "H0",
+        "ocean_mask",
+        "pdf_temperature",
+        "pdf_acoustic",
+        "pdf_combined",
+        "initial",
+        "final",
+        "mask",
+        "states",
+    }
+    # working names come back, with the grid
+    back = runstore.open_step(run, "combined")
+    assert set(back.data_vars) == {"pdf", "initial", "final", "mask"}
+    np.testing.assert_allclose(back["pdf"].values, combined["pdf"].values)
+    assert back["cell_ids"].attrs["level"] == 2
+    assert back["cell_ids"].attrs["ellipsoid"] == "WGS84"
+    assert runstore.open_step(run, "bathy") is None
+
+    # Zarr v3, DGGS and CF metadata, own consolidated metadata, one map per chunk
+    group = tmp_path / "proj.zarr" / "TAG1" / "lvl2__temp"
+    meta = _root_json(group)
+    assert meta["zarr_format"] == 3
+    attrs = meta["attributes"]
+    assert attrs["dggs"]["refinement_level"] == 2
+    assert attrs["dggs"]["coordinate"] == "cell_ids"
+    assert attrs["dggs"]["ellipsoid"]["name"] == "WGS84"
+    assert attrs["zarr_conventions"][0]["name"] == "dggs"
+    consolidated = meta["consolidated_metadata"]["metadata"]
+    assert {"pdf_combined", "states", "time", "cell_ids"} <= set(consolidated)
+    assert consolidated["states"]["chunk_grid"]["configuration"]["chunk_shape"][0] == 1
+    assert consolidated["pdf_temperature"]["attributes"]["units"] == "1"
+
+
+def test_rerun_replaces_and_mismatch_refused(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    new = _healpix(["states"])
+    new["states"] = new["states"] * 0 + 0.5
+    runstore.write_step(new, run, "states")
+    assert float(runstore.open_step(run, "states")["states"].mean()) == 0.5
+
+    other_time = pd.date_range("2025-01-01", periods=3, freq="1D")
+    with pytest.raises(ValueError, match="differ from the run"):
+        runstore.write_step(_healpix(["pdf_bathy"], time=other_time), run, "bathy")
+
+
+def test_time_chunk_parameter(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"], n_time=10), run, "states", time_chunk=4)
+    meta = zarr.open_array(str(tmp_path / "p.zarr" / "T" / "e" / "states")).metadata
+    assert meta.chunk_grid.chunk_shape == (4, 64)
+
+
+def test_model_grid_source(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    time = pd.date_range("2024-01-01", periods=5, freq="12h")  # another period
+    model = xr.Dataset(
+        {"diff": (("time", "lat", "lon"), np.ones((5, 2, 3)))},
+        coords={"time": time, "lat": [1.0, 2.0], "lon": [3.0, 4.0, 5.0]},
+    )
+    runstore.write_source(model, run, "model_grid")
+    tree = runstore.open_project(tmp_path / "p.zarr")
+    assert dict(tree["T/e/model_grid"].to_dataset(inherit=False).sizes) == {
+        "model_grid_time": 5,
+        "model_grid_lat": 2,
+        "model_grid_lon": 3,
+    }
+    back = runstore.open_source(run, "model_grid")
+    assert dict(back.sizes) == {"time": 5, "lat": 2, "lon": 3}
+    # the run's consolidated metadata lists the child
+    meta = _root_json(tmp_path / "p.zarr" / "T" / "e")["consolidated_metadata"]
+    assert "model_grid/diff" in meta["metadata"]
+
+
+def test_tide_source_on_other_cells(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    tide = _healpix(["pdf", "tide_found"], level=3, n_time=4)  # other cells and days
+    runstore.write_source(tide, run, "sources/tide")
+    tree = runstore.open_project(tmp_path / "p.zarr")
+    child = tree["T/e/sources/tide"].to_dataset(inherit=False)
+    assert child.sizes["tide_time"] == 4 and child.sizes["tide_cells"] == 256
+    back = runstore.open_source(run, "sources/tide")
+    assert back.sizes == {"time": 4, "cells": 256}
+    assert back["cell_ids"].attrs["level"] == 3
+    np.testing.assert_allclose(back["pdf"].values, tide["pdf"].values)
+
+
+def test_parameters_and_legacy(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    runstore.write_parameters(run, {"sigma": [0.1, np.float64(0.2)], "n": np.int64(3)})
+    assert runstore.read_parameters(run) == {"sigma": [0.1, 0.2], "n": 3}
+
+    legacy = tmp_path / "old_run"
+    legacy.mkdir()
+    (legacy / "parameters.json").write_text(json.dumps({"sigma": 0.3}))
+    _healpix(["pdf", "initial", "mask"]).to_zarr(
+        legacy / "combined.zarr", zarr_format=2
+    )
+    assert runstore.read_parameters(str(legacy)) == {"sigma": 0.3}
+    old = runstore.open_step(str(legacy), "combined")
+    assert set(old.data_vars) == {"pdf", "initial", "mask"}
+    with pytest.raises(FileNotFoundError):
+        runstore.read_parameters(str(tmp_path / "none"))
+
+
+def test_tracks_round_trip(tmp_path):
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = _healpix(["states"])
+    runstore.write_step(ds, run, "states")
+    times = ds.time.to_index()
+    gdf = gpd.GeoDataFrame(
+        {"time": times[:2]},
+        geometry=gpd.points_from_xy([1.0, 2.0], [40.0, 41.0]),
+        crs="EPSG:4326",
+    ).set_index("time")
+    traj = mpd.Trajectory(gdf, "mean")
+    runstore.write_tracks(mpd.TrajectoryCollection([traj]), run)
+
+    tree = runstore.open_project(tmp_path / "p.zarr")
+    track = tree["T/e/tracks/mean"].ds
+    assert track.sizes["time"] == 3  # on the run's time, NaN where no position
+    assert track["longitude"].attrs["units"] == "degrees_east"
+    back = runstore.read_tracks(["mean"], run)
+    df = back.trajectories[0].df
+    assert len(df) == 2
+
+
+def test_project_tree_and_index(tmp_path):
+    project = tmp_path / "p.zarr"
+    for tag, n in (("A", 3), ("B", 5)):  # different time axes: sibling groups
+        runstore.write_step(
+            _healpix(["states"], n_time=n), runstore.run_path(project, tag, "e"), "states"
+        )
+    tree = runstore.open_project(project)
+    assert tree["A/e"].ds.sizes["time"] == 3
+    assert tree["B/e"].ds.sizes["time"] == 5
+    runstore.index_project(project)
+    root = _root_json(project)["consolidated_metadata"]["metadata"]
+    assert "A/e/states" in root and "B/e/states" in root
+    alone = xr.open_datatree(project / "A" / "e", engine="zarr", consolidated=True)
+    assert "states" in alone.ds
+
+
+def test_zuniq_mixed_levels(tmp_path):
+    import healpix_geo.nested as hn
+
+    levels = np.array([10, 10, 12, 12, 12])
+    ids = np.array([0, 1, 32, 33, 34], dtype="uint64")
+    zuniq = np.concatenate(
+        [hn.to_zuniq(ids[levels == lv], int(lv)) for lv in np.unique(levels)]
+    )
+    order = np.argsort(zuniq)
+    ds = xr.Dataset(
+        {"states": (("time", "cells"), np.ones((2, 5)) / 5)},
+        coords={
+            "zuniq": ("cells", zuniq[order], {"ellipsoid": "sphere"}),
+            "time": pd.date_range("2024-01-01", periods=2, freq="1h"),
+        },
+    )
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "o15__temp")
+    runstore.write_step(ds, run, "states")
+    dggs = _root_json(tmp_path / "p.zarr" / "T" / "o15__temp")["attributes"]["dggs"]
+    assert dggs["refinement_level"] is None
+    assert dggs["indexing_scheme"] == "zuniq"
+    assert dggs["coordinate"] == "zuniq"
+    assert dggs["ellipsoid"]["name"] == "sphere"
+
+
+def test_write_healpix_zarr_refuses_bad_grid(tmp_path):
+    ds = _healpix(["states"])
+    ds["cell_ids"].attrs["level"] = 40
+    with pytest.raises(ValueError):
+        storage.write_healpix_zarr(ds, tmp_path / "x.zarr")
+
+
+def test_first_step_keeps_children_and_attrs(tmp_path):
+    # the demo order: model_grid source and resampling_info before the first step
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    model = xr.Dataset(
+        {"diff": (("time", "lat"), np.ones((2, 2)))},
+        coords={"time": pd.date_range("2024-01-01", periods=2), "lat": [1.0, 2.0]},
+    )
+    runstore.write_source(model, run, "model_grid")
+    runstore.write_resampling_info(run, {"refinement_level": 2})
+    runstore.write_step(_healpix(["diff", "XE", "H0", "ocean_mask"]), run, "diff")
+    assert runstore.open_source(run, "model_grid") is not None
+    assert runstore.read_resampling_info(run) == {"refinement_level": 2}
+    # a reset keeps them as well, and accepts other times
+    other = pd.date_range("2025-01-01", periods=4, freq="1D")
+    runstore.write_step(_healpix(["diff"], time=other), run, "diff", reset=True)
+    assert runstore.open_source(run, "model_grid") is not None
+    assert runstore.read_resampling_info(run) == {"refinement_level": 2}
+    assert runstore.open_run(run).sizes["time"] == 4
+    assert "XE" not in runstore.open_run(run)
+
+
+def test_open_step_needs_its_primary_variable(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["pdf", "initial", "final", "mask"]), run, "emission")
+    # combined shares initial/final/mask with emission but was not written
+    assert runstore.open_step(run, "combined") is None
+    assert "pdf" in runstore.open_step(run, "emission")
+
+
+def test_rewritten_variable_takes_the_new_dtype_and_chunks(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    emission = _healpix(["pdf", "initial", "final"], n_time=4)
+    emission["mask"] = ("cells", np.ones(emission.sizes["cells"], dtype=bool))
+    runstore.write_step(emission, run, "emission")
+    combined = _healpix(["pdf", "initial", "final", "mask"], n_time=4)
+    combined["mask"] = combined["mask"] * 0 + 0.5
+    runstore.write_step(combined, run, "combined", time_chunk=2)
+    back = runstore.open_step(run, "combined")
+    assert back["mask"].dtype == float and float(back["mask"].mean()) == 0.5
+    assert back["pdf"].encoding["chunks"] == (2, 64)
+    assert "pdf" in runstore.open_step(run, "emission")  # pdf_temperature kept
+
+
+def test_variants_are_siblings_in_the_tree(tmp_path):
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "o15__temp")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    fit = runstore.variant_path(run, "two_sigma")
+    assert fit.endswith("/T/o15__temp__two_sigma")
+    runstore.write_step(_healpix(["states"]), fit, "states")
+    hand = runstore.variant_path(fit, "/hand_sigma0.1")
+    runstore.write_step(_healpix(["states"]), hand, "states")
+    tree = runstore.open_project(project)
+    assert set(tree["T"].children) == {
+        "o15__temp",
+        "o15__temp__two_sigma",
+        "o15__temp__two_sigma__hand_sigma0.1",
+    }
+    with pytest.raises(ValueError):
+        runstore.variant_path(run, "a/b")
+
+
+def test_child_groups_have_consolidated_metadata(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    tide = _healpix(["pdf"], level=3, n_time=4)
+    runstore.write_source(tide, run, "sources/tide", step=2)
+    child = tmp_path / "p.zarr" / "T" / "e" / "sources" / "tide"
+    assert "consolidated_metadata" in _root_json(child)
+    # write_time_blocks follows the default time chunk (1), not 10
+    meta = zarr.open_array(str(child / "pdf")).metadata
+    assert meta.chunk_grid.chunk_shape[0] == 1

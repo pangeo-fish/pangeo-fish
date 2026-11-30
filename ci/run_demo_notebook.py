@@ -15,30 +15,41 @@ from demo_configuration import demo_settings, tag_source_parameters
 from papermill.iorw import LocalHandler, papermill_io
 
 
+def _run_groups(work):
+    """Folders of the Zarr groups that hold ``states`` (runs of the run-store layout)."""
+    import json as _json
+
+    for meta in sorted(work.rglob("zarr.json")):
+        try:
+            node = _json.loads(meta.read_text())
+        except ValueError:
+            continue
+        if node.get("node_type") == "group" and (meta.parent / "states").is_dir():
+            yield meta.parent
+
+
 def check_saved_states(work):
     import numpy as np
     import xarray as xr
     import zarr
 
     results = []
-    for path in sorted(work.rglob("states.zarr")):
-        with (
-            xr.open_zarr(path) as states,
-            xr.open_zarr(path.parent / "combined.zarr") as emission,
-        ):
-            probabilities = states["states"]
+    for path in _run_groups(work):
+        with xr.open_zarr(path, consolidated=True) as run:
+            probabilities = run["states"]
             spatial = [dim for dim in probabilities.dims if dim != "time"]
             totals = probabilities.sum(spatial).compute().values
             np.testing.assert_allclose(totals, 1, atol=1e-6, rtol=1e-6)
             assert not bool(
                 (probabilities < -1e-12).any().compute()
             ), "negative probability"
-            xr.testing.assert_identical(states.time, emission.time)
-            np.testing.assert_array_equal(states.cell_ids, emission.cell_ids)
-            if "mask" in emission:
-                land = probabilities.where(~emission["mask"].astype(bool)).fillna(0)
+            assert "pdf_combined" in run, "states without the combined emission"
+            if "mask" in run:
+                land = probabilities.where(~run["mask"].astype(bool)).fillna(0)
                 np.testing.assert_allclose(land.compute(), 0, atol=1e-12)
-            assert zarr.open_group(path).metadata.zarr_format == 2
+            assert zarr.open_group(path).metadata.zarr_format == 3
+            attrs = zarr.open_group(path).attrs
+            assert "dggs" in attrs and "parameters" in attrs
             results.append(
                 {"store": str(path.relative_to(work)), "timesteps": len(totals)}
             )

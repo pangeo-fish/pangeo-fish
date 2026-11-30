@@ -1,14 +1,83 @@
-"""Description of the HEALPix grid of a dataset.
+"""One description of the HEALPix grid and of the CF metadata, shared by the workflow.
 
-xdggs 0.6 keeps the ellipsoid as given (``"WGS84"``), xdggs 0.7 resolves it to a
-dictionary of numeric parameters. The ellipsoid is brought to one canonical form
-wherever pangeo-fish reads it, so that both versions give the same results.
+A dataset becomes HEALPix when it is regridded. From then on the grid is described
+by the attributes of its ``cell_ids`` coordinate, following the conventions read by
+xdggs and the Zarr DGGS convention:
+
+- ``grid_name``: ``"healpix"``
+- ``level``: the refinement level (int)
+- ``indexing_scheme``: ``"nested"`` or ``"ring"``
+- ``ellipsoid``: the reference ellipsoid, in the canonical form returned by
+  :py:func:`canonical_ellipsoid`
+
+Decoding with xdggs (0.6 and 0.7) moves the grid into the index and empties the
+attributes of ``cell_ids``; :py:func:`pangeo_fish.helpers.to_healpix` puts the
+canonical attributes back. xdggs 0.7 also resolves a name into a dict of parameters
+(or an ``Ellipsoid`` object), and some libraries only accept a name.
+:py:func:`canonical_ellipsoid` maps all of these to one form: the name for a known
+ellipsoid (``"WGS84"``, ``"sphere"``, ...), else a dict of numeric parameters. Every
+function that needs the ellipsoid reads it through :py:func:`grid_ellipsoid`.
+
+The variables written to Zarr carry the CF attributes of :py:data:`CF_ATTRS`
+(added by :py:func:`with_cf_attrs` when missing). The stores are written by
+:py:func:`pangeo_fish.storage.write_healpix_zarr` and read by
+:py:func:`pangeo_fish.storage.open_healpix_zarr`.
 """
 
 from functools import cache
+from numbers import Integral
 
 import numpy as np
 
+CF_CONVENTIONS = "CF-1.11"
+
+#: CF attributes of the variables produced by the workflow. Existing attributes are
+#: never overwritten, so a more precise value set upstream (e.g. the units of the
+#: model temperature on ``diff``) wins.
+CF_ATTRS = {
+    # names in a run store (see pangeo_fish.runstore)
+    "pdf_temperature": {"long_name": "temperature emission probability", "units": "1"},
+    "pdf_bathy": {"long_name": "bathymetry emission probability", "units": "1"},
+    "pdf_acoustic": {"long_name": "acoustic detection probability", "units": "1"},
+    "pdf_light": {"long_name": "light emission probability", "units": "1"},
+    "pdf_tide": {"long_name": "tide emission probability", "units": "1"},
+    "pdf_combined": {
+        "long_name": "combined emission probability (normalised product of the terms)",
+        "units": "1",
+    },
+    "tide_found": {"long_name": "tide window used as evidence", "units": "1"},
+    "tide_has_likelihood": {"long_name": "tide evidence present", "units": "1"},
+    "tide_behav_found": {"long_name": "behaviour flag of the tide window"},
+    "tide_ocean_mask": {"long_name": "ocean mask of the tide evidence"},
+    "XE": {"long_name": "model sea surface elevation", "units": "m"},
+    "H0": {"long_name": "model sea floor depth", "units": "m", "positive": "down"},
+    "tag_temperature": {"long_name": "temperature recorded by the tag"},
+    "tag_depth": {"long_name": "depth recorded by the tag", "positive": "down"},
+    # names in memory (the workflow functions and the HMM)
+    "pdf": {"long_name": "emission probability", "units": "1"},
+    "acoustic": {"long_name": "acoustic detection probability", "units": "1"},
+    "states": {"long_name": "state probability", "units": "1"},
+    "initial": {"long_name": "probability of the release position", "units": "1"},
+    "final": {"long_name": "probability of the recapture position", "units": "1"},
+    "mask": {"long_name": "ocean mask"},
+    "ocean_mask": {"long_name": "ocean mask"},
+    "diff": {"long_name": "tag temperature minus model temperature"},
+    "latitude": {
+        "standard_name": "latitude",
+        "long_name": "latitude of the cell centre",
+        "units": "degrees_north",
+    },
+    "longitude": {
+        "standard_name": "longitude",
+        "long_name": "longitude of the cell centre",
+        "units": "degrees_east",
+    },
+    "time": {"standard_name": "time"},
+    # ``cell_ids`` gets no CF attributes: xdggs reads every attribute of
+    # ``cell_ids`` as a grid parameter, so only the grid attributes belong there.
+}
+
+_GRID_KEYS = ("grid_name", "level", "indexing_scheme", "ellipsoid")
 _PARAMETER_ALIASES = {
     "semi_major_axis": "semimajor_axis",
     "semi_minor_axis": "semiminor_axis",
@@ -96,3 +165,97 @@ def canonical_ellipsoid(ellipsoid):
             ):
                 return known
     return params
+
+
+def grid_ellipsoid(obj, default=None):
+    """Return the canonical ellipsoid of a HEALPix Dataset, DataArray or ``cell_ids``.
+
+    The xdggs index wins when the object is decoded; else the ``ellipsoid``
+    attribute of ``cell_ids`` is used, else ``default`` (``None``: the default
+    of :py:func:`canonical_ellipsoid`, the only place where it is set).
+    """
+    ellipsoid = None
+    try:
+        ellipsoid = obj.dggs.grid_info.ellipsoid
+    except Exception:
+        pass
+    if ellipsoid is None:
+        try:
+            attrs = obj["cell_ids"].attrs
+        except Exception:
+            attrs = getattr(obj, "attrs", {})
+        ellipsoid = attrs.get("ellipsoid", default)
+    return canonical_ellipsoid(ellipsoid)
+
+
+def grid_attrs(ds):
+    """Return the canonical grid attributes of the HEALPix dataset ``ds``.
+
+    Returns ``None`` when ``ds`` has no ``cell_ids`` or no known level.
+    """
+    if "cell_ids" not in ds.variables:
+        return None
+    attrs = dict(ds["cell_ids"].attrs)
+    try:
+        info = ds.dggs.grid_info
+    except Exception:
+        info = None
+    if info is not None:
+        attrs["level"] = info.level
+        attrs["indexing_scheme"] = getattr(info, "indexing_scheme", None) or attrs.get(
+            "indexing_scheme"
+        )
+        if getattr(info, "ellipsoid", None) is not None:
+            attrs["ellipsoid"] = info.ellipsoid
+    if attrs.get("level") is None:
+        return None
+    level = attrs["level"]
+    if not isinstance(level, Integral):
+        level = int(np.asarray(level).item())
+    return {
+        "grid_name": "healpix",
+        "level": int(level),
+        "indexing_scheme": attrs.get("indexing_scheme") or "nested",
+        "ellipsoid": canonical_ellipsoid(attrs.get("ellipsoid")),
+    }
+
+
+def with_grid_attrs(ds):
+    """Return ``ds`` with the canonical grid attributes on ``cell_ids``.
+
+    Other attributes of ``cell_ids`` are kept. ``ds`` is returned unchanged when it
+    has no HEALPix grid.
+    """
+    attrs = grid_attrs(ds)
+    if attrs is None:
+        return ds
+    ds = ds.copy()
+    ds["cell_ids"].attrs.update(attrs)
+    return ds
+
+
+def for_explore(obj):
+    """Prepare a decoded HEALPix object for ``obj.dggs.explore()``.
+
+    xdggs 0.7 reads ``obj.variables`` for the ``latitude``/``longitude``
+    coordinates, which a DataArray does not have. Without them, xdggs computes the
+    cell centres from the grid (and its ellipsoid) itself.
+    """
+    return obj.drop_vars(["latitude", "longitude"], errors="ignore")
+
+
+def with_cf_attrs(ds):
+    """Return ``ds`` with the CF attributes of :py:data:`CF_ATTRS` where missing.
+
+    Also sets the global ``Conventions`` attribute. Existing attributes win.
+    """
+    ds = ds.copy()
+    for name, attrs in CF_ATTRS.items():
+        if name in ds.variables:
+            current = ds[name].attrs
+            ds[name].attrs = {
+                k: v for k, v in attrs.items() if k not in current
+            } | dict(current)
+    if "Conventions" not in ds.attrs:
+        ds.attrs["Conventions"] = CF_CONVENTIONS
+    return ds

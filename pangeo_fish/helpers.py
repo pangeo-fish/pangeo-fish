@@ -1,5 +1,4 @@
 import inspect
-import json
 import os
 import re
 import sys
@@ -56,11 +55,10 @@ from pangeo_fish.io import (
     open_tag,
     prepare_dataset,
     read_stations,
-    read_trajectories,
     save_html_hvplot,
-    save_trajectories,
 )
 from pangeo_fish.pdf import combine_emission_pdf, normal
+from pangeo_fish import runstore, storage
 from pangeo_fish.storage import _with_dggs_attrs
 from pangeo_fish.tags import (
     adapt_model_time,
@@ -145,16 +143,45 @@ def _rechunk_existing(ds: xr.Dataset, chunks: dict | None) -> xr.Dataset:
 
 
 def _save_zarr(ds: xr.Dataset, path: str, storage_options=None):
-    """Helper for saving a .zarr array and warning in case of failure."""
+    """Save ``ds`` as its own Zarr store (format 3); warn in case of failure.
+
+    HEALPix datasets go through :py:func:`pangeo_fish.storage.write_healpix_zarr`.
+    The workflow steps write to the run instead (:py:mod:`pangeo_fish.runstore`).
+    """
+    path_to_zarr = path + ".zarr" if not path.endswith(".zarr") else path
     try:
-        path_to_zarr = path + ".zarr" if not path.endswith(".zarr") else path
-        ds = _with_dggs_attrs(ds)
-        ds.to_zarr(
-            path_to_zarr, mode="w", storage_options=storage_options, zarr_format=2
-        )
-    except Exception:
+        if storage.grid_kind(ds) is not None:
+            storage.write_healpix_zarr(
+                ds, path_to_zarr, storage_options=storage_options
+            )
+        else:
+            storage.write_plain_zarr(ds, path_to_zarr, storage_options=storage_options)
+    except Exception as error:
         warnings.warn(
-            f'An error occurred when saving a .zarr array to "{path_to_zarr}")',
+            f'An error occurred when saving a .zarr array to "{path_to_zarr}": {error}',
+            RuntimeWarning,
+        )
+
+
+def _save_step(ds, target_root, step, storage_options=None, time_chunk=None, reset=False):
+    """Write one workflow step to the run ``target_root``; warn in case of failure.
+
+    ``reset=True`` (the regridded ``diff``, the first step of a run) deletes the
+    variables of an earlier computation of the run first, so that a run
+    recomputed with other settings (other cells or times) can be written.
+    """
+    try:
+        runstore.write_step(
+            ds,
+            target_root,
+            step,
+            storage_options=storage_options,
+            time_chunk=time_chunk,
+            reset=reset,
+        )
+    except Exception as error:
+        warnings.warn(
+            f'An error occurred when saving the step "{step}" to "{target_root}": {error}',
             RuntimeWarning,
         )
 
@@ -468,7 +495,7 @@ def plot_tag(
     )  # type: hv.Overlay
     if save_html:
         try:
-            path_to_html = Path(target_root) / "tags.html"
+            path_to_html = Path(runstore.files_root(target_root)) / "tags.html"
             # ensure the path is created (if needed) in case of local saving
             if storage_options is None:
                 path_to_html.parent.mkdir(parents=True, exist_ok=True)
@@ -1055,7 +1082,7 @@ def compute_diff(
     save : bool, default: False
         Whether to save the dataset
     target_root : str, default: "."
-        Root of the folder to save the `.zarr` array (under ``{target_root}/diff.zarr``)
+        The run (see :py:mod:`pangeo_fish.runstore`); the difference is written to its ``model_grid`` group
         Only used if ``save=True``
     storage_options : dict, optional
         Dictionary containing storage options for connecting to the S3 bucket.
@@ -1108,7 +1135,15 @@ def compute_diff(
     diff = _apply_min_water_depth(diff, min_water_depth)
 
     if save:
-        _save_zarr(diff, f"{target_root}/diff.zarr", storage_options)
+        try:
+            runstore.write_source(
+                diff, target_root, "model_grid", storage_options=storage_options
+            )
+        except Exception as error:
+            warnings.warn(
+                f'An error occurred when saving the model-grid diff to "{target_root}": {error}',
+                RuntimeWarning,
+            )
 
     figure = None
     if plot:
@@ -1131,7 +1166,8 @@ def open_diff_dataset(*, target_root: str, storage_options: dict, **kwargs):
     Parameters
     ----------
     target_root : str
-        Path root where to find ``diff.zarr``
+        The run: its ``model_grid`` group (``diff.zarr`` for runs of earlier
+        versions) holds the difference on the model grid.
     storage_options : mapping
         Additional information for ``xarray`` to open the ``.zarr`` array
 
@@ -1140,15 +1176,15 @@ def open_diff_dataset(*, target_root: str, storage_options: dict, **kwargs):
     ds : xarray.Dataset
         The dataset
     """
-
-    ds = (
-        xr.open_dataset(
-            f"{target_root}/diff.zarr",
-            engine="zarr",
-            chunks={},
-            storage_options=storage_options,
+    ds = runstore.open_source(
+        target_root, "model_grid", storage_options=storage_options, legacy="diff.zarr"
+    )
+    if ds is None:
+        raise FileNotFoundError(
+            f"{target_root} has no model-grid diff: run compute_diff(save=True) first"
         )
-        .pipe(lambda ds: ds.merge(ds[["latitude", "longitude"]].compute()))
+    ds = (
+        ds.pipe(lambda ds: ds.merge(ds[["latitude", "longitude"]].compute()))
         .swap_dims({"lat": "yi", "lon": "xi"})
         .drop_vars(["lat", "lon"])
     )
@@ -1359,13 +1395,23 @@ def regrid_dataset_hpresample(
 
     if plot:
         print("no method implemented to plot")
-    if save:
-        print("you can save outside of the function")
-    return new_ds, {
+    resampling_info = {
         "resolution_2D": _resolution_2d(ds),
         "refinement_level": refinement_level,
         "ellipsoid": ellipsoid,
     }
+    if save:
+        _save_step(new_ds, target_root, "diff", storage_options, reset=True)
+        try:
+            runstore.write_resampling_info(
+                target_root, resampling_info, storage_options=storage_options
+            )
+        except Exception as error:
+            warnings.warn(
+                f'An error occurred when saving the resampling info to "{target_root}": {error}',
+                RuntimeWarning,
+            )
+    return new_ds, resampling_info
 
 
 def regrid_dataset(
@@ -1397,7 +1443,7 @@ def regrid_dataset(
     save : bool, default: False
         Whether to save the dataset
     target_root : str, default: "."
-        Root of the folder to save the ``.zarr`` array (under ``{target_root}/diff-regridded.zarr``).
+        The run (see :py:mod:`pangeo_fish.runstore`); step ``"diff"``.
         Only used if ``save=True``
     storage_options : mapping, optional
         Dictionary containing storage options for connecting to the S3 bucket.
@@ -1437,7 +1483,7 @@ def regrid_dataset(
         reshaped["cell_ids"].attrs["indexing_scheme"] = "nested"
 
     if save:
-        _save_zarr(reshaped, f"{target_root}/diff-regridded.zarr", storage_options)
+        _save_step(reshaped, target_root, "diff", storage_options, reset=True)
 
     figure = False
     if plot:
@@ -1617,7 +1663,7 @@ def compute_emission_pdf(
     save : bool, default: False
         Whether to save the dataset
     target_root : str, default: "."
-        Root of the folder to save the ``.zarr`` array (under ``{target_root}/emission.zarr``).
+        The run (see :py:mod:`pangeo_fish.runstore`); step ``"emission"`` (``pdf_temperature``).
         Only used if ``save=True``
     storage_options : mapping, optional
         Dictionary containing storage options for connecting to the S3 bucket.
@@ -1713,7 +1759,7 @@ def compute_emission_pdf(
     emission_pdf = emission_pdf.chunk({"time": chunk_time} | {d: -1 for d in dims})
 
     if save:
-        _save_zarr(emission_pdf, f"{target_root}/emission.zarr", storage_options)
+        _save_step(emission_pdf, target_root, "emission", storage_options)
 
     figure = False
     if plot:
@@ -1763,7 +1809,7 @@ def compute_acoustic_pdf(
     save : bool, default: False
         Whether to save the dataset
     target_root : str, default: "."
-        Root of the folder to save the ``.zarr`` array (under ``{target_root}/acoustic.zarr``).
+        The run (see :py:mod:`pangeo_fish.runstore`); step ``"acoustic"`` (``pdf_acoustic``).
         Only used if ``save=True``
     storage_options : mapping, optional
         Dictionary containing storage options for connecting to the S3 bucket.
@@ -1811,7 +1857,7 @@ def compute_acoustic_pdf(
     acoustic_pdf = _with_dggs_attrs(acoustic_pdf.assign_attrs(attrs))
 
     if save:
-        _save_zarr(acoustic_pdf, f"{target_root}/acoustic.zarr", storage_options)
+        _save_step(acoustic_pdf, target_root, "acoustic", storage_options)
 
     figure = False
     if plot:
@@ -2342,9 +2388,9 @@ def optimize_pdf(
         Without it, every behaviour is searched between ``1e-4`` and the bound
         derived from ``maximum_speed``.
      save_parameters : bool, default: False
-         Whether to save the results under ``{target_root}/parameters.json``
+         Whether to store the results as the ``parameters`` attribute of the run
      target_root : str, default: "."
-         Root of the folder to save the results as a json file ``parameters.json``
+         The run (see :py:mod:`pangeo_fish.runstore`)
          Only used if ``save_parameters=True``
      storage_options : dict, optional
          Dictionary containing storage options for connecting to the S3 bucket.
@@ -2458,27 +2504,19 @@ def optimize_pdf(
         params["sigma_indices"] = sigma_indices
 
     if save_parameters:
-        try:
-            path_to_json = Path(target_root) / "parameters.json"
-            if storage_options is None:
-                path_to_json.parent.mkdir(parents=True, exist_ok=True)
-                str_path_to_json = str(path_to_json)
-            else:
-                str_path_to_json = _s3_path_to_str(path_to_json)
-
-            with fsspec.open(
-                str_path_to_json,
-                "w",
-                **{} if not target_root.startswith("s3://") else storage_options,
-            ) as file:
-                json.dump(params, file)
-
-        except Exception:
-            warnings.warn(
-                f'An error occurred when attempting to export the results under "{path_to_json}".',
-                RuntimeWarning,
-            )
+        _save_parameters(params, target_root, storage_options)
     return params, ds
+
+
+def _save_parameters(params, target_root, storage_options=None):
+    """Store ``params`` as the ``parameters`` attribute of the run; warn on failure."""
+    try:
+        runstore.write_parameters(target_root, params, storage_options=storage_options)
+    except Exception as error:
+        warnings.warn(
+            f'An error occurred when saving the parameters to "{target_root}": {error}',
+            RuntimeWarning,
+        )
 
 
 def _load_emission(ds, target_root, storage_options, chunks):
@@ -2488,9 +2526,10 @@ def _load_emission(ds, target_root, storage_options, chunks):
     ----------
     ds : xarray.Dataset or None
         Already-loaded emission dataset. If provided, it is used instead of
-        reloading ``{target_root}/combined.zarr``.
+        reloading the combined emission of the run.
     target_root : str or None
-        Path to a folder containing ``combined.zarr``. Required if ``ds`` is None.
+        The run (``pdf_combined``; ``combined.zarr`` for runs of earlier versions).
+        Required if ``ds`` is None.
     storage_options : dict or None
         Additional information for ``xarray`` to open the ``.zarr`` array.
     chunks : dict
@@ -2511,13 +2550,13 @@ def _load_emission(ds, target_root, storage_options, chunks):
             raise ValueError(
                 "You must provide either `ds` or `target_root` to load the dataset."
             )
-        emission = xr.open_dataset(
-            f"{target_root}/combined.zarr",
-            engine="zarr",
-            chunks={},
-            inline_array=True,
-            storage_options=storage_options,
-        ).chunk(chunks)
+        emission = runstore.open_step(
+            target_root, "combined", storage_options=storage_options, chunks=chunks
+        )
+        if emission is None:
+            raise FileNotFoundError(
+                f"{target_root} has no combined emission (pdf_combined)"
+            )
     else:
         emission = ds
 
@@ -2540,7 +2579,7 @@ def _compute_predictor_indices(indices: list[list[int]]):
 
 
 def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
-    """Build the ``EagerEstimator`` from ``parameters.json`` and the emission.
+    """Build the ``EagerEstimator`` from the parameters of the run and the emission.
 
     Converts the emission to HEALPix if needed, makes sure the
     ``predictor_index`` entry is present for multi-sigma estimators, and
@@ -2551,9 +2590,9 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
     emission : xarray.Dataset
         Computed emission dataset (as returned by ``_load_emission``).
     target_root : str
-        Path to a folder containing ``parameters.json``.
+        The run (its ``parameters`` attribute; ``parameters.json`` for runs of earlier versions).
     storage_options : dict or None
-        Additional information for ``fsspec`` to open ``parameters.json``.
+        Additional information to open the run.
     ellipsoid : optional
         Ellipsoid used by the HEALPix grid. Inferred from the emission if None.
 
@@ -2565,7 +2604,7 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
         The emission dataset, converted to HEALPix and with ``predictor_index``
         ensured when several sigma values are used.
     params : dict
-        The content of ``parameters.json``.
+        The parameters of the run.
 
     Raises
     ------
@@ -2576,15 +2615,12 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
     """
     predictor_index = "predictor_index"
 
-    with fsspec.open(
-        f"{target_root}/parameters.json", mode="r", **(storage_options or {})
-    ) as f:
-        params = json.load(f)
+    params = runstore.read_parameters(target_root, storage_options=storage_options)
 
     if not isinstance(params.get("predictor_factory"), dict):
         raise ValueError(
-            f"{target_root}/parameters.json has no predictor_factory entry; write"
-            " it with create_parameters."
+            f"the parameters of {target_root} have no predictor_factory entry; write"
+            " them with create_parameters."
         )
     factory_class = str(params["predictor_factory"].get("class"))
     if "Foscat1DHealpix" in factory_class:
@@ -2736,7 +2772,7 @@ def compute_states(
     """Compute the positional temporal probabilities (states) of the fish.
 
     Loads the emission dataset, builds the estimator, runs ``predict_proba``
-    and optionally saves the result under ``states.zarr``.
+    and optionally saves the result as ``states`` in the run.
 
     .. warning::
         ``target_root`` must not end with "/".
@@ -2751,17 +2787,17 @@ def compute_states(
     ----------
     ds : xarray.Dataset, optional
         Already-loaded emission dataset. If provided, it is used instead of
-        reloading ``{target_root}/combined.zarr``.
+        reloading the combined emission of the run.
     target_root : str
-        Path to a folder that must contain a folder ``combined.zarr`` and the file ``parameters.json``.
+        The run, with its combined emission and its parameters.
     storage_options : dict
         Additional information for ``xarray`` and ``fsspec`` to access the data.
     chunks : dict
-        Chunk size to load the xarray.Dataset ``combined.zarr``.
+        Chunk size to load the combined emission.
     ellipsoid : optional
         Ellipsoid used by the HEALPix grid. Inferred from the emission if None.
     save : bool, default: True
-        Whether to save the ``states`` distribution under ``states.zarr``.
+        Whether to save the ``states`` distribution in the run.
 
     Returns
     -------
@@ -2800,7 +2836,7 @@ def compute_states(
     states = _with_dggs_attrs(states)
 
     if save:
-        _save_zarr(states, f"{target_root}/states.zarr", storage_options)
+        _save_step(states, target_root, "states", storage_options)
 
     return states
 
@@ -2820,7 +2856,7 @@ def decode_trajectories(
 ):
     """Decode the trajectories from the states of the fish.
 
-    If ``states`` is not provided, it is loaded from ``{target_root}/states.zarr``.
+    If ``states`` is not provided, it is loaded from the run.
     The longitudes are wrapped from [0, 360] to [-180, 180], and the
     trajectories are optionally saved as ``trajectories.parq``.
 
@@ -2831,13 +2867,13 @@ def decode_trajectories(
     ----------
     ds : xarray.Dataset, optional
         Already-loaded emission dataset. If provided, it is used instead of
-        reloading ``{target_root}/combined.zarr``.
+        reloading the combined emission of the run.
     target_root : str
-        Path to a folder that must contain ``combined.zarr``, ``parameters.json``
-        and, if ``states`` is None, ``states.zarr``.
+        The run, with its combined emission, its parameters and, if ``states``
+        is None, its states.
     states : xarray.Dataset, optional
         The positional temporal probabilities, as returned by ``compute_states``.
-        If None, they are loaded from ``{target_root}/states.zarr``.
+        If None, they are loaded from the run.
     storage_options : dict
         Additional information for ``xarray`` and ``fsspec`` to access the data.
     chunks : dict
@@ -2881,9 +2917,11 @@ def decode_trajectories(
             raise ValueError(
                 "You must provide either `states` or `target_root` to load the states."
             )
-        states = xr.open_zarr(
-            f"{target_root}/states.zarr", storage_options=storage_options
-        ).chunk(chunks)
+        states = runstore.open_step(
+            target_root, "states", storage_options=storage_options, chunks=chunks
+        )
+        if states is None:
+            raise FileNotFoundError(f"{target_root} has no states")
 
     trajectories = estimator.decode(
         emission,
@@ -2909,7 +2947,15 @@ def decode_trajectories(
     # ---------------------------------------------
 
     if save:
-        save_trajectories(trajectories, target_root, storage_options, format="parquet")
+        try:
+            runstore.write_tracks(
+                trajectories, target_root, storage_options=storage_options
+            )
+        except Exception as error:
+            warnings.warn(
+                f'An error occurred when saving the tracks to "{target_root}": {error}',
+                RuntimeWarning,
+            )
 
     return trajectories
 
@@ -2937,7 +2983,7 @@ def plot_trajectories(
     storage_options : dict
         Additional information for ``xarray`` to open the ``.zarr`` array
     save_html : bool, default: True
-        Whether to save the plot (under ``{target_root}/trajectories.html``)
+        Whether to save the plot as ``trajectories.html`` in the files folder of the run (:py:func:`pangeo_fish.runstore.files_root`)
 
     Returns
     -------
@@ -2945,8 +2991,8 @@ def plot_trajectories(
         Interactive plot of the trajectories
     """
 
-    trajectories = read_trajectories(
-        track_modes, target_root, storage_options, format="parquet"
+    trajectories = runstore.read_tracks(
+        track_modes, target_root, storage_options=storage_options
     )
     plots = [
         traj.hvplot(
@@ -2962,7 +3008,7 @@ def plot_trajectories(
     plot = hv.Layout(plots).cols(2)
 
     if save_html:
-        path_to_html = Path(target_root) / "trajectories.html"
+        path_to_html = Path(runstore.files_root(target_root)) / "trajectories.html"
         if storage_options is None:
             path_to_html.parent.mkdir(parents=True, exist_ok=True)
             str_path = str(path_to_html)
@@ -2985,12 +3031,12 @@ def open_distributions(
     Parameters
     ----------
     target_root : str
-        Path to a folder that must contain the ``combined.zarr`` and ``states.zarr`` files.
+        The run, with its combined emission, its states and its ``resampling_info``.
         **Must not end with "/".**
     storage_options : dict
         Additional information for ``xarray`` to open the ``.zarr`` array
     chunks : dict
-        Mapping of the chunk sizes for each dimension of the xarray.Datasets to load: namely, the ``.zarr`` arrays ``combined`` and ``states``
+        Mapping of the chunk sizes for each dimension of the xarray.Datasets to load: namely, the combined emission and the states
     chunk_time : int, default: 24
         Chunk size of the dimension "time" to use to chunk the result
 
@@ -3003,8 +3049,14 @@ def open_distributions(
     --------
     pangeo_fish.helpers.plot_distributions and pangeo_fish.helpers.render_distributions.
     """
-    with open(f"{target_root}/resampling_info.json") as f:
-        resampling_info = json.load(f)
+    resampling_info = runstore.read_resampling_info(
+        target_root, storage_options=storage_options
+    )
+    if resampling_info is None:
+        raise FileNotFoundError(
+            f"{target_root} has no resampling_info: store it with"
+            " pangeo_fish.runstore.write_resampling_info"
+        )
     bbox = resampling_info["bbox"]
     res = resampling_info["resolution_2D"]
     ellipsoid = resampling_info["ellipsoid"]
@@ -3012,27 +3064,23 @@ def open_distributions(
 
     # Read whole storage chunks, then rechunk: a storage chunk can hold several
     # time steps, and asking xarray for smaller chunks would read it repeatedly.
-    emission = (
-        xr.open_dataset(
-            f"{target_root}/combined.zarr",
-            engine="zarr",
-            chunks={},
-            inline_array=True,
-            storage_options=storage_options,
+    combined = runstore.open_step(target_root, "combined", storage_options=storage_options)
+    stored_states = runstore.open_step(
+        target_root, "states", storage_options=storage_options
+    )
+    if combined is None or stored_states is None:
+        raise FileNotFoundError(
+            f"{target_root} has no combined emission or no states: run"
+            " compute_states first"
         )
-        .pipe(_rechunk_existing, chunks)
+    emission = (
+        combined.pipe(_rechunk_existing, chunks)
+        .drop_vars(["predictor_index"], errors="ignore")
         .rename_vars({"pdf": "emission"})
         .drop_vars(["final", "initial"], errors="ignore")
     )
     states = (
-        xr.open_dataset(
-            f"{target_root}/states.zarr",
-            engine="zarr",
-            chunks={},
-            inline_array=True,
-            storage_options=storage_options,
-        )
-        .pipe(_rechunk_existing, chunks)
+        stored_states.pipe(_rechunk_existing, chunks)
         .where(emission["mask"])
     )
 
@@ -3591,7 +3639,7 @@ def create_parameters(
 ):
     """
     Create a parameters dictionary compatible with pangeo-fish and
-    optionally save it as parameters.json.
+    optionally store it as the ``parameters`` attribute of the run.
 
     Parameters
     ----------
@@ -3620,7 +3668,7 @@ def create_parameters(
     comment : str
         Comment stored in the json file.
     save_parameters : bool, default=False
-        Save the parameters to {target_root}/parameters.json.
+        Store the parameters as the ``parameters`` attribute of the run ``target_root``.
     storage_options : dict, optional
         Storage options for S3.
     target_root : str, default="."
@@ -3693,27 +3741,7 @@ def create_parameters(
         "comment": comment,
     }
     if save_parameters:
-        try:
-            path_to_json = Path(target_root) / "parameters.json"
-
-            if storage_options is None:
-                path_to_json.parent.mkdir(parents=True, exist_ok=True)
-                str_path_to_json = str(path_to_json)
-            else:
-                str_path_to_json = _s3_path_to_str(path_to_json)
-
-            with fsspec.open(
-                str_path_to_json,
-                "w",
-                **{} if not target_root.startswith("s3://") else storage_options,
-            ) as file:
-                json.dump(params, file, indent=4)
-
-        except Exception:
-            warnings.warn(
-                f'An error occurred when attempting to export the results under "{path_to_json}".',
-                RuntimeWarning,
-            )
+        _save_parameters(params, target_root, storage_options)
 
     return params
 
@@ -3731,19 +3759,19 @@ def hand_test_parameter(
 ):
     """
     Load an emission dataset, save it under a dedicated sub-folder, and
-    generate the corresponding parameters.json for a given set of sigma
+    generate the corresponding parameters for a given set of sigma
     values to test.
 
     This is typically used to prepare a "hand-tuned" sigma test folder:
-    the emission distributions are (re)written next to a parameters.json
+    the emission distributions are (re)written with the parameters
     describing the sigma(s) to evaluate, so that downstream pangeo-fish
-    steps can pick them up from `target_root/saving_root`.
+    steps can pick them up from the run ``<target_root>__<saving_root>``.
 
     Parameters
     ----------
     emission : xr.Dataset, optional
         Emission dataset to use. If None (default), it is loaded from
-        `{target_root}/combined.zarr`.
+        the combined emission of the run ``target_root``.
     sigma_tested : list[float], default=[0.004]
         List of sigma values to test.
     sigma_indices : list[list[int]], optional
@@ -3757,11 +3785,12 @@ def hand_test_parameter(
         (see `create_parameters` for the accepted names). The default is the
         class behind ``conv_method="FFTConv"``, the default of `optimize_pdf`.
     target_root : str, default=""
-        Root directory where the input `combined.zarr` is read from, and
-        under which `saving_root` is created for the outputs.
+        The run whose combined emission is read.
     saving_root : str, default="/hand_sigma"
-        Sub-folder (relative to `target_root`) where the emission dataset
-        and parameters.json are written.
+        Variant of the run where the emission dataset and the parameters are
+        written: the sibling run ``<target_root>__hand_sigma`` (see
+        :py:func:`pangeo_fish.runstore.variant_path`; a leading ``/`` is
+        ignored), so the runs of a project stay flat.
     default_chunk_dims : dict, optional
         Chunk sizes used when opening the input zarr with dask
         (passed as `chunks=` to `xr.open_dataset`). Ignored if `emission`
@@ -3774,7 +3803,7 @@ def hand_test_parameter(
     -------
     dict
         Parameters dictionary, as returned by `create_parameters`, also
-        saved as `{target_root}{saving_root}/parameters.json`.
+        stored in the run ``<target_root>__<saving_root>``.
     Raises
     ------
     ValueError
@@ -3782,18 +3811,20 @@ def hand_test_parameter(
         or if ``class_name`` is unknown.
     """
     # Open the distributions
-    emission = (
-        xr.open_dataset(
-            f"{target_root}/combined.zarr",
-            engine="zarr",
-            chunks={},
-            inline_array=True,
+    if emission is None:
+        emission = runstore.open_step(
+            target_root,
+            "combined",
             storage_options=storage_options,
-        ).chunk(default_chunk_dims or {})
-        if emission is None
-        else emission
+            chunks=default_chunk_dims or None,
+        )
+        if emission is None:
+            raise FileNotFoundError(f"{target_root} has no combined emission")
+    saving_run = runstore.variant_path(target_root, saving_root)
+    # a fresh run: the emission first, then the parameters
+    runstore.write_step(
+        emission, saving_run, "combined", storage_options=storage_options, reset=True
     )
-    Path(f"{target_root}{saving_root}").mkdir(parents=True, exist_ok=True)
 
     n_steps = emission.sizes["time"]
     params = create_parameters(
@@ -3809,22 +3840,8 @@ def hand_test_parameter(
         n_steps=n_steps,
         single_behav=single_behav,
         class_name=Conv_method,
-        target_root=f"{target_root}{saving_root}",  # stayconsistent here
+        target_root=saving_run,
         save_parameters=True,
         storage_options=storage_options,
-    )
-
-    # Create a new folder
-    # A rechunked read retains the source store's encoding. For this new store,
-    # derive safe storage chunks from the current Dask layout instead.
-    emission = emission.copy(deep=False)
-    for name in emission.variables:
-        emission[name].encoding.pop("chunks", None)
-    emission.to_zarr(
-        f"{target_root}{saving_root}/combined.zarr",
-        mode="w",
-        consolidated=True,
-        storage_options=storage_options,
-        zarr_format=2,
     )
     return params
