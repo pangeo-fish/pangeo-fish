@@ -939,22 +939,34 @@ def _open_zarr_model(zarr_url: str, remote_options=None, variable_names=None):
 
     Notes
     -----
-    If the store has a boolean variable named ``land``, the bathymetry is set to
-    NaN where it is ``True`` (so that land is excluded from the ocean mask), and
+    If the store has a variable named ``land`` (boolean, or 0/1), the bathymetry is
+    set to NaN where it is true (so that land is excluded from the ocean mask), and
     ``land`` is dropped.
+
+    Raises
+    ------
+    ValueError
+        If the store has no ``time`` coordinate.
     """
     ds = xr.open_zarr(zarr_url, storage_options=remote_options or None)
-    # the encoding of a zarr v3 store (serializer, ...) would make a later
-    # ``to_zarr(zarr_format=2)`` fail
+    # the encoding of a zarr v3 store (serializer, ...) can make a later
+    # ``to_zarr`` with another ``zarr_format`` fail
     ds = ds.drop_encoding()
 
     if variable_names is None:
         variable_names = {"thetao": "TEMP", "zos": "XE", "deptho": "H0"}
     h0 = next((k for k, v in variable_names.items() if v == "H0"), None)
     if "land" in ds.variables and h0 in ds.variables:
-        ds[h0] = ds[h0].where(~ds["land"])
+        # ``~`` on an integer 0/1 mask would give -1/-2 (all true): make it boolean
+        land = ds["land"].fillna(0).astype(bool)
+        ds[h0] = ds[h0].where(~land)
         ds = ds.drop_vars("land")
 
+    if "time" not in ds.variables:
+        raise ValueError(
+            f"The zarr store {zarr_url!r} has no ``time`` coordinate, "
+            f"found: {list(ds.coords)}."
+        )
     # depending on the zarr version, the time may be opened as ``datetime64[us]``
     ds = ds.assign_coords(time=ds["time"].astype("datetime64[ns]"))
     return prepare_dataset(ds, names=variable_names)

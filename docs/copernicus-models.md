@@ -152,6 +152,6 @@ reference_model = load_model(
 )
 ```
 
-If the store has a boolean variable `land`, the bathymetry is set to NaN where it
-is `True`. The `time` labels are used as they are, so for a daily mean, label it
+If the store has a variable `land` (boolean, or 0/1), the bathymetry is set to NaN
+where it is true. The `time` labels are used as they are, so for a daily mean, label it
 with the middle of the day (12:00).

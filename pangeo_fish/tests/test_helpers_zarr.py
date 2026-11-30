@@ -81,6 +81,33 @@ def test_load_model_zarr_masks_land(tmp_path):
     assert not bool(np.isnan(model["H0"].sel(lat=30.15, lon=140.05)))
 
 
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "float32"])
+def test_load_model_zarr_numeric_land_mask(tmp_path, dtype):
+    uri = str(tmp_path / "model.zarr")
+    ds = _model(("temp", "elev", "bathymetry"))
+    ds["land"] = ds["land"].astype(dtype)  # 0/1 instead of boolean
+    ds["land"][1, 1] = 1
+    ds.to_zarr(uri)
+
+    model = _load(
+        uri, variable_names={"temp": "TEMP", "elev": "XE", "bathymetry": "H0"}
+    )
+
+    assert bool(np.isnan(model["H0"].sel(lat=30.05, lon=140.05)))
+    # an integer mask must not flag every cell (``~`` of 0 is -1, which is true)
+    assert not bool(np.isnan(model["H0"].sel(lat=30.15, lon=140.05)))
+    assert "land" not in model.variables
+
+
+def test_load_model_zarr_without_time(tmp_path):
+    uri = str(tmp_path / "model.zarr")
+    ds = _model(("thetao", "zos", "deptho")).drop_vars("land")
+    ds.isel(time=0, drop=True).to_zarr(uri)
+
+    with pytest.raises(ValueError, match="no ``time`` coordinate"):
+        _load(uri)
+
+
 def test_load_model_zarr_default_copernicus_names(tmp_path):
     uri = str(tmp_path / "model.zarr")
     _model(("thetao", "zos", "deptho")).drop_vars("land").to_zarr(uri)
