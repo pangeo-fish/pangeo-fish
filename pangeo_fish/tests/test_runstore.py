@@ -724,19 +724,19 @@ def test_only_the_own_evidence_flag_of_a_step_is_stored(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     flags = np.array([1, 0, 1])
     emission = _healpix(["pdf", "initial", "final", "mask"]).assign_coords(
-        has_pdf=("time", flags)
+        has_pdf_temperature=("time", flags)
     )
     runstore.write_step(emission, run, "emission")
     bathy = _healpix(["pdf_bathy"]).assign_coords(has_pdf_bathy=("time", [1, 0, 1]))
     runstore.write_step(bathy, run, "bathy")
     # the combined step carries flags of the terms (here an inferred one)
     combined = _healpix(["pdf", "initial", "final", "mask"]).assign_coords(
-        has_pdf=("time", flags), has_pdf_bathy=("time", [0, 0, 0])
+        has_pdf_temperature=("time", flags), has_pdf_bathy=("time", [0, 0, 0])
     )
     runstore.write_step(combined, run, "combined")
     terms = runstore.open_terms(run)
     np.testing.assert_array_equal(terms["has_pdf_bathy"], [1, 0, 1])
-    np.testing.assert_array_equal(terms["has_pdf"], flags)
+    np.testing.assert_array_equal(terms["has_pdf_temperature"], flags)
     # a step's flag, like its term, is not replaced
     with pytest.raises(runstore.RunExistsError, match="has_pdf_bathy"):
         runstore.write_step(
@@ -752,13 +752,13 @@ def test_tracks_have_no_evidence_flags(tmp_path):
     ds = _healpix(["states"])
     runstore.write_step(ds, run, "states")
     gdf = gpd.GeoDataFrame(
-        {"time": ds.time.to_index(), "has_pdf": [1, 0, 1]},
+        {"time": ds.time.to_index(), "has_pdf_temperature": [1, 0, 1]},
         geometry=gpd.points_from_xy([1.0, 2.0, 3.0], [40.0, 41.0, 42.0]),
         crs="EPSG:4326",
     ).set_index("time")
     runstore.write_tracks(mpd.TrajectoryCollection([mpd.Trajectory(gdf, "mode")]), run)
     tree = runstore.open_project(tmp_path / "p.zarr")
-    assert "has_pdf" not in tree["T/e/tracks/mode"].ds.variables
+    assert "has_pdf_temperature" not in tree["T/e/tracks/mode"].ds.variables
 
 
 def test_open_terms_includes_the_terms_of_a_study(tmp_path):

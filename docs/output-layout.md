@@ -194,8 +194,8 @@ before. In a plain folder, a file or folder of the user
 named like an array of the step (`states`, `time`, ...) is refused, not
 overwritten.
 
-A step stores only the evidence flag of its own term (`has_pdf` for the
-temperature, `has_acoustic`, `has_pdf_bathy`, `has_pdf_light`, `has_pdf_tide`);
+A step stores only the evidence flag of its own term (`has_pdf_temperature`,
+`has_pdf_acoustic`, `has_pdf_bathy`, `has_pdf_light`, `has_pdf_tide`);
 flags of other terms carried by a dataset (e.g.
 inferred from NaN when the terms were combined) are not stored. Terms of a study
 (`pdf_<name>`, e.g. `pdf_wave`) written to the run are returned by

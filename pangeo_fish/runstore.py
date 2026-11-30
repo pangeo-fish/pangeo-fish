@@ -273,8 +273,8 @@ PRIMARY = {
 #: dataset of a step (e.g. inferred from NaN when the terms were combined) are
 #: not stored: they belong to the step of their term.
 STEP_FLAGS = {
-    "emission": "has_pdf",
-    "acoustic": "has_acoustic",
+    "emission": "has_pdf_temperature",
+    "acoustic": "has_pdf_acoustic",
     "bathy": "has_pdf_bathy",
     "light": "has_pdf_light",
     "tide": "has_pdf_tide",
@@ -803,7 +803,7 @@ def open_terms(target_root, *, storage_options=None, chunks=None):
     ``pdf_wave``; not ``pdf_combined``), and ``initial``, ``final``, ``mask``:
     the input of :py:func:`pangeo_fish.helpers.normalize_pdf`, which multiplies
     the terms (pass ``excluded_pdf`` to leave some out). The evidence flags
-    ``has_<term>`` written by the steps come along as coordinates. For runs of
+    written by the steps (:py:data:`STEP_FLAGS`) come along as coordinates. For runs of
     earlier versions, ``total_pdf.zarr``.
     """
     loc = run_location(target_root)
