@@ -513,6 +513,20 @@ def _json_default(value):
     return str(value)
 
 
+def group_as_root(store, group):
+    """Return ``(store, group)`` with a group given by path opened as the store root.
+
+    xarray looks for the consolidated metadata at the root of the store it opens,
+    not in the group; opening ``<store>/<group>`` reads the group's own
+    consolidated metadata (written per run). Zarr store objects are kept as they are.
+    """
+    import os
+
+    if group and isinstance(store, (str, os.PathLike)):
+        return f"{str(store).rstrip('/')}/{group.strip('/')}", None
+    return store, group
+
+
 def open_healpix_zarr(
     store, *, group=None, storage_options=None, chunks=None, **kwargs
 ):
@@ -535,6 +549,7 @@ def open_healpix_zarr(
     """
     import xarray as xr
 
+    store, group = group_as_root(store, group)
     ds = xr.open_dataset(
         store,
         engine="zarr",

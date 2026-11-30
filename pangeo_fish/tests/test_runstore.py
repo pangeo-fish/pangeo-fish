@@ -330,3 +330,93 @@ def test_child_groups_have_consolidated_metadata(tmp_path):
     # write_time_blocks follows the default time chunk (1), not 10
     meta = zarr.open_array(str(child / "pdf")).metadata
     assert meta.chunk_grid.chunk_shape[0] == 1
+
+
+def test_lazy_combined_from_the_same_run_keeps_its_data(tmp_path):
+    # the procedure of docs/output-layout.md: open_terms -> normalize_pdf -> write_step
+    from pangeo_fish.helpers import normalize_pdf
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    n = _healpix([]).sizes["cells"]
+    lonlat = {
+        "latitude": ("cells", np.linspace(-60, 60, n), {"units": "degrees_north"}),
+        "longitude": ("cells", np.linspace(0, 350, n), {"units": "degrees_east"}),
+    }
+    emission = _healpix(["pdf", "initial", "final"], n_time=4).assign_coords(lonlat)
+    emission["mask"] = ("cells", np.ones(n, dtype=bool))
+    runstore.write_step(emission, run, "emission")
+    bathy = _healpix(["pdf_bathy"], n_time=4).assign_coords(lonlat)
+    runstore.write_step(bathy, run, "bathy")
+    terms = runstore.open_terms(run, chunks={})
+    combined = normalize_pdf(ds=terms, chunks={"time": 1, "cells": -1}, dims=["cells"])[0]
+    assert not isinstance(combined["mask"].data, np.ndarray)  # lazy, from the store
+    runstore.write_step(combined, run, "combined")
+    back = runstore.open_step(run, "combined").load()
+    np.testing.assert_array_equal(back["initial"].values, emission["initial"].values)
+    np.testing.assert_array_equal(back["final"].values, emission["final"].values)
+    assert back["mask"].values.all()
+    assert not back["pdf"].isnull().all()
+    np.testing.assert_allclose(back["pdf"].sum("cells"), 1.0)
+    # the terms combined, by their names in the store
+    assert sorted(runstore.read_run_attrs(run)["sources"]) == ["pdf_bathy", "pdf_temperature"]
+    # the emission step still opens with its own variables
+    np.testing.assert_array_equal(
+        runstore.open_step(run, "emission")["pdf"].values, emission["pdf"].values
+    )
+
+
+def test_large_variable_written_back_to_itself(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    combined = _healpix(["pdf", "initial", "final", "mask"], n_time=4)
+    runstore.write_step(combined, run, "combined")
+    lazy = runstore.open_step(run, "combined", chunks={})
+    runstore.write_step(lazy.assign(pdf=lazy["pdf"] * 2), run, "combined")
+    back = runstore.open_step(run, "combined").load()
+    np.testing.assert_allclose(back["pdf"].values, combined["pdf"].values * 2)
+    np.testing.assert_allclose(back["mask"].values, combined["mask"].values)
+
+
+def test_reset_with_lazy_variables_of_the_same_run(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    diff = _healpix(["diff", "XE", "H0", "ocean_mask"], n_time=4)
+    runstore.write_step(diff, run, "diff")
+    lazy = runstore.open_step(run, "diff", chunks={})
+    runstore.write_step(lazy.assign(diff=lazy["diff"] + 1), run, "diff", reset=True)
+    back = runstore.open_step(run, "diff").load()
+    np.testing.assert_allclose(back["diff"].values, diff["diff"].values + 1)
+    np.testing.assert_allclose(back["ocean_mask"].values, diff["ocean_mask"].values)
+    np.testing.assert_allclose(back["H0"].values, diff["H0"].values)
+
+
+def test_lazy_reads_of_other_groups_are_not_loaded(tmp_path, monkeypatch):
+    # the regridded diff is computed from model_grid/diff: a reset of the run
+    # must not load it into memory (only arrays of the run itself matter)
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["diff"], n_time=4), run, "diff")
+    runstore.write_source(_healpix(["diff"], n_time=4), run, "model_grid")
+    source = runstore.open_source(run, "model_grid", chunks={"time": 1})
+    loaded = []
+    original = xr.DataArray.load
+
+    def spy(self, *args, **kwargs):
+        loaded.append(self.name)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(xr.DataArray, "load", spy)
+    runstore.write_step(source[["diff"]] + 1, run, "diff", reset=True)
+    assert "diff" not in loaded
+    np.testing.assert_allclose(
+        runstore.open_step(run, "diff")["diff"].values,
+        _healpix(["diff"], n_time=4)["diff"].values + 1,
+    )
+
+
+def test_source_written_back_to_itself(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    tide = _healpix(["pdf", "tide_found"], level=3, n_time=4)
+    runstore.write_source(tide, run, "sources/tide")
+    lazy = runstore.open_source(run, "sources/tide", chunks={"time": 1})
+    runstore.write_source(lazy.assign(pdf=lazy["pdf"] * 2), run, "sources/tide")
+    back = runstore.open_source(run, "sources/tide").load()
+    np.testing.assert_allclose(back["pdf"].values, tide["pdf"].values * 2)
+    np.testing.assert_allclose(back["tide_found"].values, tide["tide_found"].values)

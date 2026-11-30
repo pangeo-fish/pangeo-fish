@@ -19,16 +19,22 @@ groups of the same store, which opens as one {py:class}`xarray.DataTree`.
         ├── pdf_light                           light term
         ├── pdf_tide, tide_found, tide_has_likelihood, tide_behav_found
         ├── pdf_combined                        normalised product of the terms used
-        ├── initial, final, mask                release, recapture, ocean mask (cells)
+        ├── initial, final, mask                release, end event, ocean mask (cells)
         ├── states                              state probabilities (time, cells)
-        ├── tracks/<mean|mode|viterbi>/         longitude, latitude (time)
+        ├── tracks/<track mode>/                longitude, latitude (time)
         ├── model_grid/                         diff, XE, H0, ocean_mask on the model grid
         └── sources/tide/                       daily tide store on its own cells and days
 <project>-files/<tag>/<experiment>/   tags.html, trajectories.html, videos
 ```
 
+- `final` is written only when the end event of the tag (`fish_death` or
+  `recapture`) has a position.
+- `tracks/` has one group per decoded track, named by its mode
+  (`mean`, `mode`, `viterbi_healpix`, ...).
 - The run's attributes hold `parameters` (the fitted parameters, formerly
-  `parameters.json`), `resampling_info` and, if the study sets it, `experiment`
+  `parameters.json`), `resampling_info`, `sources` (the terms in
+  `pdf_combined`, by their names in the store, e.g.
+  `["pdf_temperature", "pdf_bathy"]`) and, if the study sets it, `experiment`
   (the settings of the run).
 - Every group with HEALPix variables carries the CF attributes and the
   [Zarr DGGS convention](https://github.com/zarr-conventions/dggs/blob/v1/README.md)
@@ -100,6 +106,11 @@ runstore.write_step(combined, target_root, "combined")
 The variables of a step must be on the run's `time` and cells; a dataset on
 another grid or period is written as a child group with
 {py:func}`~pangeo_fish.runstore.write_source`.
+
+The dataset written may be read lazily from the same run, as in the example
+above: `write_step` loads what it needs before it replaces arrays (the small
+variables without a time dimension, such as `initial` and `mask`, and a variable
+that reads the array it replaces), so no `.compute()` is needed.
 
 Open a run, or the whole project:
 

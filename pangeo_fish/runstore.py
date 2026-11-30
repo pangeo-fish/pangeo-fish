@@ -195,8 +195,9 @@ def _group_exists(loc, group, storage_options):
 
 
 def _open_group_dataset(loc, group, storage_options):
+    store, group = storage.group_as_root(loc.store, group)
     return xr.open_dataset(
-        loc.store,
+        store,
         engine="zarr",
         group=group,
         chunks={},
@@ -288,9 +289,16 @@ def write_step(
         ds = ds.to_dataset()
     names = {k: v for k, v in STEPS[step].items() if k in ds.variables and k != v}
     ds = ds.rename(names)
+    if isinstance(ds.attrs.get("sources"), (list, tuple)):
+        # the terms combined, by their names in the store (``pdf`` -> ``pdf_temperature``)
+        store_names = {v: k for k, v in TERMS.items()}
+        ds = ds.assign_attrs(
+            sources=[store_names.get(str(n), str(n)) for n in ds.attrs["sources"]]
+        )
     loc = run_location(target_root)
     group = _group(loc)
     mode, kept_attrs = "w", {}
+    replaced = []
     if _group_exists(loc, group, storage_options):
         # never "w": it would delete the child groups of the run
         mode = "a"
@@ -298,33 +306,143 @@ def write_step(
         kept_attrs = storage.get_group_attrs(
             loc.store, group=group, storage_options=storage_options
         )
+        stored = _array_names(loc, group, storage_options)
         if reset:
-            _delete_arrays(loc, group, _array_names(loc, group, storage_options), storage_options)
-        elif _has_arrays(loc, group, storage_options):
+            replaced = stored
+        elif stored:
             existing = _open_group_dataset(loc, group, storage_options)
             _check_same_coords(existing, ds)
             coords = set(existing.coords)
             existing.close()
-            # replace the variables of the step (dtype or chunks may differ)
-            _delete_arrays(
-                loc,
-                group,
-                [name for name in ds.data_vars if name not in coords],
-                storage_options,
-            )
-    written = storage.write_healpix_zarr(
-        ds,
-        loc.store,
-        group=group,
-        storage_options=storage_options,
-        mode=mode,
-        time_chunk=time_chunk,
-        consolidated=False,
-    )
-    kept = {k: v for k, v in kept_attrs.items() if k not in written.attrs}
+            # the variables of the step are replaced (dtype or chunks may differ)
+            replaced = [n for n in ds.data_vars if n in stored and n not in coords]
+    if reset:
+        # everything stored goes: keep in memory what reads it
+        ds, small = _detach_from_replaced(ds, replaced, loc, group, check=replaced)
+        _delete_arrays(loc, group, replaced, storage_options)
+        first, last = list(ds.data_vars), []
+    else:
+        ds, small = _detach_from_replaced(ds, replaced, loc, group)
+        # 1. the large and new variables, while the small replaced arrays
+        #    (``mask``, ``initial``, ...) still exist: lazy variables may read them
+        first = [n for n in ds.data_vars if not (n in small and n in replaced)]
+        last = [n for n in ds.data_vars if n in small and n in replaced]
+        _delete_arrays(loc, group, [n for n in first if n in replaced], storage_options)
+    written_attrs = {}
+    for names, delete in ((first, False), (last, True)):
+        if not names:
+            continue
+        if delete:
+            # 2. the small replaced variables, already in memory
+            _delete_arrays(loc, group, names, storage_options)
+        written = storage.write_healpix_zarr(
+            ds[names],
+            loc.store,
+            group=group,
+            storage_options=storage_options,
+            mode=mode,
+            time_chunk=time_chunk,
+            consolidated=False,
+        )
+        written_attrs.update(written.attrs)
+        mode = "a"
+    kept = {k: v for k, v in kept_attrs.items() if k not in written_attrs}
     storage.set_group_attrs(loc.store, kept, group=group, storage_options=storage_options)
     consolidate_run(target_root, storage_options=storage_options)
-    return written
+    return open_run(target_root, storage_options=storage_options)[list(ds.data_vars)]
+
+
+def _zarr_array_in(obj, depth=8):
+    """The zarr array behind an xarray lazy array (``None`` if not found)."""
+    for _ in range(depth):
+        if obj is None:
+            return None
+        if hasattr(obj, "store_path"):
+            return obj
+        obj = getattr(obj, "array", None) or getattr(obj, "_array", None)
+    return None
+
+
+def _normalized(location):
+    """A location (local path or URL) in one comparable form."""
+    import os
+
+    location = str(location)
+    if location.startswith("file://"):
+        location = location[len("file://") :]
+    if "://" in location:
+        return location.split("://", 1)[1].strip("/")
+    return os.path.realpath(location)
+
+
+def _array_location(array):
+    """The location of a zarr array: its store's root or path, then its path."""
+    store, path = array.store_path.store, str(array.store_path.path)
+    root = getattr(store, "root", None)  # LocalStore
+    if root is None:
+        root = getattr(store, "path", None)  # FsspecStore
+    if root is None:
+        return None
+    return _normalized("/".join(p for p in (str(root).rstrip("/"), path) if p))
+
+
+def _reads_stored(var, loc, group, names):
+    """Whether the lazy ``var`` reads one of the arrays ``names`` of ``group``.
+
+    Looks at the dask layers xarray creates when it opens a variable
+    (``open_dataset-<name>-<token>``) and at the store and path of the zarr array
+    behind them. A layer whose array cannot be found counts by its name.
+    """
+    data = getattr(var, "variable", var)._data
+    if not hasattr(data, "__dask_graph__"):
+        return False
+    wanted = {
+        _normalized("/".join(p for p in (str(loc.store).rstrip("/"), group, name) if p))
+        for name in names
+    }
+    graph = data.__dask_graph__()
+    for layer_name, layer in getattr(graph, "layers", {}).items():
+        if not str(layer_name).startswith("open_dataset-"):
+            continue
+        task = next(iter(layer.values()), None)
+        arrays = [
+            _zarr_array_in(getattr(arg, "value", arg))
+            for arg in getattr(task, "args", ())
+        ]
+        arrays = [a for a in arrays if a is not None]
+        if not arrays:
+            if any(str(layer_name).startswith(f"open_dataset-{n}-") for n in names):
+                return True
+            continue
+        for array in arrays:
+            location = _array_location(array)
+            if location is None or location in wanted:  # unknown store: be safe
+                return True
+    return False
+
+
+def _detach_from_replaced(ds, replaced, loc, group, check=None):
+    """Load what must not be read from arrays that are about to be deleted.
+
+    The variables and coordinates without a time dimension (``initial``,
+    ``mask``, ``latitude``, ...) are small: they are always loaded. A variable
+    with a time dimension is loaded only if it reads a replaced array of the
+    same group (e.g. ``pdf_combined`` opened, modified and written back), since
+    deleting that array first would leave the lazy variable without its data.
+    ``check`` overrides the arrays looked for in the lazy variables (all the
+    replaced ones for a reset). Returns the dataset and the names of the small
+    variables.
+    """
+    ds = ds.copy()
+    small = {n for n, v in ds.variables.items() if "time" not in v.dims}
+    for name in small:
+        ds.variables[name].load()
+    looked_for = check if check is not None else [n for n in replaced if n not in small]
+    if looked_for:
+        for name, var in ds.data_vars.items():
+            if name not in small and _reads_stored(var, loc, group, looked_for):
+                ds[name] = var.load()
+    return ds, small
 
 
 def _array_names(loc, group, storage_options):
@@ -464,6 +582,13 @@ def write_source(
     if isinstance(ds, xr.DataArray):
         ds = ds.to_dataset()
     ds = _prefixed(ds, prefix)
+    if _group_exists(loc, group, storage_options):
+        # the child group is written anew: keep in memory what reads it
+        stored = _array_names(loc, group, storage_options)
+        ds = ds.copy()
+        for var_name, var in ds.variables.items():
+            if _reads_stored(var, loc, group, stored):
+                ds.variables[var_name].load()
     if step is not None and storage.grid_kind(ds) is not None:
         # large stores: write by blocks of ``step`` time steps
         prepared = storage.with_dggs_metadata(ds)
