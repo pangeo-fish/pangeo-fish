@@ -54,8 +54,6 @@ def normal(samples, mean, std, *, dims):
 # name does not say what they are: ``pdf`` is the temperature term, ``acoustic`` is
 # written by ``acoustic.emission_probability`` as the ``pdf_acoustic`` term.
 _FLAG_NAMES = {"pdf": "has_pdf_temperature", "acoustic": "has_pdf_acoustic"}
-# Names written before the flags were renamed (stores computed with those versions).
-_LEGACY_FLAG_NAMES = {"pdf": "has_pdf", "acoustic": "has_acoustic"}
 
 
 def _flag_name(name):
@@ -100,11 +98,9 @@ def neutralize_missing_terms(
     The evidence of a term comes from the producer of the term: a time coordinate
     (or variable) named ``has_<term>`` (1 = the time step carries evidence), except
     for the temperature term ``pdf`` (``has_pdf_temperature``) and the acoustic term
-    ``acoustic`` (``has_pdf_acoustic``). Flags written under the names used before
-    (``has_pdf``, ``has_acoustic``) are still read, with a warning. Without a flag,
-    and when ``infer`` is true, a time step has no evidence when the term is NaN on
-    every ocean cell. Terms in ``infer_exclude`` (by default ``"acoustic"``) are
-    never inferred: for them an all-NaN time step is a contradiction (e.g. a
+    ``acoustic`` (``has_pdf_acoustic``). Without a flag, and when ``infer`` is true,
+    a time step has no evidence when the term is NaN on every ocean cell. Terms in
+    ``infer_exclude`` (by default ``"acoustic"``) are never inferred: for them an all-NaN time step is a contradiction (e.g. a
     detection by a receiver without any grid cell in range), not a missing day.
 
     Parameters
@@ -173,20 +169,6 @@ def neutralize_missing_terms(
             continue
 
         flag_name = _flag_name(name)
-        legacy_name = _LEGACY_FLAG_NAMES.get(name)
-        if (
-            flag_name not in raw.variables
-            and legacy_name is not None
-            and legacy_name in raw.variables
-        ):
-            warnings.warn(
-                f"neutralize_missing_terms: '{legacy_name}' is the former name of "
-                f"'{flag_name}'; it is read as such. Recompute the term to write "
-                "the new name.",
-                UserWarning,
-                stacklevel=3,
-            )
-            flag_name = legacy_name
         spatial = [d for d in term.dims if d != "time"]
         mask = _usable_mask(raw, term, mask_var)
         from_producer = flag_name in raw.variables
