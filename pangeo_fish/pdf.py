@@ -132,6 +132,14 @@ def neutralize_missing_terms(
         (``has_<term>``, 1 = evidence, 0 = neutralised) are left as they are; the
         flags inferred from NaN are not added, unless ``keep_inferred_flags``.
 
+    Raises
+    ------
+    ValueError
+        When a term is missing at more than ``max_missing_fraction`` of the time
+        steps, or when the terms never have evidence at the same time step (their
+        time axes do not overlap: a sparse term counts wherever its flag is
+        defined). Both look like a misalignment, not like missing data.
+
     Warns
     -----
     UserWarning
@@ -139,7 +147,9 @@ def neutralize_missing_terms(
     """
     exclude = set(more_itertools.always_iterable(exclude))
     sparse_terms = set(more_itertools.always_iterable(sparse_terms))
-    out = raw
+
+    # 1. the evidence of each term, before anything is changed or reported
+    info = {}
     for name in list(raw.data_vars):
         term = raw[name]
         if name in exclude or name.startswith("has_") or "time" not in term.dims:
@@ -153,17 +163,37 @@ def neutralize_missing_terms(
             flag = raw[flag_name]
             if flag.dims != ("time",):
                 raise ValueError(f"{flag_name} must only have the time dimension")
-            unaligned = flag.isnull().compute()
-            has = (flag.fillna(0) > 0).compute()
+            flag = flag.compute()  # once: the flag may be lazy
+            unaligned = flag.isnull()
+            has = flag.fillna(0) > 0
         elif infer and name not in infer_exclude:
             valid = term.notnull() if mask is None else term.where(mask).notnull()
             has = valid.any(dim=spatial).compute()
+            unaligned = None
         else:
             continue
+        sparse = name in sparse_terms
+        # a sparse term is combinable wherever its flag is defined, the others
+        # wherever they have evidence
+        combinable = ~unaligned if (sparse and from_producer) else has
+        info[name] = (term, mask, from_producer, sparse, has, unaligned, combinable)
 
+    # 2. terms that never meet in time are misaligned, not missing
+    if len(info) > 1:
+        together = xr.concat([v[-1] for v in info.values()], dim="term").all("term")
+        if not bool(together.any()):
+            raise ValueError(
+                f"The terms {sorted(info)} never have evidence at the same time "
+                "step: their time axes do not overlap. Check that they were computed "
+                "for the same time steps."
+            )
+
+    # 3. neutralise, with a warning for what is not expected
+    out = raw
+    for name, (term, mask, from_producer, sparse, has, unaligned, _) in info.items():
+        flag_name = f"has_{name}"
         n_missing = int((~has).sum())
         n_time = has.sizes["time"]
-        sparse = name in sparse_terms
         if sparse and from_producer:
             # A sparse term is trusted when the producer says "no evidence", not when
             # the flag is unknown (NaN, e.g. after a join with another time axis)
@@ -209,9 +239,9 @@ def neutralize_missing_terms(
                 )
             keep = has if mask is None else (has | ~mask)
             out = out.assign({name: term.where(keep, 1.0)})
-        if from_producer:
-            out = out.assign_coords({flag_name: has.astype(int)})
-        elif keep_inferred_flags:
+        # the flags of the producers are left exactly as they are (an undefined
+        # flag stays undefined, so a second call still sees the misalignment)
+        if not from_producer and keep_inferred_flags:
             out = out.assign_coords({flag_name: has.astype(int)})
             out[flag_name].attrs["source"] = "inferred"
 
@@ -269,6 +299,21 @@ def combine_emission_pdf(
         no mass on the ocean cells although every term had evidence (the terms
         contradict each other). They are left as they are; the message lists the
         terms that are zero or NaN everywhere on those time steps.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables in ``exclude`` and the normalised product ``pdf_normalized``.
+        The product carries no ``has_*`` flag: the flags describe single terms, not
+        their product, so they are dropped (a later ``combine_emission_pdf`` of the
+        product with another term infers the evidence of the product itself).
+
+    Notes
+    -----
+    A data variable whose name starts with ``has_`` (for example ``has_likelihood``
+    of the tide stores, or an evidence flag stored as a variable) is never a term,
+    whatever ``missing`` is: it is not multiplied in. Before, it was multiplied in
+    like any other data variable.
     """
     if missing not in ("keep", "neutral"):
         raise ValueError("missing must be 'keep' or 'neutral'")
@@ -302,4 +347,11 @@ def combine_emission_pdf(
             pdf, raw, to_combine, spatial_dims, "mask", on_contradiction
         )
     normalized = pdf.pipe(normalize, spatial_dims).rename("pdf_normalized")
+    # The product describes all its terms at once: the evidence flags of the terms
+    # (``has_<term>``, whatever their names) do not describe it. Carried along, they
+    # would be read as the flags of the product, e.g. a ``has_pdf`` of the
+    # temperature alone would neutralise the whole product in a later combine.
+    normalized = normalized.drop_vars(
+        [c for c in normalized.coords if str(c).startswith("has_")]
+    )
     return xr.merge([raw[exclude], normalized])

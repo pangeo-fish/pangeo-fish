@@ -380,10 +380,16 @@ def test_sparse_acoustic_on_another_time_axis_is_not_neutralised_silently():
     raw = ds.merge(shifted, join="left")
     assert raw["has_acoustic"].isnull().all()
 
-    with pytest.raises(ValueError, match="has_acoustic' is undefined at 6 of 6"):
+    # no step where the acoustic flag is defined: the terms never meet in time
+    with pytest.raises(ValueError, match="never have evidence at the same time"):
         neutralize_missing_terms(raw)
-    with pytest.raises(ValueError, match="undefined"):
+    with pytest.raises(ValueError, match="never have evidence at the same time"):
         combine_emission_pdf(raw, missing="neutral")
+
+    # the flag check itself: the terms overlap on 2 steps, the flag is undefined at 4
+    partly = ds.merge(_acoustic_ds(np.arange(2), [1, 1], 2), join="left")
+    with pytest.raises(ValueError, match="has_acoustic' is undefined at 4 of 6"):
+        neutralize_missing_terms(partly)
 
 
 def test_sparse_acoustic_partly_undefined_flag_warns():
@@ -396,7 +402,12 @@ def test_sparse_acoustic_partly_undefined_flag_warns():
 
     with pytest.warns(UserWarning, match="has_acoustic' is undefined at 1 of 6"):
         actual = neutralize_missing_terms(raw)
-    np.testing.assert_array_equal(actual["has_acoustic"], [1, 1, 0, 0, 0, 0])
+    # the flag of the producer is returned as it is: the undefined step stays undefined
+    np.testing.assert_array_equal(actual["has_acoustic"], [1, 1, 0, 0, 0, np.nan])
+
+    # so a second call sees the misalignment again
+    with pytest.warns(UserWarning, match="has_acoustic' is undefined at 1 of 6"):
+        neutralize_missing_terms(actual)
 
 
 def test_sparse_acoustic_without_evidence_anywhere_warns():
@@ -421,3 +432,89 @@ def test_sparse_acoustic_with_some_detections_is_silent():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         combine_emission_pdf(raw, missing="neutral")
+
+
+def test_combine_product_carries_no_term_flags():
+    """The flags describe single terms: a ``has_pdf`` of the temperature alone
+    must not stay on the product, whatever the flags are called."""
+    nan = [np.nan] * 4
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan], nan, [0.4, 0.4, 0.2, np.nan]],
+        bathy=[[1.0, 1.0, 1.0, np.nan]] * 3,
+        has_pdf=("time", [1, 0, 1]),
+        has_other_name=("time", [1, 1, 1]),
+    )
+    for missing in ("keep", "neutral"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            actual = combine_emission_pdf(ds, missing=missing)
+        assert not [c for c in actual.coords if str(c).startswith("has_")]
+        assert not [v for v in actual.data_vars if str(v).startswith("has_")]
+
+
+def test_second_combine_does_not_lose_the_evidence_of_the_first():
+    # temperature is missing at t=1, where the acoustic detection is the evidence
+    nan = [np.nan] * 5
+    ds = _terms(
+        temp=[[1.0] * 5, nan, [1.0] * 5, [1.0] * 5],
+        bathy=[[0.2] * 5, [1.0, 0, 0, 0, 0], [0.2] * 5, [0.2] * 5],
+        mask=(True,) * 5,
+        has_pdf=("time", [1, 0, 1, 1]),
+        has_acoustic=("time", [0, 1, 0, 0]),
+    ).rename(pdf_bathy="acoustic")
+    with pytest.warns(UserWarning, match="'pdf' has no evidence at 1 of 4"):
+        first = combine_emission_pdf(ds, missing="neutral")
+    np.testing.assert_allclose(first["pdf_normalized"].values[1, :, 0], [1, 0, 0, 0, 0])
+
+    # what normalize_pdf stores, then combined again with a tide term
+    total = first.rename({"pdf_normalized": "pdf"})
+    total["pdf_tide"] = total["pdf"] * 0 + 0.2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing is missing: no warning either
+        second = combine_emission_pdf(total, missing="neutral")
+
+    np.testing.assert_allclose(second["pdf_normalized"].values[1, :, 0], [1, 0, 0, 0, 0])
+
+
+def test_default_path_does_not_multiply_has_data_variables():
+    # e.g. ``has_likelihood`` of a tide store: a flag, not a term. On main it was
+    # multiplied in like a term (and gave NaN for the steps where it is NaN)
+    temp = [[0.5, 0.3, 0.2, np.nan], [0.2, 0.3, 0.5, np.nan]]
+    ds = _terms(temp=temp, bathy=[[1.0, 1.0, 1.0, np.nan]] * 2)
+    ds["has_likelihood"] = ("time", [1.0, np.nan])
+
+    actual = combine_emission_pdf(ds)
+
+    np.testing.assert_allclose(actual["pdf_normalized"].values[0, :, 0], [0.5, 0.3, 0.2, np.nan])
+    np.testing.assert_allclose(actual["pdf_normalized"].values[1, :, 0], [0.2, 0.3, 0.5, np.nan])
+    assert "has_likelihood" not in actual
+
+
+def _disjoint(name, start, flag=None):
+    values = np.random.default_rng(0).random((5, 3, 1))
+    ds = xr.Dataset(
+        {name: (("time", "latitude", "longitude"), values)},
+        coords={"time": np.arange(start, start + 5), "latitude": np.arange(3), "longitude": [0]},
+    )
+    return ds if flag is None else ds.assign_coords({f"has_{name}": ("time", flag)})
+
+
+@pytest.mark.parametrize(
+    "other", [_disjoint("pdf_bathy", 5), _disjoint("acoustic", 5, [1] * 5)]
+)
+def test_terms_on_disjoint_time_axes_raise(other):
+    # an outer join of two terms on shifted axes makes each of them missing at
+    # exactly half of the steps: not "missing days" but a misalignment
+    mask = xr.Dataset({"mask": (("latitude", "longitude"), np.ones((3, 1), bool))})
+    ds = xr.merge([_disjoint("pdf", 0, [1] * 5), other, mask])
+
+    with pytest.raises(ValueError, match="never have evidence at the same time"):
+        combine_emission_pdf(ds, missing="neutral")
+
+
+def test_overlapping_terms_do_not_raise():
+    mask = xr.Dataset({"mask": (("latitude", "longitude"), np.ones((3, 1), bool))})
+    ds = xr.merge([_disjoint("pdf", 0, [1] * 5), _disjoint("pdf_bathy", 2), mask])
+    # the terms overlap on 3 of 7 steps, each is missing on 2 of 7
+    with pytest.warns(UserWarning, match="no evidence"):
+        combine_emission_pdf(ds, missing="neutral")
