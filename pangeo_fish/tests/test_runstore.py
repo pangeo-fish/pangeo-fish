@@ -534,7 +534,7 @@ def test_prepare_run(tmp_path):
     runstore.prepare_run(run, overwrite=True)
     assert runstore.open_step(run, "states") is None
     runstore.write_step(_healpix(["states"]), run, "states")  # from the top again
-    with pytest.raises(ValueError, match="not a run of a project store"):
+    with pytest.raises(ValueError, match="is a plain folder"):
         runstore.prepare_run(str(tmp_path / "folder"), overwrite=True)
 
 
@@ -898,3 +898,207 @@ def test_a_legacy_store_is_not_given_an_ellipsoid_by_reading_it(tmp_path):
         warnings.simplefilter("error")  # now it is recorded
         back = runstore.open_step(run, "combined")
     assert back["cell_ids"].attrs["ellipsoid"] == "WGS84"
+
+
+def _run_child(tmp_path, code):
+    """Run ``code`` in another Python process (a process that dies)."""
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    script = tmp_path / "child.py"
+    script.write_text(textwrap.dedent(code))
+    env = dict(os.environ)
+    root = str(Path(__file__).resolve().parents[2])
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (root, env.get("PYTHONPATH")) if p)
+    return subprocess.run([sys.executable, str(script)], env=env, cwd=tmp_path).returncode
+
+
+def test_process_killed_during_the_compute_keeps_every_attribute(tmp_path):
+    # review F1: xarray replaces the group attributes before it computes the data
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["diff"]), run, "diff")
+    runstore.write_parameters(run, {"sigma": [0.1]})
+    runstore.write_run_attrs(run, {"experiment": {"evidence": "temp"}, "tide_method": "x"})
+    before = runstore.read_run_attrs(run)
+    code = f"""
+        import os
+        import dask.array as da
+        import numpy as np, pandas as pd, xarray as xr
+        from pangeo_fish import runstore
+
+        cells = np.arange(192, dtype="uint64")[::3]
+        def die(block):
+            if block.size:
+                os._exit(9)
+            return block
+        ds = xr.Dataset(
+            {{"states": (("time", "cells"), da.ones((3, cells.size), chunks=(1, -1)).map_blocks(die, dtype=float))}},
+            coords={{"cell_ids": ("cells", cells), "time": pd.date_range("2024-01-01", periods=3)}},
+            attrs={{"note": "from the killed step"}},
+        )
+        ds["cell_ids"].attrs.update(grid_name="healpix", level=2, indexing_scheme="nested", ellipsoid="WGS84")
+        runstore.write_step(ds, {run!r}, "states")
+    """
+    assert _run_child(tmp_path, code) == 9
+    assert runstore.read_run_attrs(run) == before  # nothing lost, nothing pending
+    assert runstore.read_parameters(run) == {"sigma": [0.1]}
+    with pytest.warns(RuntimeWarning, match="interrupted write"):
+        tree = runstore.open_project(tmp_path / "p.zarr")
+    assert "note" not in tree["T/e"].attrs
+    # the step is written again (other attribute value: the killed one was pending)
+    with pytest.warns(RuntimeWarning, match="left by an interrupted write"):
+        runstore.write_step(_healpix(["states"]).assign_attrs(note="again"), run, "states")
+    assert runstore.read_run_attrs(run) == before | {"note": "again"}
+    with pytest.raises(runstore.RunExistsError, match="parameters"):
+        runstore.write_parameters(run, {"sigma": [0.5]})
+    runstore.delete_run(run)  # still a run
+
+
+def test_step_attributes_follow_the_rule_of_the_run_attributes(tmp_path):
+    # review F3: a step adds attributes, never replaces one
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_run_attrs(run, {"note": "original"})
+    emission = _healpix(["pdf", "initial", "final", "mask"])
+    with pytest.raises(runstore.RunExistsError, match=r"\['note'\]"):
+        runstore.write_step(emission.assign_attrs(note="other"), run, "emission")
+    assert "pdf_temperature" not in runstore.open_run(run)  # nothing written
+    runstore.write_step(emission.assign_attrs(note="original", extra=1), run, "emission")
+    assert runstore.read_run_attrs(run)["extra"] == 1
+    # sources: only from the combined step (the terms of pdf_combined)
+    bathy = _healpix(["pdf_bathy"]).assign_attrs(sources=["pdf"])
+    runstore.write_step(bathy, run, "bathy")
+    assert "sources" not in runstore.read_run_attrs(run)
+    combined = emission.assign_attrs(sources=["pdf", "pdf_bathy"])
+    runstore.write_step(combined, run, "combined")
+    assert runstore.read_run_attrs(run)["sources"] == ["pdf_temperature", "pdf_bathy"]
+    # a dataset read from another run carries its parameters: not taken
+    fit = runstore.variant_path(run, "fit")
+    runstore.write_parameters(fit, {"sigma": [0.1]})
+    hand = runstore.variant_path(run, "hand")
+    runstore.write_step(
+        runstore.open_step(fit, "combined") or combined.assign_attrs(parameters={"sigma": [0.1]}),
+        hand,
+        "combined",
+    )
+    runstore.write_parameters(hand, {"sigma": [0.03]})
+    assert runstore.read_parameters(hand) == {"sigma": [0.03]}
+    # the same NaN again is the same value
+    runstore.write_run_attrs(run, {"bounds": [float("nan"), 1.0]})
+    runstore.write_run_attrs(run, {"bounds": [float("nan"), 1.0]})
+
+
+def test_deletion_killed_part_way_is_never_read_and_is_finished(tmp_path):
+    # review F2: the files of a run are deleted in any order
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    ref = _healpix(["diff", "XE"], n_time=4)
+    runstore.write_step(ref, run, "diff")
+    runstore.write_step(_healpix(["states"], n_time=4), runstore.run_path(project, "T", "f"), "states")
+    runstore.index_project(project)
+    code = f"""
+        import os
+        from pangeo_fish import runstore
+        real, count = os.unlink, [0]
+        def unlink(*args, **kwargs):
+            count[0] += 1
+            if count[0] > 3:
+                os._exit(9)
+            return real(*args, **kwargs)
+        os.unlink = os.remove = unlink
+        runstore.prepare_run({run!r}, overwrite=True)
+    """
+    assert _run_child(tmp_path, code) == 9
+    for read in (runstore.open_run, lambda r: runstore.open_step(r, "diff")):
+        with pytest.raises(runstore.RunStoreError, match="delete_run"):
+            read(run)
+    with pytest.raises(runstore.RunStoreError, match="being deleted"):
+        runstore.write_step(_healpix(["states"], n_time=4), run, "states")
+    for consolidated in (False, True):
+        with pytest.warns(RuntimeWarning, match="deletion"):
+            tree = runstore.open_project(project, consolidated=consolidated)
+        assert set(tree["T"].children) == {"f"}
+    runstore.prepare_run(run, overwrite=True)  # finishes the deletion
+    assert sorted(os.listdir(project / "T")) == ["f", "zarr.json"]
+    runstore.write_step(ref, run, "diff")
+    np.testing.assert_allclose(runstore.open_step(run, "diff")["diff"].values, ref["diff"].values)
+
+
+def test_delete_run_with_a_double_slash_updates_the_index(tmp_path):
+    # review F6
+    project = tmp_path / "p.zarr"
+    for name in ("e", "f"):
+        runstore.write_step(_healpix(["diff"]), runstore.run_path(project, "T", name), "diff")
+    runstore.index_project(project)
+    runstore.delete_run(f"{project}//T/e/")
+    tree = runstore.open_project(project, consolidated=True)
+    assert set(tree["T"].children) == {"f"}
+
+
+def test_a_step_must_carry_the_time_and_cells_of_the_run(tmp_path):
+    # review F5: no coordinate, no landing on the run's axes
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["diff"]), run, "diff")
+    later = _healpix(["states"], time=pd.date_range("2030-01-01", periods=3))
+    with pytest.raises(runstore.RunStoreError, match="time"):
+        runstore.write_step(later.drop_vars("time"), run, "states")
+    reversed_cells = _healpix(["pdf_light"]).drop_vars("cell_ids").isel(cells=slice(None, None, -1))
+    with pytest.raises(runstore.RunStoreError, match="cell_ids"):
+        runstore.write_step(reversed_cells, run, "light")
+    assert set(runstore.open_run(run).data_vars) == {"diff"}
+
+
+def test_tracks_with_the_same_name_or_a_failure_write_nothing(tmp_path, monkeypatch):
+    # review F4, and all or none
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = _healpix(["states"])
+    runstore.write_step(ds, run, "states")
+
+    def track(name, lon):
+        gdf = gpd.GeoDataFrame(
+            {"time": ds.time.to_index()},
+            geometry=gpd.points_from_xy([lon] * 3, [40.0, 41.0, 42.0]),
+            crs="EPSG:4326",
+        ).set_index("time")
+        return mpd.Trajectory(gdf, name)
+
+    with pytest.raises(runstore.RunStoreError, match="'mean'"):
+        runstore.write_tracks(mpd.TrajectoryCollection([track("mean", 1.0), track("mean", 9.0)]), run)
+    original = runstore._track_dataset
+    calls = []
+
+    def failing(traj, time):
+        calls.append(traj.id)
+        if len(calls) == 2:
+            raise OSError("lost connection")
+        return original(traj, time)
+
+    monkeypatch.setattr(runstore, "_track_dataset", failing)
+    with pytest.raises(OSError):
+        runstore.write_tracks(mpd.TrajectoryCollection([track("mean", 1.0), track("mode", 2.0)]), run)
+    monkeypatch.undo()
+    assert "tracks" not in runstore.open_project(tmp_path / "p.zarr")["T/e"].children
+    runstore.write_tracks(mpd.TrajectoryCollection([track("mean", 1.0), track("mode", 2.0)]), run)
+
+
+def test_helpers_stop_on_a_refusal_of_the_run_store(tmp_path):
+    # review F8: a refused save must not look like a saved one
+    from pangeo_fish import helpers
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["pdf", "initial", "final", "mask"]), run, "combined")
+    with pytest.raises(runstore.RunStoreError, match="cell_ids"):
+        helpers._save_step(_healpix(["states"], level=3), run, "states")
+    with pytest.raises(runstore.RunStoreError, match="time"):
+        helpers._save_step(_healpix(["states"]).drop_vars("time"), run, "states")
+
+
+def test_overwrite_of_a_plain_folder_says_it_is_not_decided(tmp_path):
+    # review F7: only the message
+    for folder in (tmp_path / "missing", tmp_path):
+        with pytest.raises(runstore.RunStoreError, match="not decided"):
+            runstore.prepare_run(str(folder), overwrite=True)

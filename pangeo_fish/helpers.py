@@ -164,12 +164,14 @@ def _save_zarr(ds: xr.Dataset, path: str, storage_options=None):
 
 
 def _save_step(ds, target_root, step, storage_options=None, time_chunk=None):
-    """Add one workflow step to the run ``target_root``; warn in case of failure.
+    """Add one workflow step to the run ``target_root``.
 
-    A step the run already has raises
-    (:py:class:`pangeo_fish.runstore.RunExistsError`): a run is only added to, so
-    a recomputation goes to a new run, or the run is deleted first
-    (:py:func:`pangeo_fish.runstore.delete_run`).
+    A refusal of the run store raises
+    (:py:class:`pangeo_fish.runstore.RunStoreError`: the step is already in the
+    run (:py:class:`~pangeo_fish.runstore.RunExistsError`), another grid or time,
+    a missing coordinate, an entry of the user in the way, a run being deleted).
+    Other errors of the storage (a lost connection, no permission, a full disk)
+    are turned into a warning, as for the other saves of the helpers.
     """
     try:
         runstore.write_step(
@@ -179,7 +181,7 @@ def _save_step(ds, target_root, step, storage_options=None, time_chunk=None):
             storage_options=storage_options,
             time_chunk=time_chunk,
         )
-    except runstore.RunExistsError:
+    except runstore.RunStoreError:
         # the next steps must not go on with the results stored earlier
         raise
     except Exception as error:
@@ -1205,7 +1207,7 @@ def compute_diff(
             runstore.write_source(
                 diff, target_root, "model_grid", storage_options=storage_options
             )
-        except runstore.RunExistsError:
+        except runstore.RunStoreError:
             raise
         except Exception as error:
             warnings.warn(
@@ -1474,7 +1476,7 @@ def regrid_dataset_hpresample(
             runstore.write_resampling_info(
                 target_root, resampling_info, storage_options=storage_options
             )
-        except runstore.RunExistsError:
+        except runstore.RunStoreError:
             raise
         except Exception as error:
             warnings.warn(
@@ -2600,7 +2602,7 @@ def _save_parameters(params, target_root, storage_options=None):
     """Store ``params`` as the ``parameters`` attribute of the run; warn on failure."""
     try:
         runstore.write_parameters(target_root, params, storage_options=storage_options)
-    except runstore.RunExistsError:
+    except runstore.RunStoreError:
         raise
     except Exception as error:
         warnings.warn(
@@ -3041,7 +3043,7 @@ def decode_trajectories(
             runstore.write_tracks(
                 trajectories, target_root, storage_options=storage_options
             )
-        except runstore.RunExistsError:
+        except runstore.RunStoreError:
             raise
         except Exception as error:
             warnings.warn(

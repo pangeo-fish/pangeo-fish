@@ -100,8 +100,12 @@ stored.
 {py:func}`~pangeo_fish.runstore.delete_run` deletes one run of a project store
 (the group `<tag>/<experiment>` with its arrays and child groups) and refuses
 anything else: the root of a store or a plain folder, a group without the
-`pangeo_fish_run` attribute that the run store sets on its runs, or a group with
-other runs inside. Sibling runs, the tag group and the project root are not
+`pangeo_fish_run` attribute that the run store sets on its runs, a group with
+other runs inside, or symbolic links. The run is first marked as being deleted
+(`pangeo_fish_deleting`, also in the consolidated metadata of its parents) and
+its own `zarr.json` is deleted last: if the deletion stops, readers refuse the
+run, {py:func}`~pangeo_fish.runstore.open_project` leaves it out, and
+`delete_run` (or `prepare_run(..., overwrite=True)`) finishes it. Sibling runs, the tag group and the project root are not
 touched (the consolidated metadata of the parents that list the run is
 rewritten); the files folder of the run is kept.
 
@@ -139,6 +143,20 @@ indexing scheme and ellipsoid: a step on another ellipsoid is refused); a datase
 on another grid or period is written as a child group with
 {py:func}`~pangeo_fish.runstore.write_source`.
 
+A step must carry the coordinates of the axes it uses (`time`, and `cell_ids`
+or `zuniq`); a step without them is refused, so it cannot land on the run's
+axes by position.
+
+The attributes of a step dataset follow the rule of the run attributes: a new
+attribute is added, the same value again changes nothing, another value is
+refused. The run-level attributes (`parameters`, `resampling_info`,
+`experiment`, `pangeo_fish_run`) are written only by
+{py:func}`~pangeo_fish.runstore.write_parameters`,
+{py:func}`~pangeo_fish.runstore.write_resampling_info` and
+{py:func}`~pangeo_fish.runstore.write_run_attrs`, never by a step (a dataset
+read from another run carries that run's `parameters`). `sources` is taken only
+from the `combined` step: it lists the terms of `pdf_combined`.
+
 `initial`, `final` and `mask` are written by `emission` and by `combined`: the
 second step may write them again with the same values (they are not rewritten);
 other values are refused. Coordinates come again the same way.
@@ -154,7 +172,17 @@ arrays stay: {py:func}`~pangeo_fish.runstore.open_run`,
 {py:func}`~pangeo_fish.runstore.open_terms` and
 {py:func}`~pangeo_fish.runstore.open_project` leave them out (with a warning),
 and the next write of the same step replaces them. A child group or track is
-marked the same way, as a whole. In a plain folder, a file or folder of the user
+marked the same way, as a whole. The group attributes are written with the
+arrays (xarray replaces them before it computes the data), so a killed write
+loses none; the attributes the step adds are listed as pending
+(`pangeo_fish_pending_attrs`) until it is complete, and are not part of the
+run if it is killed. The tracks of one call are written all or none.
+
+Every refusal raises {py:class}`~pangeo_fish.runstore.RunStoreError` (a
+`ValueError`; {py:class}`~pangeo_fish.runstore.RunExistsError` is one of them).
+The workflow helpers let it through. Other storage errors (a lost connection,
+no permission, a full disk) are still turned into a warning by the helpers, as
+before. In a plain folder, a file or folder of the user
 named like an array of the step (`states`, `time`, ...) is refused, not
 overwritten.
 

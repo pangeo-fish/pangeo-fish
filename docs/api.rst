@@ -317,6 +317,7 @@ Outputs of a run
    variant_path
    prepare_run
    delete_run
+   RunStoreError
    RunExistsError
 
 HEALPix Zarr stores
