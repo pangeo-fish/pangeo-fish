@@ -107,6 +107,7 @@ Emission Computations
    acoustic.emission_probability
    pdf.normal
    pdf.combine_emission_pdf
+   pdf.neutralize_missing_terms
    diff.diff_z
    bathy.sample_max_depth
 

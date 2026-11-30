@@ -179,6 +179,88 @@ def test_emission_probability(detections, cf_time, dummy_tag, dummy_grid):
     assert actual_["acoustic"].notnull().any()
 
 
+@pytest.fixture
+def tag_in_grid(dummy_tag, dummy_grid):
+    """The dummy tag with its two receivers put on ocean cells of the dummy grid
+    (the default ones are far outside of it, so a detection gives no cell at all)."""
+    dummy_grid.cell_ids.attrs["lat"] = 0
+    dummy_grid.cell_ids.attrs["lon"] = 0
+    ocean = np.flatnonzero(dummy_grid["mask"].values)
+    lat = dummy_grid["latitude"].values[ocean[:2]]
+    lon = dummy_grid["longitude"].values[ocean[:2]]
+    stations = dummy_tag["stations"].to_dataset()
+    stations = stations.assign(
+        deploy_latitude=("deployment_id", lat),
+        recover_latitude=("deployment_id", lat),
+        deploy_longitude=("deployment_id", lon),
+        recover_longitude=("deployment_id", lon),
+    )
+    dummy_tag["stations"] = xr.DataTree(stations)
+    return dummy_tag
+
+
+@pytest.mark.parametrize("nondetections", ["ignore", "mask"])
+def test_emission_probability_evidence_flag(nondetections, tag_in_grid, dummy_grid):
+    """``has_acoustic`` tells ``combine_emission_pdf(missing="neutral")`` which time
+    steps carry evidence: with "mask" a non-detection is evidence (excluded cells),
+    with "ignore" only a detection is."""
+    actual = emission_probability(
+        tag=tag_in_grid,
+        grid=dummy_grid,
+        buffer_size=ureg.Quantity(1000, "m"),
+        nondetections=nondetections,
+        cell_ids="keep",
+        chunk_time=24,
+        dims=["cells"],
+    ).compute()
+
+    flag = actual["has_acoustic"]
+    assert flag.dims == ("time",)
+    assert set(np.unique(flag.values)) <= {0, 1}
+    ocean = dummy_grid["mask"].values
+    acoustic = actual["acoustic"].values[:, ocean]
+    detected = (flag.values == 1) if nondetections == "ignore" else None
+
+    if nondetections == "mask":
+        assert (flag == 1).all()
+        # every time step has a map on the ocean cells (the receivers are in the grid)
+        assert np.isfinite(acoustic).all(axis=1).all()
+        return
+
+    # at least one detection and one step without: the test must see both
+    assert detected.any() and not detected.all()
+    for t, has_detection in enumerate(detected):
+        values = acoustic[t]
+        assert np.isfinite(values).all()
+        if has_detection:
+            # a detection: the buffer of the receiver, not all cells alike
+            assert not np.allclose(values, values[0])
+        else:
+            # no detection: the uniform map
+            np.testing.assert_allclose(values, values[0])
+
+
+def test_emission_probability_carries_only_its_own_flag(tag_in_grid, dummy_grid):
+    """The flags of other terms on the grid (``has_pdf`` of the emission it comes
+    from) must not end up in the acoustic dataset: saved next to a recomputed
+    emission they would conflict."""
+    grid = dummy_grid.assign_coords(has_pdf=("time", [1, 0, 1, 1, 1]))
+    actual = emission_probability(
+        tag=tag_in_grid,
+        grid=grid,
+        buffer_size=ureg.Quantity(1000, "m"),
+        nondetections="mask",
+        cell_ids="keep",
+        chunk_time=24,
+        dims=["cells"],
+    ).compute()
+
+    assert [c for c in actual.coords if str(c).startswith("has_")] == ["has_acoustic"]
+
+    other = grid[["mask"]].assign_coords(has_pdf=("time", [1, 1, 1, 1, 1]))
+    xr.merge([other, actual])  # no MergeError
+
+
 @pytest.mark.parametrize("detection_unit", ["s", "us", "ns"])
 @pytest.mark.parametrize("bins_unit", ["us", "ns"])
 def test_count_detections_mixed_time_units(detection_unit, bins_unit):

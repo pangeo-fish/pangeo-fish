@@ -1,7 +1,10 @@
 """Implements operations for merging probability distributions."""
 
+import warnings
+
 import cf_xarray  # noqa: F401
 import more_itertools
+import numpy as np
 import scipy.stats
 import xarray as xr
 from more_itertools import first
@@ -47,10 +50,284 @@ def normal(samples, mean, std, *, dims):
     return result.rename("pdf").drop_attrs(deep=False)
 
 
-def combine_emission_pdf(raw, exclude=("initial", "final", "mask")):
+def _usable_mask(raw, term, mask_var):
+    """Boolean ocean mask of ``term`` (cells where a value is expected).
+
+    Returns ``None`` when ``raw`` has no usable mask, e.g. when the mask is a
+    placeholder without the spatial dimensions of ``term``.
+    """
+    if mask_var not in raw.variables:
+        return None
+    mask = raw[mask_var]
+    spatial = [d for d in term.dims if d != "time"]
+    if "time" in mask.dims or not mask.dims or not set(mask.dims) <= set(spatial):
+        return None
+    return (mask.fillna(0) > 0) if mask.dtype.kind == "f" else mask.astype(bool)
+
+
+def neutralize_missing_terms(
+    raw,
+    exclude=("initial", "final", "mask"),
+    *,
+    mask_var="mask",
+    infer=True,
+    infer_exclude=("acoustic",),
+    sparse_terms=("acoustic",),
+    max_missing_fraction=0.5,
+    keep_inferred_flags=False,
+):
+    """Give the time steps without evidence a neutral (constant) factor.
+
+    Each emission term (every data variable not in ``exclude``) is looked at on
+    its own, before the terms are multiplied. A time step *without evidence* for a
+    term gets the constant ``1.0`` on the ocean cells, so that after the product
+    and the normalisation that term neither favours nor penalises any cell. Land
+    (cells outside ``mask``) is left untouched.
+
+    The evidence of a term comes from the producer of the term: a time coordinate
+    (or variable) named ``has_<term>`` (1 = the time step carries evidence). Without
+    it, and when ``infer`` is true, a time step has no evidence when the term is NaN
+    on every ocean cell. Terms in ``infer_exclude`` (by default ``"acoustic"``)
+    are never inferred: for them an all-NaN time step is a contradiction (e.g. a
+    detection by a receiver without any grid cell in range), not a missing day.
+
+    Parameters
+    ----------
+    raw : xarray.Dataset
+        The emission terms, with a ``time`` dimension.
+    exclude : sequence of str
+        Variables that are not terms (``initial``, ``final``, ``mask``).
+    mask_var : str, default: "mask"
+        Ocean mask, with the spatial dimensions of the terms. A mask without
+        them (placeholder) is ignored: every cell counts as ocean.
+    infer : bool, default: True
+        Infer the evidence from NaN when a term has no ``has_<term>`` flag.
+        This reads the term once to get a boolean per time step.
+    infer_exclude : sequence of str
+        Terms whose evidence is never inferred from NaN.
+    sparse_terms : sequence of str, default: ("acoustic",)
+        Terms that normally have evidence on few time steps only (acoustic
+        detections with ``nondetections="ignore"``). Their ``has_<term>`` flag is
+        trusted: they are neutralised without a warning and are exempt from
+        ``max_missing_fraction``. Not trusted blindly, though: a flag that is
+        undefined (NaN, e.g. after joining a term with another time axis) counts
+        as missing for ``max_missing_fraction`` and warns, and a term without
+        evidence at any time step warns.
+    max_missing_fraction : float, default: 0.5
+        Raise a ``ValueError`` when more than this fraction of the time steps of a
+        term (other than ``sparse_terms``) has no evidence: a term that is missing
+        almost everywhere is most likely misaligned in time, not missing on a few
+        days.
+    keep_inferred_flags : bool, default: False
+        Also return the flags that were inferred from NaN as ``has_<term>``
+        coordinates. They are off by default: an inferred flag is a function of the
+        data of the moment, so saving it next to the terms (e.g. in a run store)
+        leaves a stale flag behind when the term is computed again, and a later
+        call would read it as written by the producer.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``raw`` with the neutralised terms. The flags written by the producers
+        (``has_<term>``, 1 = evidence, 0 = neutralised) are left as they are; the
+        flags inferred from NaN are not added, unless ``keep_inferred_flags``.
+
+    Raises
+    ------
+    ValueError
+        When a term is missing at more than ``max_missing_fraction`` of the time
+        steps, or when the terms never have evidence at the same time step (their
+        time axes do not overlap: a sparse term counts wherever its flag is
+        defined). Both look like a misalignment, not like missing data.
+
+    Warns
+    -----
+    UserWarning
+        With the number of neutralised time steps for each term.
+    """
+    exclude = set(more_itertools.always_iterable(exclude))
+    sparse_terms = set(more_itertools.always_iterable(sparse_terms))
+
+    # 1. the evidence of each term, before anything is changed or reported
+    info = {}
+    for name in list(raw.data_vars):
+        term = raw[name]
+        if name in exclude or name.startswith("has_") or "time" not in term.dims:
+            continue
+
+        flag_name = f"has_{name}"
+        spatial = [d for d in term.dims if d != "time"]
+        mask = _usable_mask(raw, term, mask_var)
+        from_producer = flag_name in raw.variables
+        if from_producer:
+            flag = raw[flag_name]
+            if flag.dims != ("time",):
+                raise ValueError(f"{flag_name} must only have the time dimension")
+            flag = flag.compute()  # once: the flag may be lazy
+            unaligned = flag.isnull()
+            has = flag.fillna(0) > 0
+        elif infer and name not in infer_exclude:
+            valid = term.notnull() if mask is None else term.where(mask).notnull()
+            has = valid.any(dim=spatial).compute()
+            unaligned = None
+        else:
+            continue
+        sparse = name in sparse_terms
+        # a sparse term is combinable wherever its flag is defined, the others
+        # wherever they have evidence
+        combinable = ~unaligned if (sparse and from_producer) else has
+        info[name] = (term, mask, from_producer, sparse, has, unaligned, combinable)
+
+    # 2. terms that never meet in time are misaligned, not missing
+    if len(info) > 1:
+        together = xr.concat([v[-1] for v in info.values()], dim="term").all("term")
+        if not bool(together.any()):
+            raise ValueError(
+                f"The terms {sorted(info)} never have evidence at the same time "
+                "step: their time axes do not overlap. Check that they were computed "
+                "for the same time steps."
+            )
+
+    # 3. neutralise, with a warning for what is not expected
+    out = raw
+    for name, (term, mask, from_producer, sparse, has, unaligned, _) in info.items():
+        flag_name = f"has_{name}"
+        n_missing = int((~has).sum())
+        n_time = has.sizes["time"]
+        if sparse and from_producer:
+            # A sparse term is trusted when the producer says "no evidence", not when
+            # the flag is unknown (NaN, e.g. after a join with another time axis)
+            # or when there is no evidence anywhere.
+            n_unaligned = int(unaligned.sum())
+            if n_unaligned > max_missing_fraction * n_time:
+                raise ValueError(
+                    f"'{flag_name}' is undefined at {n_unaligned} of {n_time} time "
+                    f"steps (more than max_missing_fraction={max_missing_fraction}). "
+                    f"Check that the time axis of '{name}' matches the one of the "
+                    "other terms."
+                )
+            if n_unaligned:
+                warnings.warn(
+                    f"neutralize_missing_terms: '{flag_name}' is undefined at "
+                    f"{n_unaligned} of {n_time} time steps, which are treated as "
+                    f"without evidence. Check the time axis of '{name}'.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if n_missing == n_time:
+                warnings.warn(
+                    f"neutralize_missing_terms: '{name}' has no evidence at any of "
+                    f"the {n_time} time steps, so it has no effect. Check that its "
+                    "data (detections, receivers) are the ones of this tag.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        if n_missing:
+            if not sparse and n_missing > max_missing_fraction * n_time:
+                raise ValueError(
+                    f"'{name}' has no evidence at {n_missing} of {n_time} time steps "
+                    f"(more than max_missing_fraction={max_missing_fraction}). Check "
+                    "that its time axis matches the one of the other terms."
+                )
+            if not sparse:
+                warnings.warn(
+                    f"neutralize_missing_terms: '{name}' has no evidence at "
+                    f"{n_missing} of {n_time} time steps. They get a constant factor "
+                    "on the ocean cells: this term has no effect there.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            keep = has if mask is None else (has | ~mask)
+            out = out.assign({name: term.where(keep, 1.0)})
+        # the flags of the producers are left exactly as they are (an undefined
+        # flag stays undefined, so a second call still sees the misalignment)
+        if not from_producer and keep_inferred_flags:
+            out = out.assign_coords({flag_name: has.astype(int)})
+            out[flag_name].attrs["source"] = "inferred"
+
+    return out
+
+
+def _check_contradictions(pdf, raw, terms, spatial_dims, mask_var, on_contradiction):
+    """Report the time steps whose product has no mass although all terms had evidence."""
+    mask = _usable_mask(raw, pdf, mask_var)
+    valid = pdf if mask is None else pdf.where(mask)
+    empty = ((valid.fillna(0) <= 0).all(dim=spatial_dims)).compute()
+    n_empty = int(empty.sum())
+    if not n_empty:
+        return
+    culprits = []
+    for name in terms:
+        term = raw[name]
+        term = term if mask is None else term.where(mask)
+        zero = ((term.fillna(0) <= 0).all(dim=spatial_dims) & empty).compute()
+        if int(zero.sum()):
+            culprits.append(f"{name} ({int(zero.sum())})")
+    message = (
+        f"combine_emission_pdf: the product has no mass on the ocean cells at "
+        f"{n_empty} of {empty.sizes['time']} time steps although every term has "
+        "evidence there (contradictory terms, or a term that is zero or NaN "
+        "everywhere). Terms that are zero or NaN everywhere on those time steps: "
+        f"{', '.join(culprits) or 'none (no single term is empty)'}."
+    )
+    if on_contradiction == "error":
+        raise ValueError(message)
+    warnings.warn(message, UserWarning, stacklevel=3)
+
+
+def combine_emission_pdf(
+    raw,
+    exclude=("initial", "final", "mask"),
+    missing="keep",
+    on_contradiction="warn",
+):
+    """Multiply the emission terms and normalise the product at each time step.
+
+    Parameters
+    ----------
+    raw : xarray.Dataset
+        The emission terms (data variables not in ``exclude``).
+    exclude : sequence of str
+        Variables that are not terms.
+    missing : {"keep", "neutral"}, default: "keep"
+        What to do with a time step without evidence for a term. ``"keep"`` is the
+        historical behaviour (a NaN term makes the whole product NaN there).
+        ``"neutral"`` gives it a constant factor first, see
+        :func:`neutralize_missing_terms`, and then checks the product (below).
+    on_contradiction : {"warn", "error"}, default: "warn"
+        With ``missing="neutral"``: what to do with the time steps whose product has
+        no mass on the ocean cells although every term had evidence (the terms
+        contradict each other). They are left as they are; the message lists the
+        terms that are zero or NaN everywhere on those time steps.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables in ``exclude`` and the normalised product ``pdf_normalized``.
+        The product carries no ``has_*`` flag: the flags describe single terms, not
+        their product, so they are dropped (a later ``combine_emission_pdf`` of the
+        product with another term infers the evidence of the product itself).
+
+    Notes
+    -----
+    A data variable whose name starts with ``has_`` (for example ``has_likelihood``
+    of the tide stores, or an evidence flag stored as a variable) is never a term,
+    whatever ``missing`` is: it is not multiplied in. Before, it was multiplied in
+    like any other data variable.
+    """
+    if missing not in ("keep", "neutral"):
+        raise ValueError("missing must be 'keep' or 'neutral'")
+    if on_contradiction not in ("warn", "error"):
+        raise ValueError("on_contradiction must be 'warn' or 'error'")
     exclude = [n for n in more_itertools.always_iterable(exclude) if n in raw.variables]
 
-    to_combine = [name for name in raw.data_vars if name not in exclude]
+    if missing == "neutral":
+        raw = neutralize_missing_terms(raw, exclude=exclude)
+    to_combine = [
+        name
+        for name in raw.data_vars
+        if name not in exclude and not name.startswith("has_")
+    ]
     if len(to_combine) == 1:
         pdf = raw[first(to_combine)].rename("pdf")
     else:
@@ -65,5 +342,16 @@ def combine_emission_pdf(raw, exclude=("initial", "final", "mask")):
         pdf[{"time": -1}] = pdf[{"time": -1}] * raw["final"]
 
     spatial_dims = _detect_spatial_dims(raw)
+    if missing == "neutral":
+        _check_contradictions(
+            pdf, raw, to_combine, spatial_dims, "mask", on_contradiction
+        )
     normalized = pdf.pipe(normalize, spatial_dims).rename("pdf_normalized")
+    # The product describes all its terms at once: the evidence flags of the terms
+    # (``has_<term>``, whatever their names) do not describe it. Carried along, they
+    # would be read as the flags of the product, e.g. a ``has_pdf`` of the
+    # temperature alone would neutralise the whole product in a later combine.
+    normalized = normalized.drop_vars(
+        [c for c in normalized.coords if str(c).startswith("has_")]
+    )
     return xr.merge([raw[exclude], normalized])

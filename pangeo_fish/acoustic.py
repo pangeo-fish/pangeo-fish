@@ -293,7 +293,7 @@ def emission_probability(
     buffer_size : pint.Quantity
         The size of the buffer around each station. Must be given in
         a length unit.
-    nondetections : {"mask", "ignore"}, default: "mask"
+    nondetections : {"mask", "ignore"}, default: "ignore"
         How to deal with non-detections in time slices without detections:
 
         - "mask": set the buffer around stations without detections to ``0``.
@@ -322,6 +322,10 @@ def emission_probability(
 
     if "acoustic" not in tag or "stations" not in tag:
         return xr.Dataset()
+
+    # the evidence flags of the other terms (e.g. ``has_pdf`` of the emission the
+    # grid comes from) are not the acoustic ones: this term carries its own only
+    grid = grid.drop_vars([c for c in grid.coords if str(c).startswith("has_")])
 
     weights = (
         count_detections(
@@ -359,13 +363,22 @@ def emission_probability(
     else:
         raise ValueError("invalid nondetections treatment argument")
 
+    detected = (weights != 0).any(dim="deployment_id")
+    # Evidence flag read by ``combine_emission_pdf(missing="neutral")``. With
+    # "mask", a time step without detection is evidence too (the excluded cells), so
+    # it must not be neutralised. With "ignore" it is the uniform map, i.e. neutral.
+    has_evidence = (
+        detected if nondetections == "ignore" else xr.ones_like(detected, dtype=bool)
+    )
+
     return (
         maps.weighted(weights)
         .sum(dim="deployment_id")
         .transpose("time", *dims)
-        .where((weights != 0).any(dim="deployment_id"), fill_map)
+        .where(detected, fill_map)
         .pipe(utils.normalize, dim=dims)
         .assign_attrs({"buffer_size": buffer_size.m_as("m")})
         .where(grid["mask"])
         .to_dataset(name="acoustic")
+        .assign_coords(has_acoustic=has_evidence.astype(int))
     )

@@ -1761,6 +1761,15 @@ def compute_emission_pdf(
             )
         )
     )  # type: xr.Dataset
+    # Evidence flag read by ``combine_emission_pdf(missing="neutral")``: a time
+    # step carries temperature evidence when the difference is defined on at least
+    # one ocean cell (no tag sample or no model level gives NaN everywhere).
+    has_evidence = (
+        (diff_ds["diff"].notnull() & (diff_ds["ocean_mask"].fillna(0) > 0))
+        .any(dim=dims)
+        .astype(int)
+    )
+    emission_pdf = emission_pdf.assign_coords(has_pdf=has_evidence)
     attrs = diff_ds.attrs.copy() | _get_package_versions()
     attrs.update(
         {
