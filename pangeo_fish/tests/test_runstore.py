@@ -210,6 +210,35 @@ def test_tracks_round_trip(tmp_path):
     assert len(df) == 2
 
 
+@pytest.mark.parametrize("run_first", [True, False])
+def test_track_on_other_times_keeps_the_tree_open(tmp_path, run_first):
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    ds = _healpix(["states"])  # daily
+    hourly = pd.date_range("2024-01-01", periods=5, freq="h")  # not times of the run
+    gdf = gpd.GeoDataFrame(
+        {"time": hourly},
+        geometry=gpd.points_from_xy(np.arange(5.0), np.full(5, 40.0)),
+        crs="EPSG:4326",
+    ).set_index("time")
+    tracks = mpd.TrajectoryCollection([mpd.Trajectory(gdf, "mean")])
+    if run_first:
+        runstore.write_step(ds, run, "states")
+        runstore.write_tracks(tracks, run)
+    else:  # tracks before the run has a time: the run's time comes later
+        runstore.write_tracks(tracks, run)
+        runstore.write_step(ds, run, "states")
+    tree = runstore.open_project(project)
+    track = tree["T/e/tracks/mean"].to_dataset(inherit=False)
+    assert track.sizes == {runstore.TRACK_TIME: 5}
+    assert tree["T/e"].ds.sizes["time"] == 3
+    df = runstore.read_tracks(["mean"], run).trajectories[0].df
+    assert len(df) == 5
+
+
 def test_project_tree_and_index(tmp_path):
     project = tmp_path / "p.zarr"
     for tag, n in (("A", 3), ("B", 5)):  # different time axes: sibling groups
@@ -348,7 +377,10 @@ def test_lazy_combined_from_the_same_run_keeps_its_data(tmp_path):
     bathy = _healpix(["pdf_bathy"], n_time=4).assign_coords(lonlat)
     runstore.write_step(bathy, run, "bathy")
     terms = runstore.open_terms(run, chunks={})
-    combined = normalize_pdf(ds=terms, chunks={"time": 1, "cells": -1}, dims=["cells"])[0]
+    with pytest.warns(UserWarning, match="normalize the pdf without"):
+        combined = normalize_pdf(
+            ds=terms, chunks={"time": 1, "cells": -1}, dims=["cells"]
+        )[0]
     assert not isinstance(combined["mask"].data, np.ndarray)  # lazy, from the store
     runstore.write_step(combined, run, "combined")
     back = runstore.open_step(run, "combined").load()
@@ -420,3 +452,24 @@ def test_source_written_back_to_itself(tmp_path):
     back = runstore.open_source(run, "sources/tide").load()
     np.testing.assert_allclose(back["pdf"].values, tide["pdf"].values * 2)
     np.testing.assert_allclose(back["tide_found"].values, tide["tide_found"].values)
+
+
+def test_reset_removes_the_tracks_of_the_previous_computation(tmp_path):
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    ds = _healpix(["diff"])
+    runstore.write_step(ds, run, "diff")
+    gdf = gpd.GeoDataFrame(
+        {"time": ds.time.to_index()},
+        geometry=gpd.points_from_xy([1.0, 2.0, 3.0], [40.0, 41.0, 42.0]),
+        crs="EPSG:4326",
+    ).set_index("time")
+    runstore.write_tracks(mpd.TrajectoryCollection([mpd.Trajectory(gdf, "mean")]), run)
+    other = pd.date_range("2025-01-01", periods=5, freq="1D")
+    runstore.write_step(_healpix(["diff"], time=other), run, "diff", reset=True)
+    tree = runstore.open_project(project)  # no stale track on the old time
+    assert "tracks" not in tree["T/e"].children
+    assert tree["T/e"].ds.sizes["time"] == 5

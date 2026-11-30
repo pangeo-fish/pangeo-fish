@@ -39,6 +39,7 @@ import re
 from dataclasses import dataclass
 
 import numpy as np
+import pandas as pd
 import xarray as xr
 
 from pangeo_fish import storage
@@ -244,6 +245,18 @@ def _delete_arrays(loc, group, names, storage_options):
             del root[name]
 
 
+def _delete_group(loc, group, storage_options):
+    import zarr
+
+    parent, _, name = group.rpartition("/")
+    if not _group_exists(loc, group, storage_options):
+        return
+    root = zarr.open_group(
+        storage.zarr_store(loc.store, storage_options), path=parent, mode="a"
+    )
+    del root[name]
+
+
 def write_step(
     ds,
     target_root,
@@ -274,9 +287,10 @@ def write_step(
     time_chunk : int, optional
         Time steps per storage chunk; default ``pangeo_fish.storage.DEFAULT_TIME_CHUNK`` (1).
     reset : bool, default: False
-        Delete all the variables and coordinates of the run group first (its
-        attributes and child groups stay), e.g. when the run is recomputed with
-        other settings that change its ``time`` or cells.
+        Delete all the variables and coordinates of the run group and its
+        ``tracks`` first (its attributes, ``model_grid`` and ``sources`` stay),
+        e.g. when the run is recomputed with other settings that change its
+        ``time`` or cells.
 
     Returns
     -------
@@ -320,6 +334,9 @@ def write_step(
         # everything stored goes: keep in memory what reads it
         ds, small = _detach_from_replaced(ds, replaced, loc, group, check=replaced)
         _delete_arrays(loc, group, replaced, storage_options)
+        # the tracks were decoded from the previous computation (and may be on
+        # its time): they go too; model_grid and sources are inputs and stay
+        _delete_group(loc, _group(loc, "tracks"), storage_options)
         first, last = list(ds.data_vars), []
     else:
         ds, small = _detach_from_replaced(ds, replaced, loc, group)
@@ -722,33 +739,59 @@ def read_resampling_info(target_root, *, storage_options=None):
     return info
 
 
+#: Dimension of a track whose times are not all times of the run.
+TRACK_TIME = "track_time"
+
+
 def _track_dataset(traj, time):
+    """The track as a dataset: on the run's ``time`` when it fits, else on ``track_time``.
+
+    A DataTree requires a dimension name to have one size in a group and its
+    children, so a track is put on ``time`` only if all its times are times of
+    the run (it is then reindexed to the run's times, NaN where no position).
+    """
     from pangeo_fish.tracks import to_dataframe
 
     df = to_dataframe(traj.df)
     df.index.name = "time"
     df.index = df.index.tz_localize(None) if df.index.tz is not None else df.index
     ds = xr.Dataset.from_dataframe(df)
-    if time is not None:
+    if time is not None and pd.Index(ds["time"].values).isin(time).all():
         ds = ds.reindex(time=time)
+    else:
+        ds = ds.rename({"time": TRACK_TIME})
     for name, units in (("longitude", "degrees_east"), ("latitude", "degrees_north")):
         if name in ds:
             ds[name].attrs.setdefault("units", units)
     return ds
 
 
-def write_tracks(trajectories, target_root, *, storage_options=None):
-    """Write decoded tracks to ``tracks/<name>`` of the run, on the run's ``time``.
+def _run_time(loc, storage_options):
+    """The ``time`` of the run, or ``None`` if the run has no variables on time yet."""
+    group = _group(loc)
+    if not _group_exists(loc, group, storage_options) or "time" not in _array_names(
+        loc, group, storage_options
+    ):
+        return None
+    run = _open_group_dataset(loc, group, storage_options)
+    try:
+        return run["time"].values
+    finally:
+        run.close()
 
-    Each track (``mean``, ``mode``, ``viterbi``, ...) is one group with
-    ``longitude``, ``latitude`` and the other columns of the track; times of the
-    run without a position are NaN.
+
+def write_tracks(trajectories, target_root, *, storage_options=None):
+    """Write decoded tracks to ``tracks/<name>`` of the run.
+
+    Each track (``mean``, ``mode``, ``viterbi_healpix``, ...) is one group with
+    ``longitude``, ``latitude`` and the other columns of the track. A track whose
+    times are all times of the run is written on the run's ``time`` (NaN where it
+    has no position), so a viewer can show it with the maps; otherwise (or if the
+    run has no ``time`` yet) on its own dimension ``track_time``, so that the
+    project still opens as a DataTree.
     """
     loc = run_location(target_root)
-    try:
-        time = _open_group_dataset(loc, _group(loc), storage_options)["time"].values
-    except Exception:
-        time = None
+    time = _run_time(loc, storage_options)
     for traj in getattr(trajectories, "trajectories", [trajectories]):
         ds = _track_dataset(traj, time)
         storage.write_plain_zarr(
@@ -779,9 +822,11 @@ def read_tracks(names, target_root, *, storage_options=None):
             return read_trajectories(
                 names, loc.path, storage_options=storage_options, format="parquet"
             )
+        track = _open_group_dataset(loc, group, storage_options)
+        if TRACK_TIME in track.dims:
+            track = track.rename({TRACK_TIME: "time"})
         df = (
-            _open_group_dataset(loc, group, storage_options)
-            .to_dataframe()
+            track.to_dataframe()
             .dropna(subset=["longitude", "latitude"])
         )
         tracks.append(mpd.Trajectory(df, name, x="longitude", y="latitude"))

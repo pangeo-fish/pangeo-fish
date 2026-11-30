@@ -30,7 +30,9 @@ groups of the same store, which opens as one {py:class}`xarray.DataTree`.
 - `final` is written only when the end event of the tag (`fish_death` or
   `recapture`) has a position.
 - `tracks/` has one group per decoded track, named by its mode
-  (`mean`, `mode`, `viterbi_healpix`, ...).
+  (`mean`, `mode`, `viterbi_healpix`, ...). A track whose times are all times of
+  the run is on the run's `time` (NaN where it has no position); otherwise it is
+  on its own dimension `track_time`, so the project still opens as a DataTree.
 - The run's attributes hold `parameters` (the fitted parameters, formerly
   `parameters.json`), `resampling_info`, `sources` (the terms in
   `pdf_combined`, by their names in the store, e.g.
@@ -71,8 +73,8 @@ then the run's own store, and the HTML files are written next to it.
 The id of an experiment is `<grid>__<evidence>[__<variant>]`. The settings of the
 run go to its attributes, not to the id. A rerun writes over the same group: the
 regridded `diff`, the first step of a run, deletes the variables of the earlier
-computation (`write_step(..., reset=True)`), and the attributes and child groups
-stay. A run with other settings that should be kept gets a new id.
+computation and its `tracks` (`write_step(..., reset=True)`); the attributes,
+`model_grid` and `sources` stay. A run with other settings that should be kept gets a new id.
 
 A refit or a hand-picked sigma of a run is a sibling run, not a child group:
 `runstore.variant_path(target_root, "two_sigma")` gives
