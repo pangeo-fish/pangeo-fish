@@ -1102,3 +1102,93 @@ def test_overwrite_of_a_plain_folder_says_it_is_not_decided(tmp_path):
     for folder in (tmp_path / "missing", tmp_path):
         with pytest.raises(runstore.RunStoreError, match="not decided"):
             runstore.prepare_run(str(folder), overwrite=True)
+
+
+def test_steps_with_other_package_versions_are_accepted(tmp_path):
+    # the diff regridded by one version, the emission computed after an upgrade
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    diff = _healpix(["diff", "ocean_mask"]).assign_attrs(
+        comment="pangeo-fish == 2026.11.0", history={"model": "IBI"}, tag_name="A1"
+    )
+    runstore.write_step(diff, run, "diff")
+    emission = _healpix(["pdf", "initial", "final", "mask"]).assign_attrs(
+        comment="pangeo-fish == 2026.12.0", history={"model": "IBI"}, tag_name="A1"
+    )
+    runstore.write_step(emission, run, "emission")
+    stored = runstore.open_run(run)
+    assert stored["diff"].attrs["comment"] == "pangeo-fish == 2026.11.0"
+    assert stored["pdf_temperature"].attrs["comment"] == "pangeo-fish == 2026.12.0"
+    assert stored["pdf_temperature"].attrs["history"] == {"model": "IBI"}
+    attrs = runstore.read_run_attrs(run)
+    assert "comment" not in attrs and "history" not in attrs
+    assert attrs["tag_name"] == "A1"  # a setting of the run: the rule applies
+    with pytest.raises(runstore.RunExistsError, match="tag_name"):
+        runstore.write_step(_healpix(["states"]).assign_attrs(tag_name="B2"), run, "states")
+    # the movement parameters a dataset was computed with are not the run's
+    fit = runstore.variant_path(run, "hand")
+    runstore.write_step(emission.assign_attrs(sigma=[0.1], max_sigma=1.0), fit, "combined")
+    runstore.write_step(_healpix(["states"]).assign_attrs(sigma=[0.03]), fit, "states")
+    assert runstore.open_run(fit)["states"].attrs["sigma"] == [0.03]
+
+
+def test_real_workflow_attributes_never_refuse_a_step(tmp_path, monkeypatch):
+    # the attribute set of regrid_dataset_hpresample and compute_emission_pdf,
+    # with the package versions changed between the two steps
+    from pangeo_fish import helpers
+
+    lon, lat = np.meshgrid(np.linspace(-6.0, -4.0, 12), np.linspace(47.0, 48.5, 10))
+    time = pd.date_range("2024-01-01", periods=3, freq="1D")
+    rng = np.random.default_rng(1)
+    source = xr.Dataset(
+        {
+            "diff": (("time", "yi", "xi"), rng.normal(0, 0.5, (3, 10, 12))),
+            "XE": (("time", "yi", "xi"), np.zeros((3, 10, 12))),
+            "H0": (("yi", "xi"), np.full((10, 12), 50.0)),
+            "ocean_mask": (("yi", "xi"), np.ones((10, 12), dtype=bool)),
+        },
+        coords={
+            "time": time,
+            "longitude": (("yi", "xi"), lon),
+            "latitude": (("yi", "xi"), lat),
+        },
+        # as compute_diff sets them
+        attrs={
+            "tag_name": "A1",
+            "relative_depth_threshold": 0,
+            "history": {"title": "ocean model"},
+        }
+        | {"comment": "pangeo-fish == 2026.11.0, xarray == 2026.9.0"},
+    )
+    run = runstore.run_path(tmp_path / "p.zarr", "A1", "level6__temp")
+    monkeypatch.setattr(
+        helpers, "_get_package_versions", lambda: {"comment": "pangeo-fish == 2026.11.0"}
+    )
+    helpers.regrid_dataset_hpresample(
+        ds=source, refinement_level=6, save=True, target_root=run
+    )
+    monkeypatch.setattr(
+        helpers, "_get_package_versions", lambda: {"comment": "pangeo-fish == 2026.12.0"}
+    )
+    diff = runstore.open_step(run, "diff")
+    events = xr.Dataset(
+        {"latitude": ("event_name", [47.7, np.nan]), "longitude": ("event_name", [-5.0, np.nan])},
+        coords={"event_name": ["release", "fish_death"]},
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)  # no failed save
+        helpers.compute_emission_pdf(
+            diff_ds=diff,
+            events_ds=events,
+            differences_std=1.0,
+            initial_std=1e-5,
+            recapture_std=1e-5,
+            check_positions=False,
+            save=True,
+            target_root=run,
+        )
+    stored = runstore.open_run(run)
+    assert stored["diff"].attrs["comment"] == "pangeo-fish == 2026.11.0, xarray == 2026.9.0"
+    assert stored["pdf_temperature"].attrs["comment"] == "pangeo-fish == 2026.12.0"
+    attrs = runstore.read_run_attrs(run)
+    assert {"tag_name", "level", "nside", "grid_type", "relative_depth_threshold"} <= set(attrs)
+    assert "comment" not in attrs and "history" not in attrs
