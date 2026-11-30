@@ -359,3 +359,65 @@ def test_neutralize_sparse_acoustic_is_exempt_from_the_missing_fraction():
     # and sparse_terms can be emptied to check acoustic too
     with pytest.raises(ValueError, match="'acoustic'"):
         neutralize_missing_terms(ds.drop_vars("has_pdf"), sparse_terms=())
+
+
+def _acoustic_ds(time, flag, n_time):
+    nan = [np.nan] * 4
+    values = np.array([[0.7, 0.2, 0.1, np.nan]] * n_time)
+    return xr.Dataset(
+        {"acoustic": (("time", "latitude", "longitude"), values[..., None])},
+        coords={"time": time, "latitude": np.arange(4), "longitude": [0]},
+    ).assign_coords(has_acoustic=("time", flag))
+
+
+def test_sparse_acoustic_on_another_time_axis_is_not_neutralised_silently():
+    # acoustic computed for other times, joined on the emission times: its flag is
+    # undefined everywhere. Neutralising it "as sparse" would hide the mistake.
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan]] * 6, bathy=[[1.0, 1.0, 1.0, np.nan]] * 6
+    )
+    shifted = _acoustic_ds(np.arange(6) + 100, np.ones(6, int), 6)
+    raw = ds.merge(shifted, join="left")
+    assert raw["has_acoustic"].isnull().all()
+
+    with pytest.raises(ValueError, match="has_acoustic' is undefined at 6 of 6"):
+        neutralize_missing_terms(raw)
+    with pytest.raises(ValueError, match="undefined"):
+        combine_emission_pdf(raw, missing="neutral")
+
+
+def test_sparse_acoustic_partly_undefined_flag_warns():
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan]] * 6, bathy=[[1.0, 1.0, 1.0, np.nan]] * 6
+    )
+    # 5 of the 6 emission times are covered; the flag is 1 at 2 of them
+    acoustic = _acoustic_ds(np.arange(5), [1, 1, 0, 0, 0], 5)
+    raw = ds.merge(acoustic, join="left")
+
+    with pytest.warns(UserWarning, match="has_acoustic' is undefined at 1 of 6"):
+        actual = neutralize_missing_terms(raw)
+    np.testing.assert_array_equal(actual["has_acoustic"], [1, 1, 0, 0, 0, 0])
+
+
+def test_sparse_acoustic_without_evidence_anywhere_warns():
+    # no detection data at all (or the data of another tag): flag 0 on every day
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan]] * 4, bathy=[[1.0, 1.0, 1.0, np.nan]] * 4
+    )
+    raw = ds.merge(_acoustic_ds(np.arange(4), np.zeros(4, int), 4))
+
+    with pytest.warns(UserWarning, match="'acoustic' has no evidence at any of the 4"):
+        actual = neutralize_missing_terms(raw)
+    np.testing.assert_array_equal(actual["acoustic"].values[:, :3, 0], np.ones((4, 3)))
+
+
+def test_sparse_acoustic_with_some_detections_is_silent():
+    # the usual case with nondetections="ignore": a detection on 1 day of 8
+    flag = [0, 0, 1, 0, 0, 0, 0, 0]
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan]] * 8, bathy=[[1.0, 1.0, 1.0, np.nan]] * 8
+    )
+    raw = ds.merge(_acoustic_ds(np.arange(8), flag, 8))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        combine_emission_pdf(raw, missing="neutral")

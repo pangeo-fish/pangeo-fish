@@ -109,7 +109,10 @@ def neutralize_missing_terms(
         Terms that normally have evidence on few time steps only (acoustic
         detections with ``nondetections="ignore"``). Their ``has_<term>`` flag is
         trusted: they are neutralised without a warning and are exempt from
-        ``max_missing_fraction``.
+        ``max_missing_fraction``. Not trusted blindly, though: a flag that is
+        undefined (NaN, e.g. after joining a term with another time axis) counts
+        as missing for ``max_missing_fraction`` and warns, and a term without
+        evidence at any time step warns.
     max_missing_fraction : float, default: 0.5
         Raise a ``ValueError`` when more than this fraction of the time steps of a
         term (other than ``sparse_terms``) has no evidence: a term that is missing
@@ -150,6 +153,7 @@ def neutralize_missing_terms(
             flag = raw[flag_name]
             if flag.dims != ("time",):
                 raise ValueError(f"{flag_name} must only have the time dimension")
+            unaligned = flag.isnull().compute()
             has = (flag.fillna(0) > 0).compute()
         elif infer and name not in infer_exclude:
             valid = term.notnull() if mask is None else term.where(mask).notnull()
@@ -160,6 +164,34 @@ def neutralize_missing_terms(
         n_missing = int((~has).sum())
         n_time = has.sizes["time"]
         sparse = name in sparse_terms
+        if sparse and from_producer:
+            # A sparse term is trusted when the producer says "no evidence", not when
+            # the flag is unknown (NaN, e.g. after a join with another time axis)
+            # or when there is no evidence anywhere.
+            n_unaligned = int(unaligned.sum())
+            if n_unaligned > max_missing_fraction * n_time:
+                raise ValueError(
+                    f"'{flag_name}' is undefined at {n_unaligned} of {n_time} time "
+                    f"steps (more than max_missing_fraction={max_missing_fraction}). "
+                    f"Check that the time axis of '{name}' matches the one of the "
+                    "other terms."
+                )
+            if n_unaligned:
+                warnings.warn(
+                    f"neutralize_missing_terms: '{flag_name}' is undefined at "
+                    f"{n_unaligned} of {n_time} time steps, which are treated as "
+                    f"without evidence. Check the time axis of '{name}'.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if n_missing == n_time:
+                warnings.warn(
+                    f"neutralize_missing_terms: '{name}' has no evidence at any of "
+                    f"the {n_time} time steps, so it has no effect. Check that its "
+                    "data (detections, receivers) are the ones of this tag.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         if n_missing:
             if not sparse and n_missing > max_missing_fraction * n_time:
                 raise ValueError(
