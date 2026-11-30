@@ -50,6 +50,9 @@ from pangeo_fish.hmm.prediction import (
     GaussianHealpixAnalyse,
     LargeGaussianHealpixAnalyse,
     UpDownGaussian1DHealpix,
+    DiffusionHealpix,
+    get_neighbours,
+
 )
 from pangeo_fish.io import (
     open_copernicus_catalog,
@@ -2084,7 +2087,13 @@ def _get_predictor_factory(
                 grid_info=ds.dggs.grid_info,
                 device=device,
             )
-
+        elif conv_method == "DiffusionHealpix":
+            predictor = curry(
+                DiffusionHealpix,
+                cell_ids=ds["cell_ids"].data,
+                grid_info=ds.dggs.grid_info,
+                
+            )
         else:
             hint = (
                 " The foscat-based convolution has been removed together with the foscat dependency."
@@ -2711,6 +2720,14 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             emission,
             truncate=truncate,
             conv_method="HealpixConv",
+            dims=["cells"],
+            ellipsoid=ellipsoid,
+        )
+    elif "DiffusionHealpix" in cls_name:
+        predictor_factory = _get_predictor_factory(
+            emission,
+            truncate=None,
+            conv_method="DiffusionHealpix",
             dims=["cells"],
             ellipsoid=ellipsoid,
         )
@@ -3648,6 +3665,7 @@ def create_parameters(
         "FFTGaussian1DHealpix",
         "GaussianHealpixAnalyse",
         "LargeGaussianHealpixAnalyse",
+        "DiffusionHealpix"
     ]:
         raise ValueError(
             f'Unknown class_name "{class_name}". Expected "Gaussian1DHealpix", "FFTGaussian1DHealpix", "UpDownGaussian1DHealpix", "GaussianHealpixAnalyse" or "LargeGaussianHealpixAnalyse".'

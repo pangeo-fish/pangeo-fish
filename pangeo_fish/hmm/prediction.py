@@ -864,3 +864,91 @@ class LargeGaussianHealpixAnalyse(Predictor):
         if mask is None:
             return filtered
         return np.where(mask, filtered, 0)
+
+import numpy as np
+import scipy.sparse as sp
+import healpix_geo.nested as hgn
+from dataclasses import dataclass
+
+from pangeo_fish.hmm.decode import get_neighbours
+
+
+
+def build_diffusion_operator(neighbours, kappa):
+    """
+    Matrice creuse symétrique, colonnes et lignes sommant à 1 (flux nul).
+    """
+    if not 0 < kappa <= 1 / 8:
+        raise ValueError(f"kappa doit être dans ]0, 1/8], reçu {kappa}")
+
+    n, k = neighbours.shape
+    flat = neighbours.ravel()
+    valid = flat >= 0
+    rows = np.repeat(np.arange(n), k)[valid]
+    cols = flat[valid]
+
+    off = sp.csr_matrix((np.full(rows.size, kappa), (rows, cols)), shape=(n, n))
+    degree = np.bincount(rows, minlength=n)
+    diag = sp.diags(1.0 - kappa * degree)
+
+    return (off + diag).tocsr()
+
+def build_diffusion_operator_adaptive(neighbours, K):
+    """
+    Sparse symmetric operator from per-edge weights K (N, 8).
+    neighbours: (N, 8) indices in cell_ids, -1 outside the domain.
+    K: (N, 8) edge weights, zero where neighbours is -1.
+    """
+    N = neighbours.shape[0]
+    valid = neighbours >= 0
+    rows = np.repeat(np.arange(N), 8)[valid.ravel()]
+    cols = neighbours.ravel()[valid.ravel()]
+    vals = K.ravel()[valid.ravel()]
+
+    diag = 1.0 - K.sum(axis=1)
+    if diag.min() < 0:
+        raise ValueError("row sum > 1: increase n")
+
+    rows = np.concatenate([rows, np.arange(N)])
+    cols = np.concatenate([cols, np.arange(N)])
+    vals = np.concatenate([vals, diag])
+
+    return sp.csr_matrix((vals, (rows, cols)), shape=(N, N))
+
+@dataclass
+class DiffusionHealpix:
+    cell_ids: np.ndarray
+    grid_info: object
+    sigma: float                      # en radians
+    variance_per_kappa: float = 7.9   # en unités de cellules, mesuré sur HEALPix niveau 10
+    adaptive: bool = False            # expérimental, sans gain pour l'instant
+    n_steps: int = field(init=False)
+    kappa: float = field(init=False)
+
+    def __post_init__(self):
+        level = self.grid_info.level
+        self.neighbours = get_neighbours(self.cell_ids, level)
+
+        if self.adaptive:
+            from pangeo_fish.hmm.decode import adaptive_edges
+            nb, valid, K, n = adaptive_edges(self.cell_ids, level, self.sigma, ellipsoid="sphere")
+            self.n_steps = n
+            self.kappa = None
+            self.operator = build_diffusion_operator_adaptive(nb, K)
+            return
+
+        pix_rad = np.sqrt(4 * np.pi / (12 * (2**level) ** 2))
+        sigma_cells = self.sigma / pix_rad
+
+        self.n_steps = int(np.ceil(1.2 * 8 * sigma_cells**2 / self.variance_per_kappa))
+        self.kappa = sigma_cells**2 / (self.n_steps * self.variance_per_kappa)
+        if not 0 < self.kappa <= 1 / 8:
+            raise ValueError(f"kappa doit être dans ]0, 1/8], reçu {self.kappa}")
+        self.operator = build_diffusion_operator(self.neighbours, self.kappa)
+
+    def predict(self, X, *, mask=None):
+        # mask ignoré : les murs sont dans la matrice (flux nul)
+        state = np.asarray(X, dtype=float)
+        for _ in range(self.n_steps):
+            state = self.operator @ state
+        return state
