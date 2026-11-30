@@ -33,7 +33,9 @@ Then the warning no longer appears and the grid is the one it was computed on.
 ## Grids that must agree
 
 The bathymetry histogram and the regridded diff, and the tide store and the total store, must be on the same grid (`level`, `indexing_scheme`, `ellipsoid`), or a `ValueError` is raised.
-An ellipsoid that is not recorded counts as WGS84 for this comparison, so a store without the attribute matches a store recorded as `"WGS84"`, and does not match a store recorded as `"sphere"`.
+A store that records no ellipsoid is not the same as a store that records one, whatever it is (`"WGS84"` or `"sphere"`): the default is for data of unknown origin, it is not evidence that two grids agree.
+The error says which store records nothing; record the ellipsoid in its `cell_ids` attributes (see above).
+When neither store records it, both are read as WGS84, with the warning.
 
 ## Warnings
 

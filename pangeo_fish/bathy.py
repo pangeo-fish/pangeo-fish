@@ -18,7 +18,7 @@ import xarray as xr
 from numba import njit, prange
 from tqdm import tqdm
 
-from pangeo_fish.dggs import resolve_ellipsoid
+from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
 
 #: Number of depth bins kept above the sea surface.
 _ABOVE_BINS = 10
@@ -326,13 +326,29 @@ def _grid(ds):
     return {
         "level": int(attrs["level"]),
         "indexing_scheme": attrs.get("indexing_scheme", "nested"),
-        "ellipsoid": resolve_ellipsoid(attrs.get("ellipsoid"), stacklevel=3),
+        # ``None``: the ellipsoid is not recorded
+        "ellipsoid": attrs.get("ellipsoid"),
     }
 
 
 def _same_grid(a, b):
+    """Whether two grids are the same; an unrecorded ellipsoid only matches another.
+
+    A grid that records no ellipsoid (a store of an earlier version, computed on a
+    sphere) is not the same as one that records WGS84 or any other: the default
+    ellipsoid is for data of unknown origin, it is not evidence that two grids agree.
+    """
+    ellipsoids = (a["ellipsoid"], b["ellipsoid"])
+    if (ellipsoids[0] is None) != (ellipsoids[1] is None):
+        return False
+    if ellipsoids[0] is None:
+        # both unrecorded: the default is assumed for both (with the warning)
+        resolve_ellipsoid(None, stacklevel=3)
+
     def key(grid):
         ellipsoid = grid["ellipsoid"]
+        if ellipsoid is not None:
+            ellipsoid = canonical_ellipsoid(ellipsoid)
         name = ellipsoid.lower() if isinstance(ellipsoid, str) else ellipsoid
         return grid["level"], grid["indexing_scheme"], name
 
@@ -431,7 +447,9 @@ def batch_compute_pdf_bathy(
     if not _same_grid(histogram_grid, reference_grid):
         raise ValueError(
             "the bathymetry histogram and diff-regridded.zarr use different grids: "
-            f"{histogram_grid} != {reference_grid}"
+            f"{histogram_grid} != {reference_grid} (an ellipsoid of None is not "
+            "recorded, e.g. a store of an earlier version computed on a sphere: "
+            "record it in the cell_ids attributes of that store)"
         )
 
     if ds_lr.attrs.get("bathy_histogram_version") != _HISTOGRAM_VERSION:

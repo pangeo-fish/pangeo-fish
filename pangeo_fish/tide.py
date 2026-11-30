@@ -9,7 +9,7 @@ import zarr
 from numpy.linalg import lstsq
 from tqdm import tqdm
 
-from pangeo_fish.dggs import DEFAULT_ELLIPSOID, resolve_ellipsoid
+from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
 from pangeo_fish.helpers import _with_dggs_attrs, regrid_dataset_hpresample
 from pangeo_fish.storage import write_time_blocks
 from pangeo_fish.tide_healpix import _step_ns, _window_labels
@@ -944,10 +944,11 @@ def merge_tide_with_total(target_root, storage_options=None):
       likelihood over that day's available cells, so that unknown cells are
       neither favoured nor penalised against the known ones.
 
-    A HEALPix store without an ellipsoid attribute (an older store, computed on a
-    sphere) is read with the default ellipsoid, WGS84, and a
-    :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`: record ``"sphere"`` in its
-    ``cell_ids`` attributes to compare it as what it is.
+    The ellipsoid attributes of the two stores must agree. A store without the
+    attribute (an older store, computed on a sphere) is not the same as a store
+    that records one: record ``"sphere"`` in the ``cell_ids`` attributes of the
+    older store. When neither records it, the default ellipsoid (WGS84) is assumed
+    for both, with a :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
 
     Parameters
     ----------
@@ -980,9 +981,21 @@ def merge_tide_with_total(target_root, storage_options=None):
         tide_value = daily.cell_ids.attrs.get(name)
         total_value = total.cell_ids.attrs.get(name)
         if name == "ellipsoid":
-            # a store that does not record its ellipsoid gets the default one
-            tide_value = resolve_ellipsoid(tide_value)
-            total_value = resolve_ellipsoid(total_value)
+            if (tide_value is None) != (total_value is None):
+                # an unrecorded ellipsoid is not evidence that two grids agree (a
+                # store of an earlier version was computed on a sphere)
+                raise ValueError(
+                    f"HEALPix grid mismatch for {name}: {tide_value} vs {total_value}"
+                    " (None is not recorded: record the ellipsoid in the cell_ids"
+                    " attributes of that store, e.g. 'sphere' for a store of an"
+                    " earlier version)"
+                )
+            if tide_value is None:
+                # both unrecorded: the default is assumed for both (with the warning)
+                resolve_ellipsoid(None)
+            else:
+                tide_value = canonical_ellipsoid(tide_value)
+                total_value = canonical_ellipsoid(total_value)
         if (
             tide_value is not None
             and total_value is not None
@@ -1057,13 +1070,9 @@ def merge_tide_with_total(target_root, storage_options=None):
         behav_found=daily_flag("behav_found"),
     )
     merged.attrs = total.attrs.copy()
-    if "ellipsoid" not in merged.cell_ids.attrs:
-        # older total stores without the attribute get the default ellipsoid, as
-        # checked above: write it explicitly, as the tide store does
-        ellipsoid = daily.cell_ids.attrs.get("ellipsoid", DEFAULT_ELLIPSOID)
-        merged = merged.assign_coords(
-            cell_ids=merged.cell_ids.assign_attrs(ellipsoid=ellipsoid)
-        )
+    # the ellipsoid of the total store is kept as it is: recorded, it equals the one of
+    # the tide store (checked above); unrecorded in both, it stays unrecorded (nothing
+    # invents one)
 
     tide_mask = merged["tide_found"].broadcast_like(merged["pdf_tide"])
     behav_mask = merged["behav_found"].broadcast_like(merged["pdf_tide"])
