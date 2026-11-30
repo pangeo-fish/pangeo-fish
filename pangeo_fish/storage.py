@@ -1,44 +1,154 @@
-"""Zarr-Python 3 APIs, with Zarr format 2 on disk for existing readers."""
+"""HEALPix Zarr stores of the workflow: one metadata path, one writer, one reader.
+
+Every store is written in **Zarr format 3** with consolidated metadata, the CF
+attributes of :py:data:`pangeo_fish.dggs.CF_ATTRS` and the
+`Zarr DGGS convention v1 <https://github.com/zarr-conventions/dggs/blob/v1/README.md>`_
+(``dggs`` and ``zarr_conventions`` group attributes), so that viewers such as
+GridLook can open a store, or one group of a store, on its own.
+
+Two kinds of HEALPix grids are supported:
+
+- fixed level: a ``cell_ids`` coordinate whose attributes give ``level``,
+  ``indexing_scheme`` (``"nested"`` or ``"ring"``) and ``ellipsoid``;
+- mixed levels: a ``zuniq`` coordinate (the level is encoded in the id, see
+  ``healpix_geo.zuniq``), written with ``refinement_level = null`` and
+  ``indexing_scheme = "zuniq"``.
+
+The storage chunks hold one time step by default (``time_chunk=1``): a viewer
+reads one map per request. All the cells of a map stay in one chunk unless one
+map is larger than ``target_chunk_bytes`` (64 MiB), in which case the cells are
+split into nearly equal chunks.
+
+The layout of the outputs of a run (``<project>.zarr/<tag>/<experiment>``) is in
+:py:mod:`pangeo_fish.runstore`.
+"""
 
 from math import gcd
+from numbers import Integral
 
-from pangeo_fish.dggs import canonical_ellipsoid
+import numpy as np
+
+from pangeo_fish.dggs import (
+    _GRID_KEYS,
+    canonical_ellipsoid,
+    with_cf_attrs,
+    with_grid_attrs,
+)
+
+ZARR_FORMAT = 3
+
+#: Default number of time steps per storage chunk (one map per chunk). Read at call
+#: time: set ``pangeo_fish.storage.DEFAULT_TIME_CHUNK`` to change it for a session.
+DEFAULT_TIME_CHUNK = 1
+
+#: Default upper bound (64 MiB) for one storage chunk of a HEALPix store.
+DEFAULT_TARGET_CHUNK_BYTES = 64 * 2**20
+
+_DGGS_CONVENTION = {
+    "uuid": "7b255807-140c-42ca-97f6-7a1cfecdbc38",
+    "name": "dggs",
+    "schema_url": "https://raw.githubusercontent.com/zarr-conventions/dggs/refs/tags/v1/schema.json",
+    "spec_url": "https://github.com/zarr-conventions/dggs/blob/v1/README.md",
+    "description": "Discrete Global Grid Systems convention for zarr",
+}
+
+#: zarr lists the stores of earlier versions (Zarr 2) and other files next to a
+#: run group as "not recognized as a component of a Zarr hierarchy".
+_NOT_RECOGNIZED = ".*not recognized as a component of a Zarr hierarchy.*"
 
 
-def write_time_blocks(ds, store, *, step):
+def _quiet(func):
+    """Run ``func`` without the warnings of :py:data:`_NOT_RECOGNIZED`."""
+    import functools
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=_NOT_RECOGNIZED)
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
+def zarr_store(store, storage_options=None, *, read_only=False):
+    """Return ``store`` as an object that Zarr-Python opens (path, URL or store).
+
+    URLs (``s3://...``, ``https://...``) become an fsspec store with
+    ``storage_options``; local paths and store objects are returned as they are.
+    """
+    if isinstance(store, str) and "://" in store:
+        from zarr.storage import FsspecStore
+
+        return FsspecStore.from_url(
+            store, storage_options=storage_options or {}, read_only=read_only
+        )
+    return str(store) if hasattr(store, "__fspath__") else store
+
+
+def _clear_encodings(ds):
+    """Drop inherited storage encodings (chunks, codecs, fill values).
+
+    The CF time encoding (``units``, ``calendar``) is kept.
+    """
+    ds = ds.copy(deep=False)
+    for var in ds.variables.values():
+        keep = {k: v for k, v in var.encoding.items() if k in ("units", "calendar")}
+        var.encoding = keep
+    return ds
+
+
+@_quiet
+def write_time_blocks(
+    ds,
+    store,
+    *,
+    step,
+    group=None,
+    storage_options=None,
+    time_dim="time",
+    time_chunk=None,
+):
     """Write bounded, chunk-aligned time regions and time-independent variables.
 
-    Keep ``safe_chunks`` enabled: even a user-supplied step smaller than ten must
-    end on storage chunk boundaries. The final, partial chunk is allowed.
+    Used by writers that cannot hold all time steps in memory (the tide stores).
+    The storage chunks hold ``gcd(time_chunk, step)`` time steps (``time_chunk``
+    defaults to :py:data:`DEFAULT_TIME_CHUNK`), so that every region of ``step``
+    time steps ends on chunk boundaries (``safe_chunks`` stays enabled). The
+    final, partial chunk is allowed.
     """
     if not isinstance(step, int) or step <= 0:
         raise ValueError("step must be a positive integer")
-    ds = ds.chunk({"time": gcd(10, step)})
-    for var in ds.variables:
-        ds[var].encoding.pop("chunks", None)
-    ds.to_zarr(store, mode="w", compute=False, zarr_format=2, consolidated=False)
-    static = [name for name in ds.variables if "time" not in ds[name].dims]
+    chunk = gcd(resolve_time_chunk(time_chunk), step)
+    ds = _clear_encodings(ds.chunk({time_dim: chunk}))
+    kw = dict(
+        group=group,
+        storage_options=storage_options,
+        zarr_format=ZARR_FORMAT,
+        consolidated=False,
+    )
+    ds.to_zarr(store, mode="w", compute=False, **kw)
+    static = [name for name in ds.variables if time_dim not in ds[name].dims]
     temporal = ds.drop_vars(static)
-    for start in range(0, ds.sizes["time"], step):
-        end = min(start + step, ds.sizes["time"])
-        temporal.isel(time=slice(start, end)).to_zarr(
-            store,
-            mode="r+",
-            region={"time": slice(start, end)},
-            zarr_format=2,
-            consolidated=False,
+    for start in range(0, ds.sizes[time_dim], step):
+        end = min(start + step, ds.sizes[time_dim])
+        temporal.isel({time_dim: slice(start, end)}).to_zarr(
+            store, mode="r+", region={time_dim: slice(start, end)}, **kw
         )
     if static:
-        ds[static].to_zarr(store, mode="a", zarr_format=2, consolidated=False)
+        ds[static].to_zarr(store, mode="a", **kw)
 
 
 def _with_dggs_attrs(ds):
     """Return ``ds`` with the DGGS grid attributes written on ``cell_ids``.
 
-    The attributes follow the Zarr DGGS convention used by xdggs (``grid_name``,
-    ``level``, ``indexing_scheme`` and ``ellipsoid``). They are taken from the
-    xdggs index when the dataset has one, else from the existing ``cell_ids``
-    attributes, so that the grid definition survives a round trip to Zarr.
+    The attributes (``grid_name``, ``level``, ``indexing_scheme`` and, when set,
+    ``ellipsoid``) are taken from the xdggs index when the dataset has one, else
+    from the existing ``cell_ids`` attributes. Unlike
+    :py:func:`pangeo_fish.dggs.with_grid_attrs` (used when a store is written),
+    a missing ellipsoid stays missing, so in-memory datasets and the HMM cache
+    keep their grid as given.
     """
     if "cell_ids" not in ds.variables:
         return ds
@@ -64,3 +174,437 @@ def _with_dggs_attrs(ds):
     ds = ds.copy()
     ds["cell_ids"].attrs.update(grid_attrs)
     return ds
+
+
+def _numeric_ellipsoid(ellipsoid):
+    """The ellipsoid as the object of the DGGS convention (numeric parameters)."""
+    import healpix_geo.ellipsoid
+
+    ellipsoid = canonical_ellipsoid(ellipsoid)
+    name = ellipsoid if isinstance(ellipsoid, str) else None
+    if name is not None:
+        ellipsoid = healpix_geo.ellipsoid.resolve(name)
+    ellipsoid = {k: v for k, v in dict(ellipsoid).items() if k != "name"}
+    if "semimajor_axis" in ellipsoid:
+        ellipsoid["semi_major_axis"] = ellipsoid.pop("semimajor_axis")
+    if "semiminor_axis" in ellipsoid:
+        ellipsoid["semi_minor_axis"] = ellipsoid.pop("semiminor_axis")
+    ellipsoid = {k: float(v) for k, v in ellipsoid.items()}
+    ellipsoid["name"] = name or "custom"
+    return ellipsoid
+
+
+def grid_kind(ds):
+    """``"fixed"`` (``cell_ids`` with a level), ``"zuniq"`` (mixed levels) or ``None``."""
+    if "zuniq" in ds.coords and ds["zuniq"].ndim == 1:
+        return "zuniq"
+    if "cell_ids" in ds.coords and ds["cell_ids"].ndim == 1:
+        return "fixed"
+    return None
+
+
+def _fixed_level_metadata(ds):
+    attrs = ds.cell_ids.attrs
+    level = attrs.get("level")
+    scheme = attrs.get("indexing_scheme")
+    if attrs.get("grid_name") != "healpix" or scheme not in {"nested", "ring"}:
+        raise ValueError("a fixed-level HEALPix nested or ring grid is required")
+    if not isinstance(level, Integral) or not 0 <= level <= 29:
+        raise ValueError("HEALPix level must be an integer between 0 and 29")
+    ids = ds.cell_ids.values
+    if ids.dtype.kind not in "iu" or ids.size == 0:
+        raise ValueError("cell_ids must contain nonempty integer HEALPix indices")
+    if np.any(ids < 0) or np.any(ids >= 12 * 4 ** int(level)):
+        raise ValueError("cell_ids are outside the HEALPix grid")
+    if np.unique(ids).size != ids.size:
+        raise ValueError("cell_ids must be unique")
+    # xdggs passes every attribute of ``cell_ids`` to the grid constructor, so
+    # anything else (e.g. the ``lat``/``lon`` rotation keys) would make the store
+    # undecodable by plain xdggs. Keep only the grid attributes.
+    ds["cell_ids"].attrs = {key: attrs[key] for key in _GRID_KEYS if key in attrs}
+    return {
+        "name": "healpix",
+        "refinement_level": int(level),
+        "indexing_scheme": scheme,
+        "ellipsoid": _numeric_ellipsoid(attrs.get("ellipsoid")),
+        "spatial_dimension": ds.cell_ids.dims[0],
+        "coordinate": "cell_ids",
+        "compression": "none",
+    }
+
+
+def _zuniq_metadata(ds):
+    import healpix_geo.zuniq
+
+    ids = ds.zuniq.values
+    if ids.dtype.kind not in "iu" or ids.size == 0:
+        raise ValueError("zuniq must contain nonempty integer HEALPix indices")
+    if np.unique(ids).size != ids.size:
+        raise ValueError("zuniq ids must be unique")
+    try:
+        healpix_geo.zuniq.to_nested(ids.astype("uint64"))
+    except Exception as error:
+        raise ValueError(f"zuniq ids cannot be decoded: {error}") from error
+    attrs = dict(ds.zuniq.attrs)
+    ds["zuniq"].attrs = {"long_name": "HEALPix zuniq cell id (level encoded in the id)"}
+    if attrs.get("ellipsoid") is not None:
+        ds["zuniq"].attrs["ellipsoid"] = canonical_ellipsoid(attrs["ellipsoid"])
+    return {
+        "name": "healpix",
+        "refinement_level": None,
+        "indexing_scheme": "zuniq",
+        "ellipsoid": _numeric_ellipsoid(attrs.get("ellipsoid")),
+        "spatial_dimension": ds.zuniq.dims[0],
+        "coordinate": "zuniq",
+        "compression": "none",
+    }
+
+
+def with_dggs_metadata(ds):
+    """Return ``ds`` with the full HEALPix metadata, ready to be written to Zarr.
+
+    For a fixed-level grid: the canonical grid attributes on ``cell_ids`` (its
+    other attributes, which xdggs would read as grid parameters, are dropped).
+    For a mixed-level grid: checks the ``zuniq`` ids. In both cases: the CF
+    attributes of the known variables and ``Conventions``, the Zarr DGGS v1 group
+    attributes (``dggs`` and ``zarr_conventions``), cleared encodings and the cells
+    last. Chunks are not changed. The input dataset is not modified.
+    """
+    import xarray as xr
+
+    if isinstance(ds, xr.DataArray):
+        ds = ds.to_dataset()
+    kind = grid_kind(ds)
+    if kind is None:
+        raise ValueError("a one-dimensional cell_ids or zuniq coordinate is required")
+    if kind == "fixed":
+        ds = with_grid_attrs(ds)
+    ds = with_cf_attrs(ds).copy(deep=False)
+    dggs = _fixed_level_metadata(ds) if kind == "fixed" else _zuniq_metadata(ds)
+    ds.attrs["dggs"] = dggs
+    conventions = [
+        dict(item)
+        for item in ds.attrs.get("zarr_conventions", [])
+        if item.get("name") != "dggs" and item.get("uuid") != _DGGS_CONVENTION["uuid"]
+    ]
+    ds.attrs["zarr_conventions"] = [*conventions, dict(_DGGS_CONVENTION)]
+    ds = _clear_encodings(ds)
+    return ds.transpose(..., dggs["spatial_dimension"])
+
+
+def _time_dims(ds):
+    """``time`` and the prefixed time dimensions of child groups (``tide_time``)."""
+    return [dim for dim in ds.dims if dim == "time" or dim.endswith("_time")]
+
+
+def _storage_chunks(ds, dim, target_chunk_bytes, time_chunk):
+    """Storage chunks: ``time_chunk`` time steps, and all cells unless a map is too big."""
+    time_dims = _time_dims(ds)
+    maps = [
+        var.dtype.itemsize
+        * int(np.prod([size for d, size in var.sizes.items() if d not in time_dims]))
+        for var in ds.variables.values()
+        if dim in var.dims
+    ]
+    map_bytes = max(maps) * (time_chunk if time_dims else 1)
+    n_cells = ds.sizes[dim]
+    if map_bytes <= target_chunk_bytes:
+        chunks = {dim: n_cells}
+    else:
+        bytes_per_cell = map_bytes / n_cells
+        max_cells = max(1, int(target_chunk_bytes // bytes_per_cell))
+        n_chunks = -(-n_cells // max_cells)
+        chunks = {dim: -(-n_cells // n_chunks)}
+    for time_dim in time_dims:
+        chunks[time_dim] = min(ds.sizes[time_dim], time_chunk)
+    return chunks
+
+
+def resolve_time_chunk(time_chunk=None):
+    """``time_chunk``, or :py:data:`DEFAULT_TIME_CHUNK` (read at call time) if ``None``.
+
+    A notebook can raise the chunk of every store it writes with
+    ``pangeo_fish.storage.DEFAULT_TIME_CHUNK = 24``.
+    """
+    return DEFAULT_TIME_CHUNK if time_chunk is None else time_chunk
+
+
+def _check_chunk_args(time_chunk, target_chunk_bytes, cell_chunk_size=None):
+    if not isinstance(time_chunk, Integral) or time_chunk <= 0:
+        raise ValueError("time_chunk must be a positive integer")
+    if not isinstance(target_chunk_bytes, Integral) or target_chunk_bytes <= 0:
+        raise ValueError("target_chunk_bytes must be a positive integer")
+    if cell_chunk_size is not None and (
+        not isinstance(cell_chunk_size, Integral) or cell_chunk_size <= 0
+    ):
+        raise ValueError("cell_chunk_size must be None or a positive integer")
+
+
+def prepare_dggs_zarr(
+    ds,
+    *,
+    time_chunk=None,
+    cell_chunk_size=None,
+    target_chunk_bytes=DEFAULT_TARGET_CHUNK_BYTES,
+):
+    """Prepare a HEALPix dataset for a Zarr store: metadata and storage chunks.
+
+    Adds the metadata of :py:func:`with_dggs_metadata` and chooses the chunks:
+    ``time_chunk`` time steps per chunk (default 1, one map), and all the cells in
+    one chunk unless that is larger than ``target_chunk_bytes``; then the cells
+    are split into the fewest nearly equal chunks that fit. Pass
+    ``cell_chunk_size`` to force at most that many cells per chunk. Sparse cells
+    keep their order. The input dataset is not modified.
+    """
+    time_chunk = resolve_time_chunk(time_chunk)
+    _check_chunk_args(time_chunk, target_chunk_bytes, cell_chunk_size)
+    ds = with_dggs_metadata(ds)
+    dim = ds.attrs["dggs"]["spatial_dimension"]
+    if cell_chunk_size is None:
+        chunks = _storage_chunks(ds, dim, int(target_chunk_bytes), int(time_chunk))
+    else:
+        chunks = {dim: int(cell_chunk_size)}
+        for time_dim in _time_dims(ds):
+            chunks[time_dim] = min(ds.sizes[time_dim], int(time_chunk))
+    return ds.chunk(chunks)
+
+
+@_quiet
+def write_healpix_zarr(
+    ds,
+    store,
+    *,
+    group=None,
+    storage_options=None,
+    mode="w",
+    time_chunk=None,
+    target_chunk_bytes=DEFAULT_TARGET_CHUNK_BYTES,
+    consolidated=True,
+):
+    """Write a HEALPix dataset to a Zarr store, or to one group of a store.
+
+    The single writer of the HEALPix stores. It adds the grid, CF and DGGS v1
+    metadata (:py:func:`with_dggs_metadata`), chooses the chunks
+    (:py:func:`prepare_dggs_zarr`) and writes Zarr format 3.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset or xarray.DataArray
+        A dataset with a one-dimensional ``cell_ids`` (fixed level) or ``zuniq``
+        (mixed levels) coordinate.
+    store : str, path or zarr store
+        Where to write. A path or URL; ``.zarr`` is not appended.
+    group : str, optional
+        Group of the store to write to (created with its parents if needed).
+    storage_options : dict, optional
+        Passed to :py:meth:`xarray.Dataset.to_zarr`.
+    mode : {"w", "w-", "a"}, default: "w"
+        ``"w"`` replaces the store (or the group), ``"w-"`` refuses to,
+        ``"a"`` adds the variables to an existing group (existing variables of the
+        same name are replaced; the dimensions must match).
+    time_chunk : int, optional
+        Time steps per storage chunk; default :py:data:`DEFAULT_TIME_CHUNK` (1).
+    target_chunk_bytes : int, default: 64 MiB
+        Upper bound of one storage chunk along the cells.
+    consolidated : bool, default: True
+        Consolidate the metadata of the written group (and of its children).
+
+    Returns
+    -------
+    xarray.Dataset
+        The prepared dataset that was written (lazy).
+    """
+    prepared = prepare_dggs_zarr(
+        ds, time_chunk=time_chunk, target_chunk_bytes=target_chunk_bytes
+    )
+    prepared.to_zarr(
+        store,
+        group=group,
+        mode=mode,
+        storage_options=storage_options,
+        zarr_format=ZARR_FORMAT,
+        consolidated=False,
+    )
+    # ``mode="a"`` does not replace the group attributes: set them explicitly
+    set_group_attrs(store, prepared.attrs, group=group, storage_options=storage_options)
+    if consolidated:
+        consolidate(store, group=group, storage_options=storage_options)
+    return prepared
+
+
+@_quiet
+def write_plain_zarr(
+    ds,
+    store,
+    *,
+    group=None,
+    storage_options=None,
+    mode="w",
+    time_chunk=None,
+    consolidated=True,
+):
+    """Write a dataset without a HEALPix grid (model grid, tables) in Zarr format 3.
+
+    Inherited encodings are cleared, CF attributes are added where known and the
+    time dimension (if any) is chunked by ``time_chunk``.
+    """
+    import xarray as xr
+
+    if isinstance(ds, xr.DataArray):
+        ds = ds.to_dataset()
+    time_chunk = resolve_time_chunk(time_chunk)
+    ds = _clear_encodings(with_cf_attrs(ds))
+    time_dims = _time_dims(ds)
+    if time_dims:
+        ds = ds.chunk({dim: min(ds.sizes[dim], time_chunk) for dim in time_dims})
+    ds.to_zarr(
+        store,
+        group=group,
+        mode=mode,
+        storage_options=storage_options,
+        zarr_format=ZARR_FORMAT,
+        consolidated=False,
+    )
+    if mode == "a":
+        set_group_attrs(store, ds.attrs, group=group, storage_options=storage_options)
+    if consolidated:
+        consolidate(store, group=group, storage_options=storage_options)
+    return ds
+
+
+@_quiet
+def set_group_attrs(store, attrs, *, group=None, storage_options=None):
+    """Update (not replace) the attributes of a group of a Zarr store."""
+    import zarr
+
+    if not attrs:
+        return
+    root = zarr.open_group(
+        zarr_store(store, storage_options), path=group or "", mode="a"
+    )
+    root.attrs.update(_json_safe(attrs))
+
+
+@_quiet
+def get_group_attrs(store, *, group=None, storage_options=None):
+    """Return the attributes of a group of a Zarr store (an empty dict if absent)."""
+    import zarr
+
+    try:
+        root = zarr.open_group(
+            zarr_store(store, storage_options, read_only=True),
+            path=group or "",
+            mode="r",
+        )
+    except (FileNotFoundError, zarr.errors.GroupNotFoundError):
+        return {}
+    return dict(root.attrs)
+
+
+def consolidate(store, *, group=None, storage_options=None):
+    """Consolidate the metadata of one group (and its children) of a Zarr store.
+
+    Only that group's ``zarr.json`` is rewritten, so groups of a store can be
+    written and consolidated by separate jobs.
+    """
+    import warnings
+
+    import zarr
+
+    with warnings.catch_warnings():
+        # "Consolidated metadata is currently not part in the Zarr format 3
+        # specification": expected, and read by xarray, zarr-python and GridLook.
+        warnings.filterwarnings("ignore", message=".*[Cc]onsolidated metadata.*")
+        warnings.filterwarnings("ignore", message=_NOT_RECOGNIZED)
+        zarr.consolidate_metadata(
+            zarr_store(store, storage_options),
+            path=group or None,
+            zarr_format=ZARR_FORMAT,
+        )
+
+
+def _json_safe(value):
+    """Attribute values that JSON (Zarr metadata) can store."""
+    import json
+
+    return json.loads(json.dumps(value, default=_json_default))
+
+
+def _json_default(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    return str(value)
+
+
+class quiet_legacy_entries:
+    """Silence zarr about entries that are not part of the hierarchy.
+
+    The stores of earlier versions (Zarr 2) and other files next to a run group
+    are listed by zarr as "not recognized as a component of a Zarr hierarchy".
+    """
+
+    def __enter__(self):
+        import warnings
+
+        self._catch = warnings.catch_warnings()
+        self._catch.__enter__()
+        warnings.filterwarnings("ignore", message=_NOT_RECOGNIZED)
+        return self
+
+    def __exit__(self, *exc):
+        return self._catch.__exit__(*exc)
+
+
+def group_as_root(store, group):
+    """Return ``(store, group)`` with a group given by path opened as the store root.
+
+    xarray looks for the consolidated metadata at the root of the store it opens,
+    not in the group; opening ``<store>/<group>`` reads the group's own
+    consolidated metadata (written per run). Zarr store objects are kept as they are.
+    """
+    import os
+
+    if group and isinstance(store, (str, os.PathLike)):
+        return f"{str(store).rstrip('/')}/{group.strip('/')}", None
+    return store, group
+
+
+def open_healpix_zarr(
+    store, *, group=None, storage_options=None, chunks=None, **kwargs
+):
+    """Open a HEALPix Zarr store (or one group of it) written by the workflow.
+
+    The store is opened with its storage chunks (each read once) and then
+    rechunked to ``chunks`` along the dimensions it has. The grid attributes of
+    ``cell_ids`` are put in canonical form, so stores written by earlier versions
+    (Zarr format 2, the ellipsoid as a dict of parameters) give the same dataset.
+
+    Parameters
+    ----------
+    store : str or zarr store
+    group : str, optional
+    storage_options : dict, optional
+    chunks : dict, optional
+        Dask chunks to use after opening, e.g. ``{"time": 1, "cells": -1}``.
+    **kwargs
+        Passed to :py:func:`xarray.open_dataset`.
+    """
+    import xarray as xr
+
+    store, group = group_as_root(store, group)
+    with quiet_legacy_entries():
+        ds = xr.open_dataset(
+            store,
+            engine="zarr",
+            group=group,
+            chunks={},
+            storage_options=storage_options,
+            **({"inline_array": True} | kwargs),
+        )
+    if chunks:
+        ds = ds.chunk({dim: size for dim, size in chunks.items() if dim in ds.dims})
+    # a store that does not record its ellipsoid stays so: the default ellipsoid is
+    # recorded when a store is written, not when it is read
+    return with_grid_attrs(ds, record_missing=False)

@@ -16,9 +16,10 @@ Conventions
   Schureman formulae), which is an optional dependency.
 - Minor constituents are not inferred: only the stored constituents are summed.
 - ``cell_ids`` carries the DGGS attributes ``grid_name``, ``level``,
-  ``indexing_scheme`` and ``ellipsoid``. The ellipsoid is required: the cell
-  centres are computed with it (``"WGS84"`` gives geodetic latitudes, the
-  latitudes of the tide models).
+  ``indexing_scheme`` and ``ellipsoid``. The cell centres are computed with the
+  ellipsoid (``"WGS84"`` gives geodetic latitudes, the latitudes of the tide
+  models). Cells that record no ellipsoid are read as WGS84, with a
+  :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
 
 Contents
 --------
@@ -38,6 +39,8 @@ Contents
 import numpy as np
 import pandas as pd
 import xarray as xr
+
+from pangeo_fish.dggs import resolve_ellipsoid
 
 CONSTITUENT_DIM = "constituent"
 CELL_DIM = "cells"
@@ -63,19 +66,24 @@ def _names(constituents):
 
 
 def _grid_info(cell_ids):
-    """DGGS attributes of ``cell_ids`` (a DataArray), with the ellipsoid required."""
+    """DGGS attributes of ``cell_ids`` (a DataArray).
+
+    The level is required. An ellipsoid that is not recorded is the default one
+    (WGS84), with a :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
+    """
     attrs = dict(getattr(cell_ids, "attrs", {}))
-    missing = [name for name in ("level", "ellipsoid") if attrs.get(name) is None]
-    if missing:
+    if attrs.get("level") is None:
         raise ValueError(
-            f"cell_ids must carry the DGGS attributes {missing}: set them explicitly"
-            " (e.g. ellipsoid='WGS84'), the tide is sampled at the cell centres"
+            "cell_ids must carry the DGGS attribute 'level': set it explicitly"
         )
+    ellipsoid = attrs.get("ellipsoid")
+    if ellipsoid is None:
+        ellipsoid = resolve_ellipsoid(None, stacklevel=3)
     info = {
         "grid_name": attrs.get("grid_name", "healpix"),
         "level": int(attrs["level"]),
         "indexing_scheme": attrs.get("indexing_scheme", "nested"),
-        "ellipsoid": attrs["ellipsoid"],
+        "ellipsoid": ellipsoid,
     }
     if info["grid_name"] != "healpix" or info["indexing_scheme"] != "nested":
         raise ValueError(f"only nested HEALPix cells are supported, got {info}")
@@ -1389,20 +1397,34 @@ def write_harmonic_constants(
     return store
 
 
-def write_tide_pdf_healpix(likelihood, target_root, behav_found, step=200):
-    """Write ``tide_pdf_healpix.zarr`` in the layout read by ``merge_tide_with_total``.
+def write_tide_pdf_healpix(
+    likelihood, target_root, behav_found, step=200, storage_options=None
+):
+    """Write the daily tide store ``sources/tide`` of the run, read by ``merge_tide_with_total``.
 
     Parameters
     ----------
     likelihood : xarray.Dataset
         Output of :func:`still_tag_tide_likelihood` with a daily ``time_step``.
     target_root : str or Path
-        Folder receiving ``tide_pdf_healpix.zarr``.
+        The run (see :py:mod:`pangeo_fish.runstore`); the store is written to its
+        child group ``sources/tide`` (dimensions ``tide_time``, ``tide_cells``).
     behav_found : array-like, pandas.Series or xarray.DataArray
         Daily behaviour flag on the time steps of ``likelihood`` (read downstream as
         the behaviour mask of the multi-sigma fit, e.g. ``behav_found > 0``). It is
         not derived from the tide likelihood, so it must be given explicitly.
         Time-labelled flags are aligned to the likelihood dates.
+    step : int, default: 200
+        Days written at once.
+    storage_options : dict, optional
+        Options of the store of ``target_root`` (e.g. S3 credentials).
+
+    Returns
+    -------
+    str
+        The path of the child group. Its dimensions are prefixed (``tide_time``,
+        ``tide_cells``): open it with
+        ``pangeo_fish.runstore.open_source(target_root, "sources/tide")``.
 
     Notes
     -----
@@ -1413,9 +1435,7 @@ def write_tide_pdf_healpix(likelihood, target_root, behav_found, step=200):
     non_tidal="bathymetry")`` on a day without one. ``merge_tide_with_total`` replaces
     only the days with ``has_likelihood == 0`` by the neutral factor.
     """
-    import zarr
-
-    from pangeo_fish.storage import _with_dggs_attrs, write_time_blocks
+    from pangeo_fish.storage import _with_dggs_attrs
 
     ds = likelihood[["pdf", "ocean_mask", "tide_found"]].copy()
     if "has_likelihood" in likelihood:
@@ -1447,10 +1467,13 @@ def write_tide_pdf_healpix(likelihood, target_root, behav_found, step=200):
     ds["behav_found"] = ("time", flags)
     ds["tide_found"] = ds["tide_found"].astype(float)
     ds = _with_dggs_attrs(ds)
-    store = f"{target_root}/tide_pdf_healpix.zarr"
-    write_time_blocks(ds.chunk({"cells": -1}), store, step=step)
-    zarr.consolidate_metadata(store)
-    return store
+    # the daily tide store keeps its own cells and days: a source of the run
+    from pangeo_fish import runstore
+
+    runstore.write_source(
+        ds, target_root, "sources/tide", step=step, storage_options=storage_options
+    )
+    return runstore.run_location(target_root).path + "/sources/tide"
 
 
 # ----------------------------------------------------------------------------

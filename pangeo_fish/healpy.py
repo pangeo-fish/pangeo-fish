@@ -13,6 +13,7 @@ import numpy as np
 import sparse
 import xarray as xr
 
+from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.utils import ellipsoid_radius
 
 
@@ -80,6 +81,11 @@ def astronomic_to_cartesian(theta, phi, dim="receiver_id"):
     return cartesian.assign_coords(cartesian=["x", "y", "z"])
 
 
+# The functions of this module that build a grid or coordinates from an ``nside``
+# (they take no grid data) work on a sphere: it is their explicit default. The
+# functions that take the cells of a grid (``buffer_points``) follow the rule of the
+# package instead: an ellipsoid that the cells do not record is WGS84 (with a
+# warning), see :py:func:`pangeo_fish.dggs.resolve_ellipsoid`.
 def astronomic_to_cell_ids(nside, phi, theta, ellipsoid="sphere"):
     """Compute cell ids from astronomic coordinates
 
@@ -217,7 +223,12 @@ def _get_interp_weights_geo(lon, lat, depth, ellipsoid):
 
 
 def _compute_weights(
-    source_lat, source_lon, *, nside, rot={"lat": 0, "lon": 0}, ellipsoid="sphere"
+    source_lat,
+    source_lon,
+    *,
+    nside,
+    rot={"lat": 0, "lon": 0},
+    ellipsoid="sphere",
 ):
     theta = (90.0 - (source_lat - rot["lat"])) / 180.0 * np.pi
     phi = -(source_lon - rot["lon"]) / 180.0 * np.pi
@@ -449,7 +460,9 @@ def buffer_points(
     Parameters
     ----------
     cell_ids : xarray.DataArray
-        The cell ids within the given grid.
+        The cell ids within the given grid. Their ``ellipsoid`` attribute is the
+        ellipsoid of the grid; when it is missing, WGS84 is assumed, with a
+        :py:class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
     positions : xarray.DataArray
         The positions of the points in cartesian coordinates.
     buffer_size : float
@@ -477,7 +490,7 @@ def buffer_points(
     pangeo_fish.healpy.geographic_to_astronomic
     pangeo_fish.healpy.astronomic_to_cartesian
     """
-    ellipsoid = cell_ids.attrs.get("ellipsoid") or "sphere"
+    ellipsoid = resolve_ellipsoid(cell_ids.attrs.get("ellipsoid"))
     if sphere_radius is None:
         sphere_radius = ellipsoid_radius(ellipsoid)
 

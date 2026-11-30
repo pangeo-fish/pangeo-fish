@@ -307,10 +307,23 @@ def test_open_roundtrip(tmp_path):
         th.open_harmonic_constants(tmp_path / "c.zarr", ellipsoid="sphere")
 
 
-def test_ellipsoid_required():
-    ids = xr.DataArray(np.array([1, 2], "uint64"), dims="cells", attrs={"level": 10})
-    with pytest.raises(ValueError, match="ellipsoid"):
+def test_level_required():
+    ids = xr.DataArray(np.array([1, 2], "uint64"), dims="cells", attrs={})
+    with pytest.raises(ValueError, match="level"):
         th.cell_centers(ids)
+
+
+def test_missing_ellipsoid_is_wgs84_with_a_warning():
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    ids = xr.DataArray(np.array([1, 2], "uint64"), dims="cells", attrs={"level": 10})
+    with pytest.warns(MissingEllipsoidWarning, match="not recorded"):
+        lon, lat = th.cell_centers(ids)
+    expected = th.cell_centers(ids.assign_attrs(ellipsoid="WGS84"))
+    np.testing.assert_array_equal(lat, expected[1])
+    # a recorded sphere is not the default
+    sphere = th.cell_centers(ids.assign_attrs(ellipsoid="sphere"))
+    assert not np.array_equal(lat, sphere[1])
 
 
 def _linear_latlon(field, lat, lon, constituents=("M2",)):
@@ -486,8 +499,10 @@ def test_writer_roundtrip_with_merge(tmp_path, synthetic_astronomy):
         (2, "WGS84", "WGS84", None),
         (3, "WGS84", "WGS84", "level"),
         (2, "WGS84", "sphere", "ellipsoid"),
+        # a store that records no ellipsoid (an earlier version, computed on a sphere)
+        # is not the same grid as one that records any ellipsoid
         (2, "WGS84", None, "ellipsoid"),
-        (2, "sphere", None, None),
+        (2, "sphere", None, "ellipsoid"),
     ],
 )
 def test_merge_tide_matches_cell_ids_and_grid(
@@ -884,3 +899,52 @@ def test_window_is_centred_on_label(synthetic_astronomy):
         (record.index > "2023-08-01 12:00") & (record.index <= "2023-08-02 12:00")
     ]
     assert len(day) == lik.n_samples.sel(time="2023-08-02").item()
+
+
+def test_merge_tide_with_stores_that_record_no_ellipsoid(tmp_path):
+    """Two stores without an ellipsoid (earlier versions) can be merged, with a
+    warning that the default is assumed; the merged data does not invent a record."""
+    import shutil
+
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+    from pangeo_fish.tide import merge_tide_with_total
+
+    times = pd.date_range("2024-01-01", periods=8)
+    likelihood = xr.Dataset(
+        {
+            "pdf": (("time", "cells"), np.tile([[0.1, 0.9], [0.8, 0.2]], (4, 1))),
+            "ocean_mask": ("cells", [True, True]),
+            "tide_found": ("time", np.ones(len(times))),
+        },
+        coords={"time": times, "cell_ids": th.make_cell_ids([1, 2], 2, "sphere")},
+    )
+    th.write_tide_pdf_healpix(likelihood, tmp_path, behav_found=[0, 1] * 4)
+    # an earlier version did not record the ellipsoid, and kept the daily store in
+    # ``tide_pdf_healpix.zarr``
+    from pangeo_fish import runstore
+
+    with runstore.open_source(tmp_path, "sources/tide") as daily:
+        daily = daily.load().drop_encoding()
+    daily["cell_ids"].attrs.pop("ellipsoid")
+    shutil.rmtree(tmp_path / "sources")
+    daily.to_zarr(tmp_path / "tide_pdf_healpix.zarr", zarr_format=2, consolidated=True)
+    total_cells = th.make_cell_ids([2, 1], 2, "sphere")
+    total_cells.attrs.pop("ellipsoid")
+    total = xr.Dataset(
+        {
+            "pdf": (("time", "cells"), np.tile([[0.3, 0.7], [0.4, 0.6]], (4, 1))),
+            "pdf_bathy": (("time", "cells"), np.tile([[0.6, 0.4]], (8, 1))),
+        },
+        coords={"time": times, "cell_ids": total_cells},
+    )
+    total.to_zarr(
+        tmp_path / "total_pdf.zarr",
+        zarr_format=2,
+        consolidated=True,
+        encoding={"pdf_bathy": {"chunks": (2, 2)}},
+    )
+
+    with pytest.warns(MissingEllipsoidWarning):
+        merged, _, _ = merge_tide_with_total(tmp_path)
+
+    assert "ellipsoid" not in merged["cell_ids"].attrs

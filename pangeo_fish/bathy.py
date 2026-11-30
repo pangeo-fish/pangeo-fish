@@ -18,6 +18,8 @@ import xarray as xr
 from numba import njit, prange
 from tqdm import tqdm
 
+from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
+
 #: Number of depth bins kept above the sea surface.
 _ABOVE_BINS = 10
 #: Format of the histogram; older histograms (shifted bins) are refused.
@@ -82,8 +84,8 @@ def compute_healpix_histogram_region_bin_size(
         Bin width in metres. The final interval can be shorter when using
         ``max_depth_m``.
     ellipsoid : str or dict, default "WGS84"
-        Ellipsoid of the HEALPix grid. When using an existing
-        ``diff-regridded.zarr``, use its ellipsoid or pass ``"sphere"`` for a
+        Ellipsoid of the HEALPix grid. When using the regridded diff of an existing
+        run, use its ellipsoid or pass ``"sphere"`` for a
         legacy store without an ellipsoid attribute.
     default_stdev_m : float, default 1
         Vertical uncertainty (m) of the GEBCO depths where ``stdev`` is missing
@@ -324,13 +326,29 @@ def _grid(ds):
     return {
         "level": int(attrs["level"]),
         "indexing_scheme": attrs.get("indexing_scheme", "nested"),
-        "ellipsoid": attrs.get("ellipsoid", "sphere"),
+        # ``None``: the ellipsoid is not recorded
+        "ellipsoid": attrs.get("ellipsoid"),
     }
 
 
 def _same_grid(a, b):
+    """Whether two grids are the same; an unrecorded ellipsoid only matches another.
+
+    A grid that records no ellipsoid (a store of an earlier version, computed on a
+    sphere) is not the same as one that records WGS84 or any other: the default
+    ellipsoid is for data of unknown origin, it is not evidence that two grids agree.
+    """
+    ellipsoids = (a["ellipsoid"], b["ellipsoid"])
+    if (ellipsoids[0] is None) != (ellipsoids[1] is None):
+        return False
+    if ellipsoids[0] is None:
+        # both unrecorded: the default is assumed for both (with the warning)
+        resolve_ellipsoid(None, stacklevel=3)
+
     def key(grid):
         ellipsoid = grid["ellipsoid"]
+        if ellipsoid is not None:
+            ellipsoid = canonical_ellipsoid(ellipsoid)
         name = ellipsoid.lower() if isinstance(ellipsoid, str) else ellipsoid
         return grid["level"], grid["indexing_scheme"], name
 
@@ -382,36 +400,37 @@ def _nearest_histogram_cells(cell_ids, histogram_ids, grid, sea):
 def batch_compute_pdf_bathy(
     ds_lr, reshaped_tag, target_root: str, batch_size=50000, storage_options=None
 ):
-    """Bathymetry likelihood on the cells of ``{target_root}/diff-regridded.zarr``.
+    """Bathymetry likelihood on the cells of the regridded diff of the run.
 
     Parameters
     ----------
     ds_lr : xarray.Dataset
         Output of :py:func:`compute_healpix_histogram_region_bin_size`, on the grid
-        of ``diff-regridded.zarr``.
+        of the regridded diff.
     reshaped_tag : xarray.Dataset
         ``pressure`` (dbar) on (time, obs), on the time steps of the model.
     target_root : str
-        Folder that holds ``diff-regridded.zarr`` (with ``XE``).
+        The run (see :py:mod:`pangeo_fish.runstore`): its regridded diff (with ``XE``),
+        or ``diff-regridded.zarr`` for runs of earlier versions.
     batch_size : int
         Number of cells computed at once.
     storage_options : dict, optional
-        Passed to :py:func:`xarray.open_dataset` to read ``diff-regridded.zarr``.
+        Passed to the reader of the regridded diff.
 
     Returns
     -------
     xarray.Dataset
-        ``pdf_bathy`` on (time, cells) for every cell of ``diff-regridded.zarr``,
+        ``pdf_bathy`` on (time, cells) for every cell of the regridded diff,
         NaN on land. A sea cell without GEBCO water point uses the histogram of
         the nearest cell; a time step without record gets 1 (no information).
     """
-    reference = xr.open_dataset(
-        f"{target_root}/diff-regridded.zarr",
-        engine="zarr",
-        chunks={},
-        inline_array=True,
-        storage_options=storage_options,
-    )
+    from pangeo_fish import runstore
+
+    reference = runstore.open_step(target_root, "diff", storage_options=storage_options)
+    if reference is None:
+        raise FileNotFoundError(
+            f"{target_root} has no regridded diff (XE): run the regridding with save=True"
+        )
     cell_dim = reference["cell_ids"].dims[0]
     if cell_dim != "cells":
         reference = reference.drop_indexes("cell_ids", errors="ignore").rename_dims(
@@ -420,7 +439,7 @@ def batch_compute_pdf_bathy(
     reference_grid = _grid(reference)
     histogram_grid = _grid(ds_lr)
     if reference_grid is None:
-        raise ValueError("diff-regridded.zarr has no HEALPix grid (cell_ids level)")
+        raise ValueError("the regridded diff has no HEALPix grid (cell_ids level)")
     if histogram_grid is None:
         raise ValueError(
             "the bathymetry histogram has no HEALPix grid attributes; recompute it"
@@ -428,8 +447,10 @@ def batch_compute_pdf_bathy(
         )
     if not _same_grid(histogram_grid, reference_grid):
         raise ValueError(
-            "the bathymetry histogram and diff-regridded.zarr use different grids: "
-            f"{histogram_grid} != {reference_grid}"
+            "the bathymetry histogram and the regridded diff use different grids: "
+            f"{histogram_grid} != {reference_grid} (an ellipsoid of None is not "
+            "recorded, e.g. a store of an earlier version computed on a sphere: "
+            "record it in the cell_ids attributes of that store)"
         )
 
     if ds_lr.attrs.get("bathy_histogram_version") != _HISTOGRAM_VERSION:
@@ -444,7 +465,7 @@ def batch_compute_pdf_bathy(
     if missing_time.size:
         raise ValueError(
             f"{missing_time.size} time step(s) of the tag are not in"
-            f" diff-regridded.zarr, e.g. {missing_time[0]}"
+            f" the regridded diff, e.g. {missing_time[0]}"
         )
     reference = reference[["XE"]].sel(time=tag_time)
 

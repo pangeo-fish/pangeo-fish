@@ -107,6 +107,7 @@ Emission Computations
    acoustic.emission_probability
    pdf.normal
    pdf.combine_emission_pdf
+   pdf.neutralize_missing_terms
    diff.diff_z
    bathy.sample_max_depth
 
@@ -287,3 +288,56 @@ Dry Cells
    count_dry_cells
    mask_dry_cells
    DryCellWarning
+
+Outputs of a run
+----------------
+.. currentmodule:: pangeo_fish.runstore
+.. autosummary::
+   :toctree: generated
+
+   run_path
+   experiment_id
+   run_location
+   files_root
+   write_step
+   open_step
+   open_terms
+   open_run
+   write_source
+   open_source
+   write_parameters
+   read_parameters
+   write_resampling_info
+   read_resampling_info
+   write_tracks
+   read_tracks
+   consolidate_run
+   index_project
+   open_project
+   variant_path
+   prepare_run
+   delete_run
+   RunStoreError
+   RunExistsError
+
+HEALPix Zarr stores
+-------------------
+.. currentmodule:: pangeo_fish.storage
+.. autosummary::
+   :toctree: generated
+
+   write_healpix_zarr
+   open_healpix_zarr
+   with_dggs_metadata
+   prepare_dggs_zarr
+   write_plain_zarr
+
+.. currentmodule:: pangeo_fish.dggs
+.. autosummary::
+   :toctree: generated
+
+   canonical_ellipsoid
+   grid_ellipsoid
+   grid_attrs
+   with_grid_attrs
+   with_cf_attrs

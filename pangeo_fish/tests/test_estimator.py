@@ -184,18 +184,93 @@ def test_removed_predictor_reported_before_converting_the_emission(
         _build_estimator(sample_dataset, str(tmp_path), None)
 
 
-def test_updown_predictor_without_ellipsoid_uses_a_sphere(sample_dataset):
-    """Numpy cell ids and a grid without an ellipsoid: treated as a sphere."""
+def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset):
+    """Numpy cell ids and a grid without an ellipsoid: the default ellipsoid."""
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+    from pangeo_fish.hmm.prediction import UpDownGaussian1DHealpix
+
+    with pytest.warns(MissingEllipsoidWarning):
+        predictor = UpDownGaussian1DHealpix(
+            cell_ids=sample_dataset["cell_ids"].data,
+            grid_info=sample_dataset.dggs.grid_info,
+            sigma=0.05,
+        )
+    assert predictor.ellipsoid == "WGS84"
+
+    # the default is the explicit WGS84 predictor, not something else
+    explicit = UpDownGaussian1DHealpix(
+        cell_ids=sample_dataset["cell_ids"].data,
+        grid_info=sample_dataset.dggs.grid_info,
+        sigma=0.05,
+        ellipsoid="WGS84",
+    )
+    state = sample_dataset["initial"].values
+    np.testing.assert_array_equal(predictor.predict(state), explicit.predict(state))
+
+
+@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+@pytest.mark.parametrize(
+    "class_name", ["UpDownGaussian1DHealpix", "OldUpDownGaussian1DHealpix"]
+)
+def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
+    sample_dataset, class_name, ellipsoid
+):
+    """Numpy cell ids have no attributes: the ellipsoid is the one of the grid_info."""
+    import warnings
+    from dataclasses import replace
+
+    from pangeo_fish.hmm import prediction
+
+    cls = getattr(prediction, class_name)
+    grid_info = replace(sample_dataset.dggs.grid_info, ellipsoid=ellipsoid)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no MissingEllipsoidWarning
+        predictor = cls(
+            cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=0.05
+        )
+    assert predictor.ellipsoid == ellipsoid
+
+    explicit = cls(
+        cell_ids=sample_dataset["cell_ids"].data,
+        grid_info=grid_info,
+        sigma=0.05,
+        ellipsoid=ellipsoid,
+    )
+    state = sample_dataset["initial"].values
+    np.testing.assert_array_equal(predictor.predict(state), explicit.predict(state))
+
+
+# Mass of one prediction of the ``initial`` impulse, measured on 2026-11-30 (the same
+# with xdggs 0.6.0 and 0.7.0). An UpDownGaussian1DHealpix prediction does not
+# conserve the mass: the gather of healpix_analyse is row-normalised, which keeps a
+# constant field and not the mass. On a sphere the mass is kept for a small sigma and
+# grows with sigma; on WGS84 the stencil points are not on the cell centres and the
+# mass is larger (+0.6 % already at sigma = 0.05). This records the present behaviour,
+# it is not a requirement: if healpix_analyse changes, update the values (and see
+# the note on the likelihood in the review of 2026-11-30) rather than loosening them.
+# The sphere at sigma = 0.2 is left out: its mass depends on the platform (1.149735
+# on macOS, 1.157765 on the Linux runners of the CI, same package versions).
+@pytest.mark.parametrize(
+    ("ellipsoid", "sigma", "mass"),
+    [
+        ("sphere", 0.05, 1.000001),
+        ("sphere", 0.1, 1.026657),
+        ("WGS84", 0.05, 1.006250),
+        ("WGS84", 0.1, 1.031347),
+        ("WGS84", 0.2, 1.164211),
+    ],
+)
+def test_updown_predictor_mass(sample_dataset, ellipsoid, sigma, mass):
     from pangeo_fish.hmm.prediction import UpDownGaussian1DHealpix
 
     predictor = UpDownGaussian1DHealpix(
         cell_ids=sample_dataset["cell_ids"].data,
         grid_info=sample_dataset.dggs.grid_info,
-        sigma=0.001,
+        sigma=sigma,
+        ellipsoid=ellipsoid,
     )
-    assert predictor.ellipsoid == "sphere"
     state = sample_dataset["initial"].values
-    np.testing.assert_allclose(predictor.predict(state).sum(), 1.0, rtol=1e-3)
+    np.testing.assert_allclose(predictor.predict(state).sum(), mass, rtol=1e-5)
 
 
 @pytest.mark.parametrize("factory", [None, "missing"])
