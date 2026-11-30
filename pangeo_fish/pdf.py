@@ -72,7 +72,9 @@ def neutralize_missing_terms(
     mask_var="mask",
     infer=True,
     infer_exclude=("acoustic",),
+    sparse_terms=("acoustic",),
     max_missing_fraction=0.5,
+    keep_inferred_flags=False,
 ):
     """Give the time steps without evidence a neutral (constant) factor.
 
@@ -103,16 +105,29 @@ def neutralize_missing_terms(
         This reads the term once to get a boolean per time step.
     infer_exclude : sequence of str
         Terms whose evidence is never inferred from NaN.
+    sparse_terms : sequence of str, default: ("acoustic",)
+        Terms that normally have evidence on few time steps only (acoustic
+        detections with ``nondetections="ignore"``). Their ``has_<term>`` flag is
+        trusted: they are neutralised without a warning and are exempt from
+        ``max_missing_fraction``.
     max_missing_fraction : float, default: 0.5
         Raise a ``ValueError`` when more than this fraction of the time steps of a
-        term has no evidence: a term that is missing almost everywhere is most
-        likely misaligned in time, not missing on a few days.
+        term (other than ``sparse_terms``) has no evidence: a term that is missing
+        almost everywhere is most likely misaligned in time, not missing on a few
+        days.
+    keep_inferred_flags : bool, default: False
+        Also return the flags that were inferred from NaN as ``has_<term>``
+        coordinates. They are off by default: an inferred flag is a function of the
+        data of the moment, so saving it next to the terms (e.g. in a run store)
+        leaves a stale flag behind when the term is computed again, and a later
+        call would read it as written by the producer.
 
     Returns
     -------
     xarray.Dataset
-        ``raw`` with the neutralised terms and, for each term that was checked, a
-        time coordinate ``has_<term>`` (1 = evidence, 0 = neutralised).
+        ``raw`` with the neutralised terms. The flags written by the producers
+        (``has_<term>``, 1 = evidence, 0 = neutralised) are left as they are; the
+        flags inferred from NaN are not added, unless ``keep_inferred_flags``.
 
     Warns
     -----
@@ -120,6 +135,7 @@ def neutralize_missing_terms(
         With the number of neutralised time steps for each term.
     """
     exclude = set(more_itertools.always_iterable(exclude))
+    sparse_terms = set(more_itertools.always_iterable(sparse_terms))
     out = raw
     for name in list(raw.data_vars):
         term = raw[name]
@@ -129,7 +145,8 @@ def neutralize_missing_terms(
         flag_name = f"has_{name}"
         spatial = [d for d in term.dims if d != "time"]
         mask = _usable_mask(raw, term, mask_var)
-        if flag_name in raw.variables:
+        from_producer = flag_name in raw.variables
+        if from_producer:
             flag = raw[flag_name]
             if flag.dims != ("time",):
                 raise ValueError(f"{flag_name} must only have the time dimension")
@@ -142,23 +159,29 @@ def neutralize_missing_terms(
 
         n_missing = int((~has).sum())
         n_time = has.sizes["time"]
+        sparse = name in sparse_terms
         if n_missing:
-            if n_missing > max_missing_fraction * n_time:
+            if not sparse and n_missing > max_missing_fraction * n_time:
                 raise ValueError(
                     f"'{name}' has no evidence at {n_missing} of {n_time} time steps "
                     f"(more than max_missing_fraction={max_missing_fraction}). Check "
                     "that its time axis matches the one of the other terms."
                 )
-            warnings.warn(
-                f"neutralize_missing_terms: '{name}' has no evidence at {n_missing} "
-                f"of {n_time} time steps. They get a constant factor on the ocean "
-                "cells: this term has no effect there.",
-                UserWarning,
-                stacklevel=2,
-            )
+            if not sparse:
+                warnings.warn(
+                    f"neutralize_missing_terms: '{name}' has no evidence at "
+                    f"{n_missing} of {n_time} time steps. They get a constant factor "
+                    "on the ocean cells: this term has no effect there.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             keep = has if mask is None else (has | ~mask)
             out = out.assign({name: term.where(keep, 1.0)})
-        out = out.assign_coords({flag_name: has.astype(int)})
+        if from_producer:
+            out = out.assign_coords({flag_name: has.astype(int)})
+        elif keep_inferred_flags:
+            out = out.assign_coords({flag_name: has.astype(int)})
+            out[flag_name].attrs["source"] = "inferred"
 
     return out
 

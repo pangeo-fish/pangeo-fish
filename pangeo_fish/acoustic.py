@@ -293,7 +293,7 @@ def emission_probability(
     buffer_size : pint.Quantity
         The size of the buffer around each station. Must be given in
         a length unit.
-    nondetections : {"mask", "ignore"}, default: "mask"
+    nondetections : {"mask", "ignore"}, default: "ignore"
         How to deal with non-detections in time slices without detections:
 
         - "mask": set the buffer around stations without detections to ``0``.

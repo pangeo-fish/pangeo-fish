@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 import scipy.stats
@@ -147,8 +149,13 @@ def test_neutralize_infers_all_nan_time_step():
     np.testing.assert_array_equal(actual["pdf"].values[1, :, 0], [1, 1, 1, np.nan])
     np.testing.assert_array_equal(actual["pdf"].values[0], ds["pdf"].values[0])
     xr.testing.assert_identical(_without_flags(actual["pdf_bathy"]), ds["pdf_bathy"])
-    np.testing.assert_array_equal(actual["has_pdf"], [1, 0, 1])
-    assert "has_pdf_bathy" in actual.coords
+    # a flag inferred from NaN is not returned: it would go stale once saved
+    assert not [c for c in actual.coords if str(c).startswith("has_")]
+    with pytest.warns(UserWarning, match="no evidence"):
+        inferred = neutralize_missing_terms(ds, keep_inferred_flags=True)
+    np.testing.assert_array_equal(inferred["has_pdf"], [1, 0, 1])
+    assert "has_pdf_bathy" in inferred.coords
+    assert inferred["has_pdf"].attrs["source"] == "inferred"
 
 
 def test_neutralize_keeps_partial_nan_day():
@@ -157,7 +164,7 @@ def test_neutralize_keeps_partial_nan_day():
         bathy=[[1.0, 1.0, 1.0, np.nan]] * 2,
     )
 
-    actual = neutralize_missing_terms(ds)  # no warning: nothing to neutralise
+    actual = neutralize_missing_terms(ds, keep_inferred_flags=True)  # nothing to do
 
     xr.testing.assert_identical(_without_flags(actual["pdf"]), _without_flags(ds["pdf"]))
     np.testing.assert_array_equal(actual["has_pdf"], [1, 1])
@@ -252,7 +259,8 @@ def test_combine_neutral_keeps_the_other_terms_evidence():
     np.testing.assert_allclose(
         actual["pdf_normalized"].values[0, :, 0], [0.5, 0.3, 0.2, np.nan]
     )
-    np.testing.assert_array_equal(actual["has_pdf"], [1, 0])
+    # inferred from NaN: not returned
+    assert "has_pdf" not in actual.coords
     assert "has_pdf" not in actual.data_vars
 
 
@@ -302,3 +310,52 @@ def test_combine_validates_arguments():
         combine_emission_pdf(ds, missing="fill")
     with pytest.raises(ValueError, match="on_contradiction"):
         combine_emission_pdf(ds, on_contradiction="ignore")
+
+
+def test_neutralize_producer_flag_is_returned_unchanged():
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan], [0.1, 0.1, 0.8, np.nan]],
+        bathy=[[1.0, 1.0, 1.0, np.nan]] * 2,
+        has_pdf=("time", [1, 0]),
+    )
+    with pytest.warns(UserWarning):
+        actual = neutralize_missing_terms(ds)
+    np.testing.assert_array_equal(actual["has_pdf"], [1, 0])
+    assert "has_pdf_bathy" not in actual.coords
+
+
+def test_neutralize_sparse_acoustic_is_exempt_from_the_missing_fraction():
+    # acoustic with nondetections="ignore": evidence on 1 day out of 5 is normal
+    nan = [np.nan] * 4
+    uniform = [1 / 3, 1 / 3, 1 / 3, np.nan]
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan]] * 5, bathy=[[1.0, 1.0, 1.0, np.nan]] * 5
+    ).assign(
+        acoustic=(
+            ("time", "latitude", "longitude"),
+            np.array([[0.7, 0.2, 0.1, np.nan], uniform, uniform, uniform, uniform])[
+                ..., None
+            ],
+        ),
+        has_acoustic=("time", [1, 0, 0, 0, 0]),
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        actual = neutralize_missing_terms(ds)
+        combined = combine_emission_pdf(ds, missing="neutral")
+
+    np.testing.assert_array_equal(actual["has_acoustic"], [1, 0, 0, 0, 0])
+    np.testing.assert_array_equal(actual["acoustic"].values[1, :, 0], [1, 1, 1, np.nan])
+    np.testing.assert_allclose(
+        combined["pdf_normalized"].values[0, :, 0],
+        [0.35 / 0.43, 0.06 / 0.43, 0.02 / 0.43, np.nan],
+    )
+
+    # ... but the check still applies to the other terms
+    ds = ds.assign(has_pdf=("time", [1, 0, 0, 0, 1]))
+    with pytest.raises(ValueError, match="max_missing_fraction"):
+        neutralize_missing_terms(ds)
+    # and sparse_terms can be emptied to check acoustic too
+    with pytest.raises(ValueError, match="'acoustic'"):
+        neutralize_missing_terms(ds.drop_vars("has_pdf"), sparse_terms=())
