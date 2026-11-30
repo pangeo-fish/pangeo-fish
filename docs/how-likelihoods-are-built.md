@@ -160,7 +160,7 @@ That check raises a `ValueError` when a time step has no positive mass (`NaN`, 0
 ### Time steps without evidence: `missing="neutral"`
 
 By default (`missing="keep"`) a term that is `NaN` on a time step makes the whole product `NaN` there.
-With `combine_emission_pdf(..., missing="neutral")` a time step *without evidence* for a term gets the constant 1.0 on the ocean cells before the product.
+With `combine_emission_pdf(..., missing="neutral")` a time step _without evidence_ for a term gets the constant 1.0 on the ocean cells before the product.
 After the normalisation that term then neither favours nor penalises any cell, and the other terms decide.
 Land (outside `mask`) is not touched.
 Nothing changes unless you ask for it.
