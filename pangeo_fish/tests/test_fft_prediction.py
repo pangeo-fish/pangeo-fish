@@ -127,3 +127,20 @@ def test_numpy_cell_ids_without_ellipsoid():
             sigma=0.02,
         )
     assert predictor.ellipsoid == "WGS84"
+
+
+@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+def test_numpy_cell_ids_read_the_ellipsoid_of_the_grid_info(ellipsoid):
+    """No attributes on numpy cell ids: the grid_info records the ellipsoid."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no MissingEllipsoidWarning
+        predictor = FFTGaussian1DHealpix(
+            cell_ids=np.asarray(_patch(8).data),
+            grid_info=HealpixInfo(
+                level=8, indexing_scheme="nested", ellipsoid=ellipsoid
+            ),
+            sigma=0.02,
+        )
+    assert predictor.ellipsoid == ellipsoid

@@ -208,6 +208,38 @@ def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset)
     np.testing.assert_array_equal(predictor.predict(state), explicit.predict(state))
 
 
+@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+@pytest.mark.parametrize(
+    "class_name", ["UpDownGaussian1DHealpix", "OldUpDownGaussian1DHealpix"]
+)
+def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
+    sample_dataset, class_name, ellipsoid
+):
+    """Numpy cell ids have no attributes: the ellipsoid is the one of the grid_info."""
+    import warnings
+    from dataclasses import replace
+
+    from pangeo_fish.hmm import prediction
+
+    cls = getattr(prediction, class_name)
+    grid_info = replace(sample_dataset.dggs.grid_info, ellipsoid=ellipsoid)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no MissingEllipsoidWarning
+        predictor = cls(
+            cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=0.05
+        )
+    assert predictor.ellipsoid == ellipsoid
+
+    explicit = cls(
+        cell_ids=sample_dataset["cell_ids"].data,
+        grid_info=grid_info,
+        sigma=0.05,
+        ellipsoid=ellipsoid,
+    )
+    state = sample_dataset["initial"].values
+    np.testing.assert_array_equal(predictor.predict(state), explicit.predict(state))
+
+
 # Mass of one prediction of the ``initial`` impulse, measured on 2026-11-30 (the same
 # with xdggs 0.6.0 and 0.7.0). An UpDownGaussian1DHealpix prediction does not
 # conserve the mass: the gather of healpix_analyse is row-normalised, which keeps a

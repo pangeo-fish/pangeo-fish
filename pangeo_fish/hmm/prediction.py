@@ -10,7 +10,25 @@ from tlz.functoolz import curry
 from xarray.namedarray._typing import _arrayfunction_or_api as _ArrayLike
 from xdggs.grid import DGGSInfo
 
-from pangeo_fish.dggs import canonical_ellipsoid
+from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
+
+
+def _predictor_ellipsoid(ellipsoid, cell_ids, grid_info):
+    """The ellipsoid a predictor works on.
+
+    In order: the explicit argument, the ellipsoid recorded in ``grid_info``
+    (the usual call passes numpy ``cell_ids``, which have no attributes), and
+    the attribute of ``cell_ids``. A grid that records none gets the default
+    ellipsoid, with a :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
+    """
+    if ellipsoid is None:
+        ellipsoid = getattr(grid_info, "ellipsoid", None)
+    if ellipsoid is None:
+        attrs = getattr(cell_ids, "attrs", {})
+        ellipsoid = attrs.get("ellipsoid") or None
+    if ellipsoid is None:
+        return resolve_ellipsoid(None, stacklevel=3)
+    return canonical_ellipsoid(ellipsoid)
 
 
 def _is_wgs84(ellipsoid):
@@ -219,12 +237,9 @@ class OldUpDownGaussian1DHealpix(Predictor):
         radius = int(np.ceil(3 * sigma_opt))
         if self.kernel_sz is None:
             self.kernel_sz = 2 * radius + 1
-        if self.ellipsoid is None:
-            # as in FFTGaussian1DHealpix: numpy cell ids have no attrs, and a
-            # grid without an ellipsoid gets the default one
-            attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or None
-        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
+        self.ellipsoid = _predictor_ellipsoid(
+            self.ellipsoid, self.cell_ids, self.grid_info
+        )
         # --- 1. Build the multi-resolution operator ---
         self.layer = LargeConv(
             level=self.grid_info.level,
@@ -477,12 +492,9 @@ class UpDownGaussian1DHealpix(Predictor):
     def __post_init__(self):
         nside = 2**self.grid_info.level
 
-        if self.ellipsoid is None:
-            # as in FFTGaussian1DHealpix: numpy cell ids have no attrs, and a
-            # grid without an ellipsoid gets the default one
-            attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or None
-        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
+        self.ellipsoid = _predictor_ellipsoid(
+            self.ellipsoid, self.cell_ids, self.grid_info
+        )
 
         # Nominal fine-resolution kernel size: radius = 3 * sigma (in pixels)
         if self.kernel_sz is None:
@@ -656,10 +668,9 @@ class FFTGaussian1DHealpix(Predictor):
         level = self.grid_info.level
         nside = 2**level
         np_dtype = np.float64 if self.dtype == torch.float64 else np.float32
-        if self.ellipsoid is None:
-            attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or None
-        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
+        self.ellipsoid = _predictor_ellipsoid(
+            self.ellipsoid, self.cell_ids, self.grid_info
+        )
 
         # Projected pixel size, passed explicitly to LocalFFT so that the
         # radians -> pixels conversion is exact in the projected plane.
