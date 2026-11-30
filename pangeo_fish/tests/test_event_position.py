@@ -299,3 +299,42 @@ class TestComputeEmissionPdf:
 
         with pytest.raises(ValueError, match="no end event.*'fish_death'"):
             self._final(ds, events)
+
+
+class TestTemperatureEvidenceFlag:
+    kwargs = dict(differences_std=1.0, initial_std=1e-5, recapture_std=1e-5)
+
+    def _emission(self, nan_steps=()):
+        ds = _grid()
+        diff_ds = _diff_ds(ds)
+        diff = diff_ds["diff"].copy()
+        for step in nan_steps:
+            diff[{"time": step}] = np.nan
+        events = _events(_latlon(_ocean_point(ds)), (np.nan, np.nan))
+        emission, _ = helpers.compute_emission_pdf(
+            diff_ds=diff_ds.assign(diff=diff),
+            events_ds=events,
+            check_positions=False,
+            **self.kwargs,
+        )
+        return emission.compute()
+
+    def test_flag_marks_steps_without_difference(self):
+        emission = self._emission(nan_steps=[1])
+        assert emission["has_pdf"].dims == ("time",)
+        assert emission["has_pdf"].values.tolist() == [1, 0, 1]
+
+    def test_flag_is_one_everywhere_with_complete_data(self):
+        assert self._emission()["has_pdf"].values.tolist() == [1, 1, 1]
+
+    def test_neutral_combine_fills_the_missing_step(self):
+        from pangeo_fish.pdf import combine_emission_pdf
+
+        emission = self._emission(nan_steps=[1])
+        with pytest.warns(UserWarning, match="no evidence"):
+            combined = combine_emission_pdf(emission, missing="neutral")
+        step = combined["pdf_normalized"].isel(time=1).where(emission["mask"] > 0)
+        values = step.dropna("cells").values
+        assert values.size > 0
+        np.testing.assert_allclose(values, values[0])
+        np.testing.assert_allclose(values.sum(), 1.0)
