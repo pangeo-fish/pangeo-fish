@@ -944,7 +944,10 @@ def merge_tide_with_total(target_root, storage_options=None):
       likelihood over that day's available cells, so that unknown cells are
       neither favoured nor penalised against the known ones.
 
-    Older HEALPix stores without an ellipsoid attribute use the spherical grid.
+    A HEALPix store without an ellipsoid attribute (an older store, computed on a
+    sphere) is read with the default ellipsoid, WGS84, and a
+    :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`: record ``"sphere"`` in its
+    ``cell_ids`` attributes to compare it as what it is.
 
     Parameters
     ----------

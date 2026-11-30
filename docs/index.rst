@@ -8,6 +8,7 @@ Welcome to pangeo-fish's documentation!
     pangeo-notebook
     format
     how-likelihoods-are-built
+    ellipsoid
     copernicus-models
     choosing-conv-method
     depth-diagnostics
