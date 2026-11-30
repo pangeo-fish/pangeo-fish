@@ -493,8 +493,8 @@ def test_sparse_acoustic_with_some_detections_is_silent():
 
 
 def test_combine_product_carries_no_term_flags():
-    """The flags describe single terms: a ``has_pdf_temperature`` of the temperature alone
-    must not stay on the product, whatever the flags are called."""
+    """The flags describe single terms: a ``has_pdf_temperature`` of the temperature
+    alone must not stay on the product, whatever the flags are called."""
     nan = [np.nan] * 4
     ds = _terms(
         temp=[[0.5, 0.3, 0.2, np.nan], nan, [0.4, 0.4, 0.2, np.nan]],
@@ -557,8 +557,8 @@ def test_default_path_does_not_multiply_has_data_variables():
 _FLAGS = {"pdf": "has_pdf_temperature", "acoustic": "has_pdf_acoustic"}
 
 
-def _disjoint(name, start, flag=None):
-    values = np.random.default_rng(0).random((5, 3, 1))
+def _disjoint(name, start, flag=None, seed=0):
+    values = np.random.default_rng(seed).random((5, 3, 1))
     ds = xr.Dataset(
         {name: (("time", "latitude", "longitude"), values)},
         coords={
@@ -567,11 +567,14 @@ def _disjoint(name, start, flag=None):
             "longitude": [0],
         },
     )
-    return ds if flag is None else ds.assign_coords({_FLAGS.get(name, f"has_{name}"): ("time", flag)})
+    if flag is None:
+        return ds
+    return ds.assign_coords({_FLAGS.get(name, f"has_{name}"): ("time", flag)})
 
 
 @pytest.mark.parametrize(
-    "other", [_disjoint("pdf_bathy", 5), _disjoint("acoustic", 5, [1] * 5)]
+    "other",
+    [_disjoint("pdf_bathy", 5, seed=1), _disjoint("acoustic", 5, [1] * 5, seed=1)],
 )
 def test_terms_on_disjoint_time_axes_warn(other):
     # an outer join of two terms on shifted axes makes each of them missing at
@@ -582,7 +585,18 @@ def test_terms_on_disjoint_time_axes_warn(other):
 
     with pytest.warns(UserWarning, match="never have evidence at the same time"):
         actual = combine_emission_pdf(ds, missing="neutral")
-    assert "pdf_normalized" in actual
+
+    # where a term has evidence, the product is that term alone, normalised (the
+    # other one has the neutral factor there): steps 0-4 are `pdf`, 5-9 the other
+    def normalised(values):
+        return values / values.sum(axis=(1, 2), keepdims=True)
+
+    first = _disjoint("pdf", 0, seed=0)["pdf"].values
+    second = _disjoint("pdf_bathy", 5, seed=1)["pdf_bathy"].values
+    result = actual["pdf_normalized"].transpose("time", "latitude", "longitude")
+    np.testing.assert_array_equal(result["time"], np.arange(10))
+    np.testing.assert_allclose(result.values[:5], normalised(first))
+    np.testing.assert_allclose(result.values[5:], normalised(second))
 
 
 def test_overlapping_terms_do_not_raise():

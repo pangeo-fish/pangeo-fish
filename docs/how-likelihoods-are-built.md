@@ -176,7 +176,8 @@ Nothing changes unless you ask for it.
   Its evidence is never inferred from `NaN` either, since an all-`NaN` acoustic step with a detection is a contradiction (a receiver without a grid cell in range), not a missing day.
 - **Checks.**
   `neutralize_missing_terms` raises a `ValueError` when a term has no evidence at more than `max_missing_fraction` (0.5) of the time steps, which looks like a time axis that does not match (a shift, another year), not like missing days.
-  It only warns when the terms never have evidence at the same time step (their time axes do not overlap), and goes on.
+  When the terms never have evidence at the same time step (their time axes do not overlap) it warns, and it goes on only if the other checks let it: a term missing at more than `max_missing_fraction` of the time steps, or a sparse term whose flag is undefined at more than that fraction (for example acoustic computed for other times, joined on these), still raises the `ValueError`.
+  Terms on shifted axes usually trip one of these, so the warning alone is the outcome only when no term is missing at more than half of the time steps.
   A flag that is undefined (`NaN`, after a join with another time axis) counts as missing, and a sparse term without evidence anywhere warns.
   Each neutralised term gets a `UserWarning` with the number of time steps.
   With `missing="neutral"`, `combine_emission_pdf` also reports the time steps whose product has no mass although every term had evidence (the terms contradict each other); `on_contradiction="error"` makes that an error.
