@@ -1,8 +1,9 @@
 import numpy as np
+import pytest
 import scipy.stats
 import xarray as xr
 
-from pangeo_fish.pdf import combine_emission_pdf, normal
+from pangeo_fish.pdf import combine_emission_pdf, neutralize_missing_terms, normal
 
 
 def test_single_emission_with_final():
@@ -105,3 +106,199 @@ def test_normal_with_array_parameters():
     np.testing.assert_allclose(
         actual.values, scipy.stats.norm.pdf(0, 0, std.values)[:, None].repeat(3, 1)
     )
+
+
+def _without_flags(da):
+    return da.drop_vars([c for c in da.coords if str(c).startswith("has_")])
+
+
+def _terms(temp, bathy, mask=(True, True, True, False), **coords):
+    """Two terms on (time, latitude, longitude=1) with a land cell (last latitude)."""
+    n_lat = len(mask)
+    return xr.Dataset(
+        {
+            "pdf": (("time", "latitude", "longitude"), np.array(temp, float)[..., None]),
+            "pdf_bathy": (
+                ("time", "latitude", "longitude"),
+                np.array(bathy, float)[..., None],
+            ),
+            "mask": (("latitude", "longitude"), np.array(mask)[:, None]),
+        },
+        coords={
+            "time": np.arange(len(temp)),
+            "latitude": np.arange(n_lat),
+            "longitude": [0],
+        }
+        | coords,
+    )
+
+
+def test_neutralize_infers_all_nan_time_step():
+    nan = [np.nan] * 4
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan], nan, [0.1, 0.1, 0.8, np.nan]],
+        bathy=[[1.0, 1.0, 2.0, np.nan]] * 3,
+    )
+
+    with pytest.warns(UserWarning, match="'pdf' has no evidence at 1 of 3"):
+        actual = neutralize_missing_terms(ds)
+
+    # ocean cells get 1.0, land stays NaN, other days and other terms are untouched
+    np.testing.assert_array_equal(actual["pdf"].values[1, :, 0], [1, 1, 1, np.nan])
+    np.testing.assert_array_equal(actual["pdf"].values[0], ds["pdf"].values[0])
+    xr.testing.assert_identical(_without_flags(actual["pdf_bathy"]), ds["pdf_bathy"])
+    np.testing.assert_array_equal(actual["has_pdf"], [1, 0, 1])
+    assert "has_pdf_bathy" in actual.coords
+
+
+def test_neutralize_keeps_partial_nan_day():
+    ds = _terms(
+        temp=[[0.5, np.nan, np.nan, np.nan], [0.2, 0.3, 0.5, np.nan]],
+        bathy=[[1.0, 1.0, 1.0, np.nan]] * 2,
+    )
+
+    actual = neutralize_missing_terms(ds)  # no warning: nothing to neutralise
+
+    xr.testing.assert_identical(_without_flags(actual["pdf"]), _without_flags(ds["pdf"]))
+    np.testing.assert_array_equal(actual["has_pdf"], [1, 1])
+
+
+def test_neutralize_uses_the_flag_of_the_producer():
+    # all-NaN day but flagged as evidence: a contradiction, not a missing day
+    nan = [np.nan] * 4
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan], nan],
+        bathy=[[1.0, 1.0, 1.0, np.nan]] * 2,
+        has_pdf=("time", [1, 1]),
+    )
+    actual = neutralize_missing_terms(ds)
+    xr.testing.assert_identical(_without_flags(actual["pdf"]), _without_flags(ds["pdf"]))
+
+    # all-valid day but flagged as no evidence: neutralised
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan], [0.1, 0.1, 0.8, np.nan], [0.2, 0.2, 0.6, np.nan]],
+        bathy=[[1.0, 1.0, 1.0, np.nan]] * 3,
+        has_pdf=("time", [1, 0, 1]),
+    )
+    with pytest.warns(UserWarning, match="1 of 3"):
+        actual = neutralize_missing_terms(ds)
+    np.testing.assert_array_equal(actual["pdf"].values[1, :, 0], [1, 1, 1, np.nan])
+
+
+def test_neutralize_never_infers_acoustic():
+    nan = [np.nan] * 4
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan]] * 2, bathy=[[1.0, 1.0, 1.0, np.nan]] * 2
+    ).assign(acoustic=(("time", "latitude", "longitude"), np.array([nan, nan])[..., None]))
+
+    actual = neutralize_missing_terms(ds)
+
+    assert np.isnan(actual["acoustic"]).all()
+    assert "has_acoustic" not in actual.coords
+
+
+def test_neutralize_raises_when_the_term_is_missing_almost_everywhere():
+    nan = [np.nan] * 4
+    ds = _terms(temp=[nan, nan, [0.5, 0.3, 0.2, np.nan]], bathy=[[1.0] * 3 + [np.nan]] * 3)
+
+    with pytest.raises(ValueError, match="max_missing_fraction"):
+        neutralize_missing_terms(ds)
+
+    with pytest.warns(UserWarning):
+        neutralize_missing_terms(ds, max_missing_fraction=1.0)
+
+
+def test_neutralize_flag_must_be_daily():
+    ds = _terms(temp=[[0.5, 0.3, 0.2, np.nan]], bathy=[[1.0, 1.0, 1.0, np.nan]]).assign(
+        has_pdf=(("time", "latitude"), np.ones((1, 4)))
+    )
+    with pytest.raises(ValueError, match="only have the time dimension"):
+        neutralize_missing_terms(ds)
+
+
+def test_neutralize_ignores_a_placeholder_mask():
+    nan = [np.nan] * 2
+    ds = xr.Dataset(
+        {
+            "pdf": (("time", "latitude", "longitude"), np.array([nan, [0.4, 0.6]])[..., None]),
+            "mask": (("dummy",), np.array([0])),
+        },
+        coords={"time": [0, 1], "latitude": [0, 1], "longitude": [0]},
+    )
+    with pytest.warns(UserWarning, match="1 of 2"):
+        actual = neutralize_missing_terms(ds)
+    np.testing.assert_array_equal(actual["pdf"].values[0, :, 0], [1, 1])
+
+
+def test_combine_neutral_keeps_the_other_terms_evidence():
+    nan = [np.nan] * 4
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan], nan],
+        bathy=[[1.0, 1.0, 1.0, np.nan], [0.0, 1.0, 3.0, np.nan]],
+    )
+
+    # historical behaviour: the NaN temperature wipes out the day
+    with np.errstate(all="ignore"):
+        keep = combine_emission_pdf(ds)
+    assert keep["pdf_normalized"].isnull().sel(time=1).all()
+
+    with pytest.warns(UserWarning, match="no evidence"):
+        actual = combine_emission_pdf(ds, missing="neutral")
+    # day 1: only the bathymetry counts (0, 1, 3) / 4
+    np.testing.assert_allclose(
+        actual["pdf_normalized"].values[1, :, 0], [0, 0.25, 0.75, np.nan]
+    )
+    # day 0 unchanged: 0.5, 0.3, 0.2 normalised
+    np.testing.assert_allclose(
+        actual["pdf_normalized"].values[0, :, 0], [0.5, 0.3, 0.2, np.nan]
+    )
+    np.testing.assert_array_equal(actual["has_pdf"], [1, 0])
+    assert "has_pdf" not in actual.data_vars
+
+
+def test_combine_neutral_applies_final_after_the_neutral_factor():
+    nan = [np.nan] * 4
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan], nan],
+        bathy=[[1.0, 1.0, 1.0, np.nan]] * 2,
+    ).assign(final=(("latitude", "longitude"), np.array([[0.0], [1.0], [0.0], [0.0]])))
+
+    with pytest.warns(UserWarning, match="no evidence"):
+        actual = combine_emission_pdf(ds, missing="neutral")
+
+    # last day: neutral temperature, so only ``final`` decides
+    np.testing.assert_allclose(
+        actual["pdf_normalized"].values[1, :, 0], [0, 1, 0, np.nan]
+    )
+
+
+def test_combine_neutral_reports_contradictions():
+    # with evidence in both terms, but on disjoint cells: the product is 0 everywhere
+    ds = _terms(
+        temp=[[1.0, 0.0, 0.0, np.nan], [1.0, 1.0, 0.0, np.nan]],
+        bathy=[[0.0, 1.0, 1.0, np.nan], [0.0, 0.0, 1.0, np.nan]],
+    )
+
+    with pytest.warns(UserWarning, match="no mass on the ocean cells at 2 of 2"):
+        combine_emission_pdf(ds, missing="neutral")
+
+    with pytest.raises(ValueError, match="no mass"):
+        combine_emission_pdf(ds, missing="neutral", on_contradiction="error")
+
+
+def test_combine_default_does_not_add_flags_or_check():
+    nan = [np.nan] * 4
+    ds = _terms(
+        temp=[[0.5, 0.3, 0.2, np.nan], nan], bathy=[[1.0, 1.0, 1.0, np.nan]] * 2
+    )
+    with np.errstate(all="ignore"):
+        actual = combine_emission_pdf(ds)
+    assert "has_pdf" not in actual.coords
+
+
+def test_combine_validates_arguments():
+    ds = _terms(temp=[[0.5, 0.3, 0.2, np.nan]], bathy=[[1.0, 1.0, 1.0, np.nan]])
+    with pytest.raises(ValueError, match="missing must be"):
+        combine_emission_pdf(ds, missing="fill")
+    with pytest.raises(ValueError, match="on_contradiction"):
+        combine_emission_pdf(ds, on_contradiction="ignore")

@@ -179,6 +179,37 @@ def test_emission_probability(detections, cf_time, dummy_tag, dummy_grid):
     assert actual_["acoustic"].notnull().any()
 
 
+@pytest.mark.parametrize("nondetections", ["ignore", "mask"])
+def test_emission_probability_evidence_flag(nondetections, dummy_tag, dummy_grid):
+    """``has_acoustic`` tells ``combine_emission_pdf(missing="neutral")`` which time
+    steps carry evidence: with "mask" a non-detection is evidence (excluded cells),
+    with "ignore" only a detection is."""
+    dummy_grid.cell_ids.attrs["lat"] = 0
+    dummy_grid.cell_ids.attrs["lon"] = 0
+
+    actual = emission_probability(
+        tag=dummy_tag,
+        grid=dummy_grid,
+        buffer_size=ureg.Quantity(1000, "m"),
+        nondetections=nondetections,
+        cell_ids="keep",
+        chunk_time=24,
+        dims=["cells"],
+    ).compute()
+
+    flag = actual["has_acoustic"]
+    assert flag.dims == ("time",)
+    assert set(np.unique(flag.values)) <= {0, 1}
+    if nondetections == "mask":
+        assert (flag == 1).all()
+    else:
+        # a time step without evidence is the uniform map
+        uniform = actual["acoustic"].where(actual["mask"] if "mask" in actual else True)
+        for t in np.flatnonzero(flag.values == 0):
+            values = uniform.isel(time=t).dropna("cells").values
+            np.testing.assert_allclose(values, values[0])
+
+
 @pytest.mark.parametrize("detection_unit", ["s", "us", "ns"])
 @pytest.mark.parametrize("bins_unit", ["us", "ns"])
 def test_count_detections_mixed_time_units(detection_unit, bins_unit):
