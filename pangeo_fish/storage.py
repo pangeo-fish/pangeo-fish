@@ -2,6 +2,8 @@
 
 from math import gcd
 
+from pangeo_fish.dggs import canonical_ellipsoid
+
 
 def write_time_blocks(ds, store, *, step):
     """Write bounded, chunk-aligned time regions and time-independent variables.
@@ -54,6 +56,10 @@ def _with_dggs_attrs(ds):
         }
         if attrs.get("ellipsoid") is not None:
             grid_attrs["ellipsoid"] = attrs["ellipsoid"]
+
+    # xdggs 0.7 gives the parameters of the ellipsoid, xdggs 0.6 its name
+    if grid_attrs.get("ellipsoid") is not None:
+        grid_attrs["ellipsoid"] = canonical_ellipsoid(grid_attrs["ellipsoid"])
 
     ds = ds.copy()
     ds["cell_ids"].attrs.update(grid_attrs)

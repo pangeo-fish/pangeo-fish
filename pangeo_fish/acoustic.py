@@ -7,46 +7,30 @@ import healpix_geo as hpg
 import numpy as np
 import pandas as pd
 import xarray as xr
-from tlz.itertoolz import first
 from xhealpixify.conversions import geographic_to_cartesian
 
 from pangeo_fish import utils
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.healpy import (
-    astronomic_to_cartesian,
-    astronomic_to_cell_ids,
-    geographic_to_astronomic,
-)
-
-# en haut de acoustic.py
-_WGS84_E2 = 0.00669437999014  # excentricité² de WGS84
 
 
-def _unit_vector_to_lonlat(vector, ellipsoid):
-    """Cartesian vector -> lon/lat in degrees"""
-    if isinstance(ellipsoid, str) and ellipsoid.lower() == "sphere":
-        # comportement d'origine
-        lon, lat = hpg.cartesian_to_lonlat(
-            vector[0], vector[1], vector[2], ellipsoid=ellipsoid
-        )
-        return float(lon[0]), float(lat[0])
+def _unit_vector_to_lonlat(vector, ellipsoid=None):
+    """Station unit vector -> (lon, lat) in degrees, whatever the grid ellipsoid.
 
+    The station vectors are built from the deployment longitude and latitude on the
+    unit sphere (``geographic_to_cartesian``), so their spherical longitude and
+    latitude *are* the station coordinates. They are read back directly. On an
+    ellipsoidal grid the latitude is already the geodetic latitude that
+    ``healpix_geo`` expects: converting it a second time moved the station about
+    20 km towards the pole at mid-latitudes (0 at the equator).
+
+    ``ellipsoid`` is not used; it may be a name or the dictionary of parameters
+    that xdggs 0.7 resolves it to.
+    """
     x, y, z = (float(v) for v in vector)
-    n = np.sqrt(x * x + y * y + z * z)
-    x, y, z = x / n, y / n, z / n
-    lat_c = np.arcsin(np.clip(z / np.sqrt(x * x + y * y + z * z), -1.0, 1.0))
-    if isinstance(ellipsoid, str) and ellipsoid.lower() == "wgs84":
-        a = 6378137.0
-        e2 = _WGS84_E2
-        scale = a / np.sqrt(x * x + y * y + (1.0 - e2) * z * z)
-        lat = np.degrees(np.arctan(np.tan(lat_c) / (1.0 - _WGS84_E2)))
-        lon, lat = hpg.cartesian_to_lonlat(
-            x * scale, y * scale, z * scale, ellipsoid=ellipsoid
-        )
-        return float(lon[0]), float(lat[0])
-
-    else:
-        raise ValueError(f"unsupported ellipsoid: {ellipsoid!r}")
+    norm = np.sqrt(x * x + y * y + z * z)
+    lon = np.degrees(np.arctan2(y, x))
+    lat = np.degrees(np.arcsin(np.clip(z / norm, -1.0, 1.0)))
+    return float(lon), float(lat)
 
 
 def count_detections(detections, by):
@@ -70,10 +54,16 @@ def count_detections(detections, by):
     xarray.Dataset.groupby
     """
     if "bounds" in getattr(by, "dims", []):
-        if len(by.cf.bounds) != 1:
+        # cf_xarray lists the same bounds variable under every key of its
+        # coordinate (e.g. "time" and, with ``standard_name="time"``, "T"), so
+        # count the bounds variables, not the keys.
+        bounds_vars = sorted(
+            {name for names in by.cf.bounds.values() for name in names}
+        )
+        if len(bounds_vars) != 1:
             raise ValueError("cannot find a valid bounds variable")
 
-        bounds_var = first(by.cf.bounds.values())[0]
+        bounds_var = bounds_vars[0]
         bins_var = f"{bounds_var.removesuffix('_bounds')}_bins"
         by = bounds_to_bins(by)[bins_var]
 
@@ -124,7 +114,7 @@ def deployment_reception_masks(
     stations,
     grid,
     buffer_size,
-    method="recompute",
+    method="keep",
     dims=["cells"],
     ellipsoid=None,
 ):
@@ -137,28 +127,21 @@ def deployment_reception_masks(
         "lat": grid["cell_ids"].attrs.get("lat", 0),
         "lon": grid["cell_ids"].attrs.get("lon", 0),
     }
-    if method == "recompute":
-        phi, theta = geographic_to_astronomic(
-            lon=grid["longitude"], lat=grid["latitude"], rot=rot
+    if method != "keep":
+        raise ValueError(
+            f"method must be 'keep', got {method!r}: 'recompute' rebuilt the cell ids "
+            "from the rotated (x, y) grid of the legacy healpy grids and cannot work "
+            "with the HEALPix cells grids"
         )
 
-        cell_ids = astronomic_to_cell_ids(
-            nside=grid.attrs["nside"], theta=theta, phi=phi
-        ).assign_attrs(grid["cell_ids"].attrs)
+    cell_ids = grid["cell_ids"]
 
-        phi, theta = geographic_to_astronomic(
-            lon=stations["deploy_longitude"], lat=stations["deploy_latitude"], rot=rot
-        )
-        positions = astronomic_to_cartesian(theta=theta, phi=phi, dim="deployment_id")
-    elif method == "keep":
-        cell_ids = grid["cell_ids"]
-
-        positions = geographic_to_cartesian(
-            lon=stations["deploy_longitude"],
-            lat=stations["deploy_latitude"],
-            rot=rot,
-            dim="deployment_id",
-        )
+    positions = geographic_to_cartesian(
+        lon=stations["deploy_longitude"],
+        lat=stations["deploy_latitude"],
+        rot=rot,
+        dim="deployment_id",
+    )
 
     if dims == ["cells"]:
         masks = buffer_points_cells(
@@ -315,14 +298,11 @@ def emission_probability(
 
         - "mask": set the buffer around stations without detections to ``0``.
         - "ignore": all valid pixels are equally probable.
-    cell_ids : {"recompute", "keep"}, default: "keep"
-        How to deal with model cell ids for the computation of reception masks.
-
-    cell_ids : {"recompute", "keep"}, default: "recompute"
+    cell_ids : {"keep"}, default: "keep"
         How to deal with model cell ids for the computation of reception masks:
-
-        - "keep": use the cell ids given by the model. This is the more correct method.
-        - "recompute": recompute the cell ids based on the rotated lat / lon coords.
+        the cell ids given by the model are used. ``"recompute"`` (rebuilding the
+        cell ids from rotated lat / lon coordinates) is not supported on HEALPix
+        cells grids any more and raises a ``ValueError``.
 
     dims : list of str, default: None
         Dimensions to use: either ["x", "y"] or ["cells"]

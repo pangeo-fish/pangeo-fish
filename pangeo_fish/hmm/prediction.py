@@ -10,6 +10,16 @@ from tlz.functoolz import curry
 from xarray.namedarray._typing import _arrayfunction_or_api as _ArrayLike
 from xdggs.grid import DGGSInfo
 
+from pangeo_fish.dggs import canonical_ellipsoid
+
+
+def _is_wgs84(ellipsoid):
+    """Whether ``ellipsoid`` is WGS84, as a name or as the parameters of xdggs 0.7."""
+    try:
+        return canonical_ellipsoid(ellipsoid) == "WGS84"
+    except (ValueError, TypeError):
+        return False
+
 
 def gaussian_filter(X, sigma, **kwargs):
     if isinstance(X, da.Array) and X.npartitions > 1:
@@ -149,11 +159,10 @@ class GaussianHealpixAnalyse(Predictor):
             )
 
         ellipsoid = getattr(self.grid_info, "ellipsoid", None)
-        name = getattr(ellipsoid, "name", ellipsoid)
-        if name is not None and str(name).upper() != "WGS84":
+        if ellipsoid is not None and not _is_wgs84(ellipsoid):
             raise NotImplementedError(
                 "GaussianHealpixAnalyse supports the WGS84 ellipsoid only; "
-                f"got {name!r}."
+                f"got {ellipsoid!r}."
             )
 
         self.operator = gaussian_filter_operator(
@@ -214,7 +223,8 @@ class OldUpDownGaussian1DHealpix(Predictor):
             # as in FFTGaussian1DHealpix: numpy cell ids have no attrs, and a
             # grid without an ellipsoid is a sphere
             attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or "sphere"
+            self.ellipsoid = attrs.get("ellipsoid") or None
+        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
         # --- 1. Build the multi-resolution operator ---
         self.layer = LargeConv(
             level=self.grid_info.level,
@@ -471,7 +481,8 @@ class UpDownGaussian1DHealpix(Predictor):
             # as in FFTGaussian1DHealpix: numpy cell ids have no attrs, and a
             # grid without an ellipsoid is a sphere
             attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or "sphere"
+            self.ellipsoid = attrs.get("ellipsoid") or None
+        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
 
         # Nominal fine-resolution kernel size: radius = 3 * sigma (in pixels)
         if self.kernel_sz is None:
@@ -647,7 +658,8 @@ class FFTGaussian1DHealpix(Predictor):
         np_dtype = np.float64 if self.dtype == torch.float64 else np.float32
         if self.ellipsoid is None:
             attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or "sphere"
+            self.ellipsoid = attrs.get("ellipsoid") or None
+        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
 
         # Projected pixel size, passed explicitly to LocalFFT so that the
         # radians -> pixels conversion is exact in the projected plane.
@@ -803,11 +815,10 @@ class LargeGaussianHealpixAnalyse(Predictor):
         from healpix_analyse import LargeConv
 
         ellipsoid = getattr(self.grid_info, "ellipsoid", None)
-        name = getattr(ellipsoid, "name", ellipsoid)
-        if name is not None and str(name).upper() != "WGS84":
+        if ellipsoid is not None and not _is_wgs84(ellipsoid):
             raise NotImplementedError(
                 "LargeGaussianHealpixAnalyse supports the WGS84 ellipsoid only; "
-                f"got {name!r}."
+                f"got {ellipsoid!r}."
             )
         level = self.grid_info.level
         try:
