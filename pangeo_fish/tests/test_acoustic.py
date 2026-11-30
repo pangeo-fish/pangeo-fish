@@ -241,9 +241,9 @@ def test_emission_probability_evidence_flag(nondetections, tag_in_grid, dummy_gr
 
 
 def test_emission_probability_carries_only_its_own_flag(tag_in_grid, dummy_grid):
-    """The flags of other terms on the grid (``has_pdf_temperature`` of the emission it comes
-    from) must not end up in the acoustic dataset: saved next to a recomputed
-    emission they would conflict."""
+    """The flags of other terms on the grid (``has_pdf_temperature`` of the emission
+    it comes from) must not end up in the acoustic dataset: saved next to a
+    recomputed emission they would conflict."""
     grid = dummy_grid.assign_coords(has_pdf_temperature=("time", [1, 0, 1, 1, 1]))
     actual = emission_probability(
         tag=tag_in_grid,
@@ -255,7 +255,8 @@ def test_emission_probability_carries_only_its_own_flag(tag_in_grid, dummy_grid)
         dims=["cells"],
     ).compute()
 
-    assert [c for c in actual.coords if str(c).startswith("has_")] == ["has_pdf_acoustic"]
+    flags = [c for c in actual.coords if str(c).startswith("has_")]
+    assert flags == ["has_pdf_acoustic"]
 
     other = grid[["mask"]].assign_coords(has_pdf_temperature=("time", [1, 1, 1, 1, 1]))
     xr.merge([other, actual])  # no MergeError

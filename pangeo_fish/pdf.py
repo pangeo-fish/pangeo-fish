@@ -50,9 +50,10 @@ def normal(samples, mean, std, *, dims):
     return result.rename("pdf").drop_attrs(deep=False)
 
 
-# The evidence flag of a term is ``has_<term>``, except for the terms whose variable
-# name does not say what they are: ``pdf`` is the temperature term, ``acoustic`` is
-# written by ``acoustic.emission_probability`` as the ``pdf_acoustic`` term.
+# The evidence flag of a term is ``has_<term>``, except for two terms whose flag has
+# a more telling name: the temperature term ``pdf`` (``has_pdf_temperature``) and
+# the acoustic term ``acoustic`` (``has_pdf_acoustic``). The variable of the acoustic
+# term is called ``acoustic``; only its flag is called ``has_pdf_acoustic``.
 _FLAG_NAMES = {"pdf": "has_pdf_temperature", "acoustic": "has_pdf_acoustic"}
 
 
@@ -100,8 +101,9 @@ def neutralize_missing_terms(
     for the temperature term ``pdf`` (``has_pdf_temperature``) and the acoustic term
     ``acoustic`` (``has_pdf_acoustic``). Without a flag, and when ``infer`` is true,
     a time step has no evidence when the term is NaN on every ocean cell. Terms in
-    ``infer_exclude`` (by default ``"acoustic"``) are never inferred: for them an all-NaN time step is a contradiction (e.g. a
-    detection by a receiver without any grid cell in range), not a missing day.
+    ``infer_exclude`` (by default ``"acoustic"``) are never inferred: for them an
+    all-NaN time step is a contradiction (e.g. a detection by a receiver without any
+    grid cell in range), not a missing day.
 
     Parameters
     ----------
@@ -148,15 +150,20 @@ def neutralize_missing_terms(
     ------
     ValueError
         When a term is missing at more than ``max_missing_fraction`` of the time
-        steps: that looks like a misalignment, not like missing data.
+        steps: that looks like a misalignment, not like missing data. Also when the
+        flag of a sparse term (``sparse_terms``) is undefined (NaN) at more than
+        ``max_missing_fraction`` of the time steps.
 
     Warns
     -----
     UserWarning
         With the number of neutralised time steps for each term, and when the terms
         never have evidence at the same time step (their time axes do not overlap: a
-        sparse term counts wherever its flag is defined). The computation goes on:
-        each term is neutralised where it has no evidence.
+        sparse term counts wherever its flag is defined). This warning does not stop
+        the computation, but the checks above usually do: terms on shifted time axes
+        are each missing at about half of the time steps or more, so they pass only
+        when no term is missing at more than ``max_missing_fraction`` of them.
+        Otherwise each term is neutralised where it has no evidence.
     """
     exclude = set(more_itertools.always_iterable(exclude))
     sparse_terms = set(more_itertools.always_iterable(sparse_terms))
