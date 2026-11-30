@@ -393,7 +393,10 @@ def _ensure_group(loc, group, storage_options, *, run=False):
         loc.store, group=group, storage_options=storage_options
     ):
         storage.set_group_attrs(
-            loc.store, {RUN_ATTR: {"layout": 1}}, group=group, storage_options=storage_options
+            loc.store,
+            {RUN_ATTR: {"layout": 1}},
+            group=group,
+            storage_options=storage_options,
         )
 
 
@@ -407,9 +410,7 @@ def _incomplete_arrays(loc, group, storage_options):
     with _quiet_zarr():
         root = _open_zarr_group(loc, group, storage_options)
         return [
-            name
-            for name in root.array_keys()
-            if INCOMPLETE_ATTR in root[name].attrs
+            name for name in root.array_keys() if INCOMPLETE_ATTR in root[name].attrs
         ]
 
 
@@ -770,9 +771,7 @@ def open_step(target_root, step, *, storage_options=None, chunks=None):
         run = _open_run_group(loc, group, storage_options, chunks, target_root)
         wanted = {v: k for k, v in STEPS[step].items() if v in run.data_vars}
         if PRIMARY[step] in run.data_vars:
-            return run[list(wanted)].rename(
-                {v: k for v, k in wanted.items() if v != k}
-            )
+            return run[list(wanted)].rename({v: k for v, k in wanted.items() if v != k})
     legacy = LEGACY_STORES.get(step)
     if legacy is not None and _group_exists(
         RunLocation(f"{loc.path}/{legacy}", None), None, storage_options
@@ -817,7 +816,9 @@ def open_terms(target_root, *, storage_options=None, chunks=None):
                 names.setdefault(name, name)
         if any(k.startswith("pdf_") for k in names):
             terms = run[list(names)].rename({k: v for k, v in names.items() if k != v})
-            terms.attrs["sources"] = [v for k, v in names.items() if k.startswith("pdf_")]
+            terms.attrs["sources"] = [
+                v for k, v in names.items() if k.startswith("pdf_")
+            ]
             return terms
     legacy = f"{loc.path}/{LEGACY_STORES['total']}"
     if _group_exists(RunLocation(legacy, None), None, storage_options):
@@ -946,7 +947,9 @@ def write_source(
         )
 
     _refuse_if_deleting_run(loc, target_root, storage_options)
-    _check_child_free(loc, group, f"the child group {name!r}", target_root, storage_options)
+    _check_child_free(
+        loc, group, f"the child group {name!r}", target_root, storage_options
+    )
     _ensure_group(loc, _group(loc), storage_options, run=True)
     written = _write_child(loc, group, ds, write_to, target_root, storage_options)
     consolidate_run(target_root, storage_options=storage_options)
@@ -973,7 +976,9 @@ def _check_child_free(loc, group, what, target_root, storage_options):
             raise RunExistsError(_exists_message(what, target_root))
         return
     # in a plain folder, a file or folder of the user may have the child's name
-    fs, root = fsspec.core.url_to_fs(str(loc.store).rstrip("/"), **(storage_options or {}))
+    fs, root = fsspec.core.url_to_fs(
+        str(loc.store).rstrip("/"), **(storage_options or {})
+    )
     parts = group.split("/")
     for i in range(len(parts)):
         path = "/".join(parts[: i + 1])
@@ -1063,7 +1068,9 @@ def write_run_attrs(target_root, attrs, *, storage_options=None):
     if exists:
         _refuse_if_deleting(loc, group, target_root, storage_options)
     stored = _run_attrs(loc, group, storage_options) if exists else {}
-    taken = [k for k, v in attrs.items() if k in stored and not _same_json(stored[k], v)]
+    taken = [
+        k for k, v in attrs.items() if k in stored and not _same_json(stored[k], v)
+    ]
     if taken:
         raise RunExistsError(
             _exists_message(f"the attributes {taken} with other values", target_root)
@@ -1072,7 +1079,9 @@ def write_run_attrs(target_root, attrs, *, storage_options=None):
     if not new:
         return
     _ensure_group(loc, group, storage_options, run=True)
-    _put_group_attrs(loc, group, _run_attrs(loc, group, storage_options) | new, storage_options)
+    _put_group_attrs(
+        loc, group, _run_attrs(loc, group, storage_options) | new, storage_options
+    )
     consolidate_run(target_root, storage_options=storage_options)
 
 
@@ -1117,7 +1126,9 @@ def read_parameters(target_root, *, storage_options=None):
 
 def write_resampling_info(target_root, info, *, storage_options=None):
     """Store the ``resampling_info`` of :py:func:`pangeo_fish.helpers.regrid_dataset_hpresample`."""
-    write_run_attrs(target_root, {RESAMPLING_ATTR: info}, storage_options=storage_options)
+    write_run_attrs(
+        target_root, {RESAMPLING_ATTR: info}, storage_options=storage_options
+    )
 
 
 def read_resampling_info(target_root, *, storage_options=None):
@@ -1198,20 +1209,31 @@ def write_tracks(trajectories, target_root, *, storage_options=None):
     _refuse_if_deleting_run(loc, target_root, storage_options)
     groups = [_group(loc, f"tracks/{traj.id}") for traj in tracks]
     for traj, group in zip(tracks, groups):
-        _check_child_free(loc, group, f"the track {traj.id!r}", target_root, storage_options)
+        _check_child_free(
+            loc, group, f"the track {traj.id!r}", target_root, storage_options
+        )
     _ensure_group(loc, _group(loc), storage_options, run=True)
     time = _run_time(loc, storage_options)
 
     def write_to(data, path):
         return storage.write_plain_zarr(
-            data, loc.store, group=path, storage_options=storage_options, consolidated=False
+            data,
+            loc.store,
+            group=path,
+            storage_options=storage_options,
+            consolidated=False,
         )
 
     done = []
     try:
         for traj, group in zip(tracks, groups):
             _write_child(
-                loc, group, _track_dataset(traj, time), write_to, target_root, storage_options
+                loc,
+                group,
+                _track_dataset(traj, time),
+                write_to,
+                target_root,
+                storage_options,
             )
             done.append(group)
     except BaseException:
@@ -1253,10 +1275,7 @@ def read_tracks(names, target_root, *, storage_options=None):
         track = _open_group_dataset(loc, group, storage_options)
         if TRACK_TIME in track.dims:
             track = track.rename({TRACK_TIME: "time"})
-        df = (
-            track.to_dataframe()
-            .dropna(subset=["longitude", "latitude"])
-        )
+        df = track.to_dataframe().dropna(subset=["longitude", "latitude"])
         tracks.append(mpd.Trajectory(df, name, x="longitude", y="latitude"))
     return mpd.TrajectoryCollection(tracks)
 
@@ -1274,7 +1293,9 @@ def _child_groups(loc, group, storage_options):
         for name in sorted(g.group_keys()):
             child = f"{path}/{name}" if path else name
             try:
-                sub = zarr.open_group(store, path=child, mode="r", use_consolidated=False)
+                sub = zarr.open_group(
+                    store, path=child, mode="r", use_consolidated=False
+                )
             except Exception:
                 continue
             if sub.metadata.zarr_format != storage.ZARR_FORMAT:
@@ -1367,8 +1388,11 @@ def open_project(project_store, *, storage_options=None, consolidated=False):
     # an empty parent of a group left out (e.g. ``tracks``) goes too
     for group in bad_groups:
         parent = group.rpartition("/")[0]
-        while parent and parent in nodes and not nodes[parent].variables and not any(
-            p.startswith(f"{parent}/") for p in nodes
+        while (
+            parent
+            and parent in nodes
+            and not nodes[parent].variables
+            and not any(p.startswith(f"{parent}/") for p in nodes)
         ):
             del nodes[parent]
             parent = parent.rpartition("/")[0]
@@ -1454,7 +1478,9 @@ def _symlinks(path):
     found = []
     for root, dirs, files in os.walk(path, followlinks=False):
         found += [
-            os.path.join(root, n) for n in dirs + files if os.path.islink(os.path.join(root, n))
+            os.path.join(root, n)
+            for n in dirs + files
+            if os.path.islink(os.path.join(root, n))
         ]
     return found
 

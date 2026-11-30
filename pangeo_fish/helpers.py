@@ -34,6 +34,7 @@ from toolz.functoolz import curry  # to change
 from xhealpixify import HealpyGridInfo, HealpyRegridder
 
 import pangeo_fish.distributions as distrib
+from pangeo_fish import runstore, storage
 from pangeo_fish.acoustic import emission_probability
 from pangeo_fish.cf import bounds_to_bins
 from pangeo_fish.dggs import resolve_ellipsoid
@@ -58,7 +59,6 @@ from pangeo_fish.io import (
     save_html_hvplot,
 )
 from pangeo_fish.pdf import combine_emission_pdf, normal
-from pangeo_fish import runstore, storage
 from pangeo_fish.storage import _with_dggs_attrs
 from pangeo_fish.tags import (
     adapt_model_time,
@@ -3158,7 +3158,9 @@ def open_distributions(
 
     # Read whole storage chunks, then rechunk: a storage chunk can hold several
     # time steps, and asking xarray for smaller chunks would read it repeatedly.
-    combined = runstore.open_step(target_root, "combined", storage_options=storage_options)
+    combined = runstore.open_step(
+        target_root, "combined", storage_options=storage_options
+    )
     stored_states = runstore.open_step(
         target_root, "states", storage_options=storage_options
     )
@@ -3173,10 +3175,7 @@ def open_distributions(
         .rename_vars({"pdf": "emission"})
         .drop_vars(["final", "initial"], errors="ignore")
     )
-    states = (
-        stored_states.pipe(_rechunk_existing, chunks)
-        .where(emission["mask"])
-    )
+    states = stored_states.pipe(_rechunk_existing, chunks).where(emission["mask"])
 
     data_hp = xr.merge([states, emission.drop_vars(["mask"])])
 
@@ -3925,7 +3924,9 @@ def hand_test_parameter(
         storage_options=storage_options,
     )
     # a new run: the emission first, then the parameters
-    runstore.write_step(emission, saving_run, "combined", storage_options=storage_options)
+    runstore.write_step(
+        emission, saving_run, "combined", storage_options=storage_options
+    )
 
     n_steps = emission.sizes["time"]
     params = create_parameters(

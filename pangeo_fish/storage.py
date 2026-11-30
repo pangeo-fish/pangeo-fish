@@ -72,7 +72,6 @@ def _quiet(func):
     return wrapper
 
 
-
 def zarr_store(store, storage_options=None, *, read_only=False):
     """Return ``store`` as an object that Zarr-Python opens (path, URL or store).
 
@@ -518,7 +517,9 @@ def consolidate(store, *, group=None, storage_options=None):
         warnings.filterwarnings("ignore", message=".*[Cc]onsolidated metadata.*")
         warnings.filterwarnings("ignore", message=_NOT_RECOGNIZED)
         zarr.consolidate_metadata(
-            zarr_store(store, storage_options), path=group or None, zarr_format=ZARR_FORMAT
+            zarr_store(store, storage_options),
+            path=group or None,
+            zarr_format=ZARR_FORMAT,
         )
 
 

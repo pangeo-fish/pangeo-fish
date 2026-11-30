@@ -63,7 +63,9 @@ The workflow functions take the run as `target_root`:
 ```python
 from pangeo_fish import runstore
 
-experiment = runstore.experiment_id("level12", "temp_acoustic")  # "level12__temp_acoustic"
+experiment = runstore.experiment_id(
+    "level12", "temp_acoustic"
+)  # "level12__temp_acoustic"
 target_root = runstore.run_path("s3://bucket/project.zarr", "A19124", experiment)
 ```
 
@@ -127,16 +129,16 @@ combined = normalize_pdf(ds=terms, chunks=chunks)[0]
 runstore.write_step(combined, target_root, "combined")
 ```
 
-| step         | written as                                                       |
-| ------------ | ---------------------------------------------------------------- |
-| `"diff"`     | `diff`, `XE`, `H0`, `ocean_mask`                                 |
-| `"emission"` | `pdf_temperature`, `initial`, `final`, `mask`                    |
-| `"bathy"`    | `pdf_bathy`                                                      |
-| `"acoustic"` | `pdf_acoustic`                                                   |
-| `"light"`    | `pdf_light`                                                      |
+| step         | written as                                                          |
+| ------------ | ------------------------------------------------------------------- |
+| `"diff"`     | `diff`, `XE`, `H0`, `ocean_mask`                                    |
+| `"emission"` | `pdf_temperature`, `initial`, `final`, `mask`                       |
+| `"bathy"`    | `pdf_bathy`                                                         |
+| `"acoustic"` | `pdf_acoustic`                                                      |
+| `"light"`    | `pdf_light`                                                         |
 | `"tide"`     | `pdf_tide`, `tide_found`, `tide_has_likelihood`, `tide_behav_found` |
-| `"combined"` | `pdf_combined`, `initial`, `final`, `mask`, `predictor_index`    |
-| `"states"`   | `states`                                                         |
+| `"combined"` | `pdf_combined`, `initial`, `final`, `mask`, `predictor_index`       |
+| `"states"`   | `states`                                                            |
 
 The variables of a step must be on the run's `time`, cells and grid (level,
 indexing scheme and ellipsoid: a step on another ellipsoid is refused); a dataset
@@ -203,7 +205,9 @@ Open a run, or the whole project:
 
 ```python
 run = runstore.open_run(target_root)  # one dataset, store names
-tree = runstore.open_project("s3://bucket/project.zarr", storage_options=storage_options)
+tree = runstore.open_project(
+    "s3://bucket/project.zarr", storage_options=storage_options
+)
 ```
 
 Each write consolidates the metadata of its run only, so different runs can be

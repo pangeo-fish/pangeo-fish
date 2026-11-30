@@ -1112,7 +1112,9 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
                 daily["has_likelihood"].values[time_idx[has_time]]
             )
             tide_step = tide_step.assign(has_likelihood=("time", flag))
-        runstore.write_step(tide_step, target_root, "tide", storage_options=storage_options)
+        runstore.write_step(
+            tide_step, target_root, "tide", storage_options=storage_options
+        )
     merged = merged.drop_vars(
         [
             v

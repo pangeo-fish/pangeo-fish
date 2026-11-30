@@ -50,7 +50,9 @@ def test_run_location(target_root, store, group):
 
 
 def test_experiment_id():
-    assert runstore.experiment_id("o15_hyb", "temp_depthtide") == "o15_hyb__temp_depthtide"
+    assert (
+        runstore.experiment_id("o15_hyb", "temp_depthtide") == "o15_hyb__temp_depthtide"
+    )
     assert (
         runstore.experiment_id("level11", "temp_bathy", "sigma_opt")
         == "level11__temp_bathy__sigma_opt"
@@ -247,7 +249,9 @@ def test_project_tree_and_index(tmp_path):
     project = tmp_path / "p.zarr"
     for tag, n in (("A", 3), ("B", 5)):  # different time axes: sibling groups
         runstore.write_step(
-            _healpix(["states"], n_time=n), runstore.run_path(project, tag, "e"), "states"
+            _healpix(["states"], n_time=n),
+            runstore.run_path(project, tag, "e"),
+            "states",
         )
     tree = runstore.open_project(project)
     assert tree["A/e"].ds.sizes["time"] == 3
@@ -404,7 +408,10 @@ def test_lazy_combined_from_the_same_run_keeps_its_data(tmp_path):
     assert not back["pdf"].isnull().all()
     np.testing.assert_allclose(back["pdf"].sum("cells"), 1.0)
     # the terms combined, by their names in the store
-    assert sorted(runstore.read_run_attrs(run)["sources"]) == ["pdf_bathy", "pdf_temperature"]
+    assert sorted(runstore.read_run_attrs(run)["sources"]) == [
+        "pdf_bathy",
+        "pdf_temperature",
+    ]
     # the emission step still opens with its own variables
     np.testing.assert_array_equal(
         runstore.open_step(run, "emission")["pdf"].values, emission["pdf"].values
@@ -831,7 +838,9 @@ def test_killed_write_is_left_out_and_replaced(tmp_path, monkeypatch, first):
         warnings.simplefilter("error", RuntimeWarning)
         back = runstore.open_step(run, "states")
         runstore.open_project(project)
-    np.testing.assert_allclose(back["states"].values, _healpix(["states"])["states"].values)
+    np.testing.assert_allclose(
+        back["states"].values, _healpix(["states"])["states"].values
+    )
 
 
 def test_killed_source_and_track_are_left_out_and_replaced(tmp_path, monkeypatch):
@@ -912,7 +921,9 @@ def _run_child(tmp_path, code):
     env = dict(os.environ)
     root = str(Path(__file__).resolve().parents[2])
     env["PYTHONPATH"] = os.pathsep.join(p for p in (root, env.get("PYTHONPATH")) if p)
-    return subprocess.run([sys.executable, str(script)], env=env, cwd=tmp_path).returncode
+    return subprocess.run(
+        [sys.executable, str(script)], env=env, cwd=tmp_path
+    ).returncode
 
 
 def test_process_killed_during_the_compute_keeps_every_attribute(tmp_path):
@@ -920,7 +931,9 @@ def test_process_killed_during_the_compute_keeps_every_attribute(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     runstore.write_step(_healpix(["diff"]), run, "diff")
     runstore.write_parameters(run, {"sigma": [0.1]})
-    runstore.write_run_attrs(run, {"experiment": {"evidence": "temp"}, "tide_method": "x"})
+    runstore.write_run_attrs(
+        run, {"experiment": {"evidence": "temp"}, "tide_method": "x"}
+    )
     before = runstore.read_run_attrs(run)
     code = f"""
         import os
@@ -949,7 +962,9 @@ def test_process_killed_during_the_compute_keeps_every_attribute(tmp_path):
     assert "note" not in tree["T/e"].attrs
     # the step is written again (other attribute value: the killed one was pending)
     with pytest.warns(RuntimeWarning, match="left by an interrupted write"):
-        runstore.write_step(_healpix(["states"]).assign_attrs(note="again"), run, "states")
+        runstore.write_step(
+            _healpix(["states"]).assign_attrs(note="again"), run, "states"
+        )
     assert runstore.read_run_attrs(run) == before | {"note": "again"}
     with pytest.raises(runstore.RunExistsError, match="parameters"):
         runstore.write_parameters(run, {"sigma": [0.5]})
@@ -964,7 +979,9 @@ def test_step_attributes_follow_the_rule_of_the_run_attributes(tmp_path):
     with pytest.raises(runstore.RunExistsError, match=r"\['note'\]"):
         runstore.write_step(emission.assign_attrs(note="other"), run, "emission")
     assert "pdf_temperature" not in runstore.open_run(run)  # nothing written
-    runstore.write_step(emission.assign_attrs(note="original", extra=1), run, "emission")
+    runstore.write_step(
+        emission.assign_attrs(note="original", extra=1), run, "emission"
+    )
     assert runstore.read_run_attrs(run)["extra"] == 1
     # sources: only from the combined step (the terms of pdf_combined)
     bathy = _healpix(["pdf_bathy"]).assign_attrs(sources=["pdf"])
@@ -978,7 +995,8 @@ def test_step_attributes_follow_the_rule_of_the_run_attributes(tmp_path):
     runstore.write_parameters(fit, {"sigma": [0.1]})
     hand = runstore.variant_path(run, "hand")
     runstore.write_step(
-        runstore.open_step(fit, "combined") or combined.assign_attrs(parameters={"sigma": [0.1]}),
+        runstore.open_step(fit, "combined")
+        or combined.assign_attrs(parameters={"sigma": [0.1]}),
         hand,
         "combined",
     )
@@ -995,7 +1013,9 @@ def test_deletion_killed_part_way_is_never_read_and_is_finished(tmp_path):
     run = runstore.run_path(project, "T", "e")
     ref = _healpix(["diff", "XE"], n_time=4)
     runstore.write_step(ref, run, "diff")
-    runstore.write_step(_healpix(["states"], n_time=4), runstore.run_path(project, "T", "f"), "states")
+    runstore.write_step(
+        _healpix(["states"], n_time=4), runstore.run_path(project, "T", "f"), "states"
+    )
     runstore.index_project(project)
     code = f"""
         import os
@@ -1022,14 +1042,18 @@ def test_deletion_killed_part_way_is_never_read_and_is_finished(tmp_path):
     runstore.prepare_run(run, overwrite=True)  # finishes the deletion
     assert sorted(os.listdir(project / "T")) == ["f", "zarr.json"]
     runstore.write_step(ref, run, "diff")
-    np.testing.assert_allclose(runstore.open_step(run, "diff")["diff"].values, ref["diff"].values)
+    np.testing.assert_allclose(
+        runstore.open_step(run, "diff")["diff"].values, ref["diff"].values
+    )
 
 
 def test_delete_run_with_a_double_slash_updates_the_index(tmp_path):
     # review F6
     project = tmp_path / "p.zarr"
     for name in ("e", "f"):
-        runstore.write_step(_healpix(["diff"]), runstore.run_path(project, "T", name), "diff")
+        runstore.write_step(
+            _healpix(["diff"]), runstore.run_path(project, "T", name), "diff"
+        )
     runstore.index_project(project)
     runstore.delete_run(f"{project}//T/e/")
     tree = runstore.open_project(project, consolidated=True)
@@ -1043,7 +1067,9 @@ def test_a_step_must_carry_the_time_and_cells_of_the_run(tmp_path):
     later = _healpix(["states"], time=pd.date_range("2030-01-01", periods=3))
     with pytest.raises(runstore.RunStoreError, match="time"):
         runstore.write_step(later.drop_vars("time"), run, "states")
-    reversed_cells = _healpix(["pdf_light"]).drop_vars("cell_ids").isel(cells=slice(None, None, -1))
+    reversed_cells = (
+        _healpix(["pdf_light"]).drop_vars("cell_ids").isel(cells=slice(None, None, -1))
+    )
     with pytest.raises(runstore.RunStoreError, match="cell_ids"):
         runstore.write_step(reversed_cells, run, "light")
     assert set(runstore.open_run(run).data_vars) == {"diff"}
@@ -1067,7 +1093,9 @@ def test_tracks_with_the_same_name_or_a_failure_write_nothing(tmp_path, monkeypa
         return mpd.Trajectory(gdf, name)
 
     with pytest.raises(runstore.RunStoreError, match="'mean'"):
-        runstore.write_tracks(mpd.TrajectoryCollection([track("mean", 1.0), track("mean", 9.0)]), run)
+        runstore.write_tracks(
+            mpd.TrajectoryCollection([track("mean", 1.0), track("mean", 9.0)]), run
+        )
     original = runstore._track_dataset
     calls = []
 
@@ -1079,10 +1107,14 @@ def test_tracks_with_the_same_name_or_a_failure_write_nothing(tmp_path, monkeypa
 
     monkeypatch.setattr(runstore, "_track_dataset", failing)
     with pytest.raises(OSError):
-        runstore.write_tracks(mpd.TrajectoryCollection([track("mean", 1.0), track("mode", 2.0)]), run)
+        runstore.write_tracks(
+            mpd.TrajectoryCollection([track("mean", 1.0), track("mode", 2.0)]), run
+        )
     monkeypatch.undo()
     assert "tracks" not in runstore.open_project(tmp_path / "p.zarr")["T/e"].children
-    runstore.write_tracks(mpd.TrajectoryCollection([track("mean", 1.0), track("mode", 2.0)]), run)
+    runstore.write_tracks(
+        mpd.TrajectoryCollection([track("mean", 1.0), track("mode", 2.0)]), run
+    )
 
 
 def test_helpers_stop_on_a_refusal_of_the_run_store(tmp_path):
@@ -1123,10 +1155,14 @@ def test_steps_with_other_package_versions_are_accepted(tmp_path):
     assert "comment" not in attrs and "history" not in attrs
     assert attrs["tag_name"] == "A1"  # a setting of the run: the rule applies
     with pytest.raises(runstore.RunExistsError, match="tag_name"):
-        runstore.write_step(_healpix(["states"]).assign_attrs(tag_name="B2"), run, "states")
+        runstore.write_step(
+            _healpix(["states"]).assign_attrs(tag_name="B2"), run, "states"
+        )
     # the movement parameters a dataset was computed with are not the run's
     fit = runstore.variant_path(run, "hand")
-    runstore.write_step(emission.assign_attrs(sigma=[0.1], max_sigma=1.0), fit, "combined")
+    runstore.write_step(
+        emission.assign_attrs(sigma=[0.1], max_sigma=1.0), fit, "combined"
+    )
     runstore.write_step(_healpix(["states"]).assign_attrs(sigma=[0.03]), fit, "states")
     assert runstore.open_run(fit)["states"].attrs["sigma"] == [0.03]
 
@@ -1161,17 +1197,24 @@ def test_real_workflow_attributes_never_refuse_a_step(tmp_path, monkeypatch):
     )
     run = runstore.run_path(tmp_path / "p.zarr", "A1", "level6__temp")
     monkeypatch.setattr(
-        helpers, "_get_package_versions", lambda: {"comment": "pangeo-fish == 2026.11.0"}
+        helpers,
+        "_get_package_versions",
+        lambda: {"comment": "pangeo-fish == 2026.11.0"},
     )
     helpers.regrid_dataset_hpresample(
         ds=source, refinement_level=6, save=True, target_root=run
     )
     monkeypatch.setattr(
-        helpers, "_get_package_versions", lambda: {"comment": "pangeo-fish == 2026.12.0"}
+        helpers,
+        "_get_package_versions",
+        lambda: {"comment": "pangeo-fish == 2026.12.0"},
     )
     diff = runstore.open_step(run, "diff")
     events = xr.Dataset(
-        {"latitude": ("event_name", [47.7, np.nan]), "longitude": ("event_name", [-5.0, np.nan])},
+        {
+            "latitude": ("event_name", [47.7, np.nan]),
+            "longitude": ("event_name", [-5.0, np.nan]),
+        },
         coords={"event_name": ["release", "fish_death"]},
     )
     with warnings.catch_warnings():
@@ -1187,8 +1230,17 @@ def test_real_workflow_attributes_never_refuse_a_step(tmp_path, monkeypatch):
             target_root=run,
         )
     stored = runstore.open_run(run)
-    assert stored["diff"].attrs["comment"] == "pangeo-fish == 2026.11.0, xarray == 2026.9.0"
+    assert (
+        stored["diff"].attrs["comment"]
+        == "pangeo-fish == 2026.11.0, xarray == 2026.9.0"
+    )
     assert stored["pdf_temperature"].attrs["comment"] == "pangeo-fish == 2026.12.0"
     attrs = runstore.read_run_attrs(run)
-    assert {"tag_name", "level", "nside", "grid_type", "relative_depth_threshold"} <= set(attrs)
+    assert {
+        "tag_name",
+        "level",
+        "nside",
+        "grid_type",
+        "relative_depth_threshold",
+    } <= set(attrs)
     assert "comment" not in attrs and "history" not in attrs

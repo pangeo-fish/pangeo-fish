@@ -119,7 +119,10 @@ def _terms(temp, bathy, mask=(True, True, True, False), **coords):
     n_lat = len(mask)
     return xr.Dataset(
         {
-            "pdf": (("time", "latitude", "longitude"), np.array(temp, float)[..., None]),
+            "pdf": (
+                ("time", "latitude", "longitude"),
+                np.array(temp, float)[..., None],
+            ),
             "pdf_bathy": (
                 ("time", "latitude", "longitude"),
                 np.array(bathy, float)[..., None],
@@ -166,7 +169,9 @@ def test_neutralize_keeps_partial_nan_day():
 
     actual = neutralize_missing_terms(ds, keep_inferred_flags=True)  # nothing to do
 
-    xr.testing.assert_identical(_without_flags(actual["pdf"]), _without_flags(ds["pdf"]))
+    xr.testing.assert_identical(
+        _without_flags(actual["pdf"]), _without_flags(ds["pdf"])
+    )
     np.testing.assert_array_equal(actual["has_pdf"], [1, 1])
 
 
@@ -179,11 +184,17 @@ def test_neutralize_uses_the_flag_of_the_producer():
         has_pdf=("time", [1, 1]),
     )
     actual = neutralize_missing_terms(ds)
-    xr.testing.assert_identical(_without_flags(actual["pdf"]), _without_flags(ds["pdf"]))
+    xr.testing.assert_identical(
+        _without_flags(actual["pdf"]), _without_flags(ds["pdf"])
+    )
 
     # all-valid day but flagged as no evidence: neutralised
     ds = _terms(
-        temp=[[0.5, 0.3, 0.2, np.nan], [0.1, 0.1, 0.8, np.nan], [0.2, 0.2, 0.6, np.nan]],
+        temp=[
+            [0.5, 0.3, 0.2, np.nan],
+            [0.1, 0.1, 0.8, np.nan],
+            [0.2, 0.2, 0.6, np.nan],
+        ],
         bathy=[[1.0, 1.0, 1.0, np.nan]] * 3,
         has_pdf=("time", [1, 0, 1]),
     )
@@ -196,7 +207,9 @@ def test_neutralize_never_infers_acoustic():
     nan = [np.nan] * 4
     ds = _terms(
         temp=[[0.5, 0.3, 0.2, np.nan]] * 2, bathy=[[1.0, 1.0, 1.0, np.nan]] * 2
-    ).assign(acoustic=(("time", "latitude", "longitude"), np.array([nan, nan])[..., None]))
+    ).assign(
+        acoustic=(("time", "latitude", "longitude"), np.array([nan, nan])[..., None])
+    )
 
     actual = neutralize_missing_terms(ds)
 
@@ -206,7 +219,9 @@ def test_neutralize_never_infers_acoustic():
 
 def test_neutralize_raises_when_the_term_is_missing_almost_everywhere():
     nan = [np.nan] * 4
-    ds = _terms(temp=[nan, nan, [0.5, 0.3, 0.2, np.nan]], bathy=[[1.0] * 3 + [np.nan]] * 3)
+    ds = _terms(
+        temp=[nan, nan, [0.5, 0.3, 0.2, np.nan]], bathy=[[1.0] * 3 + [np.nan]] * 3
+    )
 
     with pytest.raises(ValueError, match="max_missing_fraction"):
         neutralize_missing_terms(ds)
@@ -227,7 +242,10 @@ def test_neutralize_ignores_a_placeholder_mask():
     nan = [np.nan] * 2
     ds = xr.Dataset(
         {
-            "pdf": (("time", "latitude", "longitude"), np.array([nan, [0.4, 0.6]])[..., None]),
+            "pdf": (
+                ("time", "latitude", "longitude"),
+                np.array([nan, [0.4, 0.6]])[..., None],
+            ),
             "mask": (("dummy",), np.array([0])),
         },
         coords={"time": [0, 1], "latitude": [0, 1], "longitude": [0]},
@@ -373,9 +391,7 @@ def _acoustic_ds(time, flag, n_time):
 def test_sparse_acoustic_on_another_time_axis_is_not_neutralised_silently():
     # acoustic computed for other times, joined on the emission times: its flag is
     # undefined everywhere. Neutralising it "as sparse" would hide the mistake.
-    ds = _terms(
-        temp=[[0.5, 0.3, 0.2, np.nan]] * 6, bathy=[[1.0, 1.0, 1.0, np.nan]] * 6
-    )
+    ds = _terms(temp=[[0.5, 0.3, 0.2, np.nan]] * 6, bathy=[[1.0, 1.0, 1.0, np.nan]] * 6)
     shifted = _acoustic_ds(np.arange(6) + 100, np.ones(6, int), 6)
     raw = ds.merge(shifted, join="left")
     assert raw["has_acoustic"].isnull().all()
@@ -393,9 +409,7 @@ def test_sparse_acoustic_on_another_time_axis_is_not_neutralised_silently():
 
 
 def test_sparse_acoustic_partly_undefined_flag_warns():
-    ds = _terms(
-        temp=[[0.5, 0.3, 0.2, np.nan]] * 6, bathy=[[1.0, 1.0, 1.0, np.nan]] * 6
-    )
+    ds = _terms(temp=[[0.5, 0.3, 0.2, np.nan]] * 6, bathy=[[1.0, 1.0, 1.0, np.nan]] * 6)
     # 5 of the 6 emission times are covered; the flag is 1 at 2 of them
     acoustic = _acoustic_ds(np.arange(5), [1, 1, 0, 0, 0], 5)
     raw = ds.merge(acoustic, join="left")
@@ -412,9 +426,7 @@ def test_sparse_acoustic_partly_undefined_flag_warns():
 
 def test_sparse_acoustic_without_evidence_anywhere_warns():
     # no detection data at all (or the data of another tag): flag 0 on every day
-    ds = _terms(
-        temp=[[0.5, 0.3, 0.2, np.nan]] * 4, bathy=[[1.0, 1.0, 1.0, np.nan]] * 4
-    )
+    ds = _terms(temp=[[0.5, 0.3, 0.2, np.nan]] * 4, bathy=[[1.0, 1.0, 1.0, np.nan]] * 4)
     raw = ds.merge(_acoustic_ds(np.arange(4), np.zeros(4, int), 4))
 
     with pytest.warns(UserWarning, match="'acoustic' has no evidence at any of the 4"):
@@ -425,9 +437,7 @@ def test_sparse_acoustic_without_evidence_anywhere_warns():
 def test_sparse_acoustic_with_some_detections_is_silent():
     # the usual case with nondetections="ignore": a detection on 1 day of 8
     flag = [0, 0, 1, 0, 0, 0, 0, 0]
-    ds = _terms(
-        temp=[[0.5, 0.3, 0.2, np.nan]] * 8, bathy=[[1.0, 1.0, 1.0, np.nan]] * 8
-    )
+    ds = _terms(temp=[[0.5, 0.3, 0.2, np.nan]] * 8, bathy=[[1.0, 1.0, 1.0, np.nan]] * 8)
     raw = ds.merge(_acoustic_ds(np.arange(8), flag, 8))
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -473,7 +483,9 @@ def test_second_combine_does_not_lose_the_evidence_of_the_first():
         warnings.simplefilter("error")  # nothing is missing: no warning either
         second = combine_emission_pdf(total, missing="neutral")
 
-    np.testing.assert_allclose(second["pdf_normalized"].values[1, :, 0], [1, 0, 0, 0, 0])
+    np.testing.assert_allclose(
+        second["pdf_normalized"].values[1, :, 0], [1, 0, 0, 0, 0]
+    )
 
 
 def test_default_path_does_not_multiply_has_data_variables():
@@ -485,8 +497,12 @@ def test_default_path_does_not_multiply_has_data_variables():
 
     actual = combine_emission_pdf(ds)
 
-    np.testing.assert_allclose(actual["pdf_normalized"].values[0, :, 0], [0.5, 0.3, 0.2, np.nan])
-    np.testing.assert_allclose(actual["pdf_normalized"].values[1, :, 0], [0.2, 0.3, 0.5, np.nan])
+    np.testing.assert_allclose(
+        actual["pdf_normalized"].values[0, :, 0], [0.5, 0.3, 0.2, np.nan]
+    )
+    np.testing.assert_allclose(
+        actual["pdf_normalized"].values[1, :, 0], [0.2, 0.3, 0.5, np.nan]
+    )
     assert "has_likelihood" not in actual
 
 
@@ -494,7 +510,11 @@ def _disjoint(name, start, flag=None):
     values = np.random.default_rng(0).random((5, 3, 1))
     ds = xr.Dataset(
         {name: (("time", "latitude", "longitude"), values)},
-        coords={"time": np.arange(start, start + 5), "latitude": np.arange(3), "longitude": [0]},
+        coords={
+            "time": np.arange(start, start + 5),
+            "latitude": np.arange(3),
+            "longitude": [0],
+        },
     )
     return ds if flag is None else ds.assign_coords({f"has_{name}": ("time", flag)})
 
