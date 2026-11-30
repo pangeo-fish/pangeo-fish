@@ -471,7 +471,12 @@ def test_complete_demo_writes_the_bathymetry_term(tmp_path, rerun):
         "cell_ids": (
             "cells",
             np.array([10, 11, 12], dtype="uint64"),
-            {"grid_name": "healpix", "level": 1, "indexing_scheme": "nested"},
+            {
+                "grid_name": "healpix",
+                "level": 1,
+                "indexing_scheme": "nested",
+                "ellipsoid": "WGS84",
+            },
         ),
         "time": pd.date_range("2024-01-01", periods=2),
     }

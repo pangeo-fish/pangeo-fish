@@ -218,8 +218,12 @@ def test_tide_writer(tmp_path, monkeypatch, step):
             },
             coords={"time": ds.time, "cell_ids": ("cells", np.arange(4))},
         )
+        # like the real regridding, record the ellipsoid it was given
         out.cell_ids.attrs.update(
-            grid_name="healpix", level=0, indexing_scheme="nested"
+            grid_name="healpix",
+            level=0,
+            indexing_scheme="nested",
+            ellipsoid=kwargs["ellipsoid"],
         )
         return out, None
 

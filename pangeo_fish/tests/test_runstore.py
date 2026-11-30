@@ -872,3 +872,29 @@ def test_killed_source_and_track_are_left_out_and_replaced(tmp_path, monkeypatch
         tree = runstore.open_project(project)
         assert set(tree["T/e"].children) == {"sources", "tracks"}
         assert len(runstore.read_tracks(["mean"], run).trajectories[0].df) == 3
+
+
+def test_a_legacy_store_is_not_given_an_ellipsoid_by_reading_it(tmp_path):
+    """A store of an earlier version records no ellipsoid (it was computed on a
+    sphere). Reading it must not claim one; the default is recorded, with a warning,
+    only when the data is written to a run."""
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    legacy = _healpix(["pdf", "mask"], ellipsoid=None)
+    legacy["cell_ids"].attrs.pop("ellipsoid", None)
+    (tmp_path / "legacy").mkdir()
+    legacy.to_zarr(tmp_path / "legacy" / "combined.zarr", zarr_format=2, mode="w")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # reading does not warn nor record anything
+        opened = runstore.open_step(tmp_path / "legacy", "combined")
+    assert "ellipsoid" not in opened["cell_ids"].attrs
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "migrated")
+    with pytest.warns(MissingEllipsoidWarning, match="WGS84"):
+        runstore.write_step(opened, run, "combined")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # now it is recorded
+        back = runstore.open_step(run, "combined")
+    assert back["cell_ids"].attrs["ellipsoid"] == "WGS84"

@@ -236,8 +236,20 @@ def grid_ellipsoid(obj, default=None):
     return canonical_ellipsoid(ellipsoid)
 
 
-def grid_attrs(ds):
+def grid_attrs(ds, *, record_missing=True):
     """Return the canonical grid attributes of the HEALPix dataset ``ds``.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+    record_missing : bool, default: True
+        What to do when the grid does not record its ellipsoid. If ``True`` (when a
+        store is written), the default ellipsoid is recorded, with a
+        :py:class:`MissingEllipsoidWarning`. If ``False`` (when a store is read), the
+        ``ellipsoid`` entry is left out: the dataset must not claim an ellipsoid that
+        nobody recorded, otherwise a store written by an earlier version (computed on
+        a sphere) would look like a WGS84 one for good, and the checks that compare
+        the ellipsoid of two stores could not see that it is unknown.
 
     Returns ``None`` when ``ds`` has no ``cell_ids`` or no known level.
     """
@@ -260,21 +272,23 @@ def grid_attrs(ds):
     level = attrs["level"]
     if not isinstance(level, Integral):
         level = int(np.asarray(level).item())
-    return {
+    result = {
         "grid_name": "healpix",
         "level": int(level),
         "indexing_scheme": attrs.get("indexing_scheme") or "nested",
-        "ellipsoid": canonical_ellipsoid(attrs.get("ellipsoid")),
     }
+    if attrs.get("ellipsoid") is not None or record_missing:
+        result["ellipsoid"] = canonical_ellipsoid(attrs.get("ellipsoid"))
+    return result
 
 
-def with_grid_attrs(ds):
+def with_grid_attrs(ds, *, record_missing=True):
     """Return ``ds`` with the canonical grid attributes on ``cell_ids``.
 
     Other attributes of ``cell_ids`` are kept. ``ds`` is returned unchanged when it
-    has no HEALPix grid.
+    has no HEALPix grid. See :py:func:`grid_attrs` for ``record_missing``.
     """
-    attrs = grid_attrs(ds)
+    attrs = grid_attrs(ds, record_missing=record_missing)
     if attrs is None:
         return ds
     ds = ds.copy()

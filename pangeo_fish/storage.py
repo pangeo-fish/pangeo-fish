@@ -52,8 +52,6 @@ _DGGS_CONVENTION = {
     "description": "Discrete Global Grid Systems convention for zarr",
 }
 
-from pangeo_fish.dggs import canonical_ellipsoid
-
 #: zarr lists the stores of earlier versions (Zarr 2) and other files next to a
 #: run group as "not recognized as a component of a Zarr hierarchy".
 _NOT_RECOGNIZED = ".*not recognized as a component of a Zarr hierarchy.*"
@@ -606,4 +604,6 @@ def open_healpix_zarr(
         )
     if chunks:
         ds = ds.chunk({dim: size for dim, size in chunks.items() if dim in ds.dims})
-    return with_grid_attrs(ds)
+    # a store that does not record its ellipsoid stays so: the default ellipsoid is
+    # recorded when a store is written, not when it is read
+    return with_grid_attrs(ds, record_missing=False)

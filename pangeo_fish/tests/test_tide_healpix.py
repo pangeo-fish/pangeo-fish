@@ -919,12 +919,15 @@ def test_merge_tide_with_stores_that_record_no_ellipsoid(tmp_path):
         coords={"time": times, "cell_ids": th.make_cell_ids([1, 2], 2, "sphere")},
     )
     th.write_tide_pdf_healpix(likelihood, tmp_path, behav_found=[0, 1] * 4)
-    # an earlier version did not record the ellipsoid
-    path = tmp_path / "tide_pdf_healpix.zarr"
-    daily = xr.open_zarr(path).load().drop_encoding()
+    # an earlier version did not record the ellipsoid, and kept the daily store in
+    # ``tide_pdf_healpix.zarr``
+    from pangeo_fish import runstore
+
+    with runstore.open_source(tmp_path, "sources/tide") as daily:
+        daily = daily.load().drop_encoding()
     daily["cell_ids"].attrs.pop("ellipsoid")
-    shutil.rmtree(path)
-    daily.to_zarr(path, zarr_format=2, consolidated=True)
+    shutil.rmtree(tmp_path / "sources")
+    daily.to_zarr(tmp_path / "tide_pdf_healpix.zarr", zarr_format=2, consolidated=True)
     total_cells = th.make_cell_ids([2, 1], 2, "sphere")
     total_cells.attrs.pop("ellipsoid")
     total = xr.Dataset(
