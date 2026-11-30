@@ -208,17 +208,36 @@ def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset)
     np.testing.assert_array_equal(predictor.predict(state), explicit.predict(state))
 
 
-def test_updown_predictor_on_a_sphere_conserves_the_mass(sample_dataset):
+# Mass of one prediction of the ``initial`` impulse, measured on 2026-11-30 (the same
+# with xdggs 0.6.0 and 0.7.0). An UpDownGaussian1DHealpix prediction does not
+# conserve the mass: the gather of healpix_analyse is row-normalised, which keeps a
+# constant field and not the mass. On a sphere the mass is kept for a small sigma and
+# grows with sigma; on WGS84 the stencil points are not on the cell centres and the
+# mass is larger (+0.6 % already at sigma = 0.05). This records the present behaviour,
+# it is not a requirement: if healpix_analyse changes, update the values (and see
+# the note on the likelihood in the review of 2026-11-30) rather than loosening them.
+@pytest.mark.parametrize(
+    ("ellipsoid", "sigma", "mass"),
+    [
+        ("sphere", 0.05, 1.000001),
+        ("sphere", 0.1, 1.026657),
+        ("sphere", 0.2, 1.149735),
+        ("WGS84", 0.05, 1.006250),
+        ("WGS84", 0.1, 1.031347),
+        ("WGS84", 0.2, 1.164211),
+    ],
+)
+def test_updown_predictor_mass(sample_dataset, ellipsoid, sigma, mass):
     from pangeo_fish.hmm.prediction import UpDownGaussian1DHealpix
 
     predictor = UpDownGaussian1DHealpix(
         cell_ids=sample_dataset["cell_ids"].data,
         grid_info=sample_dataset.dggs.grid_info,
-        sigma=0.05,
-        ellipsoid="sphere",
+        sigma=sigma,
+        ellipsoid=ellipsoid,
     )
     state = sample_dataset["initial"].values
-    np.testing.assert_allclose(predictor.predict(state).sum(), 1.0, rtol=1e-3)
+    np.testing.assert_allclose(predictor.predict(state).sum(), mass, rtol=1e-5)
 
 
 @pytest.mark.parametrize("factory", [None, "missing"])
