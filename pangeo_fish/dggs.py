@@ -5,9 +5,13 @@ dictionary of numeric parameters. The ellipsoid is brought to one canonical form
 wherever pangeo-fish reads it, so that both versions give the same results.
 """
 
+import warnings
 from functools import cache
 
 import numpy as np
+
+#: Ellipsoid assumed for a HEALPix grid that does not record one.
+DEFAULT_ELLIPSOID = "WGS84"
 
 _PARAMETER_ALIASES = {
     "semi_major_axis": "semimajor_axis",
@@ -45,6 +49,49 @@ def _same_parameters(a, b):
     return bool(keys) and all(np.isclose(a[k], b[k], rtol=1e-12) for k in keys)
 
 
+class MissingEllipsoidWarning(UserWarning):
+    """The ellipsoid of a HEALPix grid is not recorded: the default is assumed."""
+
+
+def resolve_ellipsoid(ellipsoid=None, *, stacklevel=2):
+    """Canonical form of ``ellipsoid``, or the default when none is recorded.
+
+    Parameters
+    ----------
+    ellipsoid : None, str, dict or xdggs ellipsoid object
+        As found in the ``cell_ids`` attributes or in ``ds.dggs.grid_info``.
+        ``None`` means that the grid does not record an ellipsoid.
+    stacklevel : int, default: 2
+        Stack level of the warning.
+
+    Returns
+    -------
+    str or dict
+        The canonical ellipsoid (see :py:func:`canonical_ellipsoid`), or
+        :py:data:`DEFAULT_ELLIPSOID` (``"WGS84"``) when ``ellipsoid`` is ``None``.
+
+    Warns
+    -----
+    MissingEllipsoidWarning
+        If ``ellipsoid`` is ``None``. Grids computed before the ellipsoid was
+        recorded used a sphere: read as WGS84, their cells move by up to about 20 km
+        in latitude. Record the ellipsoid in the ``cell_ids`` attributes, or pass
+        ``ellipsoid="sphere"``, to read them back unchanged.
+    """
+    if ellipsoid is None:
+        warnings.warn(
+            "the ellipsoid of the HEALPix grid is not recorded: assuming "
+            f"{DEFAULT_ELLIPSOID!r}. A grid computed before the ellipsoid was "
+            "recorded used a sphere; if this is one, set the 'ellipsoid' attribute "
+            "of cell_ids to 'sphere' (or pass ellipsoid='sphere'), otherwise the "
+            "cell positions shift by up to about 20 km in latitude.",
+            MissingEllipsoidWarning,
+            stacklevel=stacklevel,
+        )
+        return DEFAULT_ELLIPSOID
+    return canonical_ellipsoid(ellipsoid)
+
+
 def canonical_ellipsoid(ellipsoid):
     """Return the canonical form of a HEALPix ``ellipsoid``.
 
@@ -52,7 +99,8 @@ def canonical_ellipsoid(ellipsoid):
     ----------
     ellipsoid : None, str, dict or xdggs ellipsoid object
         As found in the ``cell_ids`` attributes or in ``ds.dggs.grid_info``.
-        ``None`` stands for the sphere used by default.
+        ``None`` stands for :py:data:`DEFAULT_ELLIPSOID` (with a
+        :py:class:`MissingEllipsoidWarning`, see :py:func:`resolve_ellipsoid`).
 
     Returns
     -------
@@ -62,7 +110,7 @@ def canonical_ellipsoid(ellipsoid):
         (``semimajor_axis`` and ``inverse_flattening``, or ``radius``).
     """
     if ellipsoid is None:
-        return "sphere"
+        return resolve_ellipsoid(None, stacklevel=3)
     if isinstance(ellipsoid, str):
         name = _known_name(ellipsoid)
         if name is None:

@@ -11,6 +11,7 @@ from xhealpixify.conversions import geographic_to_cartesian
 
 from pangeo_fish import utils
 from pangeo_fish.cf import bounds_to_bins
+from pangeo_fish.dggs import resolve_ellipsoid
 
 
 def _unit_vector_to_lonlat(vector, ellipsoid=None):
@@ -178,6 +179,8 @@ def buffer_points_cells(
     """
     if ellipsoid is None:
         ellipsoid = cell_ids.attrs.get("ellipsoid")
+    # the grid does not always record its ellipsoid: use the default one
+    ellipsoid = resolve_ellipsoid(ellipsoid)
     if sphere_radius is None:
         sphere_radius = utils.ellipsoid_radius(ellipsoid)
 

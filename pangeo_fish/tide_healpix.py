@@ -16,9 +16,10 @@ Conventions
   Schureman formulae), which is an optional dependency.
 - Minor constituents are not inferred: only the stored constituents are summed.
 - ``cell_ids`` carries the DGGS attributes ``grid_name``, ``level``,
-  ``indexing_scheme`` and ``ellipsoid``. The ellipsoid is required: the cell
-  centres are computed with it (``"WGS84"`` gives geodetic latitudes, the
-  latitudes of the tide models).
+  ``indexing_scheme`` and ``ellipsoid``. The cell centres are computed with the
+  ellipsoid (``"WGS84"`` gives geodetic latitudes, the latitudes of the tide
+  models). Cells that record no ellipsoid are read as WGS84, with a
+  :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
 
 Contents
 --------
@@ -38,6 +39,8 @@ Contents
 import numpy as np
 import pandas as pd
 import xarray as xr
+
+from pangeo_fish.dggs import resolve_ellipsoid
 
 CONSTITUENT_DIM = "constituent"
 CELL_DIM = "cells"
@@ -63,19 +66,24 @@ def _names(constituents):
 
 
 def _grid_info(cell_ids):
-    """DGGS attributes of ``cell_ids`` (a DataArray), with the ellipsoid required."""
+    """DGGS attributes of ``cell_ids`` (a DataArray).
+
+    The level is required. An ellipsoid that is not recorded is the default one
+    (WGS84), with a :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
+    """
     attrs = dict(getattr(cell_ids, "attrs", {}))
-    missing = [name for name in ("level", "ellipsoid") if attrs.get(name) is None]
-    if missing:
+    if attrs.get("level") is None:
         raise ValueError(
-            f"cell_ids must carry the DGGS attributes {missing}: set them explicitly"
-            " (e.g. ellipsoid='WGS84'), the tide is sampled at the cell centres"
+            "cell_ids must carry the DGGS attribute 'level': set it explicitly"
         )
+    ellipsoid = attrs.get("ellipsoid")
+    if ellipsoid is None:
+        ellipsoid = resolve_ellipsoid(None, stacklevel=3)
     info = {
         "grid_name": attrs.get("grid_name", "healpix"),
         "level": int(attrs["level"]),
         "indexing_scheme": attrs.get("indexing_scheme", "nested"),
-        "ellipsoid": attrs["ellipsoid"],
+        "ellipsoid": ellipsoid,
     }
     if info["grid_name"] != "healpix" or info["indexing_scheme"] != "nested":
         raise ValueError(f"only nested HEALPix cells are supported, got {info}")

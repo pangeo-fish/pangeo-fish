@@ -8,6 +8,7 @@ import numpy as np
 import xarray as xr
 from scipy.special import logsumexp
 
+from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.distributions import gaussian_kernel
 
 
@@ -460,7 +461,7 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
 
 
 def _grid_ellipsoid(emission):
-    """Ellipsoid of the HEALPix grid of ``emission`` (``"sphere"`` if not recorded)."""
+    """Ellipsoid of the HEALPix grid of ``emission`` (the default if not recorded)."""
     try:
         ellipsoid = getattr(emission.dggs.grid_info, "ellipsoid", None)
     except ValueError:
@@ -468,9 +469,7 @@ def _grid_ellipsoid(emission):
         ellipsoid = None
     if ellipsoid is None:
         ellipsoid = emission["cell_ids"].attrs.get("ellipsoid")
-    if ellipsoid is None:
-        return "sphere"
-    return ellipsoid
+    return resolve_ellipsoid(ellipsoid, stacklevel=3)
 
 
 def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
@@ -491,7 +490,7 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
         Truncation radius in units of sigma.
     ellipsoid : ellipsoid-like, optional
         Reference ellipsoid of the HEALPix grid. By default, the ellipsoid
-        recorded with the grid of ``emission`` (``"sphere"`` if there is none):
+        recorded with the grid of ``emission`` (``"WGS84"`` if there is none):
         the cell ids only give the right positions on the ellipsoid they were
         computed for.
 

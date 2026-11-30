@@ -1,15 +1,30 @@
+import dataclasses
+
 import numpy as np
 import xarray as xr
 import xdggs  # noqa: F401
 from healpix_convolution.distances import _distances
 from healpix_convolution.kernels.gaussian import gaussian_function
 
+from pangeo_fish.dggs import resolve_ellipsoid
 
-def _grid_info(grid):
+
+def _decoded_grid_info(grid):
     try:
         return grid.dggs.grid_info
     except ValueError as e:
         raise ValueError("invalid grid type") from e
+
+
+def _grid_info(grid):
+    grid_info = _decoded_grid_info(grid)
+    if grid_info.ellipsoid is None:
+        # xdggs would compute the geometry of a grid without an ellipsoid on a
+        # sphere; the rest of the package reads it as the default ellipsoid
+        grid_info = dataclasses.replace(
+            grid_info, ellipsoid=resolve_ellipsoid(None, stacklevel=3)
+        )
+    return grid_info
 
 
 def _angular_distances(grid, pos):
@@ -48,7 +63,7 @@ def _angular_distances(grid, pos):
 
 
 def normal_at(grid, pos, sigma):
-    _grid_info(grid)
+    _decoded_grid_info(grid)
 
     if not pos:
         return None

@@ -14,13 +14,23 @@ class TestHealpix:
         (
             (
                 xr.Dataset(coords={"cell_ids": ("cells", np.arange(12 * 4**2))}),
-                {"grid_name": "healpix", "resolution": 2, "indexing_scheme": "ring"},
+                {
+                    "grid_name": "healpix",
+                    "resolution": 2,
+                    "indexing_scheme": "ring",
+                    "ellipsoid": "sphere",
+                },
             ),
             (
                 xr.Dataset(
                     coords={"cell_ids": ("cells", np.arange(0 * 4**3, 2 * 4**3))}
                 ),
-                {"grid_name": "healpix", "resolution": 3, "indexing_scheme": "nested"},
+                {
+                    "grid_name": "healpix",
+                    "resolution": 3,
+                    "indexing_scheme": "nested",
+                    "ellipsoid": "sphere",
+                },
             ),
         ),
     )
@@ -63,3 +73,46 @@ class TestHealpix:
         actual_sigma = np.sqrt(-1 / 2 / polynomial.coef[2])
 
         np.testing.assert_allclose(actual_sigma, sigma)
+
+
+class TestHealpixEllipsoid:
+    """A grid that records no ellipsoid is WGS84 here, as in the rest of the package."""
+
+    @staticmethod
+    def _grid(ellipsoid):
+        grid = xr.Dataset(coords={"cell_ids": ("cells", np.arange(2 * 4**5, 3 * 4**5))})
+        info = {"grid_name": "healpix", "level": 5, "indexing_scheme": "nested"}
+        if ellipsoid is not None:
+            info["ellipsoid"] = ellipsoid
+        return grid.dggs.decode(grid_info=info)
+
+    POS = xr.Dataset({"longitude": 40.0, "latitude": 50.0})
+
+    def test_missing_ellipsoid_is_wgs84_with_a_warning(self):
+        from pangeo_fish.dggs import MissingEllipsoidWarning
+
+        with pytest.warns(MissingEllipsoidWarning, match="not recorded"):
+            actual = distributions.healpix._angular_distances(
+                self._grid(None), self.POS
+            )
+        expected = distributions.healpix._angular_distances(
+            self._grid("WGS84"), self.POS
+        )
+        np.testing.assert_array_equal(actual.data, expected.data)
+
+    def test_recorded_sphere_is_not_the_default(self):
+        sphere = distributions.healpix._angular_distances(
+            self._grid("sphere"), self.POS
+        )
+        wgs84 = distributions.healpix._angular_distances(self._grid("WGS84"), self.POS)
+        assert not np.array_equal(sphere.data, wgs84.data)
+
+    def test_normal_at_warns_once(self):
+        import warnings
+
+        from pangeo_fish.dggs import MissingEllipsoidWarning
+
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            distributions.healpix.normal_at(self._grid(None), self.POS, 0.1)
+        assert [w.category for w in record] == [MissingEllipsoidWarning]

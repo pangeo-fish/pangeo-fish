@@ -7,6 +7,7 @@ import xdggs  # noqa: F401
 from tlz.functoolz import curry
 from xdggs.ellipsoid import Ellipsoid
 
+from pangeo_fish.dggs import MissingEllipsoidWarning
 from pangeo_fish.hmm import decode
 from pangeo_fish.hmm.estimator.eager import EagerEstimator
 from pangeo_fish.hmm.prediction import FFTGaussian1DHealpix, UpDownGaussian1DHealpix
@@ -52,7 +53,7 @@ def create_emission(ellipsoid, as_attribute=False):
 @pytest.mark.parametrize(
     ["ellipsoid", "as_attribute", "expected"],
     (
-        (None, False, "sphere"),
+        (None, False, "WGS84"),
         ("sphere", False, "sphere"),
         ("WGS84", False, "WGS84"),
         ("WGS84", True, "WGS84"),
@@ -63,7 +64,11 @@ def test_viterbi_healpix_uses_the_ellipsoid_of_the_grid(
 ):
     emission, cell_path = create_emission(ellipsoid, as_attribute)
 
-    actual = decode.viterbi_healpix(emission, [sigma])
+    if ellipsoid is None:
+        with pytest.warns(MissingEllipsoidWarning):
+            actual = decode.viterbi_healpix(emission, [sigma])
+    else:
+        actual = decode.viterbi_healpix(emission, [sigma])
 
     np.testing.assert_array_equal(actual["cell_ids"], cell_path)
     lon, lat = hgn.healpix_to_lonlat(cell_path, level, ellipsoid=expected)

@@ -556,3 +556,21 @@ def test_buffer_points_selects_the_cells_around_the_position(ellipsoid):
     )[0]
     assert masks.sum() > 0
     assert station_cell in cell_ids.values[masks.values]
+
+
+def test_buffer_points_cells_without_a_recorded_ellipsoid_uses_wgs84():
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    # no attribute on cell_ids and no ellipsoid argument: the default is WGS84, and
+    # it is given explicitly to healpix_geo (which does not accept None)
+    with pytest.warns(MissingEllipsoidWarning):
+        default = _buffer_selection(None, 500_000.0)
+
+    assert default == _buffer_selection("WGS84", 500_000.0)
+
+
+@pytest.mark.parametrize("ellipsoid", ["wgs84", "WGS84"])
+def test_buffer_points_cells_ellipsoid_name_is_case_insensitive(ellipsoid):
+    assert _buffer_selection(ellipsoid, 500_000.0) == _buffer_selection(
+        "WGS84", 500_000.0
+    )
