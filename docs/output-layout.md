@@ -115,9 +115,20 @@ on another grid or period is written as a child group with
 
 The dataset written may be read lazily from the same run, as in the example
 above, however it was opened: the variables that replace stored ones are first
-written to the child group `_staging`, and the old arrays are deleted only once
-that write has succeeded. If the computation fails, the run is left as it was
-(no empty array is left behind). No `.compute()` is needed.
+written to a staging group of the write (`_staging/<id>`), and the old arrays are
+deleted only once that write is complete. If the computation fails, the run is
+left as it was (no empty array is left behind). No `.compute()` is needed.
+
+The staging group is also a lock: **one write at a time per run**. A write to a
+run that has another write in progress, or an interrupted one, is refused with
+{py:class}`~pangeo_fish.runstore.RunBusyError`; nothing of the other write is
+deleted. If a write stops after its new data were complete (e.g. the connection
+was lost while they were copied in place), it raises
+{py:class}`~pangeo_fish.runstore.RunWriteError` and keeps them;
+{py:func}`~pangeo_fish.runstore.recover_run` finishes such a write, or discards
+an incomplete one (whose old data were not touched). Opening a run in this state
+warns. In a plain folder, a file or folder of the user named like an array of
+the step (`states`, `time`, ...) is refused, not overwritten.
 
 A step stores only the evidence flag of its own term (`has_pdf` for the
 temperature, `has_acoustic`, `has_pdf_bathy`, `has_pdf_light`, `has_pdf_tide`),
@@ -133,8 +144,8 @@ run = runstore.open_run(target_root)  # one dataset, store names
 tree = runstore.open_project("s3://bucket/project.zarr", storage_options=storage_options)
 ```
 
-Each write consolidates the metadata of its run only, so runs can be computed by
-parallel jobs. When all runs are written, {py:func}`~pangeo_fish.runstore.index_project`
+Each write consolidates the metadata of its run only, so different runs can be
+computed by parallel jobs (the steps of one run are written one after the other). When all runs are written, {py:func}`~pangeo_fish.runstore.index_project`
 consolidates the whole store (needed to open the root over plain HTTPS).
 
 ## Runs of earlier versions

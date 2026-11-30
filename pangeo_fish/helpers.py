@@ -166,6 +166,11 @@ def _save_zarr(ds: xr.Dataset, path: str, storage_options=None):
 def _save_step(ds, target_root, step, storage_options=None, time_chunk=None, reset=False):
     """Write one workflow step to the run ``target_root``; warn in case of failure.
 
+    A run with a write in progress or an interrupted one raises
+    (:py:class:`pangeo_fish.runstore.RunBusyError`,
+    :py:class:`~pangeo_fish.runstore.RunWriteError`; see
+    :py:func:`pangeo_fish.runstore.recover_run`).
+
     ``reset=True`` (the regridded ``diff``, the first step of a run) deletes the
     variables of an earlier computation of the run first, so that a run
     recomputed with other settings (other cells or times) can be written.
@@ -179,6 +184,10 @@ def _save_step(ds, target_root, step, storage_options=None, time_chunk=None, res
             time_chunk=time_chunk,
             reset=reset,
         )
+    except (runstore.RunBusyError, runstore.RunWriteError):
+        # the run needs attention (another write, or an interrupted one): the
+        # next saves must not go on as if this one had been skipped
+        raise
     except Exception as error:
         warnings.warn(
             f'An error occurred when saving the step "{step}" to "{target_root}": {error}',

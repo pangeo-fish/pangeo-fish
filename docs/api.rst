@@ -313,6 +313,10 @@ Outputs of a run
    consolidate_run
    index_project
    open_project
+   variant_path
+   recover_run
+   RunBusyError
+   RunWriteError
 
 HEALPix Zarr stores
 -------------------

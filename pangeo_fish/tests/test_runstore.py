@@ -661,3 +661,136 @@ def test_open_terms_includes_the_terms_of_a_study(tmp_path):
     assert {"pdf", "pdf_wave"} <= set(terms.data_vars)
     assert "pdf_combined" not in terms.data_vars
     assert sorted(terms.attrs["sources"]) == ["pdf", "pdf_wave"]
+
+
+def _fail_on_call(monkeypatch, nth):
+    """Make the nth call of storage.write_healpix_zarr fail (a lost connection)."""
+    original = storage.write_healpix_zarr
+    calls = {"n": 0}
+
+    def writer(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == nth:
+            raise OSError("network error during copy")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "write_healpix_zarr", writer)
+    return lambda: monkeypatch.setattr(storage, "write_healpix_zarr", original)
+
+
+def test_interrupted_copy_is_kept_and_recovered(tmp_path, monkeypatch):
+    # re-review N1 (r12a): after a failed copy, the next write must not delete
+    # the staged data; recover_run finishes the write
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    old = _healpix(["states"])
+    runstore.write_step(old, run, "states")
+    runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")
+    restore = _fail_on_call(monkeypatch, 2)  # 1: staging, 2: the copy
+    with pytest.raises(runstore.RunWriteError, match="recover_run"):
+        runstore.write_step(old.assign(states=old["states"] * 0 + 2.0), run, "states")
+    restore()
+    with pytest.raises(runstore.RunBusyError, match="recover_run"):
+        runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")
+    with pytest.warns(RuntimeWarning, match="interrupted"):
+        runstore.open_run(run)
+    assert runstore.open_project(tmp_path / "p.zarr") is not None  # still a tree
+    done = runstore.recover_run(run)
+    assert len(done["finished"]) == 1 and not done["discarded"]
+    assert float(runstore.open_step(run, "states")["states"].mean()) == 2.0
+    assert runstore.STAGING not in os.listdir(tmp_path / "p.zarr" / "T" / "e")
+    runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")  # writable again
+
+
+def test_interrupted_reset_on_other_times_is_recovered(tmp_path, monkeypatch):
+    # re-review N1 (r12c): the staged data are on other times
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    runstore.write_step(_healpix(["diff"]), run, "diff")
+    other = pd.date_range("2025-01-01", periods=6, freq="1D")
+    restore = _fail_on_call(monkeypatch, 2)
+    with pytest.raises(runstore.RunWriteError):
+        runstore.write_step(_healpix(["diff"], time=other), run, "diff", reset=True)
+    restore()
+    runstore.open_project(project)  # the staging dims do not break the tree
+    runstore.recover_run(run)
+    assert runstore.open_run(run).sizes["time"] == 6
+
+
+def test_killed_write_is_discarded_by_recover(tmp_path):
+    # a staging group without its completion mark: the old data were not touched
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    old = _healpix(["states"])
+    runstore.write_step(old, run, "states")
+    loc = runstore.run_location(run)
+    entry = runstore._begin_write(loc, loc.group, None, {"kind": "step", "target": loc.group})
+    assert entry.startswith("T/e/_staging/")
+    with pytest.raises(runstore.RunBusyError):
+        runstore.write_step(old, run, "states")
+    done = runstore.recover_run(run)
+    assert done["discarded"] == [entry] and not done["finished"]
+    np.testing.assert_allclose(
+        runstore.open_step(run, "states")["states"].values, old["states"].values
+    )
+
+
+def test_concurrent_write_to_the_same_run_is_refused(tmp_path, monkeypatch):
+    # re-review N2 (r12b): job B writes while job A is between staging and swap
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    runstore.write_step(_healpix(["pdf_bathy"]), run, "bathy")
+    original = runstore._finish_write
+    seen = {}
+
+    def finish(*args, **kwargs):
+        with pytest.raises(runstore.RunBusyError) as error:  # job B
+            runstore.write_step(_healpix(["pdf_bathy"]) * 0 + 5.0, run, "bathy")
+        seen["b"] = error.value
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runstore, "_finish_write", finish)
+    new = _healpix(["states"])
+    runstore.write_step(new.assign(states=new["states"] * 0 + 2.0), run, "states")
+    assert "b" in seen
+    assert float(runstore.open_step(run, "states")["states"].mean()) == 2.0
+    assert float(runstore.open_step(run, "bathy")["pdf_bathy"].mean()) != 5.0
+    # write_source takes the same lock
+    entry = runstore._begin_write(
+        runstore.run_location(run), "T/e", None, {"kind": "step", "target": "T/e"}
+    )
+    with pytest.raises(runstore.RunBusyError):
+        runstore.write_source(_healpix(["pdf"], level=3), run, "sources/tide")
+    runstore._end_write(runstore.run_location(run), "T/e", entry, None)
+
+
+@pytest.mark.parametrize(
+    "entry", ["states_dir", "time_file", "empty_cell_ids_dir"], ids=str
+)
+def test_entries_of_the_user_named_like_arrays_are_refused(tmp_path, entry):
+    # re-review N4 (r14): a plain folder with a file or folder named like an array
+    run = tmp_path / "folder"
+    run.mkdir()
+    if entry == "states_dir":
+        (run / "states").mkdir()
+        (run / "states" / "notes.txt").write_text("keep me")
+    elif entry == "time_file":
+        (run / "time").write_text("keep me")
+    else:
+        (run / "cell_ids").mkdir()
+    before = sorted(os.listdir(run))
+    with pytest.raises(ValueError, match="not arrays of the run"):
+        runstore.write_step(_healpix(["states"]), str(run), "states")
+    assert sorted(os.listdir(run)) == before  # nothing written, nothing deleted
+    if entry == "states_dir":
+        assert (run / "states" / "notes.txt").read_text() == "keep me"
+
+
+def test_own_flag_alone_replaces_the_stored_one(tmp_path):
+    # re-review N7: only the step's flag is replaced, nothing else
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    bathy = _healpix(["pdf_bathy"])
+    runstore.write_step(bathy.assign_coords(has_pdf_bathy=("time", [1, 0, 1])), run, "bathy")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    # a step dataset with the flag only (its term unchanged is not in it)
+    flag_only = _healpix([]).assign_coords(has_pdf_bathy=("time", [1, 1, 1]))
+    runstore.write_step(flag_only, run, "bathy")
+    np.testing.assert_array_equal(runstore.open_run(run)["has_pdf_bathy"], [1, 1, 1])

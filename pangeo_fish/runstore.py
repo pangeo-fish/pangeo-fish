@@ -336,6 +336,208 @@ def _quiet_zarr():
     return storage.quiet_legacy_entries()
 
 
+class RunBusyError(RuntimeError):
+    """The run has a write in progress, or an interrupted one (see :py:func:`recover_run`)."""
+
+
+class RunWriteError(RuntimeError):
+    """A write failed after the old data were deleted; :py:func:`recover_run` finishes it."""
+
+
+def _staging_entries(loc, run_group, storage_options):
+    import zarr
+
+    parent = _group(RunLocation(loc.store, run_group), STAGING)
+    if not _group_exists(loc, parent, storage_options):
+        return []
+    with _quiet_zarr():
+        g = zarr.open_group(
+            storage.zarr_store(loc.store, storage_options, read_only=True),
+            path=parent,
+            mode="r",
+            use_consolidated=False,
+        )
+        return sorted(f"{parent}/{name}" for name in g.group_keys())
+
+
+def _busy_message(target, entries):
+    return (
+        f"the run {target} has a write in progress or an interrupted one"
+        f" ({', '.join(entries)}): wait for it to end, or call"
+        " pangeo_fish.runstore.recover_run() to finish it (if its new data were"
+        " complete) or discard it (if not; the old data are then intact)"
+    )
+
+
+def _begin_write(loc, run_group, storage_options, marker):
+    """Take the run for this write: a staging group of its own, which is also the lock.
+
+    Refuses (:py:class:`RunBusyError`) if another staging group exists, whether
+    another write is running or an earlier one was interrupted: nothing of it is
+    deleted.
+    """
+    import uuid
+
+    target = "/".join(p for p in (loc.store, run_group) if p)
+    if entries := _staging_entries(loc, run_group, storage_options):
+        raise RunBusyError(_busy_message(target, entries))
+    entry = f"{_group(RunLocation(loc.store, run_group), STAGING)}/{uuid.uuid4().hex[:12]}"
+    _ensure_group(loc, entry, storage_options)
+    storage.set_group_attrs(
+        loc.store, marker | {"complete": False}, group=entry, storage_options=storage_options
+    )
+    others = [e for e in _staging_entries(loc, run_group, storage_options) if e != entry]
+    if others:  # another writer started at the same time: both back off
+        _end_write(loc, run_group, entry, storage_options)
+        raise RunBusyError(_busy_message(target, others))
+    return entry
+
+
+def _end_write(loc, run_group, entry, storage_options):
+    _delete_group(loc, entry, storage_options)
+    parent = _group(RunLocation(loc.store, run_group), STAGING)
+    if not _staging_entries(loc, run_group, storage_options):
+        _delete_group(loc, parent, storage_options)
+
+
+def _stage(loc, entry, data, storage_options, time_chunk):
+    """Write the new data of a write to ``<entry>/data``, with ``staging_`` dimensions.
+
+    The own dimension names keep the project openable as a DataTree while a
+    staging group exists.
+    """
+    data = _prefixed(data, "staging")
+    writer = (
+        storage.write_healpix_zarr
+        if storage.grid_kind(data) is not None
+        else storage.write_plain_zarr
+    )
+    writer(
+        data,
+        loc.store,
+        group=f"{entry}/data",
+        storage_options=storage_options,
+        mode="w",
+        time_chunk=time_chunk,
+        consolidated=False,
+    )
+
+
+def _finish_write(loc, entry, storage_options):
+    """Swap a complete staging group in: delete the old data, copy the new ones.
+
+    Returns the attributes written to the target group.
+    """
+    marker = storage.get_group_attrs(loc.store, group=entry, storage_options=storage_options)
+    target = marker["target"] or None
+    kind = marker["kind"]
+    kept = (
+        storage.get_group_attrs(loc.store, group=target, storage_options=storage_options)
+        if kind == "step"
+        else {}
+    )
+    if kind == "step":
+        _delete_arrays(loc, target, marker.get("delete", []), storage_options)
+        if marker.get("reset"):
+            # decoded from the previous computation (and maybe on its time)
+            _delete_group(loc, _group(RunLocation(loc.store, target), "tracks"), storage_options)
+    else:
+        _delete_group(loc, target, storage_options)
+    written_attrs = {}
+    data_group = f"{entry}/data"
+    if _group_exists(loc, data_group, storage_options):
+        staged = _unprefixed(
+            _open_group_dataset(loc, data_group, storage_options), "staging"
+        )
+        writer = (
+            storage.write_healpix_zarr
+            if storage.grid_kind(staged) is not None
+            else storage.write_plain_zarr
+        )
+        written = writer(
+            staged,
+            loc.store,
+            group=target,
+            storage_options=storage_options,
+            mode="a" if kind == "step" else "w",
+            time_chunk=marker.get("time_chunk"),
+            consolidated=False,
+        )
+        written_attrs.update(written.attrs)
+        staged.close()
+    if kind == "step":
+        restore = {k: v for k, v in kept.items() if k not in written_attrs}
+        storage.set_group_attrs(
+            loc.store, restore, group=target, storage_options=storage_options
+        )
+    return written_attrs
+
+
+def recover_run(target_root, *, storage_options=None):
+    """Finish or discard the interrupted writes of a run.
+
+    A write first puts its new data in a staging group of the run
+    (``_staging/<id>``); if it stops before the swap, the run refuses further
+    writes (:py:class:`RunBusyError`). For each staging group: if its new data
+    were complete (the old data may already be deleted), the swap is finished;
+    otherwise the staging group is discarded (the old data were not touched).
+    Run it only when no other write to the run is in progress.
+
+    Returns
+    -------
+    dict
+        ``{"finished": [...], "discarded": [...]}``: the staging groups handled.
+    """
+    loc = run_location(target_root)
+    group = _group(loc)
+    done = {"finished": [], "discarded": []}
+    for entry in _staging_entries(loc, group, storage_options):
+        marker = storage.get_group_attrs(
+            loc.store, group=entry, storage_options=storage_options
+        )
+        if marker.get("complete"):
+            _finish_write(loc, entry, storage_options)
+            done["finished"].append(entry)
+        else:
+            done["discarded"].append(entry)
+        _end_write(loc, group, entry, storage_options)
+    consolidate_run(target_root, storage_options=storage_options)
+    return done
+
+
+def _warn_if_interrupted(loc, group, storage_options):
+    import warnings
+
+    if entries := _staging_entries(loc, group, storage_options):
+        warnings.warn(
+            _busy_message("/".join(p for p in (loc.store, group) if p), entries),
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def _check_names_free(loc, group, names, stored, storage_options):
+    """Refuse to write an array over an entry that is not an array of the group.
+
+    In a plain folder used as ``target_root``, a file or folder of the user may
+    have the name of an array (``states``, ``time``, ...).
+    """
+    import fsspec
+
+    base = "/".join(p for p in (str(loc.store).rstrip("/"), group) if p)
+    fs, root = fsspec.core.url_to_fs(base, **(storage_options or {}))
+    taken = [
+        name
+        for name in names
+        if name not in stored and fs.exists(f"{root.rstrip('/')}/{name}")
+    ]
+    if taken:
+        raise ValueError(
+            f"{base} already has entries named {taken} that are not arrays of the run:"
+            " move them, or use another target_root"
+        )
+
+
 def write_step(
     ds,
     target_root,
@@ -399,12 +601,15 @@ def write_step(
         )
     loc = run_location(target_root)
     group = _group(loc)
+    exists = _group_exists(loc, group, storage_options)
+    stored = _array_names(loc, group, storage_options) if exists else []
+    # before anything is created: a plain folder may hold entries of the user
+    _check_names_free(loc, group, list(ds.variables), stored, storage_options)
     _ensure_group(loc, group, storage_options)
     # xarray replaces the group attributes: keep those of the run
     kept_attrs = storage.get_group_attrs(
         loc.store, group=group, storage_options=storage_options
     )
-    stored = _array_names(loc, group, storage_options)
     flag = STEP_FLAGS.get(step)
     if reset:
         replaced, delete = list(ds.data_vars), stored
@@ -420,39 +625,44 @@ def write_step(
         if flag is not None and flag in stored:
             delete.append(flag)  # replaced by the new flag, or stale
     new = [n for n in ds.data_vars if n not in replaced]
-    staging = _group(loc, STAGING)
-    _delete_group(loc, staging, storage_options)  # left by an interrupted write
-
-    staged_ds = None
+    # the own flag is written with the staged data when it replaces a stored one
+    stage_flag = flag is not None and flag in ds.coords and flag in delete
+    entry = _begin_write(
+        loc,
+        group,
+        storage_options,
+        {
+            "kind": "step",
+            "step": step,
+            "target": group or "",
+            "delete": delete,
+            "reset": bool(reset),
+            "time_chunk": time_chunk,
+        },
+    )
     created = []
     written_attrs = {}
     try:
-        if replaced:
+        if replaced or stage_flag:
             # 1. the replacing variables to the staging group: computed while the
             #    old arrays (which lazy variables may read) still exist
-            to_stage = ds[replaced]
-            if flag is not None and flag in ds.coords and flag in delete:
+            if replaced:
+                to_stage = ds[replaced]
+            else:
+                to_stage = ds[[]].assign_coords(
+                    {c: ds[c] for c in ("time", "cell_ids", "zuniq") if c in ds.coords}
+                )
+            if stage_flag:
                 to_stage = to_stage.assign_coords({flag: ds[flag]})
-            storage.write_healpix_zarr(
-                to_stage,
-                loc.store,
-                group=staging,
-                storage_options=storage_options,
-                mode="w",
-                time_chunk=time_chunk,
-                consolidated=False,
-            )
-            staged_ds = storage.open_healpix_zarr(
-                loc.store,
-                group=staging,
-                storage_options=storage_options,
-                consolidated=False,
-            )
+            _stage(loc, entry, to_stage, storage_options, time_chunk)
         if new:
             # 2. the new variables, still before anything is deleted
+            new_ds = ds[new]
+            if stage_flag and flag in new_ds.coords:
+                new_ds = new_ds.drop_vars(flag)
             created = [n for n in new if n not in stored]
             written = storage.write_healpix_zarr(
-                ds[new],
+                new_ds,
                 loc.store,
                 group=group,
                 storage_options=storage_options,
@@ -462,36 +672,24 @@ def write_step(
             )
             written_attrs.update(written.attrs)
     except BaseException:
-        _delete_group(loc, staging, storage_options)
         _delete_arrays(loc, group, created, storage_options)
+        _end_write(loc, group, entry, storage_options)
         consolidate_run(target_root, storage_options=storage_options)
         raise
-
-    if staged_ds is not None or delete:
-        # 3. swap: delete the old arrays, copy the staged ones in place
-        _delete_arrays(loc, group, delete, storage_options)
-        if reset:
-            # decoded from the previous computation (and maybe on its time)
-            _delete_group(loc, _group(loc, "tracks"), storage_options)
-        if staged_ds is not None:
-            try:
-                written = storage.write_healpix_zarr(
-                    staged_ds,
-                    loc.store,
-                    group=group,
-                    storage_options=storage_options,
-                    mode="a",
-                    time_chunk=time_chunk,
-                    consolidated=False,
-                )
-            except BaseException as error:
-                raise RuntimeError(
-                    f"writing the step {step!r} failed after the old variables were"
-                    f" deleted; the new ones are kept in {loc.store}/{staging}"
-                ) from error
-            written_attrs.update(written.attrs)
-            staged_ds.close()
-            _delete_group(loc, staging, storage_options)
+    # 3. the new data are complete: swap them in (resumable by recover_run)
+    storage.set_group_attrs(
+        loc.store, {"complete": True}, group=entry, storage_options=storage_options
+    )
+    try:
+        written_attrs.update(_finish_write(loc, entry, storage_options))
+    except BaseException as error:
+        consolidate_run(target_root, storage_options=storage_options)
+        raise RunWriteError(
+            f"writing the step {step!r} to {target_root} failed after its staging"
+            f" was complete; the new data are kept in {loc.store}/{entry}: call"
+            " pangeo_fish.runstore.recover_run() to finish the write"
+        ) from error
+    _end_write(loc, group, entry, storage_options)
     kept = {k: v for k, v in kept_attrs.items() if k not in written_attrs}
     storage.set_group_attrs(loc.store, kept, group=group, storage_options=storage_options)
     consolidate_run(target_root, storage_options=storage_options)
@@ -528,6 +726,7 @@ def open_step(target_root, step, *, storage_options=None, chunks=None):
     loc = run_location(target_root)
     group = _group(loc)
     if _group_exists(loc, group, storage_options):
+        _warn_if_interrupted(loc, group, storage_options)
         run = storage.open_healpix_zarr(
             loc.store, group=group, storage_options=storage_options, chunks=chunks
         )
@@ -573,6 +772,7 @@ def open_terms(target_root, *, storage_options=None, chunks=None):
     loc = run_location(target_root)
     group = _group(loc)
     if _group_exists(loc, group, storage_options):
+        _warn_if_interrupted(loc, group, storage_options)
         run = storage.open_healpix_zarr(
             loc.store, group=group, storage_options=storage_options, chunks=chunks
         )
@@ -595,6 +795,7 @@ def open_terms(target_root, *, storage_options=None, chunks=None):
 def open_run(target_root, *, storage_options=None, chunks=None):
     """Open the run group as one dataset (store names), without its child groups."""
     loc = run_location(target_root)
+    _warn_if_interrupted(loc, _group(loc), storage_options)
     return storage.open_healpix_zarr(
         loc.store, group=_group(loc), storage_options=storage_options, chunks=chunks
     )
@@ -675,36 +876,49 @@ def write_source(
             consolidated=False,
         )
 
+    run_group = _group(loc)
+    entry = _begin_write(
+        loc,
+        run_group,
+        storage_options,
+        {"kind": "source", "source": name, "target": group, "time_chunk": time_chunk},
+    )
     if not _group_exists(loc, group, storage_options):
         try:
             written = write_to(ds, group)
         except BaseException:
             _delete_group(loc, group, storage_options)  # no partial child left
+            _end_write(loc, run_group, entry, storage_options)
             consolidate_run(target_root, storage_options=storage_options)
             raise
     else:
         # the child is replaced: the new data go to the staging group first (they
         # may be read lazily from the child itself), then the child is swapped
-        staging = _group(loc, STAGING)
-        _delete_group(loc, staging, storage_options)
         try:
-            write_to(ds, staging)
+            _stage(loc, entry, ds, storage_options, time_chunk)
         except BaseException:
-            _delete_group(loc, staging, storage_options)
+            _end_write(loc, run_group, entry, storage_options)
             consolidate_run(target_root, storage_options=storage_options)
             raise
-        staged = _open_group_dataset(loc, staging, storage_options)
-        _delete_group(loc, group, storage_options)
+        storage.set_group_attrs(
+            loc.store, {"complete": True}, group=entry, storage_options=storage_options
+        )
         try:
-            written = write_to(staged, group)
+            _finish_write(loc, entry, storage_options)
         except BaseException as error:
-            raise RuntimeError(
-                f"writing {name!r} failed after the old group was deleted; the new"
-                f" data are kept in {loc.store}/{staging}"
+            consolidate_run(target_root, storage_options=storage_options)
+            raise RunWriteError(
+                f"writing {name!r} to {target_root} failed after its staging was"
+                f" complete; the new data are kept in {loc.store}/{entry}: call"
+                " pangeo_fish.runstore.recover_run() to finish the write"
             ) from error
-        staged.close()
-        _delete_group(loc, staging, storage_options)
+        written = None
+    _end_write(loc, run_group, entry, storage_options)
     consolidate_run(target_root, storage_options=storage_options)
+    if written is None:
+        written = _prefixed(
+            open_source(target_root, name, storage_options=storage_options), prefix
+        )
     return written
 
 
