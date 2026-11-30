@@ -137,13 +137,19 @@ def dummy_tag():
     return tag
 
 
+@pytest.mark.parametrize("cf_time", [False, True])
 @pytest.mark.parametrize("detections", [False, True])
-def test_emission_probability(detections, dummy_tag, dummy_grid):
+def test_emission_probability(detections, cf_time, dummy_tag, dummy_grid):
     """
     Test of the ``emission_probability`` function using small datasets (10 time steps).
+
+    ``cf_time``: a grid whose ``time`` has CF attributes (``standard_name="time"``,
+    ``axis="T"``, as in model data) makes cf_xarray list its bounds under two keys.
     """
     # Set receiver buffer size to 1000 m
     receiver_buffer = ureg.Quantity(1000, "m")
+    if cf_time:
+        dummy_grid["time"].attrs = {"standard_name": "time", "axis": "T"}
 
     dummy_grid.cell_ids.attrs["lat"] = 0
     dummy_grid.cell_ids.attrs["lon"] = 0
