@@ -309,10 +309,23 @@ def test_open_roundtrip(tmp_path):
         th.open_harmonic_constants(tmp_path / "c.zarr", ellipsoid="sphere")
 
 
-def test_ellipsoid_required():
-    ids = xr.DataArray(np.array([1, 2], "uint64"), dims="cells", attrs={"level": 10})
-    with pytest.raises(ValueError, match="ellipsoid"):
+def test_level_required():
+    ids = xr.DataArray(np.array([1, 2], "uint64"), dims="cells", attrs={})
+    with pytest.raises(ValueError, match="level"):
         th.cell_centers(ids)
+
+
+def test_missing_ellipsoid_is_wgs84_with_a_warning():
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    ids = xr.DataArray(np.array([1, 2], "uint64"), dims="cells", attrs={"level": 10})
+    with pytest.warns(MissingEllipsoidWarning, match="not recorded"):
+        lon, lat = th.cell_centers(ids)
+    expected = th.cell_centers(ids.assign_attrs(ellipsoid="WGS84"))
+    np.testing.assert_array_equal(lat, expected[1])
+    # a recorded sphere is not the default
+    sphere = th.cell_centers(ids.assign_attrs(ellipsoid="sphere"))
+    assert not np.array_equal(lat, sphere[1])
 
 
 def _linear_latlon(field, lat, lon, constituents=("M2",)):
