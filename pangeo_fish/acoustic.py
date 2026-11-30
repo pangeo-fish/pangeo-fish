@@ -323,7 +323,7 @@ def emission_probability(
     if "acoustic" not in tag or "stations" not in tag:
         return xr.Dataset()
 
-    # the evidence flags of the other terms (e.g. ``has_pdf`` of the emission the
+    # the evidence flags of the other terms (e.g. ``has_pdf_temperature`` of the emission the
     # grid comes from) are not the acoustic ones: this term carries its own only
     grid = grid.drop_vars([c for c in grid.coords if str(c).startswith("has_")])
 
@@ -380,5 +380,5 @@ def emission_probability(
         .assign_attrs({"buffer_size": buffer_size.m_as("m")})
         .where(grid["mask"])
         .to_dataset(name="acoustic")
-        .assign_coords(has_acoustic=has_evidence.astype(int))
+        .assign_coords(has_pdf_acoustic=has_evidence.astype(int))
     )

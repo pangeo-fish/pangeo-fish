@@ -321,11 +321,11 @@ class TestTemperatureEvidenceFlag:
 
     def test_flag_marks_steps_without_difference(self):
         emission = self._emission(nan_steps=[1])
-        assert emission["has_pdf"].dims == ("time",)
-        assert emission["has_pdf"].values.tolist() == [1, 0, 1]
+        assert emission["has_pdf_temperature"].dims == ("time",)
+        assert emission["has_pdf_temperature"].values.tolist() == [1, 0, 1]
 
     def test_flag_is_one_everywhere_with_complete_data(self):
-        assert self._emission()["has_pdf"].values.tolist() == [1, 1, 1]
+        assert self._emission()["has_pdf_temperature"].values.tolist() == [1, 1, 1]
 
     def test_neutral_combine_fills_the_missing_step(self):
         from pangeo_fish.pdf import combine_emission_pdf
