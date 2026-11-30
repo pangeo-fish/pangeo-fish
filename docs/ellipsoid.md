@@ -30,6 +30,14 @@ ds["cell_ids"].attrs["ellipsoid"] = "sphere"
 or pass `ellipsoid="sphere"` to the function that reads it.
 Then the warning no longer appears and the grid is the one it was computed on.
 
+## Reading and writing stores
+
+Reading a store (`open_healpix_zarr`, `runstore.open_step`, ...) never records an ellipsoid: a store that has none is opened without one, as it is, with no warning.
+Writing data to a run (`runstore.write_step`, `write_source`, `storage.with_dggs_metadata`) records the ellipsoid in the store.
+If the data has none, WGS84 is recorded, with the `MissingEllipsoidWarning`.
+So a legacy store that was computed on a sphere must be given `ellipsoid="sphere"` before it is written to a run; otherwise it is written as WGS84, for good.
+Once a run records an ellipsoid, reading it again does not warn.
+
 ## Grids that must agree
 
 The bathymetry histogram and the regridded diff, and the tide store and the total store, must be on the same grid (`level`, `indexing_scheme`, `ellipsoid`), or a `ValueError` is raised.
