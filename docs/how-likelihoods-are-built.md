@@ -7,6 +7,7 @@ For the movement model, see {doc}`choosing-conv-method`.
 For the input files, see {doc}`format`.
 
 All grids are HEALPix grids on the WGS84 ellipsoid (the default `ellipsoid="WGS84"`).
+A grid that records no ellipsoid is read as WGS84, with a warning: see {doc}`ellipsoid`.
 
 ## 1. Temperature (emission) likelihood
 
@@ -167,6 +168,7 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 - The bathymetry term is selected with `sel(cell_ids=..., time=...)` before the merge, so it is matched by `cell_ids` and by time.
 - The tide term is matched by `cell_ids` and by the day label in `merge_tide_with_total`.
   The grid attributes (`grid_name`, `level`, `indexing_scheme`, `ellipsoid`) must agree, or a `ValueError` is raised.
+  A store that records no ellipsoid does not match one that records it (see {doc}`ellipsoid`).
   Cells or days that the tide store does not cover get a constant factor and a `UserWarning`.
   In that case the tide term has no effect there.
   The complete demo then clips `pdf_tide` at 0 (`clip(min=0)`) before combining.

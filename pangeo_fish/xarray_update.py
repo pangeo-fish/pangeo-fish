@@ -1,5 +1,7 @@
 import xarray as xr
 
+from pangeo_fish.dggs import resolve_ellipsoid
+
 
 @xr.register_dataset_accessor("healpix")
 class Accessor:
@@ -21,7 +23,7 @@ class Accessor:
         ellipsoid : str, optional
             The model for the healpix representation : "sphere" or "WGS84".
             Defaults to the ``ellipsoid`` stored in the DGGS attributes of
-            ``cell_ids`` (``"sphere"`` if absent).
+            ``cell_ids`` (``"WGS84"`` if absent).
         Returns
         -------
         an interactive map
@@ -36,7 +38,7 @@ class Accessor:
         if refinement_level is None:
             refinement_level = int(attrs["level"])
         if ellipsoid is None:
-            ellipsoid = attrs.get("ellipsoid") or "sphere"
+            ellipsoid = resolve_ellipsoid(attrs.get("ellipsoid"))
 
         plot = (
             self._obj[var]

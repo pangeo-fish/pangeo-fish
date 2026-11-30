@@ -500,3 +500,36 @@ def test_complete_demo_replaces_saved_bathymetry_likelihood(tmp_path, after_tide
         )
     with xr.open_zarr(store) as saved:
         xr.testing.assert_identical(saved.load(), expected)
+
+
+@pytest.mark.parametrize(
+    ("ellipsoid_a", "ellipsoid_b", "same"),
+    [
+        ("WGS84", "WGS84", True),
+        ("wgs84", "WGS84", True),
+        ("sphere", "WGS84", False),
+        # a grid that records no ellipsoid (a store of an earlier version, computed on
+        # a sphere) is not the same as one that records any: the default is not evidence
+        (None, "WGS84", False),
+        ("sphere", None, False),
+    ],
+)
+def test_same_grid_does_not_take_an_unrecorded_ellipsoid_for_a_recorded_one(
+    ellipsoid_a, ellipsoid_b, same
+):
+    from pangeo_fish.bathy import _same_grid
+
+    def grid(ellipsoid):
+        return {"level": 4, "indexing_scheme": "nested", "ellipsoid": ellipsoid}
+
+    assert _same_grid(grid(ellipsoid_a), grid(ellipsoid_b)) is same
+
+
+def test_same_grid_of_two_unrecorded_ellipsoids_assumes_the_default_with_a_warning():
+    from pangeo_fish.bathy import _same_grid
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    grid = {"level": 4, "indexing_scheme": "nested", "ellipsoid": None}
+
+    with pytest.warns(MissingEllipsoidWarning):
+        assert _same_grid(grid, dict(grid))
