@@ -5,13 +5,11 @@ import numpy as np
 import pandas as pd
 import sparse
 import xarray as xr
-import zarr
 from numpy.linalg import lstsq
 from tqdm import tqdm
 
 from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
 from pangeo_fish.helpers import _with_dggs_attrs, regrid_dataset_hpresample
-from pangeo_fish.storage import write_time_blocks
 from pangeo_fish.tide_healpix import _step_ns, _window_labels
 
 #####################################################################
@@ -826,6 +824,7 @@ def tide_to_healpix(
     chunk_size=2000,
     step=200,
     dataset=None,
+    storage_options=None,
 ):
     """Regrid the tide likelihood to HEALPix, resample daily and save as zarr.
 
@@ -839,7 +838,9 @@ def tide_to_healpix(
     Parameters
     ----------
     target_root : str or Path
-        Folder containing ``tide_pdf.zarr`` and receiving ``tide_pdf_healpix.zarr``.
+        The run (see :py:mod:`pangeo_fish.runstore`): the hourly likelihood is read
+        from ``sources/tide_hourly`` (``tide_pdf.zarr`` for runs of earlier versions)
+        unless ``dataset`` is given; the daily store is written to ``sources/tide``.
     refinement_level : int
         HEALPix refinement level.
     ellipsoid : object
@@ -850,18 +851,30 @@ def tide_to_healpix(
         Daily time steps written at once to zarr. Default is 200.
     dataset : xarray dataset, optional
         avoid to use open_dataset by passing directly in argument the dataset
+    storage_options : dict, optional
+        Options of the store of ``target_root`` (e.g. S3 credentials).
+
     Returns
     -------
     tide_found_resampled : xarray.DataArray
-        Daily mean of ``tide_found``, also written to the zarr store.
+        Daily mean of ``tide_found``, also written to ``sources/tide``.
     behav_found_resampled : xarray.DataArray
-        Daily mean of ``behav_found``, also written to the zarr store.
+        Daily mean of ``behav_found``, also written to ``sources/tide``.
     ds : xarray.dataset dataset with the pdf from tide and healpix coordinate
     """
     if dataset is None:
-        lik_full = xr.open_dataset(
-            f"{target_root}/tide_pdf.zarr", engine="zarr", chunks={}
+        from pangeo_fish import runstore
+
+        lik_full = runstore.open_source(
+            target_root,
+            "sources/tide_hourly",
+            legacy="tide_pdf.zarr",
+            storage_options=storage_options,
         )
+        if lik_full is None:
+            raise FileNotFoundError(
+                f"{target_root} has no hourly tide likelihood (sources/tide_hourly)"
+            )
     else:
         lik_full = dataset.copy()
     lik_full = lik_full.rename({"mask": "ocean_mask"})
@@ -910,28 +923,28 @@ def tide_to_healpix(
     print("Concatenating chunks...")
     ds = xr.concat(chunks, dim="time")
     ds = _with_dggs_attrs(ds)
-    # Write format 2, with region boundaries aligned to the storage chunks.
-    store_path = f"{target_root}/tide_pdf_healpix.zarr"
-    write_time_blocks(ds.chunk({"cells": -1}), store_path, step=step)
-
     tide_found_resampled = _centered_daily_mean(tide_found, _HOURLY_BIN_CENTRE)
-    tide_found_resampled.sel(time=ds.time).to_zarr(
-        store_path, mode="a", zarr_format=2, consolidated=False
-    )
     behav_found_resampled = _centered_daily_mean(behav_found, _HOURLY_BIN_CENTRE)
-    behav_found_resampled.sel(time=ds.time).to_zarr(
-        store_path, mode="a", zarr_format=2, consolidated=False
+    stored = ds.assign(
+        tide_found=tide_found_resampled.sel(time=ds.time),
+        behav_found=behav_found_resampled.sel(time=ds.time),
     )
-    zarr.consolidate_metadata(store_path)
+    # the daily tide store keeps its own cells and days: a source of the run
+    from pangeo_fish import runstore
+
+    runstore.write_source(
+        stored, target_root, "sources/tide", step=step, storage_options=storage_options
+    )
     print("DONE")
     return ds, tide_found_resampled, behav_found_resampled
 
 
-def merge_tide_with_total(target_root, storage_options=None):
+def merge_tide_with_total(target_root, storage_options=None, save=False):
     """Merge the daily tide likelihood into the total emission, keeping all its cells and days.
 
-    The result has exactly the cells and days of ``total_pdf.zarr``; ``initial``,
-    ``final``, ``mask`` and the other variables of the total are kept untouched.
+    The result has exactly the cells and days of the emission terms of the run
+    (:py:func:`pangeo_fish.runstore.open_terms`); ``initial``, ``final``, ``mask``
+    and the other terms are kept untouched.
     Cells or days for which the tide store has no value (outside its grid or
     period, or NaN) receive a neutral tide factor and a warning gives the counts.
 
@@ -953,9 +966,13 @@ def merge_tide_with_total(target_root, storage_options=None):
     Parameters
     ----------
     target_root : str or Path
-        Folder containing ``total_pdf.zarr`` and ``tide_pdf_healpix.zarr``.
+        The run: its emission terms and its daily tide store ``sources/tide``
+        (``total_pdf.zarr`` and ``tide_pdf_healpix.zarr`` for runs of earlier
+        versions).
     storage_options : dict, optional
         Options passed to ``xarray.open_dataset`` for remote storage.
+    save : bool, default: False
+        Write ``pdf_tide`` and the daily flags to the run (step ``"tide"``).
 
     Returns
     -------
@@ -974,9 +991,20 @@ def merge_tide_with_total(target_root, storage_options=None):
     UserWarning
         If some cells or days of the total emission had to be filled.
     """
-    open_kw = dict(engine="zarr", chunks={}, storage_options=storage_options)
-    total = xr.open_dataset(f"{target_root}/total_pdf.zarr", **open_kw).load()
-    daily = xr.open_dataset(f"{target_root}/tide_pdf_healpix.zarr", **open_kw)
+    from pangeo_fish import runstore
+
+    total = runstore.open_terms(target_root, storage_options=storage_options)
+    if total is None:
+        raise FileNotFoundError(f"{target_root} has no emission terms")
+    total = total.drop_vars(["pdf_tide"], errors="ignore").load()
+    daily = runstore.open_source(
+        target_root,
+        "sources/tide",
+        storage_options=storage_options,
+        legacy="tide_pdf_healpix.zarr",
+    )
+    if daily is None:
+        raise FileNotFoundError(f"{target_root} has no daily tide store (sources/tide)")
     for name in ("grid_name", "level", "indexing_scheme", "ellipsoid"):
         tide_value = daily.cell_ids.attrs.get(name)
         total_value = total.cell_ids.attrs.get(name)
@@ -1076,6 +1104,15 @@ def merge_tide_with_total(target_root, storage_options=None):
 
     tide_mask = merged["tide_found"].broadcast_like(merged["pdf_tide"])
     behav_mask = merged["behav_found"].broadcast_like(merged["pdf_tide"])
+    if save:
+        tide_step = merged[["pdf_tide", "tide_found", "behav_found"]]
+        if "has_likelihood" in daily:
+            flag = np.zeros(n_time)
+            flag[has_time] = np.nan_to_num(
+                daily["has_likelihood"].values[time_idx[has_time]]
+            )
+            tide_step = tide_step.assign(has_likelihood=("time", flag))
+        runstore.write_step(tide_step, target_root, "tide", storage_options=storage_options)
     merged = merged.drop_vars(
         [
             v

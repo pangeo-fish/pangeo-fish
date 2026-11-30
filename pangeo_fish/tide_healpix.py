@@ -1397,20 +1397,34 @@ def write_harmonic_constants(
     return store
 
 
-def write_tide_pdf_healpix(likelihood, target_root, behav_found, step=200):
-    """Write ``tide_pdf_healpix.zarr`` in the layout read by ``merge_tide_with_total``.
+def write_tide_pdf_healpix(
+    likelihood, target_root, behav_found, step=200, storage_options=None
+):
+    """Write the daily tide store ``sources/tide`` of the run, read by ``merge_tide_with_total``.
 
     Parameters
     ----------
     likelihood : xarray.Dataset
         Output of :func:`still_tag_tide_likelihood` with a daily ``time_step``.
     target_root : str or Path
-        Folder receiving ``tide_pdf_healpix.zarr``.
+        The run (see :py:mod:`pangeo_fish.runstore`); the store is written to its
+        child group ``sources/tide`` (dimensions ``tide_time``, ``tide_cells``).
     behav_found : array-like, pandas.Series or xarray.DataArray
         Daily behaviour flag on the time steps of ``likelihood`` (read downstream as
         the behaviour mask of the multi-sigma fit, e.g. ``behav_found > 0``). It is
         not derived from the tide likelihood, so it must be given explicitly.
         Time-labelled flags are aligned to the likelihood dates.
+    step : int, default: 200
+        Days written at once.
+    storage_options : dict, optional
+        Options of the store of ``target_root`` (e.g. S3 credentials).
+
+    Returns
+    -------
+    str
+        The path of the child group. Its dimensions are prefixed (``tide_time``,
+        ``tide_cells``): open it with
+        ``pangeo_fish.runstore.open_source(target_root, "sources/tide")``.
 
     Notes
     -----
@@ -1421,9 +1435,7 @@ def write_tide_pdf_healpix(likelihood, target_root, behav_found, step=200):
     non_tidal="bathymetry")`` on a day without one. ``merge_tide_with_total`` replaces
     only the days with ``has_likelihood == 0`` by the neutral factor.
     """
-    import zarr
-
-    from pangeo_fish.storage import _with_dggs_attrs, write_time_blocks
+    from pangeo_fish.storage import _with_dggs_attrs
 
     ds = likelihood[["pdf", "ocean_mask", "tide_found"]].copy()
     if "has_likelihood" in likelihood:
@@ -1455,10 +1467,13 @@ def write_tide_pdf_healpix(likelihood, target_root, behav_found, step=200):
     ds["behav_found"] = ("time", flags)
     ds["tide_found"] = ds["tide_found"].astype(float)
     ds = _with_dggs_attrs(ds)
-    store = f"{target_root}/tide_pdf_healpix.zarr"
-    write_time_blocks(ds.chunk({"cells": -1}), store, step=step)
-    zarr.consolidate_metadata(store)
-    return store
+    # the daily tide store keeps its own cells and days: a source of the run
+    from pangeo_fish import runstore
+
+    runstore.write_source(
+        ds, target_root, "sources/tide", step=step, storage_options=storage_options
+    )
+    return runstore.run_location(target_root).path + "/sources/tide"
 
 
 # ----------------------------------------------------------------------------

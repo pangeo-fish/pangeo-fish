@@ -9,6 +9,7 @@ Welcome to pangeo-fish's documentation!
     format
     how-likelihoods-are-built
     ellipsoid
+    output-layout
     copernicus-models
     choosing-conv-method
     depth-diagnostics

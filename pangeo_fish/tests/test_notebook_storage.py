@@ -35,8 +35,22 @@ def test_hand_sigma_copy_rechunked_multisigma_data(tmp_path, emissions):
     )
     assert params["sigma"] == [0.03]
     assert params["sigma_indices"] == [[0, 1, 2]]
-    with xr.open_zarr(tmp_path / "manual/combined.zarr") as actual:
-        xr.testing.assert_identical(actual.load(), source)
+    from pangeo_fish import runstore
+
+    manual = f"{tmp_path}__manual"  # a sibling run (runstore.variant_path)
+    actual = runstore.open_step(manual, "combined").load()
+    assert set(actual.data_vars) == set(source.data_vars)
+    for name in source.data_vars:
+        np.testing.assert_array_equal(actual[name].values, source[name].values)
+    # The run store adds CF attributes (standard_name) to time.
+    np.testing.assert_array_equal(actual.time.values, source.time.values)
+    assert runstore.read_parameters(manual)["sigma"] == [0.03]
+    # the same variant again is refused (a run is only added to)
+    with pytest.raises(runstore.RunExistsError):
+        hand_test_parameter(
+            target_root=str(tmp_path), saving_root="/manual", sigma_tested=[0.05]
+        )
+    assert runstore.read_parameters(manual)["sigma"] == [0.03]
 
 
 class MatrixPredictor:
@@ -139,15 +153,15 @@ def test_regions_append_and_reopen(tmp_path, emissions, step):
     extra = ds.isel(time=slice(-2, None)).assign_coords(
         time=pd.date_range("2025-01-02", periods=2, freq="h")
     )
-    extra.to_zarr(path, mode="a", append_dim="time", zarr_format=2, consolidated=False)
+    extra.to_zarr(path, mode="a", append_dim="time", zarr_format=3, consolidated=False)
     flags = xr.DataArray(np.arange(25), dims="time", name="tide_found")
-    flags.to_zarr(path, mode="a", zarr_format=2, consolidated=False)
-    zarr.consolidate_metadata(path)
+    flags.to_zarr(path, mode="a", zarr_format=3, consolidated=False)
+    zarr.consolidate_metadata(path, zarr_format=3)
     actual = xr.open_zarr(path).load()
     expected = xr.concat([ds, extra], dim="time", data_vars="minimal", coords="minimal")
     xr.testing.assert_identical(actual.drop_vars("tide_found"), expected)
     np.testing.assert_array_equal(actual.tide_found, flags)
-    assert zarr.open_group(path).metadata.zarr_format == 2
+    assert zarr.open_group(path).metadata.zarr_format == 3
 
 
 def test_cache_with_dimension_coordinates_only(tmp_path, emissions):
@@ -213,7 +227,9 @@ def test_tide_writer(tmp_path, monkeypatch, step):
     ds, found, behavior = tide.tide_to_healpix(
         tmp_path, 0, "sphere", chunk_size=20, step=step, dataset=source
     )
-    actual = xr.open_zarr(tmp_path / "tide_pdf_healpix.zarr").load()
+    from pangeo_fish import runstore
+
+    actual = runstore.open_source(str(tmp_path), "sources/tide").load()
     xr.testing.assert_allclose(actual.drop_vars(["tide_found", "behav_found"]), ds)
     np.testing.assert_allclose(
         actual.pdf.values,
