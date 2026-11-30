@@ -81,8 +81,11 @@ def astronomic_to_cartesian(theta, phi, dim="receiver_id"):
     return cartesian.assign_coords(cartesian=["x", "y", "z"])
 
 
-# The healpy based functions of this module work on a sphere: it is their explicit
-# default, not the default ellipsoid of a grid that does not record one.
+# The functions of this module that build a grid or coordinates from an ``nside``
+# (they take no grid data) work on a sphere: it is their explicit default. The
+# functions that take the cells of a grid (``buffer_points``) follow the rule of the
+# package instead: an ellipsoid that the cells do not record is WGS84 (with a
+# warning), see :py:func:`pangeo_fish.dggs.resolve_ellipsoid`.
 def astronomic_to_cell_ids(nside, phi, theta, ellipsoid="sphere"):
     """Compute cell ids from astronomic coordinates
 
@@ -457,7 +460,9 @@ def buffer_points(
     Parameters
     ----------
     cell_ids : xarray.DataArray
-        The cell ids within the given grid.
+        The cell ids within the given grid. Their ``ellipsoid`` attribute is the
+        ellipsoid of the grid; when it is missing, WGS84 is assumed, with a
+        :py:class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
     positions : xarray.DataArray
         The positions of the points in cartesian coordinates.
     buffer_size : float

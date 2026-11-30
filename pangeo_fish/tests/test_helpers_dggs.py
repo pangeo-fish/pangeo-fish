@@ -140,6 +140,29 @@ def test_compute_acoustic_pdf_writes_dggs_attrs():
     assert attrs["ellipsoid"] == "WGS84"
 
 
+def test_compute_acoustic_pdf_without_ellipsoid_warns_once():
+    import warnings
+
+    from pangeo_fish.tests.test_acoustic import dummy_grid, dummy_tag
+
+    grid = dummy_grid.__wrapped__().drop_indexes("cell_ids")
+    grid["cell_ids"].attrs.update(
+        grid_name="healpix", level=1, indexing_scheme="nested"
+    )
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        acoustic_pdf, _ = helpers.compute_acoustic_pdf(
+            emission_ds=grid,
+            tag=dummy_tag.__wrapped__(),
+            receiver_buffer=ureg.Quantity(1000, "m"),
+            chunk_time=1,
+        )
+
+    assert [w.category for w in record].count(MissingEllipsoidWarning) == 1
+    assert acoustic_pdf["cell_ids"].attrs["ellipsoid"] == "WGS84"
+
+
 def test_earth_radius_from_a_missing_ellipsoid_is_the_default_one():
     with pytest.warns(MissingEllipsoidWarning):
         radius = helpers.earth_radius_from_ellipsoid(None)

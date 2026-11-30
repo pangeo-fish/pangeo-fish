@@ -1790,6 +1790,10 @@ def compute_acoustic_pdf(
     if dims == ["cells"]:
         lat = emission_ds["cell_ids"].attrs.get("lat", 0)
         lon = emission_ds["cell_ids"].attrs.get("lon", 0)
+        if emission_ds["cell_ids"].attrs.get("ellipsoid") is None:
+            # resolved above (with the warning): do not let to_healpix warn again
+            emission_ds = emission_ds.copy()
+            emission_ds["cell_ids"].attrs["ellipsoid"] = ellipsoid
         emission_ds = to_healpix(emission_ds)
         # adds back "lon" and "lat" keys
         emission_ds["cell_ids"].attrs["lon"] = lon
