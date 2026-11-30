@@ -71,7 +71,7 @@ If the tag has no `acoustic` or no `stations`, `emission_probability` returns an
    The recover position is not used.
 3. The buffer of a receiver is the set of cells covered by a disc of radius `receiver_buffer` around that centre.
    It is a 0/1 mask per receiver.
-   The radius in metres is turned into an angle with a fixed radius of 6371 km (`buffer_points_cells`).
+   The radius in metres is turned into an angle with the radius of the grid ellipsoid (`buffer_points_cells`): the sphere radius, or the semi-major axis for an ellipsoid such as WGS84.
 4. In a time bin with detections, the weight of a cell is the sum over receivers of `mask * number of detections`.
    Cells in the buffer of several detecting receivers add up.
    The buffers are not intersected.

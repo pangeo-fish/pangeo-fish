@@ -392,3 +392,85 @@ def test_deployment_reception_masks_rejects_recompute():
         deployment_reception_masks(
             stations, grid, ureg.Quantity(5000.0, "m"), method="recompute"
         )
+
+
+def _buffer_selection(ellipsoid, buffer_size, **kwargs):
+    from pangeo_fish.acoustic import buffer_points_cells
+
+    level = 9
+    cell_ids = xr.DataArray(
+        np.arange(12 * 4**level, dtype="uint64"), dims="cells", name="cell_ids"
+    )
+    positions = xr.DataArray([[1.0, 0.0, 0.0]], dims=["deployment_id", "cartesian"])
+    masks = buffer_points_cells(
+        cell_ids,
+        positions,
+        buffer_size=buffer_size,
+        nside=2**level,
+        ellipsoid=ellipsoid,
+        **kwargs,
+    )
+    return int(masks.sum())
+
+
+def test_buffer_points_cells_radius_follows_ellipsoid():
+    # a larger semi-major axis means a smaller angle for the same distance
+    sphere = _buffer_selection("sphere", 500_000.0)
+    wgs84 = _buffer_selection("WGS84", 500_000.0)
+    assert 0 < wgs84 < sphere
+
+
+def test_buffer_points_cells_explicit_radius_overrides_ellipsoid():
+    a = _buffer_selection("WGS84", 500_000.0, sphere_radius=6370997.0)
+    b = _buffer_selection("sphere", 500_000.0)
+    assert a == b
+
+
+def test_astronomic_to_cartesian_is_unit_vector():
+    from pangeo_fish.healpy import astronomic_to_cartesian
+
+    theta = xr.DataArray([30.0, 75.0], dims="receiver_id")
+    phi = xr.DataArray([-4.0, 12.0], dims="receiver_id")
+
+    cartesian = astronomic_to_cartesian(theta, phi)
+    norm = np.sqrt((cartesian**2).sum("cartesian"))
+
+    np.testing.assert_allclose(norm, 1.0, rtol=1e-12)
+
+
+@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+def test_buffer_points_selects_the_cells_around_the_position(ellipsoid):
+    import healpix_geo.nested as hgn
+
+    from pangeo_fish.healpy import buffer_points
+
+    level = 10
+    lon, lat = np.meshgrid(np.linspace(-5, -4, 40), np.linspace(47.5, 48.6, 40))
+    cell_ids = hgn.lonlat_to_healpix(
+        lon.ravel(), lat.ravel(), level, ellipsoid=ellipsoid
+    ).reshape(lon.shape)
+    cell_ids = xr.DataArray(
+        cell_ids, dims=["x", "y"], name="cell_ids", attrs={"ellipsoid": ellipsoid}
+    )
+
+    station_lon, station_lat = np.radians(-4.5), np.radians(48.0)
+    positions = xr.DataArray(
+        [
+            [
+                np.cos(station_lat) * np.cos(station_lon),
+                np.cos(station_lat) * np.sin(station_lon),
+                np.sin(station_lat),
+            ]
+        ],
+        dims=["deployment_id", "cartesian"],
+    )
+
+    masks = buffer_points(
+        cell_ids, positions, buffer_size=5000.0, nside=2**level
+    ).squeeze("deployment_id")
+
+    station_cell = hgn.lonlat_to_healpix(
+        np.array([-4.5]), np.array([48.0]), level, ellipsoid=ellipsoid
+    )[0]
+    assert masks.sum() > 0
+    assert station_cell in cell_ids.values[masks.values]

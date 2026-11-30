@@ -166,13 +166,20 @@ def buffer_points_cells(
     buffer_size,
     nside,
     ellipsoid=None,
-    sphere_radius=6371e3,
+    sphere_radius=None,
     factor=4,
     intersect=False,
 ):
-    """ """
+    """Select the cells within a circular buffer around the given positions.
+
+    ``buffer_size`` is in meters. Unless ``sphere_radius`` (meters) is given, it is
+    converted to an angle with the radius implied by ``ellipsoid``: the sphere radius,
+    or the semi-major axis (see :py:func:`pangeo_fish.utils.ellipsoid_radius`).
+    """
     if ellipsoid is None:
         ellipsoid = cell_ids.attrs.get("ellipsoid")
+    if sphere_radius is None:
+        sphere_radius = utils.ellipsoid_radius(ellipsoid)
 
     def _buffer_masks(
         cell_ids, vector, nside, radius, factor=4, intersect=False, ellipsoid=ellipsoid

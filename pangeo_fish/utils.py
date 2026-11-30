@@ -19,6 +19,8 @@ __all__ = [
     "temporal_resolution",
     "progress_status",
     "haversine_distance",
+    "ellipsoid_params",
+    "ellipsoid_radius",
     "reindex_ds",
 ]
 
@@ -118,6 +120,41 @@ def progress_status(sequence):
             progress.update(task_id, advance=0, label=item)
             yield item
             progress.update(task_id, advance=1, label=item)
+
+
+def ellipsoid_params(ellipsoid=None) -> dict:
+    """Parameters of a HEALPix ``ellipsoid`` (name, mapping or xdggs object)."""
+    import healpix_geo as hg
+
+    if ellipsoid is None:
+        ellipsoid = "sphere"
+    if isinstance(ellipsoid, str):
+        return hg.ellipsoid.resolve(ellipsoid)
+    elif hasattr(ellipsoid, "to_dict"):
+        return ellipsoid.to_dict()
+    return dict(ellipsoid)
+
+
+def ellipsoid_radius(ellipsoid=None) -> float:
+    """Return the radius (in meters) implied by a HEALPix ``ellipsoid``.
+
+    Parameters
+    ----------
+    ellipsoid : str, dict, xdggs.ellipsoid.Sphere or xdggs.ellipsoid.Ellipsoid, optional
+        The ellipsoid the grid was built on. ``None`` is taken as ``"sphere"``.
+
+    Returns
+    -------
+    radius : float
+        The sphere radius, or the semi-major axis for an ellipsoid, in meters.
+    """
+    params = ellipsoid_params(ellipsoid)
+
+    radius = params.get("radius", params.get("semimajor_axis"))
+    if radius is None:
+        raise ValueError(f"cannot determine the Earth radius from {ellipsoid!r}")
+
+    return float(radius)
 
 
 def haversine_distance(
