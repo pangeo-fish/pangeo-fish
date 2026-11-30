@@ -1435,6 +1435,9 @@ def regrid_dataset(
     reshaped = reshaped.assign_attrs(attrs)
     if "indexing_scheme" not in reshaped["cell_ids"].attrs.keys():
         reshaped["cell_ids"].attrs["indexing_scheme"] = "nested"
+    # the healpy based grid is a sphere: record it, so that the default ellipsoid
+    # (WGS84) is not applied to cell ids that were computed on a sphere
+    reshaped["cell_ids"].attrs["ellipsoid"] = "sphere"
 
     if save:
         _save_zarr(reshaped, f"{target_root}/diff-regridded.zarr", storage_options)

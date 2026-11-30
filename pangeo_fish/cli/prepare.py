@@ -77,6 +77,10 @@ def regrid(ds, parameters):
     )
     regridded = regridder.regrid_ds(ds)
     reshaped = grid.to_2d(regridded).pipe(center_longitude, 0)
+    if "cell_ids" in reshaped.variables:
+        # the healpy based grid is a sphere: record it, so that the default
+        # ellipsoid (WGS84) is not applied to it
+        reshaped["cell_ids"].attrs["ellipsoid"] = "sphere"
 
     return reshaped
 
