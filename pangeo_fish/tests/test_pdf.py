@@ -385,7 +385,6 @@ def test_neutralize_producer_flag_is_returned_unchanged():
 
 def test_neutralize_sparse_acoustic_is_exempt_from_the_missing_fraction():
     # acoustic with nondetections="ignore": evidence on 1 day out of 5 is normal
-    nan = [np.nan] * 4
     uniform = [1 / 3, 1 / 3, 1 / 3, np.nan]
     ds = _terms(
         temp=[[0.5, 0.3, 0.2, np.nan]] * 5, bathy=[[1.0, 1.0, 1.0, np.nan]] * 5
@@ -421,7 +420,6 @@ def test_neutralize_sparse_acoustic_is_exempt_from_the_missing_fraction():
 
 
 def _acoustic_ds(time, flag, n_time):
-    nan = [np.nan] * 4
     values = np.array([[0.7, 0.2, 0.1, np.nan]] * n_time)
     return xr.Dataset(
         {"acoustic": (("time", "latitude", "longitude"), values[..., None])},
