@@ -530,6 +530,7 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
             sources=[store_names.get(str(n), str(n)) for n in ds.attrs["sources"]]
         )
     _check_step_coords(ds, target_root)
+    ds = _provenance_on_variables(ds)
     step_vars = list(ds.data_vars)
     loc = run_location(target_root)
     group = _group(loc)
@@ -609,6 +610,14 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
 #: carries that run's ``parameters``).
 _RUN_LEVEL_ATTRS = (RUN_ATTR, PARAMETERS_ATTR, RESAMPLING_ATTR, EXPERIMENT_ATTR)
 
+#: Dataset attributes that record how one step was computed, not a setting of
+#: the run: ``comment`` (the package versions, :py:func:`pangeo_fish.helpers`),
+#: ``history`` (the attributes of the ocean model), and ``sigma``, ``max_sigma``,
+#: ``predictor_factory`` (the movement parameters a dataset was computed or fitted
+#: with; the run's own are its ``parameters``). They go to the variables the step
+#: writes, so each term keeps its own, and never refuse a write.
+PROVENANCE_ATTRS = ("comment", "history", "sigma", "max_sigma", "predictor_factory")
+
 #: Group attributes set by the writer from the grid (checked by the grid check).
 _GRID_ATTRS = ("dggs", "zarr_conventions", "Conventions")
 
@@ -658,6 +667,7 @@ def _step_attrs(attrs, stored, step, target_root):
             for k, v in attrs.items()
             if k not in _RUN_LEVEL_ATTRS
             and k not in _MARKS
+            and k not in PROVENANCE_ATTRS
             and not (k == "sources" and step != "combined")
         }
     )
@@ -671,6 +681,22 @@ def _step_attrs(attrs, stored, step, target_root):
             _exists_message(f"the attributes {taken} with other values", target_root)
         )
     return {k: v for k, v in attrs.items() if k not in stored}
+
+
+def _provenance_on_variables(ds):
+    """Move the :py:data:`PROVENANCE_ATTRS` of the dataset to its data variables.
+
+    A variable that has its own value keeps it.
+    """
+    found = {k: ds.attrs[k] for k in PROVENANCE_ATTRS if k in ds.attrs}
+    if not found:
+        return ds
+    found = storage._json_safe(found)
+    ds = ds.copy(deep=False)
+    ds.attrs = {k: v for k, v in ds.attrs.items() if k not in found}
+    for name in ds.data_vars:
+        ds[name].attrs = found | dict(ds[name].attrs)
+    return ds
 
 
 def _same_json(a, b):

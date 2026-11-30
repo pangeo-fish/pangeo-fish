@@ -155,7 +155,13 @@ refused. The run-level attributes (`parameters`, `resampling_info`,
 {py:func}`~pangeo_fish.runstore.write_resampling_info` and
 {py:func}`~pangeo_fish.runstore.write_run_attrs`, never by a step (a dataset
 read from another run carries that run's `parameters`). `sources` is taken only
-from the `combined` step: it lists the terms of `pdf_combined`.
+from the `combined` step: it lists the terms of `pdf_combined`. The attributes
+that record how one step was computed (`comment`, the package versions;
+`history`, the attributes of the ocean model; `sigma`, `max_sigma`,
+`predictor_factory`, the movement parameters a dataset was computed with) are
+not settings of the run: they go to the variables the step writes, so each term
+keeps its own (a diff regridded by one version and an emission computed after an
+upgrade), and they never refuse a write.
 
 `initial`, `final` and `mask` are written by `emission` and by `combined`: the
 second step may write them again with the same values (they are not rewritten);
