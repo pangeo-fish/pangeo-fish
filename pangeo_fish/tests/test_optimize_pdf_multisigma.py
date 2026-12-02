@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -6,7 +8,15 @@ import xdggs  # noqa: F401
 from healpix_geo import nested
 from pint_xarray import unit_registry as ureg
 
-from pangeo_fish.helpers import optimize_pdf, stamp_parameter_indices_from_mask
+from pangeo_fish import runstore
+from pangeo_fish.helpers import (
+    _build_estimator,
+    compute_states,
+    decode_trajectories,
+    optimize_pdf,
+    stamp_parameter_indices_from_mask,
+)
+from pangeo_fish.hmm.optimize.scipy import OptimizationNotConvergedWarning
 
 # the optimiser may try sigmas smaller than a cell near the lower bound
 pytestmark = pytest.mark.filterwarnings("ignore:sigma .* is below half a pixel")
@@ -64,12 +74,12 @@ def emission(cells):
 
 
 def _optimize(ds, **kwargs):
+    kwargs.setdefault("tolerance", 1e-3)
     return optimize_pdf(
         ds=ds,
         adjustment_factor=5,
         truncate=4.0,
         maximum_speed=ureg.Quantity(60, "km / day"),
-        tolerance=1e-3,
         conv_method="FFTConv",
         **kwargs,
     )
@@ -205,3 +215,151 @@ def test_stamp_parameter_indices_from_mask_does_not_modify_input(emission):
     assert emission.attrs == before
     assert out.attrs["sigma_bounds"] == {0: (0, 1), 1: (0, 2)}
     np.testing.assert_array_equal(out["predictor_index"].values, MASK)
+
+
+N_TWO_REGIMES = 12
+
+
+@pytest.fixture
+def two_regimes(cells):
+    """An emission with two regimes: a peak that stays put, then a peak that
+    jumps by a large step, so that one sigma cannot describe both halves."""
+    lon, lat = nested.healpix_to_lonlat(cells, LEVEL, ellipsoid="WGS84")
+    lon0, lat0 = np.mean(lon), np.mean(lat)
+    half = N_TWO_REGIMES // 2
+    pdf = []
+    for step in range(N_TWO_REGIMES):
+        shift = 0.0 if step < half else 0.5 * (step - half + 1)
+        d2 = (lon - (lon0 - 1.0 + shift)) ** 2 + (lat - lat0) ** 2
+        p = np.exp(-d2 / (2 * 0.15**2))
+        pdf.append(p / p.sum())
+    pdf = np.asarray(pdf)
+    ds = xr.Dataset(
+        coords={
+            "cell_ids": ("cells", cells.astype("int64")),
+            "time": ("time", pd.date_range("2022-06-13", periods=N_TWO_REGIMES)),
+        },
+        data_vars={
+            "pdf": (("time", "cells"), pdf),
+            "initial": ("cells", pdf[0]),
+            "mask": ("cells", np.ones(cells.size, dtype=bool)),
+        },
+    )
+    ds["cell_ids"].attrs.update(
+        {
+            "grid_name": "healpix",
+            "level": LEVEL,
+            "indexing_scheme": "nested",
+            "ellipsoid": "WGS84",
+        }
+    )
+    return ds.assign_coords(
+        latitude=("cells", lat, {"standard_name": "latitude"}),
+        longitude=("cells", lon, {"standard_name": "longitude"}),
+    )
+
+
+TWO_REGIMES_MASK = (np.arange(N_TWO_REGIMES) >= N_TWO_REGIMES // 2).astype(int)
+
+
+def _joint_loglik(ds, run):
+    """Joint log-likelihood of the whole sequence with the sigmas stored in ``run``."""
+    with warnings.catch_warnings():
+        # a single sigma gets a ``predictor_index`` of zeros, with a warning
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator, emission, _ = _build_estimator(ds, run, None)
+    return -float(estimator.score(emission))
+
+
+def test_multivariate_options_and_convergence_are_reported(two_regimes):
+    """The evaluation budget and the tolerance are arguments of ``optimize_pdf``,
+    and the result says whether the optimiser converged."""
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    params, _ = _optimize(
+        ds, multivariate=True, multivariate_maxfev=300, multivariate_tolerance=1e-2
+    )
+
+    assert params["optimizer"]["success"] is True
+    assert 0 < params["optimizer"]["nfev"] <= 300
+
+
+def test_multivariate_warns_when_it_stops_at_the_evaluation_limit(two_regimes):
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    with pytest.warns(OptimizationNotConvergedWarning, match="multivariate_maxfev"):
+        params, _ = _optimize(
+            ds, multivariate=True, multivariate_maxfev=3, multivariate_tolerance=1e-8
+        )
+
+    assert params["optimizer"]["success"] is False
+    assert params["optimizer"]["nfev"] <= 3 + 1
+
+
+def test_multivariate_starts_every_sigma_from_the_single_sigma_optimum(
+    two_regimes, monkeypatch
+):
+    """The joint search starts at the sigma that one sigma fitted on the whole
+    sequence gives, not at the middle of the bounds."""
+    from pangeo_fish import helpers
+    from pangeo_fish.hmm.optimize import scipy as optimize_scipy
+
+    searches = []
+    original = optimize_scipy.EagerBoundsSearch
+
+    def recording_search(*args, **kwargs):
+        searches.append(original(*args, **kwargs))
+        return searches[-1]
+
+    monkeypatch.setattr(helpers, "EagerBoundsSearch", recording_search)
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+    single, _ = _optimize(two_regimes)
+    with pytest.warns(OptimizationNotConvergedWarning):
+        _optimize(ds, multivariate=True, multivariate_maxfev=2)
+
+    first_sigmas, _ = searches[-1].multivariate_history[0]
+    np.testing.assert_allclose(first_sigmas, [single["sigma"][0]] * 2, rtol=1e-6)
+
+
+def test_multivariate_is_not_worse_than_one_sigma_end_to_end(two_regimes, tmp_path):
+    """Two segments, ``multivariate=True``, then ``compute_states`` and
+    ``decode_trajectories``: the joint likelihood of two sigmas is at least that of
+    one sigma and the states are distributions."""
+    chunks = {"time": 1, "cells": -1}
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+    run_single = runstore.run_path(tmp_path / "p.zarr", "T", "single")
+    run_two = runstore.run_path(tmp_path / "p.zarr", "T", "two")
+
+    single, _ = _optimize(
+        two_regimes, save_parameters=True, target_root=run_single, tolerance=1e-6
+    )
+    two, _ = _optimize(
+        ds,
+        multivariate=True,
+        tolerance=1e-6,
+        save_parameters=True,
+        target_root=run_two,
+    )
+
+    assert two["optimizer"]["success"] is True
+    assert len(two["sigma"]) == 2
+    single_loglik = _joint_loglik(two_regimes, run_single)
+    two_loglik = _joint_loglik(ds, run_two)
+    assert two_loglik >= single_loglik - 1e-6
+
+    states = compute_states(ds=ds, target_root=run_two, chunks=chunks, save=False)
+    sums = states["states"].sum("cells", skipna=True).values
+    np.testing.assert_allclose(sums, 1.0, atol=1e-6)
+    assert states["sigma"].sizes["time"] == N_TWO_REGIMES
+
+    tracks = decode_trajectories(
+        ds=ds,
+        target_root=run_two,
+        states=states,
+        chunks=chunks,
+        track_modes=["mean", "viterbi_healpix"],
+        save=False,
+    )
+    assert len(tracks.trajectories) == 2
+    for track in tracks.trajectories:
+        assert len(track.df) == N_TWO_REGIMES

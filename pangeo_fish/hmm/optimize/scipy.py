@@ -14,6 +14,15 @@ except ImportError:
         return iterable
 
 
+class OptimizationNotConvergedWarning(UserWarning):
+    """The optimiser stopped before reaching its tolerance.
+
+    Raised as a :class:`UserWarning` (not a :class:`RuntimeWarning`), so that a
+    filter on numerical warnings does not hide it. The sigmas returned are the
+    best ones evaluated so far, not an optimum.
+    """
+
+
 def detect_segments(predictor_indices):
     """Return (start, end) for each continuous run of identical predictor indices.
 
@@ -254,7 +263,9 @@ class EagerBoundsSearch:
         group_name: str = "predictor_index",
         x0=None,
         method: str = "Powell",
-        maxfev: int = 20,
+        maxfev: int = 200,
+        xtol=None,
+        ftol=None,
         disp: int = 1,
     ):
         """Optimize one sigma per predictor value jointly on the whole sequence.
@@ -275,13 +286,21 @@ class EagerBoundsSearch:
         group_name : str, default: "predictor_index"
             Name of the variable holding the predictor index per time step.
         x0 : sequence of float, optional
-            Starting sigmas, one per predictor value (sorted). Defaults to the
-            middle of each bound.
+            Starting sigmas, one per predictor value (sorted). By default every
+            sigma starts from the optimum of a single sigma fitted on the whole
+            sequence (one extra bounded search), clipped to the bounds of its
+            predictor value.
         method : str, default: "Powell"
             Optimization method passed to ``scipy.optimize.minimize``. Use a
             method that does not require gradients.
-        maxfev : int, default: 20
-            Maximum number of evaluations of the objective.
+        maxfev : int, default: 200
+            Maximum number of evaluations of the objective. When it is reached
+            before the tolerance, an :py:class:`OptimizationNotConvergedWarning`
+            is emitted.
+        xtol : float, optional
+            Tolerance on the sigmas. Defaults to ``optimizer_kwargs["xtol"]``.
+        ftol : float, optional
+            Tolerance on the objective (``scipy`` default if None).
         disp : int, default: 0
             Verbosity passed to ``scipy.optimize.minimize``.
 
@@ -302,21 +321,30 @@ class EagerBoundsSearch:
         self._check_sigma_bounds_cover(unique_values)
         bounds = [self._get_bounds_for_group(v) for v in unique_values]
         if x0 is None:
-            x0 = [np.mean(b) for b in bounds]
+            # every sigma starts from the single-sigma optimum
+            single = self.fit_single_parameter(
+                X.assign(
+                    {
+                        group_name: (
+                            "time",
+                            np.zeros(X["time"].size, dtype=np.int32),
+                        )
+                    }
+                )
+            )
+            x0 = [float(np.clip(single.sigma[0], *b)) for b in bounds]
 
         estimator = self.estimator
+        if xtol is None:
+            xtol = self.optimizer_kwargs["xtol"]
         if method == "Powell":
-            options = {
-                "xtol": self.optimizer_kwargs["xtol"],
-                "maxfev": maxfev,
-                "disp": bool(disp),
-            }
+            options = {"xtol": xtol, "maxfev": maxfev, "disp": bool(disp)}
+            if ftol is not None:
+                options["ftol"] = ftol
         if method == "Nelder-Mead":
-            options = {
-                "xatol": self.optimizer_kwargs["xtol"],
-                "maxfev": maxfev,
-                "disp": bool(disp),
-            }
+            options = {"xatol": xtol, "maxfev": maxfev, "disp": bool(disp)}
+            if ftol is not None:
+                options["fatol"] = ftol
 
         history = []
 
@@ -339,7 +367,18 @@ class EagerBoundsSearch:
             )
         best_sigmas, best_score = min(history, key=lambda h: h[1])
 
+        if not result.success:
+            warnings.warn(
+                f"The joint optimisation of the sigmas stopped after {result.nfev} "
+                f"evaluations without converging ({result.message}). The sigmas "
+                "returned are the best ones evaluated, not an optimum: raise "
+                "`multivariate_maxfev` or `multivariate_tolerance`.",
+                OptimizationNotConvergedWarning,
+                stacklevel=2,
+            )
+
         self.multivariate_result = result
+        self.multivariate_converged = bool(result.success)
         self.multivariate_history = history
         return estimator.set_params(sigma=best_sigmas.tolist()), sigma_indices
 

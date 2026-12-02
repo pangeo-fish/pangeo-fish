@@ -2415,6 +2415,8 @@ def optimize_pdf(
     final: bool = False,
     single_behav: bool = True,
     multivariate: bool = False,
+    multivariate_maxfev: int = 200,
+    multivariate_tolerance: float | None = None,
     save_parameters=False,
     storage_options: dict = None,
     target_root=".",
@@ -2477,6 +2479,18 @@ def optimize_pdf(
         predictor value; every predictor value in the data needs an entry.
         Without it, every behaviour is searched between ``1e-4`` and the bound
         derived from ``maximum_speed``.
+    multivariate_maxfev : int, default: 200
+        Only with ``multivariate=True``. Maximum number of evaluations of the
+        joint log-likelihood (each one runs the filter over the whole sequence).
+        The search starts every sigma from the optimum of a single sigma fitted on
+        the whole sequence; with two sigmas on a 36-step track it converged
+        in about 130 evaluations (tolerance ``1e-6``, see ``multivariate_tolerance``).
+        If the limit is reached, a
+        :py:class:`~pangeo_fish.hmm.optimize.scipy.OptimizationNotConvergedWarning`
+        is emitted and ``params["optimizer"]["success"]`` is False.
+    multivariate_tolerance : float, optional
+        Only with ``multivariate=True``. Tolerance of the sigmas in the joint
+        search. Defaults to ``tolerance``.
      save_parameters : bool, default: False
          Whether to store the results as the ``parameters`` attribute of the run
      target_root : str, default: "."
@@ -2489,7 +2503,9 @@ def optimize_pdf(
      Returns
      -------
      params : dict
-         A dictionary containing the optimization results (mainly, the sigma value of the Brownian movement model)
+         A dictionary containing the optimization results (mainly, the sigma value of the Brownian movement model).
+         With ``multivariate=True``, the entry ``"optimizer"`` holds ``success``
+         (whether the optimiser reached its tolerance), ``nfev`` and ``message``.
     """
     predictor_index = "predictor_index"
 
@@ -2567,7 +2583,10 @@ def optimize_pdf(
         optimized = optimizer.fit_final_pos(ds)
     elif multivariate and predictor_index in ds:
         optimized, sigma_indices = optimizer.fit_multivariate_parameter(
-            ds, predictor_index
+            ds,
+            predictor_index,
+            maxfev=multivariate_maxfev,
+            xtol=multivariate_tolerance,
         )
     elif predictor_index in ds:
         optimized, sigma_indices = optimizer.fit_multiple_single_parameters(
@@ -2578,6 +2597,13 @@ def optimize_pdf(
 
     params = optimized.to_dict()  # type: dict
     params = _update_params_dict(factory=predictor_factory, params=params)
+    if multivariate and predictor_index in ds and not final:
+        result = optimizer.multivariate_result
+        params["optimizer"] = {
+            "success": bool(result.success),
+            "nfev": int(result.nfev),
+            "message": str(result.message),
+        }
     params.update(_get_package_versions())
 
     ds = ds.assign_attrs(
