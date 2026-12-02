@@ -48,8 +48,12 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
 - `pdf` is the normal density of `diff` with mean 0 and standard deviation `differences_std` (`scipy.stats.norm.pdf`).
   `differences_std` has the unit of `diff`, the model temperature unit.
 - `initial` is a Gaussian around the `release` position.
-  Its width is `initial_std`, in radians (not km: it is a position spread, not the movement `sigma`).
-  It is a function of the angular distance between each cell centre and the centre of the cell that holds the position.
+  Its width is `initial_std`, in km (a number, or a `pint` length; a bare number below 0.1 km is refused, as for `sigma`).
+  It is a function of the geodesic distance, on the ellipsoid of the grid and in metres (`healpix_geo.nested.geodesic_distances`), between each cell centre and the centre of the cell that holds the position; no Earth radius is involved.
+  The emission step stores `initial_std` and `initial_std_units: "km"` (and the same for `recapture_std`).
+  A run or file written by an earlier version has these attributes in radians and no `*_units` attribute; they are not converted when read.
+  To reuse such a value, convert it with `pangeo_fish.hmm.legacy_radians.legacy_radians_to_km(value, ellipsoid)` (1e-4 rad is about 0.64 km).
+  Studies that keep `initial_std` / `recapture_std` in radians in their own settings files must convert them when they move to this version.
 - `final` is the same for the end position, with width `recapture_std`.
   The end position is the `fish_death` row of the tagging events, or the `recapture` row when there is no `fish_death` row (`fish_death` wins when both are present).
   It is left out when the latitude and longitude of that row are both `NA`.
@@ -284,7 +288,7 @@ Which library receives the width, by `conv_method`:
 The legacy conversion (`pangeo_fish.hmm.legacy_radians`) divides by the radius of the sphere that has the area of the grid ellipsoid (6371.007 km for WGS84): exact on a sphere, an approximation on WGS84.
 Those three predictors are to be replaced by `healpix-analyse` (issues #258, #259 and #270).
 Inside `healpix-analyse`, `LargeConv.from_gaussian(sigma_m=...)` converts metres with the library's own cell size.
-Legacy paths that are not changed: the planar command line (`pangeo_fish/cli/main.py`, `cli/prepare.py`) works in pixels and writes parameters without `sigma_units`, which the reader would take as radians; `initial_std` and `recapture_std` stay in radians (a position spread, not the movement sigma).
+Legacy paths that are not changed: the planar command line (`pangeo_fish/cli/main.py`, `cli/prepare.py`) works in pixels and writes parameters without `sigma_units`, which the reader would take as radians.
 
 Viterbi transition tables: the candidate cells of each source are the disk of a number of rings chosen from the smallest spacing between neighbouring centres.
 The disk is not guaranteed to hold every cell within 4 sigma, near base-face boundaries in particular.
