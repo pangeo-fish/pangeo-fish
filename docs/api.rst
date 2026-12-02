@@ -317,6 +317,7 @@ Outputs of a run
    variant_path
    prepare_run
    delete_run
+   delete_from_step
    RunStoreError
    RunExistsError
 
