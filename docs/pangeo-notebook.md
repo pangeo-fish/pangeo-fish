@@ -10,7 +10,7 @@ region writes. Existing format 2 datasets remain readable. This change does not
 convert scientific data to format 3.
 
 Runtime dependencies are maintained in `pyproject.toml`. Xarray is bounded to
-`>=2025.7.1,<2027`, Zarr to `>=3.1.2,<4`, the fsspec clients to
+`>=2025.8.0,<2027`, Zarr to `>=3.1.2,<4`, the fsspec clients to
 `>=2025.7.0,<2027`, and kerchunk to `>=0.2.9,<0.3`. The Xarray lower bound also
 satisfies current Pandas' optional Xarray requirement. The existing BinGrouper
 regression tests run unchanged; an old Xarray upper bound is no longer needed.
