@@ -79,14 +79,12 @@ def test_eager_estimator_score(sample_dataset, predictor_factory, sigma):
     estimator = EagerEstimator(predictor_factory=predictor_factory, sigma=None)
     score = estimator.set_params(sigma=sigma).score(sample_dataset)
     assert isinstance(score, float), "Score should be a float."
-    assert (
-        score >= sample_dataset.sizes["time"]
-    ), "Score should be equal to or bigger than the number of timesteps."
+    assert score >= sample_dataset.sizes["time"], (
+        "Score should be equal to or bigger than the number of timesteps."
+    )
 
 
-@pytest.mark.parametrize(
-    "sigma", [[0.0001 * KM], [0.01 * KM], [0.005 * KM], [0.02 * KM]]
-)
+@pytest.mark.parametrize("sigma", [[0.0001 * KM], [0.01 * KM], [0.005 * KM], [0.02 * KM]])
 def test_eager_estimator_predict_proba(sample_dataset, predictor_factory, sigma):
     """
     Test that `predict_proba` computes positive state probabilities summing to 1 for each time step.
@@ -94,12 +92,12 @@ def test_eager_estimator_predict_proba(sample_dataset, predictor_factory, sigma)
     estimator = EagerEstimator(predictor_factory=predictor_factory, sigma=sigma)
     state_probabilities = estimator.predict_proba(sample_dataset)
     print(state_probabilities[9])
-    assert (
-        state_probabilities > 0
-    ).sum() > 0, "Probabilities should contain valid positive values."
-    assert np.allclose(
-        state_probabilities.sum(axis=1), 1
-    ), "The sum for each time step should be 1."
+    assert (state_probabilities > 0).sum() > 0, (
+        "Probabilities should contain valid positive values."
+    )
+    assert np.allclose(state_probabilities.sum(axis=1), 1), (
+        "The sum for each time step should be 1."
+    )
 
 
 @pytest.mark.parametrize("bounds", [(1e-4, 1), (1, 5), (0.1, 10)])
@@ -177,9 +175,7 @@ def test_old_updown_class_is_not_read_as_the_new_one(tmp_path):
         create_parameters([0.0004 * KM], class_name="OldUpDownGaussian1DHealpix")
 
 
-def test_removed_predictor_reported_before_converting_the_emission(
-    tmp_path, sample_dataset
-):
+def test_removed_predictor_reported_before_converting_the_emission(tmp_path, sample_dataset):
     """The removal message comes first, also for an emission with a cells dim."""
     import json
 
@@ -216,9 +212,7 @@ def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset)
 
 
 @pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
-@pytest.mark.parametrize(
-    "class_name", ["UpDownGaussian1DHealpix", "OldUpDownGaussian1DHealpix"]
-)
+@pytest.mark.parametrize("class_name", ["UpDownGaussian1DHealpix", "OldUpDownGaussian1DHealpix"])
 def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
     sample_dataset, class_name, ellipsoid
 ):
@@ -233,9 +227,7 @@ def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
     sigma = float(sigma_rad_to_km(0.05, ellipsoid))
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # no MissingEllipsoidWarning
-        predictor = cls(
-            cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=sigma
-        )
+        predictor = cls(cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=sigma)
     assert predictor.ellipsoid == ellipsoid
 
     explicit = cls(
@@ -251,11 +243,16 @@ def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
 # Mass of one prediction of the ``initial`` impulse, measured on 2026-11-30 (the same
 # with xdggs 0.6.0 and 0.7.0). An UpDownGaussian1DHealpix prediction does not
 # conserve the mass: the gather of healpix_analyse is row-normalised, which keeps a
-# constant field and not the mass. On a sphere the mass is kept for a small sigma and
-# grows with sigma; on WGS84 the stencil points are not on the cell centres and the
-# mass is larger (+0.6 % already at sigma = 0.05). This records the present behaviour,
-# it is not a requirement: if healpix_analyse changes, update the values (and see
-# the note on the likelihood in the review of 2026-11-30) rather than loosening them.
+# constant field and not the mass. The mass is kept for a small sigma and grows with
+# sigma. This records the present behaviour, it is not a requirement: if
+# healpix_analyse changes, update the values (and see the note on the likelihood in
+# the review of 2026-11-30) rather than loosening them.
+# The WGS84 values were computed on 2026-12-02 with healpix-analyse b577a88 (branch
+# FISH). With the release 2026.11.1 they were 1.006250, 1.031347 and 1.164211: its
+# WGS84 stencil was off its cell centre (+0.6 % already at sigma = 0.05). Since
+# b43360b ("centre the stencil on its cell on an ellipsoid") WGS84 gives the sphere
+# values, and since 6c753a5 (stencil geometry in float64) the value at sigma = 0.2
+# is lower on every ellipsoid.
 # The sphere at sigma = 0.2 is left out: its mass depends on the platform (1.149735
 # on macOS, 1.157765 on the Linux runners of the CI, same package versions).
 @pytest.mark.parametrize(
@@ -263,9 +260,9 @@ def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
     [
         ("sphere", 0.05, 1.000001),
         ("sphere", 0.1, 1.026657),
-        ("WGS84", 0.05, 1.006250),
-        ("WGS84", 0.1, 1.031347),
-        ("WGS84", 0.2, 1.164211),
+        ("WGS84", 0.05, 1.000002),
+        ("WGS84", 0.1, 1.026738),
+        ("WGS84", 0.2, 1.148458),
     ],
 )
 def test_updown_predictor_mass(sample_dataset, ellipsoid, sigma, mass):

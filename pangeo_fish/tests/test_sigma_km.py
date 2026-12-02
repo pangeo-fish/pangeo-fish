@@ -47,12 +47,8 @@ CELL = np.sqrt(4 * np.pi / (12 * 4**LEVEL))
 
 @pytest.fixture(scope="module")
 def cells():
-    centre = hgn.lonlat_to_healpix(
-        np.array([10.0]), np.array([45.0]), LEVEL, ellipsoid="WGS84"
-    )
-    ring = np.asarray(
-        hgn.kth_neighbourhood(np.asarray(centre, dtype=np.uint64), LEVEL, 20)
-    )[0]
+    centre = hgn.lonlat_to_healpix(np.array([10.0]), np.array([45.0]), LEVEL, ellipsoid="WGS84")
+    ring = np.asarray(hgn.kth_neighbourhood(np.asarray(centre, dtype=np.uint64), LEVEL, 20))[0]
     return np.unique(ring[ring >= 0].astype(np.uint64))
 
 
@@ -106,15 +102,21 @@ def _predictor(name, cells, sigma_km):
 # measured on 2026-12-02 with the version that took radians (sigma in radians, the
 # same widths as below).  With sigma in km (radians x 6371.0071809) the numbers are
 # the same to round-off, for every conv_method.
+# The values of the three conv methods that go through the Down/Up layers of
+# healpix-analyse (LargeHealpixConv, OldUpDown, HealpixAnalyseLargeConv) were computed
+# on 2026-12-02 with healpix-analyse b577a88 (branch FISH): since b43360b the WGS84
+# stencil is centred on its cell, which moves them by 0.4 to 4 % from the release
+# 2026.11.1 (sums 0.904692, 0.934451 and 0.907170 there).  The other three do not
+# use these layers and are unchanged.
 GOLDEN = {
     "HealpixConv": [1.0000059446440805, 0.040641357492275446, 0.0740549482708988, 840],
     "LargeHealpixConv": [
-        0.9046917081878265,
-        0.0029238078798916297,
-        0.005578175609559618,
+        0.9215000222140681,
+        0.0029945412976852747,
+        0.005664569305524356,
         829,
     ],
-    "OldUpDown": [0.9344509712550864, 0.005101548790467593, 0.009239494264971072, 839],
+    "OldUpDown": [0.9535160343449179, 0.0052992475128277785, 0.009495681409150143, 840],
     "FFTConv": [0.9641301680135412, 0.008608650982080019, 0.01691845002022717, 843],
     "HealpixAnalyseConv": [
         0.9517763876564183,
@@ -123,9 +125,9 @@ GOLDEN = {
         840,
     ],
     "HealpixAnalyseLargeConv": [
-        0.9071696677701102,
-        0.0031941814903758336,
-        0.0059462254866957664,
+        0.9247030338291619,
+        0.0032712927443884427,
+        0.006023544352501631,
         829,
     ],
 }
@@ -202,9 +204,7 @@ def test_transitions_on_a_sphere_are_those_of_angular_distances():
             if np.isfinite(log_t[0][i, col]):
                 pos = np.flatnonzero(disk[src] == i)
                 assert pos.size == 1
-                np.testing.assert_allclose(
-                    log_t[0][i, col], w[src, pos[0]] - log_z[src], atol=2e-5
-                )
+                np.testing.assert_allclose(log_t[0][i, col], w[src, pos[0]] - log_z[src], atol=2e-5)
 
 
 def test_transitions_use_geodesic_metres_on_the_ellipsoid():
@@ -218,9 +218,7 @@ def test_transitions_use_geodesic_metres_on_the_ellipsoid():
         cell_ids, level, [sigma_km], truncate=4.0, ellipsoid="WGS84"
     )
 
-    full = np.asarray(
-        hgn.kth_neighbourhood(cell_ids, level, 10, num_threads=0), dtype=np.int64
-    )
+    full = np.asarray(hgn.kth_neighbourhood(cell_ids, level, 10, num_threads=0), dtype=np.int64)
     metres = hgn.geodesic_distances(cell_ids, full, level, ellipsoid="WGS84")
     w = np.where(
         (full >= 0) & (metres <= 4000 * sigma_km),
@@ -241,9 +239,7 @@ def test_number_and_length_quantities_are_km():
     assert length_to_km(25) == 25.0
     assert length_to_km(ureg.Quantity(25000, "m")) == pytest.approx(25.0)
     assert length_to_km(ureg.Quantity(5, "km")) == 5.0
-    assert lengths_to_km(ureg.Quantity([1000.0, 2000.0], "m")) == pytest.approx(
-        [1.0, 2.0]
-    )
+    assert lengths_to_km(ureg.Quantity([1000.0, 2000.0], "m")) == pytest.approx([1.0, 2.0])
     assert lengths_to_km([1, ureg.Quantity(2000, "m")]) == pytest.approx([1.0, 2.0])
     assert lengths_to_km(3) == [3.0]
 
@@ -253,9 +249,7 @@ def test_quantities_that_are_not_lengths_are_refused(unit):
     with pytest.raises(ValueError, match="legacy_radians_to_km"):
         length_to_km(ureg.Quantity(0.0003, unit))
     with pytest.raises(ValueError, match="not a length"):
-        create_parameters(
-            sigma=[ureg.Quantity(0.0003, unit)], n_steps=3, time_step="1d"
-        )
+        create_parameters(sigma=[ureg.Quantity(0.0003, unit)], n_steps=3, time_step="1d")
 
 
 def test_wrong_type_is_refused():
@@ -295,32 +289,46 @@ def _every_entry(emission_cells):
     """Each place where a sigma enters without a helper: name, call(sigma)."""
     info = HealpixInfo(level=LEVEL, indexing_scheme="nested", ellipsoid="WGS84")
     ids = emission_cells
-    yield "Gaussian1DHealpix", lambda s: prediction.Gaussian1DHealpix(
-        cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+    yield (
+        "Gaussian1DHealpix",
+        lambda s: prediction.Gaussian1DHealpix(
+            cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+        ),
     )
-    yield "GaussianHealpixAnalyse", lambda s: prediction.GaussianHealpixAnalyse(
-        cell_ids=ids, grid_info=info, sigma=s
+    yield (
+        "GaussianHealpixAnalyse",
+        lambda s: prediction.GaussianHealpixAnalyse(cell_ids=ids, grid_info=info, sigma=s),
     )
-    yield "LargeGaussianHealpixAnalyse", lambda s: (
-        prediction.LargeGaussianHealpixAnalyse(cell_ids=ids, grid_info=info, sigma=s)
+    yield (
+        "LargeGaussianHealpixAnalyse",
+        lambda s: prediction.LargeGaussianHealpixAnalyse(cell_ids=ids, grid_info=info, sigma=s),
     )
-    yield "UpDownGaussian1DHealpix", lambda s: prediction.UpDownGaussian1DHealpix(
-        cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+    yield (
+        "UpDownGaussian1DHealpix",
+        lambda s: prediction.UpDownGaussian1DHealpix(
+            cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+        ),
     )
-    yield "FFTGaussian1DHealpix", lambda s: prediction.FFTGaussian1DHealpix(
-        cell_ids=xr.DataArray(ids, dims="cells", attrs={"ellipsoid": "WGS84"}),
-        grid_info=info,
-        sigma=s,
-        ellipsoid="WGS84",
+    yield (
+        "FFTGaussian1DHealpix",
+        lambda s: prediction.FFTGaussian1DHealpix(
+            cell_ids=xr.DataArray(ids, dims="cells", attrs={"ellipsoid": "WGS84"}),
+            grid_info=info,
+            sigma=s,
+            ellipsoid="WGS84",
+        ),
     )
-    yield "build_transitions", lambda s: decode.build_transitions(
-        np.arange(12 * 4**2, dtype=np.uint64), 2, [s]
+    yield (
+        "build_transitions",
+        lambda s: decode.build_transitions(np.arange(12 * 4**2, dtype=np.uint64), 2, [s]),
     )
-    yield "EagerEstimator", lambda s: EagerEstimator(
-        predictor_factory=lambda sigma: None, sigma=[s]
+    yield (
+        "EagerEstimator",
+        lambda s: EagerEstimator(predictor_factory=lambda sigma: None, sigma=[s]),
     )
-    yield "CachedEstimator", lambda s: CachedEstimator(
-        predictor_factory=lambda sigma: None, sigma=s
+    yield (
+        "CachedEstimator",
+        lambda s: CachedEstimator(predictor_factory=lambda sigma: None, sigma=s),
     )
 
 
@@ -435,9 +443,7 @@ def test_old_parameters_are_converted_with_a_warning():
         params = parameters_in_km(_old_parameters([0.0003, 0.002]), "WGS84")
 
     assert "no sigma_units" in str(record[0].message)
-    np.testing.assert_allclose(
-        params["sigma"], np.array([0.0003, 0.002]) * R_KM, rtol=1e-9
-    )
+    np.testing.assert_allclose(params["sigma"], np.array([0.0003, 0.002]) * R_KM, rtol=1e-9)
     assert float(params["predictor_factory"]["kwargs"]["max_sigma"]) == pytest.approx(
         0.01 * R_KM, rel=1e-9
     )
@@ -463,15 +469,11 @@ def test_new_parameters_are_not_converted_and_unknown_units_are_refused():
 def test_stored_km_are_trusted_even_when_small():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        params = parameters_in_km(
-            _old_parameters([0.0003]) | {"sigma_units": "km"}, "WGS84"
-        )
+        params = parameters_in_km(_old_parameters([0.0003]) | {"sigma_units": "km"}, "WGS84")
     assert params["sigma"] == [0.0003]
     # and a predictor accepts them (they are marked as checked)
     info = HealpixInfo(level=LEVEL, indexing_scheme="nested", ellipsoid="WGS84")
-    centre = hgn.lonlat_to_healpix(
-        np.array([10.0]), np.array([45.0]), LEVEL, ellipsoid="WGS84"
-    )
+    centre = hgn.lonlat_to_healpix(np.array([10.0]), np.array([45.0]), LEVEL, ellipsoid="WGS84")
     predictor = prediction.GaussianHealpixAnalyse(
         cell_ids=np.asarray(centre, dtype=np.uint64),
         grid_info=info,
@@ -563,9 +565,7 @@ def emission(cells):
             "mask": ("cells", np.ones(n, dtype=bool)),
         },
     )
-    ds["cell_ids"].attrs.update(
-        {"level": LEVEL, "indexing_scheme": "nested", "ellipsoid": "WGS84"}
-    )
+    ds["cell_ids"].attrs.update({"level": LEVEL, "indexing_scheme": "nested", "ellipsoid": "WGS84"})
     lon, lat = hgn.healpix_to_lonlat(cells, LEVEL, ellipsoid="WGS84")
     return ds.assign_coords(
         latitude=("cells", lat, {"standard_name": "latitude"}),
@@ -619,9 +619,7 @@ def test_states_carry_the_unit(emission, tmp_path):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        states = compute_states(
-            ds=ds, target_root=run, chunks={"time": 1, "cells": -1}, save=False
-        )
+        states = compute_states(ds=ds, target_root=run, chunks={"time": 1, "cells": -1}, save=False)
 
     assert states["sigma"].attrs["units"] == "km"
     assert states.attrs["sigma_units"] == "km"
