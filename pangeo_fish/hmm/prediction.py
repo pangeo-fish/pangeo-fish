@@ -55,8 +55,35 @@ def gaussian_filter(X, sigma, **kwargs):
         return scipy.ndimage.gaussian_filter(X, sigma=sigma, **kwargs)
 
 
+def _layer_adjoint(layer, values):
+    """Apply the transpose of a linear torch layer to ``values``.
+
+    ``values`` has the shape the layer expects (``[B, C, N]``). The transpose is the
+    vector-Jacobian product of the layer, so it is exact for every linear layer
+    (the layers used here have no bias and no normalisation).
+    """
+    values = np.asarray(values)
+    with torch.enable_grad():
+        x = torch.zeros(
+            values.shape, dtype=layer.dtype, device=layer.device, requires_grad=True
+        )
+        y = layer(x)
+        cotangent = torch.as_tensor(values, dtype=y.dtype, device=y.device)
+        (adjoint,) = torch.autograd.grad(y, x, grad_outputs=cotangent.reshape(y.shape))
+    return adjoint.detach().cpu().numpy()
+
+
 @dataclass
 class Predictor:
+    """Movement model: ``predict`` moves probability mass one time step forward.
+
+    ``predict(X)`` computes ``A @ X`` where ``A[i, j]`` is the weight of moving from
+    cell ``j`` to cell ``i``. The backward pass of the smoother needs the transpose,
+    ``A.T @ X``. A predictor whose operator is not symmetric defines it as
+    ``predict_backward``; a predictor without that method is taken to be symmetric
+    (``A.T == A``) by :func:`pangeo_fish.hmm.filter.backward`.
+    """
+
     def predict(self, X, *, mask=None):
         pass
 
