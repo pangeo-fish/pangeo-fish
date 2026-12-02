@@ -1,5 +1,8 @@
 """The ``device`` argument of the helpers that build a predictor."""
 
+import os
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -344,3 +347,15 @@ def test_optimize_and_compute_states_on_the_device(
     np.testing.assert_allclose(
         actual, expected, rtol=1e-3, atol=1e-6 * np.abs(expected).max()
     )
+
+
+def test_the_geometry_cache_of_healpix_analyse_is_not_used(emission):
+    # see conftest.py: a float32 build must leave nothing behind
+    root = Path(os.environ["HEALPIXCONV_CACHE"])
+    helpers._get_predictor_factory(
+        helpers.to_healpix(emission),
+        truncate=None,
+        dims=["cells"],
+        conv_method="LargeHealpixConv",
+    )(sigma=SIGMA_KM)
+    assert not root.exists()
