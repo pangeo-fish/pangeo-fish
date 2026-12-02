@@ -363,7 +363,13 @@ def test_a_step_the_run_does_not_have_is_a_no_op(tmp_path):
     before = meta.read_bytes()
     for step in ("states", "tracks", "parameters", "combined", "tide_source"):
         result = runstore.delete_from_step(run, step)
-        assert result == {"steps": [], "variables": [], "attributes": [], "groups": []}
+        assert result == {
+            "steps": [],
+            "variables": [],
+            "attributes": [],
+            "groups": [],
+            "unrecorded_steps": [],
+        }
     assert meta.read_bytes() == before  # not even rewritten
 
 
@@ -625,3 +631,61 @@ def test_exists_message_names_the_new_option(tmp_path):
         runstore.write_step(_healpix(["states"]), run, "states")
     assert "delete_from_step" in str(info.value)
     assert "overwrite=True" in str(info.value)
+
+
+# --- what a step wrote that the table does not list ----------------------------------
+
+
+def test_attributes_a_step_added_are_deleted_with_it(tmp_path):
+    # the helpers put e.g. differences_std on the dataset of the emission step
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    _write(run, "diff")
+    emission = _healpix(["pdf", "initial", "final", "mask"])
+    runstore.write_step(emission.assign_attrs(differences_std=0.75), run, "emission")
+    result = runstore.delete_from_step(run, "emission")
+    assert "differences_std" in result["attributes"]
+    assert "differences_std" not in runstore.read_run_attrs(run)
+    runstore.write_step(emission.assign_attrs(differences_std=1.0), run, "emission")
+    assert runstore.read_run_attrs(run)["differences_std"] == 1.0
+
+
+def test_variables_a_step_wrote_are_deleted_with_it(tmp_path):
+    # compute_states adds ``sigma`` to the states of a multi-sigma run
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    for node in ("diff", "emission", "combined", "parameters"):
+        _write(run, node)
+    states = _healpix(["states", "sigma"])
+    runstore.write_step(states, run, "states")
+    result = runstore.delete_from_step(run, "parameters")
+    assert "sigma" in result["variables"]
+    assert "sigma" not in _content(run)[0]
+    runstore.write_step(states, run, "states")  # not refused
+    assert "sigma" in runstore.open_run(run)
+
+
+def test_a_variable_two_steps_share_stays_with_the_remaining_one(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    for node in ("diff", "emission", "combined"):
+        _write(run, node)
+    runstore.delete_from_step(run, "combined")
+    assert {"initial", "final", "mask"} <= _content(run)[0]
+
+
+def test_a_run_without_a_record_deletes_what_the_table_lists(tmp_path):
+    # runs written before the record: the listed attributes go, the others stay,
+    # and the result says which steps have no record
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    _write(run, "diff")
+    emission = _healpix(["pdf", "initial", "final", "mask"])
+    runstore.write_step(emission.assign_attrs(differences_std=0.75), run, "emission")
+    runstore.write_parameters(run, {"sigma": [0.1]})
+    loc = runstore.run_location(run)
+    root = zarr.open_group(loc.store, path=loc.group, mode="a")
+    del root.attrs[runstore.STEP_RECORD_ATTR]
+    runstore.consolidate_run(run)
+    result = runstore.delete_from_step(run, "emission")
+    assert result["unrecorded_steps"] == ["emission"]
+    assert "differences_std" in runstore.read_run_attrs(run)  # not listed: kept
+    assert "pdf_temperature" not in _content(run)[0]
+    with pytest.raises(runstore.RunExistsError, match="differences_std"):
+        runstore.write_step(emission.assign_attrs(differences_std=1.0), run, "emission")

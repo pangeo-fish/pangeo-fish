@@ -606,16 +606,35 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
         consolidate_run(target_root, storage_options=storage_options)
         raise
     _mark_complete(loc, group, created, storage_options)
-    _put_group_attrs(loc, group, stored_attrs | added, storage_options)
+    record = _record_step(stored_attrs.get(STEP_RECORD_ATTR), step, created, added)
+    _put_group_attrs(
+        loc, group, stored_attrs | added | {STEP_RECORD_ATTR: record}, storage_options
+    )
     consolidate_run(target_root, storage_options=storage_options)
     return open_run(target_root, storage_options=storage_options)[step_vars]
 
+
+#: Group attribute of a run: what each step wrote, ``{step: {"arrays": [...],
+#: "attributes": [...]}}`` (the arrays it created, but the grid coordinates, and the
+#: attributes it added to the run, but the grid attributes), set by
+#: :py:func:`write_step` once the step is written. :py:func:`delete_from_step`
+#: deletes exactly these (and what :py:data:`REDO_DEPENDENCIES` lists), so that a
+#: variable or an attribute the table does not know (``sigma`` of the states,
+#: ``differences_std`` of the emission) is not left behind. Runs written before the
+#: record have none: only what the table lists is deleted for them.
+STEP_RECORD_ATTR = "pangeo_fish_step_record"
 
 #: Group attributes of a run that only :py:func:`write_run_attrs` (and
 #: :py:func:`write_parameters`, :py:func:`write_resampling_info`) write: the
 #: attributes of a step dataset never set them (a dataset read from another run
 #: carries that run's ``parameters``).
-_RUN_LEVEL_ATTRS = (RUN_ATTR, PARAMETERS_ATTR, RESAMPLING_ATTR, EXPERIMENT_ATTR)
+_RUN_LEVEL_ATTRS = (
+    RUN_ATTR,
+    PARAMETERS_ATTR,
+    RESAMPLING_ATTR,
+    EXPERIMENT_ATTR,
+    STEP_RECORD_ATTR,
+)
 
 #: Dataset attributes that record how one step was computed, not a setting of
 #: the run: ``comment`` (the package versions, :py:func:`pangeo_fish.helpers`),
@@ -1673,6 +1692,23 @@ REDO_DEPENDENCIES = {
 }
 
 
+def _record_step(record, step, created, added):
+    """The step record with what ``step`` just wrote added to it."""
+    record = {k: dict(v) for k, v in (record or {}).items()}
+    entry = record.setdefault(step, {"arrays": [], "attributes": []})
+    arrays = {str(n) for n in created if n not in _GRID_COORDS}
+    attributes = {k for k in added if k not in _GRID_ATTRS}
+    entry["arrays"] = sorted(set(entry.get("arrays", [])) | arrays)
+    entry["attributes"] = sorted(set(entry.get("attributes", [])) | attributes)
+    return record
+
+
+def _recorded(record, node, kind):
+    """What the record says ``node`` wrote (``kind``: arrays or attributes)."""
+    entry = record.get(node) if isinstance(record, dict) else None
+    return set(entry.get(kind, [])) if isinstance(entry, dict) else set()
+
+
 def _redo_closure(nodes):
     """The nodes and every node that comes after them in :py:data:`REDO_DEPENDENCIES`."""
     found = set(nodes)
@@ -1691,19 +1727,28 @@ def _is_term_of_a_study(name):
     return str(name).startswith(("pdf_", "has_pdf_")) and name not in owned
 
 
-def _redo_plan(nodes, arrays, attrs, groups):
+def _redo_plan(nodes, arrays, attrs, groups, record=None):
     """What deleting ``nodes`` removes from a run with these ``arrays``, ``attrs`` and ``groups``.
 
-    Returns ``(arrays, attributes, groups)`` to delete, lists in a fixed order.
+    ``record``: the step record of the run (:py:data:`STEP_RECORD_ATTR`), which adds
+    what each step wrote to what the table lists. Returns ``(arrays, attributes,
+    groups)`` to delete, lists in a fixed order.
     """
     nodes = set(nodes)
+    record = record or {}
+
+    def owns(node, kind):
+        listed = set(REDO_DEPENDENCIES[node][kind])
+        return listed | _recorded(
+            record, node, "arrays" if kind == "variables" else kind
+        )
+
     # a shared variable stays while a step that remains (and is written) owns it
     still = set()
-    for name, node in REDO_DEPENDENCIES.items():
-        primary = PRIMARY.get(name)
-        if name not in nodes and primary in arrays:
-            still |= set(node["variables"])
-    names = {v for n in nodes for v in REDO_DEPENDENCIES[n]["variables"]} - still
+    for name in REDO_DEPENDENCIES:
+        if name not in nodes and PRIMARY.get(name) in arrays:
+            still |= owns(name, "variables")
+    names = {v for n in nodes for v in owns(n, "variables")} - still
     gone = [a for a in arrays if a in names]
     if "emission" in nodes:
         gone += [a for a in arrays if _is_term_of_a_study(a) and a not in gone]
@@ -1712,9 +1757,7 @@ def _redo_plan(nodes, arrays, attrs, groups):
     drop_grid = bool(gone) and not rest
     if drop_grid:
         gone += [a for a in arrays if a in _GRID_COORDS]
-    attributes = [
-        a for n in nodes for a in REDO_DEPENDENCIES[n]["attributes"] if a in attrs
-    ]
+    attributes = [a for n in nodes for a in owns(n, "attributes") if a in attrs]
     if drop_grid:
         attributes += [a for a in _GRID_ATTRS if a in attrs]
     wanted = [g for n in nodes for g in REDO_DEPENDENCIES[n]["groups"]]
@@ -1761,8 +1804,12 @@ def delete_from_step(target_root, step, *, storage_options=None):
     Returns
     -------
     dict
-        ``{"steps", "variables", "attributes", "groups"}``: the steps and what they
-        owned, as deleted by this call (``"steps"`` is empty for a no-op).
+        ``{"steps", "variables", "attributes", "groups", "unrecorded_steps"}``: the
+        steps and what they owned, as deleted by this call (``"steps"`` is empty
+        for a no-op). ``unrecorded_steps`` are written steps without a record of
+        what they wrote (:py:data:`STEP_RECORD_ATTR`, runs of earlier versions):
+        for them only the variables and attributes the table lists were deleted,
+        so an attribute or variable that no table entry lists may be left.
     """
     if step not in REDO_DEPENDENCIES:
         raise ValueError(
@@ -1782,9 +1829,23 @@ def delete_from_step(target_root, step, *, storage_options=None):
     attributes = _clean_attrs(raw) | {
         a: raw[a] for a in raw.get(PENDING_ATTR, []) if a in raw
     }
-    gone, lost, groups = _redo_plan(nodes, arrays, attributes, present)
+    record = raw.get(STEP_RECORD_ATTR) or {}
+    gone, lost, groups = _redo_plan(nodes, arrays, attributes, present, record)
+    # steps written without a record (runs of earlier versions): only what the
+    # table lists is deleted for them
+    unrecorded = sorted(
+        n
+        for n in nodes
+        if PRIMARY.get(n) in arrays and not _recorded(record, n, "arrays")
+    )
     if not (gone or lost or groups or REDO_ATTR in raw):
-        return {"steps": [], "variables": [], "attributes": [], "groups": []}
+        return {
+            "steps": [],
+            "variables": [],
+            "attributes": [],
+            "groups": [],
+            "unrecorded_steps": [],
+        }
     # 1. mark what is deleted, then consolidate: readers leave it out from here on
     with _quiet_zarr():
         root = _open_zarr_group(loc, group, storage_options, mode="a")
@@ -1826,6 +1887,8 @@ def delete_from_step(target_root, step, *, storage_options=None):
     _consolidate_ancestors(loc, group, storage_options)
     # 3. the marks go, the metadata is rewritten without them
     kept = {k: v for k, v in raw.items() if k not in lost}
+    if record:
+        kept[STEP_RECORD_ATTR] = {k: v for k, v in record.items() if k not in nodes}
     _put_group_attrs(loc, group, _clean_attrs(kept), storage_options)
     consolidate_run(target_root, storage_options=storage_options)
     _consolidate_ancestors(loc, group, storage_options)
@@ -1834,6 +1897,7 @@ def delete_from_step(target_root, step, *, storage_options=None):
         "variables": gone,
         "attributes": lost,
         "groups": groups,
+        "unrecorded_steps": unrecorded,
     }
 
 
