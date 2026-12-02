@@ -158,6 +158,32 @@ class Gaussian1DHealpix(Predictor):
 
         return np.where(mask, filtered, 0)
 
+    def predict_backward(self, X, *, mask=None):
+        """Transpose of ``predict``: the kernel is transposed and the padding dropped."""
+        import opt_einsum
+        from healpix_convolution.padding import ConstantPadding
+
+        if not isinstance(self.padder, ConstantPadding) or self.padder.constant_value != 0:
+            raise NotImplementedError(
+                "predict_backward needs zero constant padding; "
+                f"got {type(self.padder).__name__}."
+            )
+        if not hasattr(self, "_convolve_adjoint"):
+            self._convolve_adjoint = opt_einsum.contract_expression(
+                "...b,ba->...a", np.shape(self.cell_ids), self.kernel, constants=[1]
+            )
+            n_padded = self.padder.cell_ids.shape[0]
+            inserted = np.asarray(self.padder.insert_indices)
+            # np.insert places the values at insert_indices + (rank among inserts)
+            self._padding_positions = inserted + np.arange(inserted.size)
+            self._kept = np.delete(np.arange(n_padded), self._padding_positions)
+
+        adjoint = self._convolve_adjoint(np.asarray(X))[..., self._kept]
+        if mask is None:
+            return adjoint
+
+        return np.where(mask, adjoint, 0)
+
 
 import warnings
 
@@ -229,6 +255,32 @@ class GaussianHealpixAnalyse(Predictor):
             X = X.compute()
         X = np.asarray(X)
         filtered = apply_filter_operator(X, *self.operator)
+        if np.issubdtype(X.dtype, np.floating):
+            filtered = filtered.astype(X.dtype, copy=False)
+
+        if mask is None:
+            return filtered
+
+        return np.where(mask, filtered, 0)
+
+    def predict_backward(self, X, *, mask=None):
+        """Transpose of ``predict``, from the transposed sparse operator."""
+        from healpix_analyse import apply_filter_operator
+        from scipy.sparse import csr_matrix
+
+        if not hasattr(self, "_adjoint"):
+            indptr, indices, weights, size = self.operator
+            self._adjoint = csr_matrix(
+                (weights, indices, indptr), shape=(len(indptr) - 1, size)
+            ).T.tocsr()
+        adjoint = self._adjoint
+
+        if hasattr(X, "compute"):
+            X = X.compute()
+        X = np.asarray(X)
+        filtered = apply_filter_operator(
+            X, adjoint.indptr, adjoint.indices, adjoint.data, adjoint.shape[1]
+        )
         if np.issubdtype(X.dtype, np.floating):
             filtered = filtered.astype(X.dtype, copy=False)
 
@@ -615,6 +667,16 @@ class UpDownGaussian1DHealpix(Predictor):
             filtered = np.where(mask, filtered, 0)
         return filtered
 
+    def predict_backward(self, X, mask=None):
+        """Transpose of ``predict`` (vector-Jacobian product of the linear layer)."""
+        bcp, original_info = self._ensure_bcp(X)
+        out_np = _layer_adjoint(self.layer, bcp)
+
+        filtered = self._restore_shape(out_np, original_info)
+        if mask is not None:
+            filtered = np.where(mask, filtered, 0)
+        return filtered
+
     def check_impulse_response(self, centre_index=None):
         """Diagnostic: apply the filter to a Dirac and measure the effective sigma.
 
@@ -822,6 +884,23 @@ class FFTGaussian1DHealpix(Predictor):
             filtered = np.where(mask, filtered, 0)
         return filtered
 
+    def predict_backward(self, X, mask=None):
+        """Transpose of ``predict`` (vector-Jacobian product of the linear layer).
+
+        The kernel is symmetric but the conservative projection onto the tangent
+        plane is not, so the operator is not symmetric. The FFT noise is removed
+        as in ``predict``.
+        """
+        bcp, original_info = self._ensure_bcp(X)
+        out_np = _layer_adjoint(self.layer, bcp)
+        filtered = self._restore_shape(out_np, original_info)
+
+        filtered = np.maximum(filtered, 0.0)
+        filtered[filtered < 1e-12 * filtered.max()] = 0.0
+        if mask is not None:
+            filtered = np.where(mask, filtered, 0)
+        return filtered
+
 
 @dataclass
 class LargeGaussianHealpixAnalyse(Predictor):
@@ -896,6 +975,19 @@ class LargeGaussianHealpixAnalyse(Predictor):
         with torch.no_grad():
             out = self.layer(X.reshape(1, 1, -1))
         out = out if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
+        filtered = out.reshape(X.shape)
+        if np.issubdtype(X.dtype, np.floating):
+            filtered = filtered.astype(X.dtype, copy=False)
+        if mask is None:
+            return filtered
+        return np.where(mask, filtered, 0)
+
+    def predict_backward(self, X, *, mask=None):
+        """Transpose of ``predict`` (vector-Jacobian product of the linear layer)."""
+        if hasattr(X, "compute"):
+            X = X.compute()
+        X = np.asarray(X)
+        out = _layer_adjoint(self.layer, X.reshape(1, 1, -1))
         filtered = out.reshape(X.shape)
         if np.issubdtype(X.dtype, np.floating):
             filtered = filtered.astype(X.dtype, copy=False)
