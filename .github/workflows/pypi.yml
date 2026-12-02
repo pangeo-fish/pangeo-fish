@@ -14,6 +14,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Refuse a release with a direct reference
+        run: |
+          if grep -n '@ git+' pyproject.toml; then
+            echo "pyproject.toml has a direct reference (@ git+) above: PyPI refuses it. Replace it with a released version before publishing." >&2
+            exit 1
+          fi
+
       - uses: actions/setup-python@v7
         name: Install Python
         with:

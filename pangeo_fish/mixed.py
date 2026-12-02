@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 import xarray as xr
 
-from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
+from pangeo_fish.dggs import zuniq_ellipsoid
 
 __all__ = ["LeafSet", "read_leaf_set", "check_same_leaves"]
 
@@ -129,16 +129,16 @@ def _check_sorted(zuniq):
 def _resolve_ellipsoid(zuniq_attrs, ellipsoid):
     recorded = zuniq_attrs.get("ellipsoid")
     if recorded is None and ellipsoid is None:
-        # one MissingEllipsoidWarning from the package: WGS84 is assumed
-        name = resolve_ellipsoid(None, stacklevel=4)
+        name = zuniq_ellipsoid(zuniq_attrs)  # MissingEllipsoidWarning, WGS84 assumed
+    elif recorded is None:
+        name = zuniq_ellipsoid({"ellipsoid": ellipsoid})
     else:
-        name = canonical_ellipsoid(recorded if recorded is not None else ellipsoid)
-        if ellipsoid is not None and recorded is not None:
-            if canonical_ellipsoid(ellipsoid) != name:
-                raise ValueError(
-                    f"ellipsoid={ellipsoid!r} differs from the ellipsoid recorded on"
-                    f" zuniq ({name!r}): recompute the grid, or pass the recorded one"
-                )
+        name = zuniq_ellipsoid(zuniq_attrs)
+        if ellipsoid is not None and zuniq_ellipsoid({"ellipsoid": ellipsoid}) != name:
+            raise ValueError(
+                f"ellipsoid={ellipsoid!r} differs from the ellipsoid recorded on"
+                f" zuniq ({name!r}): recompute the grid, or pass the recorded one"
+            )
     if name not in ELLIPSOIDS:
         raise ValueError(f"the ellipsoid must be one of {ELLIPSOIDS}, got {name!r}")
     return name
@@ -155,11 +155,15 @@ def _read_contacts(ds, zuniq):
         )
     positions = []
     for name in _CONTACT_NAMES:
+        if ds[name].size == 0:
+            raise ValueError(
+                f"{name} is empty: an empty contact list would remove every edge"
+                " of the graph. Remove water_contact_from and water_contact_to to"
+                " let the library use the geometric contacts."
+            )
         var = ds[name]
         if var.dims != ("water_contacts",):
-            raise ValueError(
-                f"{name} must be on the dimension 'water_contacts', got {var.dims}"
-            )
+            raise ValueError(f"{name} must be on the dimension 'water_contacts', got {var.dims}")
         ids = _as_uint64(var.values, name)
         pos = np.searchsorted(zuniq, ids)
         known = pos < zuniq.size
@@ -170,6 +174,14 @@ def _read_contacts(ds, zuniq):
                 f"{name} has an unknown leaf at position {k}: the id {int(ids[k])} is not in zuniq"
             )
         positions.append(pos.astype("int64"))
+    same = np.flatnonzero(positions[0] == positions[1])
+    if same.size:
+        k = int(same[0])
+        raise ValueError(
+            f"{_CONTACT_NAMES[0]} and {_CONTACT_NAMES[1]} name the same leaf at"
+            f" position {k} (zuniq {int(zuniq[positions[0][k]])}): a contact joins"
+            " two different leaves"
+        )
     return positions[0], positions[1]
 
 
@@ -181,7 +193,8 @@ def read_leaf_set(ds: xr.Dataset, *, ellipsoid: str | None = None) -> LeafSet:
     ds : xarray.Dataset
         The coordinate ``zuniq`` on the dimension ``cells``. Optional variables:
         ``mask`` (bool on ``cells``, ``False`` is land: the leaf is blocked),
-        ``wet_fraction`` (on ``cells``, in ``(0, 1]``), and the pairs of leaves
+        ``wet_fraction`` (on ``cells``, in ``(0, 1]`` on every leaf, blocked ones
+        included: use 1 where the leaf is land), and the pairs of leaves
         joined by water ``water_contact_from`` and ``water_contact_to`` (zuniq ids
         on the dimension ``water_contacts``).
     ellipsoid : {"WGS84", "sphere"}, optional
@@ -201,7 +214,14 @@ def read_leaf_set(ds: xr.Dataset, *, ellipsoid: str | None = None) -> LeafSet:
         ``cells``, has ids that cannot be decoded, is not strictly ascending
         (the message names the first violation), if ``cell_ids`` or ``cell_level``
         are present (a fixed-level grid), or if ``mask``, ``wet_fraction`` or the
-        contacts are not as described above.
+        contacts are not as described above (an empty contact list, or a contact
+        from a leaf to itself, is refused).
+
+    Notes
+    -----
+    The overlap between leaves and the 2:1 balance are NOT checked here. They are
+    checked by ``healpix_analyse.multiorder_filter_operator`` when the operator is
+    built.
     """
     for name in ("cell_ids", "cell_level"):
         if name in ds.variables:
@@ -241,8 +261,15 @@ def read_leaf_set(ds: xr.Dataset, *, ellipsoid: str | None = None) -> LeafSet:
         bad = ~((wet > 0.0) & (wet <= 1.0))  # also catches NaN
         if bad.any():
             k = int(np.flatnonzero(bad)[0])
+            hint = (
+                ". This leaf is blocked (land): the library still needs a value in"
+                " (0, 1] there, so set it to 1 for blocked leaves"
+                if blocked[k]
+                else ""
+            )
             raise ValueError(
                 f"wet_fraction must be in (0, 1]: position {k} (zuniq {int(zuniq[k])}) is {wet[k]}"
+                + hint
             )
 
     contacts = _read_contacts(ds, zuniq)
@@ -269,8 +296,16 @@ def _term_zuniq(term, label):
     if isinstance(term, xr.Dataset | xr.DataArray):
         if "zuniq" not in term.coords:
             raise ValueError(f"{label} has no 'zuniq' coordinate")
-        return np.asarray(term["zuniq"].values)
-    return np.asarray(term)
+        if term["zuniq"].dims != ("cells",):
+            raise ValueError(
+                f"{label}: zuniq must be on the dimension 'cells', got {term['zuniq'].dims}"
+            )
+        values = term["zuniq"].values
+    else:
+        values = np.asarray(term)
+    if values.ndim != 1:
+        raise ValueError(f"{label}: zuniq must be one-dimensional, got shape {values.shape}")
+    return _as_uint64(values, f"{label}: zuniq")
 
 
 def check_same_leaves(a, b, *more, names: tuple[Hashable, ...] | None = None) -> None:
@@ -295,11 +330,7 @@ def check_same_leaves(a, b, *more, names: tuple[Hashable, ...] | None = None) ->
         leaves in another order, or the first leaf that differs.
     """
     terms = (a, b, *more)
-    labels = (
-        tuple(names)
-        if names is not None
-        else tuple(f"term {i}" for i in range(len(terms)))
-    )
+    labels = tuple(names) if names is not None else tuple(f"term {i}" for i in range(len(terms)))
     if len(labels) != len(terms):
         raise ValueError(f"names has {len(labels)} labels for {len(terms)} terms")
     ref = _term_zuniq(a, labels[0])
