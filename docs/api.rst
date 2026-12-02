@@ -235,6 +235,7 @@ Searches
    GridSearch
    EagerBoundsSearch
    TargetBoundsSearch
+   OptimizationNotConvergedWarning
 
 
 Low-level Functions
