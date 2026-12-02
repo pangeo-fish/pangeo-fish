@@ -355,7 +355,7 @@ def test_redo_from_diff_allows_another_grid(tmp_path):
     assert runstore.open_run(run).sizes["time"] == 4
 
 
-def test_a_step_the_run_does_not_have_is_a_no_op(tmp_path):
+def test_nothing_is_deleted_when_neither_the_step_nor_its_followers_exist(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     _write(run, "diff")
     _write(run, "emission")
@@ -730,3 +730,78 @@ def test_an_unreadable_redo_mark_points_to_delete_run(tmp_path, bad):
     with pytest.raises(runstore.RunStoreError, match="delete_run"):
         runstore.delete_from_step(run, "diff")
     runstore.delete_run(run)  # the way out
+
+
+def test_a_step_the_run_does_not_have_still_deletes_the_steps_after_it(tmp_path):
+    # adding a term means combining again: what follows the missing step goes
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    for node in ("diff", "emission", "combined", "parameters", "states"):
+        _write(run, node)
+    result = runstore.delete_from_step(run, "bathy")
+    assert set(result["steps"]) >= {"bathy", "combined", "parameters", "states"}
+    assert {"pdf_combined", "states"} <= set(result["variables"])
+    arrays = _content(run)[0]
+    assert "pdf_temperature" in arrays and "pdf_combined" not in arrays
+    with pytest.raises(FileNotFoundError):
+        runstore.read_parameters(run)
+
+
+# --- messages ---------------------------------------------------------------------------
+
+
+def test_a_refusal_names_the_step_and_the_call(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    for node in ("diff", "emission", "combined", "parameters"):
+        _write(run, node)
+    runstore.write_step(_healpix(["states", "sigma"]), run, "states")
+    _write(run, "tide_source")
+    _write(run, "tracks")
+
+    def refused(write, step):
+        with pytest.raises(runstore.RunExistsError) as info:
+            write()
+        text = str(info.value)
+        assert f'delete_from_step(target_root, "{step}")' in text
+        assert f'redo_from="{step}"' in text
+
+    refused(lambda: _write(run, "emission"), "emission")
+    refused(lambda: _write(run, "diff"), "diff")  # diff, then its attribute
+    refused(
+        lambda: runstore.write_step(_healpix(["sigma"]), run, "states"), "states"
+    )  # a variable the table does not list
+    refused(lambda: runstore.write_parameters(run, {"sigma": [9]}), "parameters")
+    refused(lambda: _write(run, "tide_source"), "tide_source")
+    refused(lambda: _write(run, "tracks"), "tracks")
+
+
+def test_a_refusal_of_a_name_no_step_owns_gives_no_step(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_run_attrs(run, {"notes": "a"})
+    with pytest.raises(runstore.RunExistsError) as info:
+        runstore.write_run_attrs(run, {"notes": "b"})
+    assert "This is the step" not in str(info.value)
+    assert "delete_from_step" in str(info.value)  # the general advice stays
+
+
+def test_the_warning_for_marked_arrays_depends_on_the_cause(tmp_path, monkeypatch):
+    project, run = _full_run(tmp_path)
+
+    def stop(*args, **kwargs):
+        raise _Stopped()
+
+    # an interrupted deletion: writing is refused, the warning says to call it again
+    monkeypatch.setattr(runstore, "_delete_arrays", stop)
+    with pytest.raises(_Stopped):
+        runstore.delete_from_step(run, "combined")
+    monkeypatch.undo()
+    with pytest.warns(RuntimeWarning, match="delete_from_step") as caught:
+        runstore.open_run(run)
+    assert "replaces them" not in str(caught[0].message)
+    runstore.delete_from_step(run, "combined")
+    # an interrupted write: writing the same step again replaces them
+    loc = runstore.run_location(run)
+    root = zarr.open_group(loc.store, path=loc.group, mode="a")
+    root["pdf_bathy"].attrs[runstore.INCOMPLETE_ATTR] = True
+    runstore.consolidate_run(run)
+    with pytest.warns(RuntimeWarning, match="replaces them"):
+        runstore.open_run(run)

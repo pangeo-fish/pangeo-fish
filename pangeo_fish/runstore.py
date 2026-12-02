@@ -320,7 +320,19 @@ class RunExistsError(RunStoreError):
     """
 
 
-def _exists_message(what, target_root):
+def _exists_message(what, target_root, steps=()):
+    """The refusal of a write; ``steps``: the step that owns ``what`` (named in the call to make)."""
+    if steps:
+        step = steps[0]
+        call = (
+            f"This is the step {step!r}: to write it again, delete it and the steps"
+            f" that depend on it with pangeo_fish.runstore.delete_from_step(target_root,"
+            f' "{step}") (in a notebook: runstore.prepare_run(target_root,'
+            f' redo_from="{step}") in the first cells). Or '
+        )
+        return _exists_message(what, target_root).replace(
+            "Write the new", call + "write the new", 1
+        )
     return (
         f"{target_root} already has {what}: a run is only added to, its results are"
         " never replaced. Write the new results to a new run (another experiment"
@@ -331,6 +343,42 @@ def _exists_message(what, target_root):
         " pangeo_fish.runstore.delete_from_step(target_root, step) (in a notebook:"
         " runstore.prepare_run(target_root, redo_from=step))"
     )
+
+
+def _step_record(loc, group, storage_options):
+    """The step record of the run group (``{}`` if it has none)."""
+    return _run_attrs(loc, group, storage_options).get(STEP_RECORD_ATTR)
+
+
+def _owners(kind, names, record, arrays=None):
+    """The steps of :py:data:`REDO_DEPENDENCIES` that own ``names`` (``kind``: variables or attributes).
+
+    With ``arrays`` (the arrays of the run), a step counts for variables only if
+    it was written. The first one is the step to delete to free the names.
+    """
+    names = {str(n) for n in names}
+    record = record or {}
+    found = []
+    for node, spec in REDO_DEPENDENCIES.items():
+        recorded = _recorded(record, node, "arrays" if kind == "variables" else kind)
+        if not names & (set(spec[kind]) | recorded):
+            continue
+        if kind == "variables" and arrays is not None:
+            if PRIMARY.get(node) not in arrays and not recorded:
+                continue
+        found.append(node)
+    return found
+
+
+def _group_owners(group_name):
+    """The steps that own the child group ``group_name`` (relative to the run)."""
+    return [
+        node
+        for node, spec in REDO_DEPENDENCIES.items()
+        if any(
+            group_name == g or group_name.startswith(f"{g}/") for g in spec["groups"]
+        )
+    ]
 
 
 def _evidence_flags(ds):
@@ -436,17 +484,27 @@ def _mark_complete(loc, group, names, storage_options):
                 del target.attrs[INCOMPLETE_ATTR]
 
 
-def _without_incomplete(ds, where):
-    """Leave out the variables of ``ds`` left by an interrupted write (warns)."""
+def _without_incomplete(ds, where, redoing=False):
+    """Leave out the variables of ``ds`` left by an interrupted write (warns).
+
+    ``redoing``: the run is being deleted from a step (:py:data:`REDO_ATTR`).
+    """
     import warnings
 
     bad = [n for n, v in ds.variables.items() if INCOMPLETE_ATTR in v.attrs]
     if not bad:
         return ds
+    if redoing:
+        advice = (
+            "they are being deleted (a deletion of steps stopped): call"
+            " pangeo_fish.runstore.delete_from_step(target_root, step) again to"
+            " finish it; nothing can be written to the run before"
+        )
+    else:
+        advice = "writing the same step again replaces them"
     warnings.warn(
         f"{where}: {sorted(map(str, bad))} were not completely written (an"
-        " interrupted write) and are left out; writing the same step again"
-        " replaces them",
+        f" interrupted write) and are left out; {advice}",
         RuntimeWarning,
         stacklevel=3,
     )
@@ -570,7 +628,12 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
         finally:
             existing.close()
         if taken:
-            raise RunExistsError(_exists_message(f"the variables {taken}", target_root))
+            owners = _owners(
+                "variables", taken, _step_record(loc, group, storage_options), complete
+            )
+            raise RunExistsError(
+                _exists_message(f"the variables {taken}", target_root, owners)
+            )
     # the grid coordinates already stored stay in the dataset (to prepare its
     # metadata and chunks) but are not written again
     keep = [n for n in same if n in _GRID_COORDS or n in ds.dims]
@@ -715,7 +778,11 @@ def _step_attrs(attrs, stored, step, target_root):
     ]
     if taken:
         raise RunExistsError(
-            _exists_message(f"the attributes {taken} with other values", target_root)
+            _exists_message(
+                f"the attributes {taken} with other values",
+                target_root,
+                _owners("attributes", taken, stored.get(STEP_RECORD_ATTR)),
+            )
         )
     return {k: v for k, v in attrs.items() if k not in stored}
 
@@ -880,8 +947,9 @@ def _open_run_group(loc, group, storage_options, chunks, where):
     )
     if DELETING_ATTR in run.attrs:
         raise RunStoreError(_deleting_message(where))
+    redoing = REDO_ATTR in run.attrs
     run.attrs = _clean_attrs(run.attrs)
-    return _without_incomplete(run, where)
+    return _without_incomplete(run, where, redoing)
 
 
 def _deleting_message(target_root):
@@ -1007,6 +1075,11 @@ def _refuse_if_deleting_run(loc, target_root, storage_options):
         _refuse_if_deleting(loc, run_group, target_root, storage_options)
 
 
+def _child_owners(loc, group):
+    run_group = _group(loc)
+    return _group_owners(group[len(run_group) + 1 :])
+
+
 def _check_child_free(loc, group, what, target_root, storage_options):
     """Refuse a child group the run already has (complete), or an entry of the user.
 
@@ -1017,7 +1090,9 @@ def _check_child_free(loc, group, what, target_root, storage_options):
 
     if _group_exists(loc, group, storage_options):
         if not _group_incomplete(loc, group, storage_options):
-            raise RunExistsError(_exists_message(what, target_root))
+            raise RunExistsError(
+                _exists_message(what, target_root, _child_owners(loc, group))
+            )
         return
     # in a plain folder, a file or folder of the user may have the child's name
     fs, root = fsspec.core.url_to_fs(
@@ -1041,7 +1116,11 @@ def _write_child(loc, group, ds, write_to, target_root, storage_options):
 
     if _group_exists(loc, group, storage_options):
         if not _group_incomplete(loc, group, storage_options):
-            raise RunExistsError(_exists_message(f"the group {group!r}", target_root))
+            raise RunExistsError(
+                _exists_message(
+                    f"the group {group!r}", target_root, _child_owners(loc, group)
+                )
+            )
         # left by an interrupted write
         warnings.warn(
             f"{loc.store}/{group} was left by an interrupted write; it is replaced",
@@ -1117,7 +1196,11 @@ def write_run_attrs(target_root, attrs, *, storage_options=None):
     ]
     if taken:
         raise RunExistsError(
-            _exists_message(f"the attributes {taken} with other values", target_root)
+            _exists_message(
+                f"the attributes {taken} with other values",
+                target_root,
+                _owners("attributes", taken, stored.get(STEP_RECORD_ATTR)),
+            )
         )
     new = {k: v for k, v in attrs.items() if k not in stored}
     if not new:
@@ -1814,8 +1897,11 @@ def delete_from_step(target_root, step, *, storage_options=None):
     are removed and the metadata is consolidated again. If the deletion
     stops, call it again (with the same step, or another: both are deleted).
 
-    Deleting a step the run does not have is a no-op: nothing is touched and the
-    returned lists are empty. An unknown ``step`` raises ``ValueError``; a run
+    Deleting a step the run does not have still deletes the steps that come after
+    it that the run has (adding a term means combining again: ``"bathy"`` on a run
+    without bathymetry deletes ``combined``, ``parameters``, ``states`` and
+    ``tracks``). It is a no-op, with nothing touched and empty lists returned, only
+    when neither the step nor any step after it has anything in the run. An unknown ``step`` raises ``ValueError``; a run
     that does not exist ``FileNotFoundError``; a run whose deletion by
     :py:func:`delete_run` stopped :py:class:`RunStoreError`.
 
