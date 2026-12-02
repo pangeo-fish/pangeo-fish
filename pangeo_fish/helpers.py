@@ -43,12 +43,14 @@ from pangeo_fish.diff import diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
 from pangeo_fish.hmm.estimator import EagerEstimator
+from pangeo_fish.hmm.mixed import MixedWaterKernels
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
 from pangeo_fish.hmm.optimize.scipy import detect_segments, group_sigma_indices
 from pangeo_fish.hmm.prediction import (
     FFTGaussian1DHealpix,
     Gaussian1DHealpix,
     GaussianHealpixAnalyse,
+    GaussianMixedHealpixAnalyse,
     LargeGaussianHealpixAnalyse,
     UpDownGaussian1DHealpix,
 )
@@ -59,6 +61,7 @@ from pangeo_fish.io import (
     read_stations,
     save_html_hvplot,
 )
+from pangeo_fish.mixed import read_leaf_set
 from pangeo_fish.pdf import combine_emission_pdf, normal
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
@@ -227,6 +230,16 @@ def _s3_path_to_str(path: Path):
     return re.sub(r"^s3:/([^/])", r"s3://\1", str(path))
 
 
+def _refuse_mixed_grid(ds=None, conv_method=None, what="this helper"):
+    if conv_method == "HealpixAnalyseMixedConv" or (
+        ds is not None and "zuniq" in ds.coords
+    ):
+        raise ValueError(
+            f"mixed-level grids (a zuniq coordinate, conv_method="
+            f'"HealpixAnalyseMixedConv") are not supported by {what} yet.'
+        )
+
+
 def _update_params_dict(factory, params: dict):
     """Inspect ``factory`` (assumed to be a curried object) to get its kw/args, and join ``params`` with the kw/args retreived.
 
@@ -248,8 +261,11 @@ def _update_params_dict(factory, params: dict):
     kwargs = {
         k: str(v)
         for k, v in _inspect_curry_obj(factory).items()
-        if k not in ("cell_ids", "blocked_cells")
+        if k not in ("cell_ids", "blocked_cells", "kernels")
     }
+    kernels = _inspect_curry_obj(factory).get("kernels")
+    if kernels is not None:  # the settings, not the object with its operators
+        kwargs |= {k: str(v) for k, v in kernels.settings.items()}
 
     return params | {"predictor_factory": {"class": str(factory), "kwargs": kwargs}}
 
@@ -2180,7 +2196,11 @@ def _blocked_cells(ds: xr.Dataset):
 
 
 # conv_method values whose predictor uses numpy / scipy instead of PyTorch
-_CPU_ONLY_CONV_METHODS = ("HealpixConv", "HealpixAnalyseConv")
+_CPU_ONLY_CONV_METHODS = (
+    "HealpixConv",
+    "HealpixAnalyseConv",
+    "HealpixAnalyseMixedConv",
+)
 _TORCH_CONV_METHODS = ("FFTConv", "LargeHealpixConv", "HealpixAnalyseLargeConv")
 
 
@@ -2237,13 +2257,27 @@ def _get_predictor_factory(
     normalization: str = "full_disc",
     land_barrier: bool = False,
     projection: str = "conservative",
+    land_handling: str = "lattice",
+    shortest_path: str = "scipy",
+    max_step_km: float | None = None,
+    kernel_cache_size: int = 3,
 ):
+    """Build the predictor factory (a curried predictor class) for ``conv_method``.
+
+    For ``conv_method="HealpixAnalyseMixedConv"`` (mixed-level grids, CPU only):
+    ``land_handling``, ``shortest_path``, ``max_step_km`` and ``truncate`` are the
+    settings of :py:class:`pangeo_fish.hmm.mixed.MixedWaterKernels`;
+    ``kernel_cache_size`` is its ``maxsize``, the number of sigmas whose operators
+    are kept (set it to the number of distinct sigmas of the run). ``max_step_km`` is
+    a hard cap: a ``max_sigma`` above it raises a ``ValueError`` before any
+    distance is computed. ``land_barrier`` is refused (use ``land_handling``).
+    """
     if dims == ["x", "y"]:
         raise ValueError("dims must be ['cells'], ['x','y'] is not used anymore")
 
     elif dims == ["cells"]:
         _check_device(device, conv_method)
-        if ellipsoid is None:
+        if ellipsoid is None and "cell_ids" in ds.variables:
             ellipsoid = ds["cell_ids"].attrs.get("ellipsoid")
         if conv_method == "HealpixConv":
             if truncate is None:
@@ -2296,6 +2330,35 @@ def _get_predictor_factory(
                 grid_info=ds.dggs.grid_info,
                 device=device,
             )
+        elif conv_method == "HealpixAnalyseMixedConv":
+            if normalization != "source":
+                raise ValueError(
+                    'conv_method="HealpixAnalyseMixedConv" conserves the mass of the'
+                    f' state and needs normalization="source", got "{normalization}".'
+                )
+            if land_barrier:
+                raise ValueError(
+                    'conv_method="HealpixAnalyseMixedConv" has its own land handling:'
+                    ' use land_handling ("lattice" or "none"), not land_barrier.'
+                )
+            if max_step_km is not None and max_sigma is not None:
+                cap_km = float(length_to_km(max_step_km, "max_step_km", min_bare_km=0))
+                if max_sigma > cap_km:
+                    raise ValueError(
+                        f"max_sigma={max_sigma:g} km is wider than max_step_km="
+                        f"{cap_km:g} km: a sigma may not exceed the kernel radius."
+                        " Raise max_step_km, or lower the upper bound of sigma."
+                    )
+            # One cache of operators, shared by every predictor of the factory.
+            kernels = MixedWaterKernels(
+                read_leaf_set(ds, ellipsoid=ellipsoid),
+                land_handling=land_handling,
+                shortest_path=shortest_path,
+                max_step_km=max_step_km,
+                maxsize=kernel_cache_size,
+                **({} if truncate is None else {"truncate": truncate}),
+            )
+            predictor = curry(GaussianMixedHealpixAnalyse, kernels=kernels)
 
         else:
             hint = (
@@ -2304,7 +2367,7 @@ def _get_predictor_factory(
                 else ""
             )
             raise ValueError(
-                f'Unknown helper "{conv_method}". Expected "HealpixConv", "LargeHealpixConv", "FFTConv", "HealpixAnalyseConv" or "HealpixAnalyseLargeConv".'
+                f'Unknown helper "{conv_method}". Expected "HealpixConv", "LargeHealpixConv", "FFTConv", "HealpixAnalyseConv", "HealpixAnalyseLargeConv" or "HealpixAnalyseMixedConv".'
                 + hint
             )
     else:
@@ -2630,6 +2693,7 @@ def optimize_pdf(
 
     # before loading the emission: a wrong device should fail at once
     _check_device(device, conv_method)
+    _refuse_mixed_grid(ds, conv_method, "optimize_pdf")
 
     if earth_radius is not None:
         warnings.warn(
@@ -2972,6 +3036,7 @@ def _build_estimator(
         If the predictor class is not recognized.
     """
     predictor_index = "predictor_index"
+    _refuse_mixed_grid(emission, what="compute_states and decode_trajectories")
 
     params = runstore.read_parameters(target_root, storage_options=storage_options)
 
@@ -2981,6 +3046,11 @@ def _build_estimator(
             " them with create_parameters."
         )
     factory_class = str(params["predictor_factory"].get("class"))
+    if "GaussianMixedHealpixAnalyse" in factory_class:
+        _refuse_mixed_grid(
+            conv_method="HealpixAnalyseMixedConv",
+            what="compute_states and decode_trajectories",
+        )
     if "Foscat1DHealpix" in factory_class:
         raise ValueError(
             'The predictor "Foscat1DHealpix" (found in the parameters file) has been '
