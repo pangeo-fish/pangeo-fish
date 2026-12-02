@@ -689,3 +689,44 @@ def test_a_run_without_a_record_deletes_what_the_table_lists(tmp_path):
     assert "pdf_temperature" not in _content(run)[0]
     with pytest.raises(runstore.RunExistsError, match="differences_std"):
         runstore.write_step(emission.assign_attrs(differences_std=1.0), run, "emission")
+
+
+# --- the order of the marks; a mark that cannot be read ------------------------------
+
+
+def test_the_run_is_locked_before_anything_is_marked(tmp_path, monkeypatch):
+    project, run = _full_run(tmp_path)
+
+    def stop(*args, **kwargs):
+        raise _Stopped()
+
+    monkeypatch.setattr(runstore, "_mark_for_deletion", stop)
+    with pytest.raises(_Stopped):
+        runstore.delete_from_step(run, "parameters")
+    monkeypatch.undo()
+    # no array is marked yet, but the run is locked and the attribute is hidden
+    attrs = zarr.open_group(str(project), path="T/e", mode="r").attrs
+    assert runstore.REDO_ATTR in attrs
+    with pytest.raises(runstore.RunStoreError, match="being redone"):
+        runstore.write_step(
+            _healpix(["pdf", "initial", "final", "mask"]), run, "combined"
+        )
+    with pytest.raises(FileNotFoundError):
+        runstore.read_parameters(run)
+    runstore.delete_from_step(run, "parameters")  # finishes it
+    _check(run, set(ORDER) - GOES["parameters"])
+    for node in ("parameters", "states", "tracks"):
+        _write(run, node)
+
+
+@pytest.mark.parametrize("bad", [["nonsense"], "states", {"a": 1}])
+def test_an_unreadable_redo_mark_points_to_delete_run(tmp_path, bad):
+    project = tmp_path / "p.zarr"
+    run = runstore.run_path(project, "T", "e")
+    _write(run, "diff")
+    runstore.storage.set_group_attrs(
+        str(project), {runstore.REDO_ATTR: bad}, group="T/e"
+    )
+    with pytest.raises(runstore.RunStoreError, match="delete_run"):
+        runstore.delete_from_step(run, "diff")
+    runstore.delete_run(run)  # the way out

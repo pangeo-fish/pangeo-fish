@@ -1764,6 +1764,23 @@ def _redo_plan(nodes, arrays, attrs, groups, record=None):
     return gone, sorted(set(attributes)), [g for g in wanted if g in groups]
 
 
+def _mark_for_deletion(loc, group, arrays, groups, present, storage_options):
+    """Mark the arrays and the groups (with every group inside) that are being deleted."""
+    with _quiet_zarr():
+        root = _open_zarr_group(loc, group, storage_options, mode="a")
+        for name in arrays:
+            root[name].attrs[INCOMPLETE_ATTR] = True
+    for child in sorted(  # a deleted group and every group inside it
+        {c for c in present for g in groups if c == g or c.startswith(f"{g}/")}
+    ):
+        storage.set_group_attrs(
+            loc.store,
+            {INCOMPLETE_ATTR: True},
+            group=f"{group}/{child}",
+            storage_options=storage_options,
+        )
+
+
 def delete_from_step(target_root, step, *, storage_options=None):
     """Delete one step of a run and every step that depends on it; keep what is upstream.
 
@@ -1788,9 +1805,10 @@ def delete_from_step(target_root, step, *, storage_options=None):
     folder, whose runs are not deleted by pangeo-fish), no symbolic links, no
     other runs inside. Do not call it while the run is written.
 
-    What is deleted is marked first (arrays and child groups
-    :py:data:`INCOMPLETE_ATTR`, attributes :py:data:`PENDING_ATTR`, the steps
-    :py:data:`REDO_ATTR`) and the run's metadata is consolidated, so a reader
+    The run is first locked and its attributes are hidden in one write (the steps
+    :py:data:`REDO_ATTR`, the attributes :py:data:`PENDING_ATTR`); then what is
+    deleted is marked (arrays and child groups :py:data:`INCOMPLETE_ATTR`) and the
+    run's metadata is consolidated, so a reader
     leaves it out (with a warning) as soon as the deletion starts; nothing can
     be written to the run until it is finished. Then it is deleted, the marks
     are removed and the metadata is consolidated again. If the deletion
@@ -1822,7 +1840,18 @@ def delete_from_step(target_root, step, *, storage_options=None):
     )
     if DELETING_ATTR in raw:
         raise RunStoreError(_deleting_message(target_root))
-    nodes = _redo_closure({step} | set(raw.get(REDO_ATTR, [])))
+    pending_nodes = raw.get(REDO_ATTR, [])
+    if not isinstance(pending_nodes, list) or not set(pending_nodes) <= set(
+        REDO_DEPENDENCIES
+    ):
+        raise RunStoreError(
+            f"{target_root} has a {REDO_ATTR!r} attribute that this version cannot"
+            f" read ({pending_nodes!r}): a deletion of a step stopped and cannot be"
+            " finished. Delete the run with pangeo_fish.runstore.delete_run"
+            "(target_root) (or prepare_run(target_root, overwrite=True)) and write"
+            " it again"
+        )
+    nodes = _redo_closure({step} | set(pending_nodes))
     arrays = _array_names(loc, group, storage_options)
     children = _child_groups(loc, group, storage_options)
     present = {c[len(group) + 1 :] for c in children}
@@ -1846,20 +1875,9 @@ def delete_from_step(target_root, step, *, storage_options=None):
             "groups": [],
             "unrecorded_steps": [],
         }
-    # 1. mark what is deleted, then consolidate: readers leave it out from here on
-    with _quiet_zarr():
-        root = _open_zarr_group(loc, group, storage_options, mode="a")
-        for name in gone:
-            root[name].attrs[INCOMPLETE_ATTR] = True
-    for child in sorted(  # a deleted group and every group inside it
-        {c for c in present for g in groups if c == g or c.startswith(f"{g}/")}
-    ):
-        storage.set_group_attrs(
-            loc.store,
-            {INCOMPLETE_ATTR: True},
-            group=f"{group}/{child}",
-            storage_options=storage_options,
-        )
+    # 1. lock the run and list the attributes first, in one write: whatever stops
+    # after this leaves a run that nothing can be written to and that the next
+    # call finishes; then mark the arrays and groups, then consolidate
     pending = sorted(set(raw.get(PENDING_ATTR, [])) | set(lost))
     storage.set_group_attrs(
         loc.store,
@@ -1867,6 +1885,7 @@ def delete_from_step(target_root, step, *, storage_options=None):
         group=group,
         storage_options=storage_options,
     )
+    _mark_for_deletion(loc, group, gone, groups, present, storage_options)
     consolidate_run(target_root, storage_options=storage_options)
     _consolidate_ancestors(loc, group, storage_options)
     # 2. delete it
