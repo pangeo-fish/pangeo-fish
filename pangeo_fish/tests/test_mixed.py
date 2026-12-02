@@ -122,7 +122,9 @@ def test_wet_fraction_range(bad):
     values = np.full(6, 0.5)
     values[2] = bad
     ds["wet_fraction"] = ("cells", values)
-    with pytest.raises(ValueError, match=r"wet_fraction must be in \(0, 1\]: position 2"):
+    with pytest.raises(
+        ValueError, match=r"wet_fraction must be in \(0, 1\]: position 2"
+    ):
         read_leaf_set(ds)
 
 
@@ -131,7 +133,9 @@ def test_contacts_unknown_leaf_and_missing_partner():
     ds = make_ds()
     ds["water_contact_from"] = ("water_contacts", np.array([z[0], z[1] + 1]))
     ds["water_contact_to"] = ("water_contacts", z[[1, 2]])
-    with pytest.raises(ValueError, match=r"water_contact_from has an unknown leaf at position 1"):
+    with pytest.raises(
+        ValueError, match=r"water_contact_from has an unknown leaf at position 1"
+    ):
         read_leaf_set(ds)
     ds = make_ds()
     ds["water_contact_from"] = ("water_contacts", z[[0]])
