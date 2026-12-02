@@ -800,7 +800,9 @@ HALF = N_TWO_REGIMES // 2
 
 
 @pytest.mark.parametrize(
-    "kwargs", [INDEPENDENT, {"single_behav": False}], ids=["per-behaviour", "per-segment"]
+    "kwargs",
+    [INDEPENDENT, {"single_behav": False}],
+    ids=["per-behaviour", "per-segment"],
 )
 def test_independent_fit_equals_the_joint_search_when_the_first_step_is_known(
     cells, two_regimes, tmp_path, kwargs
@@ -910,9 +912,7 @@ def test_independent_fit_with_two_segments_of_the_same_behaviour(
     assert independent_loglik == pytest.approx(joint_loglik, abs=1e-8)
 
 
-def test_independent_fit_numbers_without_a_known_position(
-    cells, two_regimes, tmp_path
-):
+def test_independent_fit_numbers_without_a_known_position(cells, two_regimes, tmp_path):
     """Pins the independent fit on an ordinary case (no known position), so that a
     change of the boundary handling shows. The fixture has resolvable sigmas (above
     one cell): an objective that is flat in a sigma would give platform-dependent
