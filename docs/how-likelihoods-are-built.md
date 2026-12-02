@@ -211,12 +211,12 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 
 ### `optimize_pdf`
 
-| Option         | Default         | Effect                                                                                                                                                                                         |
-| -------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `single_behav` | `None` (`True`) | Used by the independent fit only. `True`: one sigma per predictor value. `False`: one sigma per segment (see below). Passing it without `multivariate` asks for the independent fit. |
-| `multivariate` | `None`      | `None`: the joint search when several sigmas are fitted, unless `single_behav` is given (then the independent fit). `True`: the joint search; `single_behav` is ignored. `False`: the independent fit. |
-| `final`        | `False`         | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 63.71 km. Not allowed with multi-sigma (`NotImplementedError`).                       |
-| `conv_method`  | `"FFTConv"`     | See {doc}`choosing-conv-method`.                                                                                                                                                               |
+| Option         | Default         | Effect                                                                                                                                                                                                 |
+| -------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `single_behav` | `None` (`True`) | Used by the independent fit only. `True`: one sigma per predictor value. `False`: one sigma per segment (see below). Passing it without `multivariate` asks for the independent fit.                   |
+| `multivariate` | `None`          | `None`: the joint search when several sigmas are fitted, unless `single_behav` is given (then the independent fit). `True`: the joint search; `single_behav` is ignored. `False`: the independent fit. |
+| `final`        | `False`         | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 63.71 km. Not allowed with multi-sigma (`NotImplementedError`).                               |
+| `conv_method`  | `"FFTConv"`     | See {doc}`choosing-conv-method`.                                                                                                                                                                       |
 
 When several sigmas are fitted, the default is the joint search (`multivariate=None` and `single_behav=None`, or `multivariate=True`).
 It maximises the likelihood of the whole sequence.
