@@ -799,8 +799,11 @@ def _pin(ds, steps, cell_of=None):
 HALF = N_TWO_REGIMES // 2
 
 
+@pytest.mark.parametrize(
+    "kwargs", [INDEPENDENT, {"single_behav": False}], ids=["per-behaviour", "per-segment"]
+)
 def test_independent_fit_equals_the_joint_search_when_the_first_step_is_known(
-    cells, two_regimes, tmp_path
+    cells, two_regimes, tmp_path, kwargs
 ):
     """The pdf of the first step of the second segment is one cell: the likelihood
     is the sum of one term per segment, and the independent fit finds the joint
@@ -816,7 +819,7 @@ def test_independent_fit_equals_the_joint_search_when_the_first_step_is_known(
     )
 
     independent, independent_loglik = _sigma_and_loglik(
-        ds, tmp_path, "independent", **INDEPENDENT
+        ds, tmp_path, "independent", **kwargs
     )
     joint, joint_loglik = _sigma_and_loglik(ds, tmp_path, "joint")
 
@@ -882,3 +885,57 @@ def test_independent_fit_with_known_positions_on_both_sides_of_the_boundary(
     assert np.all(np.asarray(independent["sigma"]) < 0.9 * upper)
     np.testing.assert_allclose(independent["sigma"], joint["sigma"], rtol=1e-4)
     assert independent_loglik == pytest.approx(joint_loglik, abs=1e-8)
+
+
+def test_independent_fit_with_two_segments_of_the_same_behaviour(
+    cells, two_regimes, tmp_path
+):
+    """Layout 0, 1, 0: the per-behaviour fit sums the scores of the two segments of
+    behaviour 0. With the first step of each later segment on one cell, it equals
+    the joint search."""
+    n = N_TWO_REGIMES
+    mask = np.repeat([0, 1, 0], n // 3)
+    moving = _moving_regimes(cells, two_regimes)
+    ds = stamp_parameter_indices_from_mask(
+        pdf=_pin(moving, [n // 3, 2 * n // 3]), mask=mask
+    )
+
+    independent, independent_loglik = _sigma_and_loglik(
+        ds, tmp_path, "independent", **INDEPENDENT
+    )
+    joint, joint_loglik = _sigma_and_loglik(ds, tmp_path, "joint")
+
+    assert len(independent["sigma"]) == 2
+    np.testing.assert_allclose(independent["sigma"], joint["sigma"], rtol=1e-4)
+    assert independent_loglik == pytest.approx(joint_loglik, abs=1e-8)
+
+
+def test_independent_fit_numbers_without_a_known_position(
+    cells, two_regimes, tmp_path
+):
+    """Pins the independent fit on an ordinary case (no known position), so that a
+    change of the boundary handling shows. The fixture has resolvable sigmas (above
+    one cell): an objective that is flat in a sigma would give platform-dependent
+    values. Measured: sigmas 20.5565 and 42.8053 km, joint log-likelihood
+    -39.21327 (before the boundary fix: 20.38 and 47.14 km)."""
+    ds = stamp_parameter_indices_from_mask(
+        pdf=_moving_regimes(cells, two_regimes), mask=TWO_REGIMES_MASK
+    )
+
+    params, loglik = _sigma_and_loglik(ds, tmp_path, "pinned", **INDEPENDENT)
+
+    np.testing.assert_allclose(params["sigma"], [20.556505, 42.805283], rtol=1e-3)
+    assert loglik == pytest.approx(-39.213272, abs=1e-3)
+
+
+def test_default_is_not_worse_than_one_sigma(two_regimes, tmp_path):
+    """A property check of the joint search (it starts from the single-sigma
+    optimum). That the default is the joint search is guarded by the test that
+    looks for the ``optimizer`` key."""
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    _, single_loglik = _sigma_and_loglik(two_regimes, tmp_path, "single")
+    default, default_loglik = _sigma_and_loglik(ds, tmp_path, "default")
+
+    assert len(default["sigma"]) == 2
+    assert default_loglik >= single_loglik - 1e-6

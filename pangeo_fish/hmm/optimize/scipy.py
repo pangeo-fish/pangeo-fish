@@ -415,20 +415,36 @@ class EagerBoundsSearch:
         The transition from the last step of a segment into the first step ``s`` of
         the next one therefore uses the sigma of the segment. So a segment (except
         the last) is scored up to and including step ``s``, and the next segment
-        starts from the observed pdf at step ``s``, normalised, as its state at
-        that step. When the pdf at ``s`` is concentrated in one cell (a known
-        position) the likelihood is then the sum of one term per segment, and
-        fitting the segments independently gives the joint optimum. When it is
-        broad, this is an approximation: the track before ``s`` is forgotten.
-        The first segment keeps the real ``initial``.
+        starts from the observed pdf at step ``s`` (inside the mask) as its state
+        at that step. The likelihood is exactly the sum of one term per segment
+        when that pdf is non-zero on one cell only, and that cell can be reached:
+        fitting the segments independently then gives the joint optimum. It is a
+        good approximation when the known position is much narrower than the
+        movement sigma of the neighbouring segments. Otherwise it is an
+        approximation (the track before ``s`` is forgotten) that can be worse
+        than one sigma. The first segment keeps the real ``initial``.
+
+        Raises
+        ------
+        ValueError
+            If the pdf at the first step of a later segment is zero everywhere
+            inside the mask.
         """
         n_time = X["time"].size
         if start == 0:
             initial = X["initial"]
         else:
-            first = X["pdf"].isel(time=start).fillna(0)
-            total = first.sum()
-            initial = first / total.where(total > 0, 1.0)
+            first = X["pdf"].isel(time=start)
+            if "mask" in X:
+                first = first.where(X["mask"], 0)
+            first = first.fillna(0)
+            total = float(first.sum())
+            if not total > 0:
+                raise ValueError(
+                    f"The pdf is zero everywhere inside the mask at time step "
+                    f"{start}, so a segment cannot start there."
+                )
+            initial = first / total
         stop = end + 1 if end < n_time else end
         subset = X.isel(time=slice(start, stop))
         return subset.assign(

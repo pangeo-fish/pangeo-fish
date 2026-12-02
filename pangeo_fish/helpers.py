@@ -2511,12 +2511,15 @@ def optimize_pdf(
         for three to five.
         The independent fit fits each segment on its own: a segment starts from
         the observed pdf at its first step and is scored up to the first step of
-        the next segment. It is the right choice when the pdf of the first step of
-        each later segment is concentrated on one cell (a known position, for
-        example an acoustic detection or a GPS fix). The likelihood then
+        the next segment. It is exact when the pdf of the first step of each later
+        segment is non-zero on one cell only (inside the mask) and that cell can be
+        reached, for example a GPS fix on one cell: the likelihood then
         factorizes over the segments, the independent optimum equals the joint
-        optimum, and it needs fewer evaluations. Otherwise it is an approximation
-        (each segment forgets the track before it) and can be worse than one sigma.
+        optimum, and it needs fewer evaluations. It is a good approximation when
+        the known position is much narrower than the movement sigma of the
+        neighbouring segments. An acoustic detection usually covers several cells,
+        so it is not an exact case. Otherwise it is an approximation (each segment
+        forgets the track before it) and can be worse than one sigma.
         In multi-sigma mode, ``ds.attrs["sigma_bounds"]`` (set by
         :py:func:`stamp_parameter_indices_from_mask`) gives a maximum speed per
         predictor value; every predictor value in the data needs an entry.

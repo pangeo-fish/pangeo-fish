@@ -225,8 +225,10 @@ It is never worse than one sigma when the single-sigma optimum lies inside the b
 The joint search needs more evaluations: about 130 for two sigmas and 300 or more for three to five.
 The independent fit (`multivariate=False`, or `single_behav` given alone) fits one sigma per behaviour on the sum of the scores of that behaviour's segments (`single_behav=True`), or one sigma per segment (`single_behav=False`).
 Each segment starts from the observed `pdf` at its first step, and is scored up to the first step of the next segment.
-The independent fit is the right choice when the `pdf` of the first step of each later segment is concentrated on one cell, which is a known position at that time step (acoustic detection, GPS).
+The independent fit is exact when the `pdf` of the first step of each later segment is non-zero on one cell only (inside the mask) and that cell can be reached, for example a GPS fix on one cell.
 The likelihood then factorises over the segments, the independent optimum equals the joint optimum, and it needs fewer evaluations.
+It is a good approximation when the known position is much narrower than the movement sigma of the neighbouring segments.
+An acoustic detection is a disc of `buffer_size` that usually covers several cells, so it is not an exact case.
 Otherwise it is an approximation, because each segment forgets the track before it, and it can be worse than one sigma.
 In the joint search every sigma starts from the optimum of one sigma fitted on the whole sequence (one extra bounded search).
 The search is controlled by three arguments of `optimize_pdf`:
