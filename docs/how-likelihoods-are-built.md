@@ -213,26 +213,36 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 
 | Option         | Default     | Effect                                                                                                                                                                   |
 | -------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per segment (see below).                                                   |
-| `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence (see below); `single_behav` is ignored.                                                |
+| `single_behav` | `None` (`True`) | Used by the independent fit only. `True`: one sigma per predictor value. `False`: one sigma per segment (see below). `single_behav=False` without `multivariate` asks for the independent fit.   |
+| `multivariate` | `None`      | Multi-sigma only. `None`: the joint search, unless `single_behav=False`. `True`: the joint search (see below); `single_behav` is ignored. `False`: the independent fit. |
 | `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 63.71 km. Not allowed with multi-sigma (`NotImplementedError`). |
 | `conv_method`  | `"FFTConv"` | See {doc}`choosing-conv-method`.                                                                                                                                         |
 
-The joint search (`multivariate=True`) maximises the likelihood of the whole sequence; the default path fits one sigma per behaviour on the sum of the scores of that behaviour's segments, each segment starting from the observed `pdf`, so its result is not guaranteed to be better than one sigma for the whole sequence.
-With `multivariate=True` every sigma starts from the optimum of one sigma fitted on the whole sequence (one extra bounded search).
+When several sigmas are fitted, the default is the joint search (`multivariate=None`, or `multivariate=True`).
+It maximises the likelihood of the whole sequence and is never worse than one sigma, because it starts from the single-sigma optimum.
+`optimize_pdf` logs at info level which method it uses.
+The independent fit (`multivariate=False`) fits one sigma per behaviour on the sum of the scores of that behaviour's segments (`single_behav=True`), or one sigma per segment (`single_behav=False`).
+Each segment starts from the observed `pdf` of the step before it, so its result is not guaranteed to be better than one sigma for the whole sequence.
+The independent fit is the right choice when the positions at the segment boundaries are known much more narrowly than the fish can move in the neighbouring segments, for example with an acoustic detection or a GPS fix.
+The criterion is that ratio, not the cell size.
+The likelihood then factorises over the segments, the independent optimum equals the joint optimum, and the fit is faster.
+It does not score the one transition across each boundary, so the equality is exact only when that transition does not depend on the sigma.
+Otherwise the independent fit is an approximation that can be worse than one sigma.
+The joint search needs more evaluations: about 130 for two sigmas and 300 or more for three to five.
+In the joint search every sigma starts from the optimum of one sigma fitted on the whole sequence (one extra bounded search).
 The search is controlled by three arguments of `optimize_pdf`:
 `multivariate_maxfev` (default: 200 evaluations per sigma; two sigmas needed about 130 and three to five needed 300 or more on a 36-step track),
 `multivariate_ftol` (default `1e-4`, the relative change of the objective between two iterations: this is what decides convergence),
 and `multivariate_xtol` (default `tolerance`, the tolerance of the line searches on the sigmas, which does not decide when the search stops).
 `params["optimizer"]` holds `success`, `nfev` and `message`, and an `OptimizationNotConvergedWarning` is emitted when the optimiser stops without reaching its tolerance.
-Each evaluation of the joint search runs the filter over the whole sequence: with two sigmas on a 36-step track at HEALPix level 11 it took about 130 evaluations (40 s with `LargeHealpixConv`), against about 45 short evaluations (5 s) for the default path.
+Each evaluation of the joint search runs the filter over the whole sequence: with two sigmas on a 36-step track at HEALPix level 11 it took about 130 evaluations (40 s with `LargeHealpixConv`), against about 45 short evaluations (5 s) for the independent fit.
 A fitted sigma at or near the lower bound (`sigma_min`, 0.6371 km) means that no movement could be resolved at this grid level; it must not be reported as a fitted speed.
 Measured on shad A19845 at HEALPix level 11 with `LargeHealpixConv`: the kernel is the identity for sigma up to 0.64 km, and it delivers only 0.32 and 0.77 of the requested width at 0.96 km and 1.27 km.
 Below about one cell the value of sigma therefore follows the lower bound, not the data.
 
 Multi-sigma mode starts when the dataset has a `predictor_index` variable, one integer per time step.
 The values must be exactly `0, 1, ..., K-1`, because the filter, `compute_states` and the Viterbi decoder pick the sigma by the value: any other numbering raises a `ValueError`.
-With `single_behav=False` the sigmas are fitted per continuous segment, so the segments themselves must carry the values `0, 1, ..., K-1` in time order (one value per segment, for example `[0, 0, 1, 1, 2, 2]`); a sequence that revisits a behaviour (`[0, 1, 0, 1]`) needs `single_behav=True` or `multivariate=True`.
+With `single_behav=False` the sigmas are fitted per continuous segment, so the segments themselves must carry the values `0, 1, ..., K-1` in time order (one value per segment, for example `[0, 0, 1, 1, 2, 2]`); a sequence that revisits a behaviour (`[0, 1, 0, 1]`) needs `single_behav=True` (with `multivariate=False`) or the joint search.
 `stamp_parameter_indices` builds it from a list of times (nearest time step).
 `stamp_parameter_indices_from_mask` builds it from a 0/1 mask, matched by position.
 A `predictor_index` with a single value, whatever it is, is one sigma.

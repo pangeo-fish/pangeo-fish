@@ -94,13 +94,17 @@ def _optimize(ds, **kwargs):
 
 MASK = np.array([0, 0, 1, 1])
 
+# the independent fit is asked for explicitly: the joint search is the default
+INDEPENDENT = {"single_behav": True, "multivariate": False}
+
 
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"single_behav": True},
+        INDEPENDENT,
         {"single_behav": False},
         {"multivariate": True},
+        {},
     ],
 )
 def test_multi_sigma_without_sigma_bounds(emission, kwargs):
@@ -151,7 +155,7 @@ def test_bounds_without_sigma_bounds(emission, captured_search):
     ds = emission.assign(predictor_index=("time", MASK.astype(np.int32)))
 
     with pytest.raises(_Stop):
-        _optimize(ds, single_behav=True)
+        _optimize(ds, **INDEPENDENT)
 
     assert captured_search["sigma_bounds"] is None
     lower, upper = captured_search["param_bounds"]
@@ -170,7 +174,7 @@ def test_bounds_from_sigma_bounds(emission, captured_search):
     )
 
     with pytest.raises(_Stop):
-        _optimize(ds, single_behav=True)
+        _optimize(ds, **INDEPENDENT)
 
     sigma_bounds = captured_search["sigma_bounds"]
     assert set(sigma_bounds) == {0, 1}
@@ -180,7 +184,7 @@ def test_bounds_from_sigma_bounds(emission, captured_search):
         np.testing.assert_allclose(upper, _upper(speed), rtol=1e-6)
 
 
-FIT_MODES = [{"single_behav": True}, {"single_behav": False}, {"multivariate": True}]
+FIT_MODES = [INDEPENDENT, {"single_behav": False}, {"multivariate": True}]
 
 
 @pytest.mark.parametrize("kwargs", FIT_MODES)
@@ -442,7 +446,7 @@ def test_single_behav_false_refuses_segments_not_numbered_in_time_order(
         _optimize(ds, single_behav=False)
 
 
-@pytest.mark.parametrize("kwargs", [{"single_behav": True}, {"multivariate": True}])
+@pytest.mark.parametrize("kwargs", [INDEPENDENT, {"multivariate": True}, {}])
 def test_alternating_behaviours_are_fine_with_one_sigma_per_value(
     emission, tmp_path, kwargs
 ):
@@ -689,3 +693,125 @@ def test_a_sigma_min_below_100_m_given_as_pint_is_not_refused_in_the_search(
 def test_a_sigma_min_below_100_m_as_a_bare_number_is_refused(emission):
     with pytest.raises(ValueError, match="radians"):
         _optimize(emission, sigma_min=0.02)
+
+
+def _sigma_and_loglik(ds, tmp_path, name, **kwargs):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", name)
+    params, _ = _optimize(
+        ds, save_parameters=True, target_root=run, tolerance=1e-6 * KM, **kwargs
+    )
+    return params, _joint_loglik(ds, run)
+
+
+def test_joint_search_is_the_default_for_several_sigmas(two_regimes, tmp_path):
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    default, default_loglik = _sigma_and_loglik(ds, tmp_path, "default")
+    joint, joint_loglik = _sigma_and_loglik(ds, tmp_path, "joint", multivariate=True)
+
+    assert "optimizer" in default
+    np.testing.assert_allclose(default["sigma"], joint["sigma"])
+    assert default_loglik == pytest.approx(joint_loglik)
+
+
+def test_default_is_not_worse_than_one_sigma(two_regimes, tmp_path):
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    _, single_loglik = _sigma_and_loglik(two_regimes, tmp_path, "single")
+    default, default_loglik = _sigma_and_loglik(ds, tmp_path, "default")
+
+    assert len(default["sigma"]) == 2
+    assert default_loglik >= single_loglik - 1e-6
+
+
+def test_multivariate_false_is_the_independent_fit(two_regimes, tmp_path):
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    explicit, _ = _sigma_and_loglik(ds, tmp_path, "explicit", **INDEPENDENT)
+    only_false, _ = _sigma_and_loglik(ds, tmp_path, "only_false", multivariate=False)
+
+    assert "optimizer" not in explicit
+    assert "optimizer" not in only_false
+    np.testing.assert_allclose(explicit["sigma"], only_false["sigma"])
+
+
+def test_single_behav_false_alone_is_the_independent_fit_per_segment(
+    emission, tmp_path
+):
+    """Without ``multivariate``, ``single_behav=False`` asks for the per-segment
+    fit: it is not ignored in favour of the joint search."""
+    ds = emission.assign(predictor_index=("time", MASK.astype(np.int32)))
+
+    params, _ = _sigma_and_loglik(ds, tmp_path, "alone", single_behav=False)
+    both, _ = _sigma_and_loglik(
+        ds, tmp_path, "both", single_behav=False, multivariate=False
+    )
+
+    assert "optimizer" not in params
+    assert params["sigma_indices"] == [[0, 1], [2, 3]]
+    np.testing.assert_allclose(params["sigma"], both["sigma"])
+    # the per-segment fit refuses segments that are not numbered 0..K-1
+    bad = emission.assign(predictor_index=("time", np.array([0, 1, 0, 1], np.int32)))
+    with pytest.raises(ValueError, match="single_behav=False.*numbered 0, 1"):
+        _optimize(bad, single_behav=False)
+
+
+def test_default_logs_the_method(two_regimes, caplog):
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+    with caplog.at_level("INFO", logger="pangeo_fish.helpers"):
+        _optimize(ds, multivariate_ftol=1e-1)
+    assert any("joint search" in r.getMessage() for r in caplog.records)
+
+
+def _moving_regimes_with_known_boundary(cells, two_regimes):
+    """Two regimes that both move, and a position known at the boundary.
+
+    The peak moves by 0.1 degrees per step in the first segment and by 0.5 in the
+    second. The last step of the first segment and the first step of the second
+    are pinned to one cell."""
+    lon, lat = nested.healpix_to_lonlat(cells, LEVEL, ellipsoid="WGS84")
+    lon0, lat0 = np.mean(lon), np.mean(lat)
+    half = N_TWO_REGIMES // 2
+    pdf = np.zeros((N_TWO_REGIMES, cells.size))
+    for step in range(N_TWO_REGIMES):
+        shift = 0.1 * step if step < half else 0.1 * half + 0.5 * (step - half)
+        d2 = (lon - (lon0 - 1.0 + shift)) ** 2 + (lat - lat0) ** 2
+        p = np.exp(-d2 / (2 * 0.15**2))
+        pdf[step] = p / p.sum()
+    pinned = np.zeros(cells.size)
+    pinned[np.argmax(pdf[half - 1])] = 1.0
+    pdf[half - 1] = pinned
+    pdf[half] = pinned
+    return two_regimes.assign(
+        pdf=(("time", "cells"), pdf), initial=("cells", pdf[0])
+    )
+
+
+def test_independent_fit_and_joint_search_agree_when_the_boundary_is_known(
+    cells, two_regimes, tmp_path
+):
+    """With the position known at the boundary, the independent fit and the joint
+    search agree on the second sigma and on the joint log-likelihood.
+
+    The independent fit restarts the second segment from the observed pdf of the
+    last step of the first segment (``initial = pdf[start - 1]``). The pdf of the
+    first step of the second segment and the transition into it are not scored
+    there, whereas the joint search scores them with the first sigma. Both steps
+    are therefore pinned to the same cell: the filtered state is then that cell
+    for any sigma, and the log-likelihood is the sum of one term per segment.
+    """
+    pinned = _moving_regimes_with_known_boundary(cells, two_regimes)
+    ds = stamp_parameter_indices_from_mask(pdf=pinned, mask=TWO_REGIMES_MASK)
+
+    independent, independent_loglik = _sigma_and_loglik(
+        ds, tmp_path, "independent", **INDEPENDENT
+    )
+    joint, joint_loglik = _sigma_and_loglik(ds, tmp_path, "joint")
+
+    # Measured: the second sigma agrees to 2e-6 relative and the log-likelihoods to
+    # 1e-11. The tolerances leave room for the optimisers' own stopping rules.
+    np.testing.assert_allclose(independent["sigma"][1], joint["sigma"][1], rtol=1e-3)
+    assert independent_loglik == pytest.approx(joint_loglik, abs=1e-6)
+    # The first sigma is below one cell here (the kernel is the identity there), so
+    # the likelihood is flat in it and only its value in the log-likelihood is checked.
+    assert max(independent["sigma"][0], joint["sigma"][0]) < 5.0
