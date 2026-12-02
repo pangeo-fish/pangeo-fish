@@ -318,6 +318,64 @@ class GaussianHealpixAnalyse(Predictor):
 
 
 @dataclass
+class GaussianMixedHealpixAnalyse(Predictor):
+    """Gaussian movement kernel on a mixed-level grid, from ``healpix_analyse``.
+
+    The operators come from a :py:class:`pangeo_fish.hmm.mixed.MixedWaterKernels`,
+    which builds one per sigma and keeps a bounded number of them. The predictor
+    holds no operator itself, so the memory stays bounded by that cache. The
+    weights that leave one leaf sum to one: the total of a state is conserved, and
+    blocked leaves neither receive nor give weight.
+
+    ``sigma`` is in km per time step. ``predict`` computes ``A @ X`` and
+    ``predict_backward`` ``A.T @ X``, with the transpose from the library. This
+    predictor runs on the CPU only.
+
+    Every term is on the leaves of ``kernels.leaf_set`` in the same order. An
+    ``xarray`` argument with a ``zuniq`` coordinate is checked against it before
+    any computation and never reordered; a plain array is taken as given.
+    """
+
+    kernels: Any
+    sigma: float  # in km per time step
+
+    def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
+
+    def _check_terms(self, X, mask):
+        from pangeo_fish.mixed import check_same_leaves
+
+        for term, name in ((X, "X"), (mask, "mask")):
+            coords = getattr(term, "coords", None)
+            if coords is not None and "zuniq" in coords:
+                check_same_leaves(
+                    self.kernels.leaf_set, term, names=("the kernel leaf set", name)
+                )
+
+    def _apply(self, operator, X, mask):
+        from healpix_analyse import apply_filter_operator
+
+        if hasattr(X, "compute"):
+            X = X.compute()
+        X = np.asarray(X)
+        filtered = apply_filter_operator(X, *operator)
+        if np.issubdtype(X.dtype, np.floating):
+            filtered = filtered.astype(X.dtype, copy=False)
+        if mask is None:
+            return filtered
+        return np.where(np.asarray(mask), filtered, 0)
+
+    def predict(self, X, *, mask=None):
+        self._check_terms(X, mask)  # before any operator is built
+        return self._apply(self.kernels.operator(self.sigma), X, mask)
+
+    def predict_backward(self, X, *, mask=None):
+        """Transpose of ``predict``."""
+        self._check_terms(X, mask)
+        return self._apply(self.kernels.transpose(self.sigma), X, mask)
+
+
+@dataclass
 @dataclass
 class OldUpDownGaussian1DHealpix(Predictor):
     """Previous Down/Up predictor, kept for comparison.

@@ -43,12 +43,14 @@ from pangeo_fish.diff import diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
 from pangeo_fish.hmm.estimator import EagerEstimator
+from pangeo_fish.hmm.mixed import MixedWaterKernels
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
 from pangeo_fish.hmm.optimize.scipy import detect_segments, group_sigma_indices
 from pangeo_fish.hmm.prediction import (
     FFTGaussian1DHealpix,
     Gaussian1DHealpix,
     GaussianHealpixAnalyse,
+    GaussianMixedHealpixAnalyse,
     LargeGaussianHealpixAnalyse,
     UpDownGaussian1DHealpix,
 )
@@ -59,6 +61,7 @@ from pangeo_fish.io import (
     read_stations,
     save_html_hvplot,
 )
+from pangeo_fish.mixed import read_leaf_set
 from pangeo_fish.pdf import combine_emission_pdf, normal
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
@@ -2180,7 +2183,11 @@ def _blocked_cells(ds: xr.Dataset):
 
 
 # conv_method values whose predictor uses numpy / scipy instead of PyTorch
-_CPU_ONLY_CONV_METHODS = ("HealpixConv", "HealpixAnalyseConv")
+_CPU_ONLY_CONV_METHODS = (
+    "HealpixConv",
+    "HealpixAnalyseConv",
+    "HealpixAnalyseMixedConv",
+)
 _TORCH_CONV_METHODS = ("FFTConv", "LargeHealpixConv", "HealpixAnalyseLargeConv")
 
 
@@ -2237,13 +2244,16 @@ def _get_predictor_factory(
     normalization: str = "full_disc",
     land_barrier: bool = False,
     projection: str = "conservative",
+    land_handling: str = "lattice",
+    shortest_path: str = "scipy",
+    max_step_km: float | None = None,
 ):
     if dims == ["x", "y"]:
         raise ValueError("dims must be ['cells'], ['x','y'] is not used anymore")
 
     elif dims == ["cells"]:
         _check_device(device, conv_method)
-        if ellipsoid is None:
+        if ellipsoid is None and "cell_ids" in ds.variables:
             ellipsoid = ds["cell_ids"].attrs.get("ellipsoid")
         if conv_method == "HealpixConv":
             if truncate is None:
@@ -2296,6 +2306,21 @@ def _get_predictor_factory(
                 grid_info=ds.dggs.grid_info,
                 device=device,
             )
+        elif conv_method == "HealpixAnalyseMixedConv":
+            if normalization != "source":
+                raise ValueError(
+                    'conv_method="HealpixAnalyseMixedConv" conserves the mass of the'
+                    f' state and needs normalization="source", got "{normalization}".'
+                )
+            # One cache of operators, shared by every predictor of the factory.
+            kernels = MixedWaterKernels(
+                read_leaf_set(ds, ellipsoid=ellipsoid),
+                land_handling=land_handling,
+                shortest_path=shortest_path,
+                max_step_km=max_step_km,
+                **({} if truncate is None else {"truncate": truncate}),
+            )
+            predictor = curry(GaussianMixedHealpixAnalyse, kernels=kernels)
 
         else:
             hint = (
@@ -2304,7 +2329,7 @@ def _get_predictor_factory(
                 else ""
             )
             raise ValueError(
-                f'Unknown helper "{conv_method}". Expected "HealpixConv", "LargeHealpixConv", "FFTConv", "HealpixAnalyseConv" or "HealpixAnalyseLargeConv".'
+                f'Unknown helper "{conv_method}". Expected "HealpixConv", "LargeHealpixConv", "FFTConv", "HealpixAnalyseConv", "HealpixAnalyseLargeConv" or "HealpixAnalyseMixedConv".'
                 + hint
             )
     else:
