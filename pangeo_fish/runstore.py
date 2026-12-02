@@ -31,7 +31,10 @@ A run is only added to: a step, child group, track or attribute the run already
 has is refused (:py:class:`RunExistsError`), so stored results are never replaced
 in place. A recomputation goes to a new run (another experiment id, or
 :py:func:`variant_path`), or the run is deleted first with :py:func:`delete_run`
-(in a notebook: :py:func:`prepare_run` with ``overwrite=True``). What a write
+(in a notebook: :py:func:`prepare_run` with ``overwrite=True``), or only one step
+of it and the steps that depend on it are deleted with :py:func:`delete_from_step`
+(in a notebook: ``prepare_run(..., redo_from="<step>")``; the table
+:py:data:`REDO_DEPENDENCIES` says what each step owns). What a write
 creates is marked incomplete (:py:data:`INCOMPLETE_ATTR`) until it is written;
 readers leave out what an interrupted write left, and the next write of the same
 name replaces it.
@@ -323,7 +326,10 @@ def _exists_message(what, target_root):
         " never replaced. Write the new results to a new run (another experiment"
         " id, or pangeo_fish.runstore.variant_path), or delete this run first with"
         " pangeo_fish.runstore.delete_run(target_root) (in a notebook:"
-        " runstore.prepare_run(target_root, overwrite=True) in the first cells)"
+        " runstore.prepare_run(target_root, overwrite=True) in the first cells),"
+        " or delete only this step and what depends on it with"
+        " pangeo_fish.runstore.delete_from_step(target_root, step) (in a notebook:"
+        " runstore.prepare_run(target_root, redo_from=step))"
     )
 
 
@@ -630,13 +636,24 @@ PENDING_ATTR = "pangeo_fish_pending_attrs"
 #: Group attribute of a run being deleted (:py:func:`delete_run`).
 DELETING_ATTR = "pangeo_fish_deleting"
 
-_MARKS = (INCOMPLETE_ATTR, PENDING_ATTR, DELETING_ATTR)
+#: Group attribute of a run while :py:func:`delete_from_step` is working: the
+#: steps (:py:data:`REDO_DEPENDENCIES`) being deleted. What they own is marked
+#: first (arrays and groups :py:data:`INCOMPLETE_ATTR`, attributes listed in
+#: :py:data:`PENDING_ATTR`), so readers leave it out; the next call finishes the
+#: deletion, and nothing is written to the run before.
+REDO_ATTR = "pangeo_fish_redo_from"
+
+_MARKS = (INCOMPLETE_ATTR, PENDING_ATTR, DELETING_ATTR, REDO_ATTR)
 
 
 def _clean_attrs(attrs):
     """The attributes of a run without those a killed write left pending."""
     pending = set(attrs.get(PENDING_ATTR, []))
-    return {k: v for k, v in attrs.items() if k not in pending and k != PENDING_ATTR}
+    return {
+        k: v
+        for k, v in attrs.items()
+        if k not in pending and k not in (PENDING_ATTR, REDO_ATTR)
+    }
 
 
 def _run_attrs(loc, group, storage_options):
@@ -856,15 +873,23 @@ def _deleting_message(target_root):
     )
 
 
-def _is_deleting(loc, group, storage_options):
-    return DELETING_ATTR in storage.get_group_attrs(
-        loc.store, group=group, storage_options=storage_options
+def _redo_message(target_root, nodes):
+    return (
+        f"{target_root} is being redone from {sorted(nodes)}: the deletion stopped"
+        " and nothing is written to the run until it is finished. Call"
+        " pangeo_fish.runstore.delete_from_step(target_root, step) again (or"
+        " prepare_run(target_root, redo_from=step))"
     )
 
 
 def _refuse_if_deleting(loc, group, target_root, storage_options):
-    if _is_deleting(loc, group, storage_options):
+    attrs = storage.get_group_attrs(
+        loc.store, group=group, storage_options=storage_options
+    )
+    if DELETING_ATTR in attrs:
         raise RunStoreError(_deleting_message(target_root))
+    if REDO_ATTR in attrs:
+        raise RunStoreError(_redo_message(target_root, attrs[REDO_ATTR]))
 
 
 def _dim_prefix(name):
@@ -1353,7 +1378,8 @@ def open_project(project_store, *, storage_options=None, consolidated=False):
         consolidated=consolidated,
     )
     for node in tree.subtree:
-        if PENDING_ATTR in node.attrs:  # attributes of a killed write
+        if PENDING_ATTR in node.attrs or REDO_ATTR in node.attrs:
+            # attributes of a killed write, or of a step being deleted
             node.attrs = _clean_attrs(dict(node.attrs))
     bad_groups = [
         n.path
@@ -1405,6 +1431,51 @@ def _is_run(loc, group, storage_options):
     )
 
 
+def _checked_run(target_root, what, storage_options):
+    """The guards of :py:func:`delete_run` and :py:func:`delete_from_step`.
+
+    Returns ``(location, group, filesystem, path)`` of a run that may be deleted
+    (from); raises :py:class:`RunStoreError` for the root of a store or a plain
+    folder, a group that is not a run written by this module, a run with
+    symbolic links, a group with other runs inside, and
+    ``FileNotFoundError`` for a run that does not exist.
+    """
+    import fsspec
+
+    loc = run_location(target_root)
+    group = _group(loc)
+    if not group:
+        raise RunStoreError(
+            f"{target_root} is not a run of a project store"
+            f" (<project>.zarr/<tag>/<experiment>): {what} works only on such"
+            " runs, never on a store or a folder"
+        )
+    if not _group_exists(loc, group, storage_options):
+        raise FileNotFoundError(f"no run at {target_root}")
+    if not _is_run(loc, group, storage_options):
+        raise RunStoreError(
+            f"{target_root} is not a run written by pangeo_fish.runstore (no"
+            f" {RUN_ATTR!r} attribute): {what} refuses it"
+        )
+    fs, path = fsspec.core.url_to_fs(loc.path, **(storage_options or {}))
+    path = path.rstrip("/")
+    if _is_local(fs) and (links := _symlinks(path)):
+        # a link would make the deletion reach files outside the run
+        raise RunStoreError(
+            f"{target_root} is or holds symbolic links ({links[:3]}): {what} refuses it"
+        )
+    inner = [
+        child
+        for child in _child_groups(loc, group, storage_options)
+        if _is_run(loc, child, storage_options)
+    ]
+    if inner:
+        raise RunStoreError(
+            f"{target_root} holds other runs ({inner}): {what} refuses it"
+        )
+    return loc, group, fs, path
+
+
 def delete_run(target_root, *, storage_options=None):
     """Delete a run of a project store: its group, with its arrays and child groups.
 
@@ -1424,37 +1495,7 @@ def delete_run(target_root, *, storage_options=None):
 
     Raises ``FileNotFoundError`` if the run does not exist.
     """
-    import fsspec
-
-    loc = run_location(target_root)
-    group = _group(loc)
-    if not group:
-        raise RunStoreError(
-            f"{target_root} is not a run of a project store"
-            " (<project>.zarr/<tag>/<experiment>): delete_run deletes only such"
-            " runs, never a store or a folder"
-        )
-    if not _group_exists(loc, group, storage_options):
-        raise FileNotFoundError(f"no run at {target_root}")
-    if not _is_run(loc, group, storage_options):
-        raise RunStoreError(
-            f"{target_root} is not a run written by pangeo_fish.runstore (no"
-            f" {RUN_ATTR!r} attribute): not deleted"
-        )
-    fs, path = fsspec.core.url_to_fs(loc.path, **(storage_options or {}))
-    path = path.rstrip("/")
-    if _is_local(fs) and (links := _symlinks(path)):
-        # a link would make the deletion reach files outside the run
-        raise RunStoreError(
-            f"{target_root} is or holds symbolic links ({links[:3]}): not deleted"
-        )
-    inner = [
-        child
-        for child in _child_groups(loc, group, storage_options)
-        if _is_run(loc, child, storage_options)
-    ]
-    if inner:
-        raise RunStoreError(f"{target_root} holds other runs ({inner}): not deleted")
+    loc, group, fs, path = _checked_run(target_root, "delete_run", storage_options)
     # 1. mark the run, also in the consolidated metadata of the parents
     storage.set_group_attrs(
         loc.store, {DELETING_ATTR: True}, group=group, storage_options=storage_options
@@ -1526,26 +1567,316 @@ def _consolidated_entries(loc, group, storage_options):
     return None if consolidated is None else consolidated.get("metadata", {})
 
 
-def prepare_run(target_root, *, overwrite=False, storage_options=None):
-    """Return ``target_root``; with ``overwrite=True``, delete the run first if it exists.
+#: What each step of a run owns, and what it depends on: the one table behind
+#: :py:func:`delete_from_step`. Derived from how the writers work:
+#:
+#: * ``variables``: the arrays of the run group (store names) that
+#:   :py:func:`write_step` writes for the step (:py:data:`STEPS`, plus the evidence
+#:   flag of its own term, :py:data:`STEP_FLAGS`);
+#: * ``attributes``: the group attributes only this step sets (
+#:   :py:func:`write_resampling_info` by the regridding, :py:func:`write_parameters`
+#:   by the sigma optimisation, ``sources`` and ``sigma_bounds`` by the combined
+#:   step, ``tide_method`` and ``tide_model`` by the tide cells of the notebook);
+#: * ``groups``: the child groups written by :py:func:`write_source`
+#:   (``model_grid`` and ``sources/tide``) or :py:func:`write_tracks`;
+#: * ``after``: the nodes it is computed from. Deleting a node deletes every node
+#:   that comes after it, directly or not; nothing upstream is touched.
+#:
+#: The nodes ``model_grid``, ``tide_source`` and ``parameters`` are not in
+#: :py:data:`STEPS`: they are written by their own functions (``tracks`` too).
+#: ``initial``, ``final`` and ``mask`` (:py:data:`SHARED`) are listed by
+#: ``emission`` and ``combined``; they stay while a step that remains owns them.
+#: Everything else in a run group (an array or a child group no node lists, an
+#: attribute no node lists, e.g. ``experiment``) is never deleted by a step; the
+#: terms of a study (``pdf_<name>``, see :py:func:`open_terms`) go with
+#: ``emission`` (they are computed on its grid), and the grid coordinates and
+#: attributes with the last array of the run.
+REDO_DEPENDENCIES = {
+    "model_grid": {
+        "after": (),
+        "variables": (),
+        "attributes": (),
+        "groups": ("model_grid",),
+    },
+    "diff": {
+        "after": ("model_grid",),
+        "variables": ("diff", "XE", "H0", "ocean_mask"),
+        "attributes": (RESAMPLING_ATTR,),
+        "groups": (),
+    },
+    "emission": {
+        "after": ("diff",),
+        "variables": ("pdf_temperature", "has_pdf_temperature") + SHARED,
+        "attributes": (),
+        "groups": (),
+    },
+    "bathy": {
+        "after": ("emission",),
+        "variables": ("pdf_bathy", "has_pdf_bathy"),
+        "attributes": (),
+        "groups": (),
+    },
+    "acoustic": {
+        "after": ("emission",),
+        "variables": ("pdf_acoustic", "has_pdf_acoustic"),
+        "attributes": (),
+        "groups": (),
+    },
+    "light": {
+        "after": ("emission",),
+        "variables": ("pdf_light", "has_pdf_light"),
+        "attributes": (),
+        "groups": (),
+    },
+    "tide_source": {
+        "after": ("diff",),
+        "variables": (),
+        "attributes": (),
+        "groups": ("sources/tide",),
+    },
+    "tide": {
+        "after": ("emission", "tide_source"),
+        "variables": (
+            "pdf_tide",
+            "has_pdf_tide",
+            "tide_found",
+            "tide_has_likelihood",
+            "tide_behav_found",
+        ),
+        "attributes": ("tide_method", "tide_model"),
+        "groups": (),
+    },
+    "combined": {
+        "after": ("emission", "bathy", "acoustic", "light", "tide"),
+        "variables": ("pdf_combined", "predictor_index") + SHARED,
+        "attributes": ("sources", "sigma_bounds"),
+        "groups": (),
+    },
+    "parameters": {
+        "after": ("combined",),
+        "variables": (),
+        "attributes": (PARAMETERS_ATTR,),
+        "groups": (),
+    },
+    "states": {
+        "after": ("combined", "parameters"),
+        "variables": ("states",),
+        "attributes": (),
+        "groups": (),
+    },
+    "tracks": {
+        "after": ("combined", "parameters", "states"),
+        "variables": (),
+        "attributes": (),
+        "groups": ("tracks",),
+    },
+}
+
+
+def _redo_closure(nodes):
+    """The nodes and every node that comes after them in :py:data:`REDO_DEPENDENCIES`."""
+    found = set(nodes)
+    changed = True
+    while changed:
+        changed = False
+        for name, node in REDO_DEPENDENCIES.items():
+            if name not in found and found & set(node["after"]):
+                found.add(name)
+                changed = True
+    return found
+
+
+def _is_term_of_a_study(name):
+    owned = {v for node in REDO_DEPENDENCIES.values() for v in node["variables"]}
+    return str(name).startswith(("pdf_", "has_pdf_")) and name not in owned
+
+
+def _redo_plan(nodes, arrays, attrs, groups):
+    """What deleting ``nodes`` removes from a run with these ``arrays``, ``attrs`` and ``groups``.
+
+    Returns ``(arrays, attributes, groups)`` to delete, lists in a fixed order.
+    """
+    nodes = set(nodes)
+    # a shared variable stays while a step that remains (and is written) owns it
+    still = set()
+    for name, node in REDO_DEPENDENCIES.items():
+        primary = PRIMARY.get(name)
+        if name not in nodes and primary in arrays:
+            still |= set(node["variables"])
+    names = {v for n in nodes for v in REDO_DEPENDENCIES[n]["variables"]} - still
+    gone = [a for a in arrays if a in names]
+    if "emission" in nodes:
+        gone += [a for a in arrays if _is_term_of_a_study(a) and a not in gone]
+    # the grid goes with the last array of the run
+    rest = [a for a in arrays if a not in gone and a not in _GRID_COORDS]
+    drop_grid = bool(gone) and not rest
+    if drop_grid:
+        gone += [a for a in arrays if a in _GRID_COORDS]
+    attributes = [
+        a for n in nodes for a in REDO_DEPENDENCIES[n]["attributes"] if a in attrs
+    ]
+    if drop_grid:
+        attributes += [a for a in _GRID_ATTRS if a in attrs]
+    wanted = [g for n in nodes for g in REDO_DEPENDENCIES[n]["groups"]]
+    return gone, sorted(set(attributes)), [g for g in wanted if g in groups]
+
+
+def delete_from_step(target_root, step, *, storage_options=None):
+    """Delete one step of a run and every step that depends on it; keep what is upstream.
+
+    For recomputing a part of a run (another convolution method, another sigma)
+    without deleting the whole run: ``delete_from_step(run, "parameters")``
+    deletes the parameters, the states and the tracks and keeps the differences,
+    the emission terms and the combined pdf. The run is still only added to:
+    nothing is replaced, the steps are written again after the deletion.
+
+    ``step`` is a key of :py:data:`REDO_DEPENDENCIES` (the steps of
+    :py:data:`STEPS`, plus ``model_grid``, ``tide_source``, ``parameters`` and
+    ``tracks``); that table says what each step owns (variables, attributes,
+    child groups, tracks) and what comes after it. ``initial``, ``final`` and
+    ``mask`` stay while ``emission`` or ``combined`` remains; the grid
+    coordinates stay while another array of the run remains; arrays, groups and
+    attributes that no step owns are never deleted. The files folder of the run
+    (:py:func:`files_root`), the sibling runs and the rest of the store are not
+    touched.
+
+    It has the guards of :py:func:`delete_run` (:py:class:`RunStoreError`): only
+    a run of a project store written by this module (never a store or a plain
+    folder, whose runs are not deleted by pangeo-fish), no symbolic links, no
+    other runs inside. Do not call it while the run is written.
+
+    What is deleted is marked first (arrays and child groups
+    :py:data:`INCOMPLETE_ATTR`, attributes :py:data:`PENDING_ATTR`, the steps
+    :py:data:`REDO_ATTR`) and the run's metadata is consolidated, so a reader
+    leaves it out (with a warning) as soon as the deletion starts; nothing can
+    be written to the run until it is finished. Then it is deleted, the marks
+    are removed and the metadata is consolidated again. If the deletion
+    stops, call it again (with the same step, or another: both are deleted).
+
+    Deleting a step the run does not have is a no-op: nothing is touched and the
+    returned lists are empty. An unknown ``step`` raises ``ValueError``; a run
+    that does not exist ``FileNotFoundError``; a run whose deletion by
+    :py:func:`delete_run` stopped :py:class:`RunStoreError`.
+
+    Returns
+    -------
+    dict
+        ``{"steps", "variables", "attributes", "groups"}``: the steps and what they
+        owned, as deleted by this call (``"steps"`` is empty for a no-op).
+    """
+    if step not in REDO_DEPENDENCIES:
+        raise ValueError(
+            f"unknown step {step!r}; one of {sorted(REDO_DEPENDENCIES)}"
+            " (see pangeo_fish.runstore.REDO_DEPENDENCIES)"
+        )
+    loc, group, _, _ = _checked_run(target_root, "delete_from_step", storage_options)
+    raw = storage.get_group_attrs(
+        loc.store, group=group, storage_options=storage_options
+    )
+    if DELETING_ATTR in raw:
+        raise RunStoreError(_deleting_message(target_root))
+    nodes = _redo_closure({step} | set(raw.get(REDO_ATTR, [])))
+    arrays = _array_names(loc, group, storage_options)
+    children = _child_groups(loc, group, storage_options)
+    present = {c[len(group) + 1 :] for c in children}
+    attributes = _clean_attrs(raw) | {
+        a: raw[a] for a in raw.get(PENDING_ATTR, []) if a in raw
+    }
+    gone, lost, groups = _redo_plan(nodes, arrays, attributes, present)
+    if not (gone or lost or groups or REDO_ATTR in raw):
+        return {"steps": [], "variables": [], "attributes": [], "groups": []}
+    # 1. mark what is deleted, then consolidate: readers leave it out from here on
+    with _quiet_zarr():
+        root = _open_zarr_group(loc, group, storage_options, mode="a")
+        for name in gone:
+            root[name].attrs[INCOMPLETE_ATTR] = True
+    for child in sorted(  # a deleted group and every group inside it
+        {c for c in present for g in groups if c == g or c.startswith(f"{g}/")}
+    ):
+        storage.set_group_attrs(
+            loc.store,
+            {INCOMPLETE_ATTR: True},
+            group=f"{group}/{child}",
+            storage_options=storage_options,
+        )
+    pending = sorted(set(raw.get(PENDING_ATTR, [])) | set(lost))
+    storage.set_group_attrs(
+        loc.store,
+        {REDO_ATTR: sorted(nodes)} | ({PENDING_ATTR: pending} if pending else {}),
+        group=group,
+        storage_options=storage_options,
+    )
+    consolidate_run(target_root, storage_options=storage_options)
+    _consolidate_ancestors(loc, group, storage_options)
+    # 2. delete it
+    _delete_arrays(loc, group, gone, storage_options)
+    for child in groups:
+        _delete_group(loc, f"{group}/{child}", storage_options)
+        parent = child.rpartition("/")[0]
+        parent = f"{group}/{parent}" if parent else ""
+        if parent and _group_exists(loc, parent, storage_options):
+            if not _child_groups(loc, parent, storage_options) and not (
+                storage.get_group_attrs(
+                    loc.store, group=parent, storage_options=storage_options
+                )
+            ):
+                _delete_group(loc, parent, storage_options)  # e.g. an empty sources/
+    # the metadata no longer lists what was deleted (the marks are still there)
+    consolidate_run(target_root, storage_options=storage_options)
+    _consolidate_ancestors(loc, group, storage_options)
+    # 3. the marks go, the metadata is rewritten without them
+    kept = {k: v for k, v in raw.items() if k not in lost}
+    _put_group_attrs(loc, group, _clean_attrs(kept), storage_options)
+    consolidate_run(target_root, storage_options=storage_options)
+    _consolidate_ancestors(loc, group, storage_options)
+    return {
+        "steps": sorted(nodes),
+        "variables": gone,
+        "attributes": lost,
+        "groups": groups,
+    }
+
+
+def prepare_run(target_root, *, overwrite=False, redo_from=None, storage_options=None):
+    """Return ``target_root``; delete the run, or part of it, first if asked to.
 
     For the first cells of a notebook that is run from the top again: a run is
     only added to (:py:func:`write_step` refuses a variable the run already has),
-    so a recomputation either goes to a new run or deletes the old one with
-    ``overwrite=True`` (:py:func:`delete_run`, with its guards). With
-    ``overwrite=False`` (default) nothing is deleted, so a notebook resumed in
-    the middle reads what is stored.
+    so a recomputation either goes to a new run or deletes what was written.
+    With ``overwrite=True`` the whole run is deleted first if it exists
+    (:py:func:`delete_run`, with its guards). With ``redo_from="<step>"`` only
+    that step and the steps that depend on it are deleted
+    (:py:func:`delete_from_step`, see :py:data:`REDO_DEPENDENCIES`), so the
+    upstream steps are kept; the cells that write them must then be skipped, as
+    when a notebook is resumed in the middle. Both together are an error
+    (``ValueError``). With the defaults nothing is deleted, so a notebook
+    resumed in the middle reads what is stored.
     """
-    if overwrite:
+    if overwrite and redo_from is not None:
+        raise ValueError(
+            "overwrite=True deletes the whole run and redo_from deletes one step"
+            " and what depends on it: give one of them"
+        )
+    if redo_from is not None and redo_from not in REDO_DEPENDENCIES:
+        raise ValueError(
+            f"unknown step {redo_from!r}; one of {sorted(REDO_DEPENDENCIES)}"
+        )
+    if overwrite or redo_from is not None:
         loc = run_location(target_root)
+        option = "overwrite=True" if overwrite else "redo_from"
         if not loc.group:
             raise RunStoreError(
-                f"overwrite=True works only for a run of a project store"
+                f"{option} works only for a run of a project store"
                 f" (<project>.zarr/<tag>/<experiment>, see run_path); {target_root}"
                 " is a plain folder. How a plain folder holds a run is not decided"
                 " yet, so it is never deleted by pangeo-fish: use a run of a project"
                 " store, another folder, or delete the folder yourself"
             )
         if _group_exists(loc, loc.group, storage_options):
-            delete_run(target_root, storage_options=storage_options)
+            if overwrite:
+                delete_run(target_root, storage_options=storage_options)
+            else:
+                delete_from_step(
+                    target_root, redo_from, storage_options=storage_options
+                )
     return target_root
