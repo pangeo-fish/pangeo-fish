@@ -19,12 +19,22 @@ import numpy as np
 import pandas as pd
 
 from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km
+from pangeo_fish.hmm.lengths import (
+    SMALL_SIGMA_KM,
+    KmLength,
+    _is_quantity,
+    length_to_km,
+    lengths_to_km,
+)
+
+_NUMBERS = (int, float, np.integer, np.floating)
 
 #: The unit of ``sigma`` everywhere in pangeo-fish.
 SIGMA_UNITS = "km"
 
 __all__ = [
     "SIGMA_UNITS",
+    "KmLength",
     "DEFAULT_SIGMA_MIN_KM",
     "SMALL_SIGMA_KM",
     "SigmaUnitsWarning",
@@ -43,107 +53,13 @@ __all__ = [
 #: grid levels used for tags, and the fit is not a speed.
 DEFAULT_SIGMA_MIN_KM = 0.6371
 
-#: A bare number given as a sigma below this many km is probably radians (the unit
-#: of earlier versions: 0.004 rad is 25 km): a warning is emitted. 0.1 km is 100 m
-#: per time step, below the lower bound of the search (0.6371 km) and below the
-#: size of a cell of every grid level up to 14, so no fit gives it; the radians
-#: habit (0.0001 to 0.05) is below it.
-SMALL_SIGMA_KM = 0.1
-
 
 class SigmaUnitsWarning(UserWarning):
-    """The unit of a sigma is doubtful (radians of earlier versions?) or converted."""
+    """Stored sigma values were converted from radians, or their unit is inconsistent.
 
-
-_NUMBERS = (int, float, np.integer, np.floating)
-
-
-def _is_quantity(value):
-    return hasattr(value, "units") and hasattr(value, "magnitude")
-
-
-def length_to_km(value, name="sigma", *, warn_small=True, stacklevel=2):
-    """A length as a float in km.
-
-    Parameters
-    ----------
-    value : float or pint.Quantity
-        A bare number is in km. A ``pint`` quantity must be a length
-        (``ureg.Quantity(5, "km")``, ``"m"``, ...).
-    name : str, default: "sigma"
-        What the value is, for the messages.
-    warn_small : bool, default: True
-        Warn about a bare number below :py:data:`SMALL_SIGMA_KM` (probably radians).
-
-    Raises
-    ------
-    ValueError
-        For a quantity that is not a length (an angle: convert it with
-        ``sigma_km = sigma_rad * R``).
-    TypeError
-        If ``value`` is not a number or a quantity.
+    A bare number given as a sigma that is too small for km is refused with a
+    ``ValueError``, not a warning.
     """
-    if _is_quantity(value):
-        try:
-            is_length = value.check("[length]")
-        except Exception:
-            is_length = False
-        if not is_length:
-            raise ValueError(
-                f"{name} is a distance in km per time step, got {value!r}, which is "
-                f"not a length. An angle in radians converts to km with "
-                f"{name}_km = {name}_rad * R, R = the Earth radius of the grid "
-                f"(about 6371 km, pangeo_fish.helpers.earth_radius_from_ellipsoid"
-                f"(ellipsoid) gives it): give the result, or a pint length "
-                f"(for example ureg.Quantity({name}_km, 'km'))."
-            )
-        return float(np.asarray(value.to("km").magnitude, dtype=float))
-
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
-        raise TypeError(f"{name} must be a number (km) or a pint length, got {value!r}")
-
-    result = float(value)
-    if warn_small and 0 < abs(result) < SMALL_SIGMA_KM:
-        warnings.warn(
-            f"{name}={result:g} is read as km ({result * 1000:g} m per time step), "
-            f"which is implausibly small. {name} is in km since this version of "
-            "pangeo-fish; earlier versions took radians (multiply by the Earth "
-            "radius, 6371 km, to convert: 0.004 rad is about 25 km). Give a "
-            "pint length to be explicit, or ignore this warning if the value is "
-            "meant.",
-            SigmaUnitsWarning,
-            stacklevel=stacklevel,
-        )
-    return result
-
-
-def lengths_to_km(values, name="sigma", *, warn_small=True, stacklevel=2):
-    """A list of lengths as a list of floats in km (see :py:func:`length_to_km`).
-
-    ``values`` is a number, a sequence of numbers or quantities, or a ``pint``
-    quantity holding an array. ``stacklevel`` is the one of :py:func:`warnings.warn`
-    seen from this function (2: the warning points at its caller).
-    """
-    if _is_quantity(values):
-        magnitude = np.asarray(values.magnitude)
-        if magnitude.ndim > 0:
-            items = [values.units * float(v) for v in magnitude.ravel()]
-        else:
-            items = [values]
-    elif isinstance(values, (int, float, np.integer, np.floating)):
-        items = [values]
-    else:
-        items = list(values)
-    result = []
-    for item in items:
-        result.append(
-            length_to_km(
-                item, name, warn_small=warn_small, stacklevel=stacklevel + 1
-            )
-        )
-    return result
 
 
 def time_step_to_seconds(time_step):
@@ -170,10 +86,12 @@ def time_step_to_seconds(time_step):
 
 
 def sigma_km_per_day(sigma_km, time_step_seconds):
-    """The sigma as a speed that does not depend on the time step.
+    """The sigma of a time step scaled to one day.
 
     ``sigma_step * sqrt(1 day / step)``: the displacement of a random walk grows
-    with the square root of time.
+    with the square root of time.  It is a diffusion scale, not a speed: it cannot
+    be compared with ``maximum_speed``.  It is derived: ignored on input and
+    recomputed on reading.
     """
     scale = np.sqrt(86400.0 / float(time_step_seconds))
     return [float(s) * float(scale) for s in sigma_km]
@@ -197,19 +115,24 @@ def unit_keys(sigma_km, time_step=None):
 def parameters_in_km(params, ellipsoid=None, *, time_step=None, where="the parameters"):
     """The parameters of a run with ``sigma`` in km.
 
-    Parameters written by this version carry ``sigma_units: "km"`` and are returned
-    as they are (the time step and ``sigma_km_per_day`` are added when ``time_step``
-    is given and they are missing). Parameters of earlier versions have no
-    ``sigma_units`` and hold radians: ``sigma`` (and the ``max_sigma`` of the
-    predictor) are converted with the radius of ``ellipsoid`` and a
-    :py:class:`SigmaUnitsWarning` says so. Nothing is written back.
+    Parameters written by this version carry ``sigma_units: "km"``: their values are
+    trusted (a small value neither warns nor raises) and returned as
+    :py:class:`KmLength`.  Parameters of earlier versions have no ``sigma_units``
+    and hold radians: ``sigma`` (and the ``max_sigma`` of the predictor) are
+    converted with :py:func:`pangeo_fish.hmm.legacy_radians.legacy_radians_to_km`
+    and one :py:class:`SigmaUnitsWarning` says so.  Nothing is written back.
+
+    ``sigma_km_per_day`` is derived: it is recomputed from ``sigma`` and the time
+    step, and a stored value that disagrees warns.  A given ``time_step`` (the one of
+    the emission) wins over the stored ``time_step_seconds``; a difference warns,
+    since sigma is a distance per time step.
 
     Parameters
     ----------
     params : dict
         As read by :py:func:`pangeo_fish.runstore.read_parameters`.
     ellipsoid : optional
-        The ellipsoid of the HEALPix grid, for the radius.
+        The ellipsoid of the HEALPix grid, for the legacy conversion.
     time_step : optional
         The time step of the emission (see :py:func:`time_step_to_seconds`).
     where : str
@@ -230,13 +153,14 @@ def parameters_in_km(params, ellipsoid=None, *, time_step=None, where="the param
             f"{where} have no sigma_units: they were written by a version of "
             "pangeo-fish that took sigma in radians. Reading sigma "
             f"{[float(f'{s:.4g}') for s in sigma]} as radians and converting it to "
-            f"km with the radius of the grid: {[float(f'{s:.4g}') for s in converted]} "
-            "km per time step. The files are not changed: fit again or write the "
+            f"km with pangeo_fish.hmm.legacy_radians (exact for a sphere, an "
+            f"approximation on an ellipsoid): {[float(f'{s:.4g}') for s in converted]}"
+            " km per time step. The files are not changed: fit again or write the "
             "parameters with create_parameters to store km.",
             SigmaUnitsWarning,
             stacklevel=2,
         )
-        params["sigma"] = converted
+        params["sigma"] = [KmLength(s) for s in converted]
         kwargs = params.get("predictor_factory", {}).get("kwargs", {})
         raw = kwargs.get("max_sigma")
         if raw not in (None, "None"):
@@ -244,18 +168,45 @@ def parameters_in_km(params, ellipsoid=None, *, time_step=None, where="the param
             kwargs["max_sigma"] = str(float(converted_max))
         params["sigma_units"] = SIGMA_UNITS
         params["sigma_converted_from"] = "rad"
+        params.pop("sigma_km_per_day", None)
+        params.pop("time_step_seconds", None)
     elif units == SIGMA_UNITS:
-        params["sigma"] = [float(s) for s in np.atleast_1d(params["sigma"])]
-        for s in params["sigma"]:
-            length_to_km(s, "sigma", stacklevel=3)
+        # stored km are trusted, whatever their size
+        params["sigma"] = [KmLength(s) for s in np.atleast_1d(params["sigma"])]
     else:
         raise ValueError(
             f"{where} have sigma_units={units!r}: only 'km' is supported "
             "(files without sigma_units are read as radians)."
         )
 
-    if time_step is not None and "sigma_km_per_day" not in params:
-        params.update(unit_keys(params["sigma"], time_step))
+    stored_step = params.get("time_step_seconds")
+    if time_step is not None:
+        step = time_step_to_seconds(time_step)
+        if stored_step is not None and not np.isclose(stored_step, step, rtol=1e-6):
+            warnings.warn(
+                f"{where} give sigma per time step of {stored_step:g} s but the time "
+                f"step of the emission is {step:g} s: sigma is a distance per time "
+                "step, fit it again for this time step. The time step of the emission "
+                "is used.",
+                SigmaUnitsWarning,
+                stacklevel=2,
+            )
+    else:
+        step = stored_step
+    if step is not None:
+        derived = sigma_km_per_day(params["sigma"], step)
+        stored_day = params.get("sigma_km_per_day")
+        if stored_day is not None and stored_step is not None and time_step is None:
+            if not np.allclose(stored_day, derived, rtol=1e-6):
+                warnings.warn(
+                    f"{where}: the stored sigma_km_per_day {list(stored_day)} "
+                    "disagrees with sigma and time_step_seconds; it is derived and "
+                    f"recomputed ({derived}).",
+                    SigmaUnitsWarning,
+                    stacklevel=2,
+                )
+        params["time_step_seconds"] = step
+        params["sigma_km_per_day"] = derived
     return params
 
 

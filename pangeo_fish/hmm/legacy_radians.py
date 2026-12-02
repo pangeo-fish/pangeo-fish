@@ -4,9 +4,10 @@
 that take metres (``healpix_analyse``: ``gaussian_filter_operator(sigma_m=...)`` and
 ``LargeConv.from_gaussian(sigma_m=...)``), and distances between cells come from
 ``healpix_geo.nested.geodesic_distances`` (metres on the ellipsoid of the grid).
-Nothing in the computation of those paths uses an Earth radius.
+Nothing in pangeo-fish converts with a radius on those paths (healpix-analyse
+converts metres inside, with its own cell size, in ``LargeConv.from_gaussian``).
 
-This module holds the one remaining place that does: the conversion of the
+pangeo-fish itself converts with a radius only here: the conversion of the
 **radians** that earlier versions took for ``sigma``.  It serves
 
 * the reading of parameters written before ``sigma`` was in km (``sigma_units``

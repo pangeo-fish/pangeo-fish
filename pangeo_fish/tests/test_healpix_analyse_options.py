@@ -241,9 +241,11 @@ def test_json_round_trip_fft_projection_and_large(emission, tmp_path):
             **kw,
         )
         params = json.loads(
-            json.dumps(_update_params_dict(
+            json.dumps(
+                _update_params_dict(
                     factory, {"sigma": [6 * CELL_KM], "sigma_units": "km"}
-                ))
+                )
+            )
         )
         assert cls_name in params["predictor_factory"]["class"]
         (tmp_path / "parameters.json").write_text(json.dumps(params))

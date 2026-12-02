@@ -23,6 +23,7 @@ from pangeo_fish.helpers import (  # noqa: E402
     hand_test_parameter,
 )
 from pangeo_fish.hmm import decode, prediction  # noqa: E402
+from pangeo_fish.hmm.estimator import CachedEstimator, EagerEstimator  # noqa: E402
 from pangeo_fish.hmm.legacy_radians import (  # noqa: E402
     legacy_km_to_radians,
     legacy_radians_to_km,
@@ -227,9 +228,7 @@ def test_transitions_use_geodesic_metres_on_the_ellipsoid():
     src = int(neighbours[0][5][np.isfinite(log_t[0][5])][0])
     pos = np.flatnonzero(full[src] == cell_ids[5])
     col = np.flatnonzero(neighbours[0][5] == src)[0]
-    np.testing.assert_allclose(
-        log_t[0][5, col], w[src, pos[0]] - log_z[src], atol=2e-5
-    )
+    np.testing.assert_allclose(log_t[0][5, col], w[src, pos[0]] - log_z[src], atol=2e-5)
 
 
 # --- inputs -------------------------------------------------------------------------
@@ -248,7 +247,7 @@ def test_number_and_length_quantities_are_km():
 
 @pytest.mark.parametrize("unit", ["rad", "degree", "dimensionless", "s"])
 def test_quantities_that_are_not_lengths_are_refused(unit):
-    with pytest.raises(ValueError, match="sigma_rad \\* R"):
+    with pytest.raises(ValueError, match="legacy_radians_to_km"):
         length_to_km(ureg.Quantity(0.0003, unit))
     with pytest.raises(ValueError, match="not a length"):
         create_parameters(
@@ -261,22 +260,120 @@ def test_wrong_type_is_refused():
         length_to_km("25")
 
 
+@pytest.mark.parametrize("value", [0.0, -5.0, float("nan"), float("inf")])
+def test_values_that_are_not_finite_and_positive_are_refused(value):
+    with pytest.raises(ValueError, match="finite positive"):
+        length_to_km(value)
+    with pytest.raises(ValueError, match="finite positive"):
+        length_to_km(ureg.Quantity(value, "km"))
+
+
 @pytest.mark.parametrize("value", [0.0003, 1e-5, 0.004, 0.03, 0.0999])
-def test_a_bare_number_that_looks_like_radians_warns(value):
-    with pytest.warns(SigmaUnitsWarning, match="radians"):
-        assert length_to_km(value) == value
-    with pytest.warns(SigmaUnitsWarning, match="radians"):
+def test_a_bare_number_that_looks_like_radians_is_refused(value):
+    with pytest.raises(ValueError, match="radians") as err:
+        length_to_km(value)
+    assert "ureg.Quantity(50, 'm')" in str(err.value)
+    assert "legacy_radians_to_km" in str(err.value)
+    with pytest.raises(ValueError, match="radians"):
         create_parameters(sigma=[value], n_steps=3)
+    with pytest.raises(ValueError, match="radians"):
+        hand_test_parameter(emission=xr.Dataset(), sigma_tested=[value])
 
 
 @pytest.mark.parametrize(
     "value",
-    [SMALL_SIGMA_KM, 0.6371, 25.0, 0.0, ureg.Quantity(1, "m"), ureg.Quantity(1, "mm")],
+    [SMALL_SIGMA_KM, 0.6371, 25.0, ureg.Quantity(1, "m"), ureg.Quantity(1, "mm")],
 )
-def test_plausible_values_and_quantities_do_not_warn(value):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        length_to_km(value)
+def test_plausible_values_and_any_length_quantity_pass(value):
+    assert length_to_km(value) > 0
+
+
+def _every_entry(emission_cells):
+    """Each place where a sigma enters without a helper: name, call(sigma)."""
+    info = HealpixInfo(level=LEVEL, indexing_scheme="nested", ellipsoid="WGS84")
+    ids = emission_cells
+    yield "Gaussian1DHealpix", lambda s: prediction.Gaussian1DHealpix(
+        cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+    )
+    yield "GaussianHealpixAnalyse", lambda s: prediction.GaussianHealpixAnalyse(
+        cell_ids=ids, grid_info=info, sigma=s
+    )
+    yield "LargeGaussianHealpixAnalyse", lambda s: (
+        prediction.LargeGaussianHealpixAnalyse(cell_ids=ids, grid_info=info, sigma=s)
+    )
+    yield "UpDownGaussian1DHealpix", lambda s: prediction.UpDownGaussian1DHealpix(
+        cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+    )
+    yield "FFTGaussian1DHealpix", lambda s: prediction.FFTGaussian1DHealpix(
+        cell_ids=xr.DataArray(ids, dims="cells", attrs={"ellipsoid": "WGS84"}),
+        grid_info=info,
+        sigma=s,
+        ellipsoid="WGS84",
+    )
+    yield "build_transitions", lambda s: decode.build_transitions(
+        np.arange(12 * 4**2, dtype=np.uint64), 2, [s]
+    )
+    yield "EagerEstimator", lambda s: EagerEstimator(
+        predictor_factory=lambda sigma: None, sigma=[s]
+    )
+    yield "CachedEstimator", lambda s: CachedEstimator(
+        predictor_factory=lambda sigma: None, sigma=s
+    )
+
+
+@pytest.mark.parametrize("which", range(8))
+def test_every_entry_of_sigma_refuses_a_radians_sized_number(cells, which):
+    name, build = list(_every_entry(cells))[which]
+    with pytest.raises(ValueError, match="radians"):
+        build(0.0003)
+    with pytest.raises(ValueError, match="finite positive"):
+        build(-3.0)
+
+
+def test_viterbi_refuses_a_radians_sized_sigma():
+    level = 2
+    n = 12 * 4**level
+    emission = xr.Dataset(
+        {
+            "pdf": (("time", "cells"), np.ones((2, n))),
+            "initial": ("cells", np.eye(n)[5]),
+            "mask": ("cells", np.ones(n, dtype=bool)),
+            "predictor_index": ("time", np.zeros(2, dtype=np.int32)),
+        },
+        coords={
+            "cell_ids": ("cells", np.arange(n, dtype=np.uint64)),
+            "time": np.arange(2),
+        },
+    )
+    with pytest.raises(ValueError, match="radians"):
+        decode.viterbi_healpix(emission, [0.003], level=level, ellipsoid="WGS84")
+
+
+def test_pint_lengths_are_accepted_by_the_predictors_and_the_estimators(cells):
+    expected = 3 * CELL * R_KM
+    for name, build in _every_entry(cells):
+        if name in ("LargeGaussianHealpixAnalyse", "UpDownGaussian1DHealpix"):
+            continue  # same boundary, slow to build twice
+        if name == "build_transitions":
+            build(ureg.Quantity(50000, "m"))
+        elif name == "EagerEstimator":
+            assert build(ureg.Quantity(5000, "m")).sigma == [5.0]
+        elif name == "CachedEstimator":
+            assert build(ureg.Quantity(5000, "m")).sigma == 5.0
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                predictor = build(ureg.Quantity(expected * 1000, "m"))
+            assert predictor.sigma == pytest.approx(expected)
+            assert type(predictor.sigma) is not type(ureg.Quantity(1, "km"))
+
+
+def test_a_small_length_given_as_pint_is_accepted_by_a_predictor(cells):
+    info = HealpixInfo(level=LEVEL, indexing_scheme="nested", ellipsoid="WGS84")
+    predictor = prediction.GaussianHealpixAnalyse(
+        cell_ids=cells, grid_info=info, sigma=ureg.Quantity(50, "m")
+    )
+    assert predictor.sigma == pytest.approx(0.05)
 
 
 def test_time_step_forms():
@@ -303,8 +400,11 @@ def test_sigma_per_day_follows_the_square_root_of_time():
 
 def test_create_parameters_carries_the_unit_and_the_time_step():
     params = create_parameters(
-        sigma=[ureg.Quantity(12, "km"), 30], n_steps=2, single_behav=False,
-        sigma_indices=[[0], [1]], time_step="1D",
+        sigma=[ureg.Quantity(12, "km"), 30],
+        n_steps=2,
+        single_behav=False,
+        sigma_indices=[[0], [1]],
+        time_step="1D",
     )
     assert params["sigma"] == [12.0, 30.0]
     assert params["sigma_units"] == "km"
@@ -357,9 +457,93 @@ def test_new_parameters_are_not_converted_and_unknown_units_are_refused():
         parameters_in_km(_old_parameters([0.1]) | {"sigma_units": "rad"}, "WGS84")
 
 
-def test_small_sigma_marked_km_warns_too():
+def test_stored_km_are_trusted_even_when_small():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        params = parameters_in_km(
+            _old_parameters([0.0003]) | {"sigma_units": "km"}, "WGS84"
+        )
+    assert params["sigma"] == [0.0003]
+    # and a predictor accepts them (they are marked as checked)
+    info = HealpixInfo(level=LEVEL, indexing_scheme="nested", ellipsoid="WGS84")
+    centre = hgn.lonlat_to_healpix(
+        np.array([10.0]), np.array([45.0]), LEVEL, ellipsoid="WGS84"
+    )
+    predictor = prediction.GaussianHealpixAnalyse(
+        cell_ids=np.asarray(centre, dtype=np.uint64),
+        grid_info=info,
+        sigma=params["sigma"][0],
+    )
+    assert predictor.sigma == 0.0003
+
+
+def test_sigma_km_per_day_is_derived_and_checked_on_reading():
+    stored = _old_parameters([25.0]) | {
+        "sigma_units": "km",
+        "time_step_seconds": 21600.0,
+        "sigma_km_per_day": [50.0],
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        params = parameters_in_km(stored, "WGS84")
+    assert params["sigma_km_per_day"] == pytest.approx([50.0])
+
+    wrong = stored | {"sigma_km_per_day": [99.0]}
+    with pytest.warns(SigmaUnitsWarning, match="derived"):
+        params = parameters_in_km(wrong, "WGS84")
+    assert params["sigma_km_per_day"] == pytest.approx([50.0])
+
+
+def test_the_time_step_of_the_emission_wins_over_the_stored_one():
+    stored = _old_parameters([25.0]) | {
+        "sigma_units": "km",
+        "time_step_seconds": 86400.0,
+        "sigma_km_per_day": [25.0],
+    }
+    with pytest.warns(SigmaUnitsWarning, match="time step"):
+        params = parameters_in_km(stored, "WGS84", time_step=21600.0)
+    assert params["time_step_seconds"] == 21600.0
+    assert params["sigma_km_per_day"] == pytest.approx([50.0])
+
+
+def test_states_sigma_of_an_older_store_is_converted_by_the_readers():
+    from pangeo_fish.helpers import _states_sigma_in_km
+
+    old = xr.Dataset({"sigma": ("time", [0.002])})
     with pytest.warns(SigmaUnitsWarning, match="radians"):
-        parameters_in_km(_old_parameters([0.0003]) | {"sigma_units": "km"}, "WGS84")
+        converted = _states_sigma_in_km(old)
+    assert converted["sigma"].attrs["units"] == "km"
+    assert converted["sigma"].values[0] == pytest.approx(0.002 * R_KM, rel=1e-3)
+
+    new = xr.Dataset({"sigma": ("time", [3.0], {"units": "km"})})
+    assert _states_sigma_in_km(new) is new
+    assert _states_sigma_in_km(xr.Dataset()).sizes == {}
+
+
+def test_transition_table_keeps_only_entries_within_the_truncation_radius():
+    """Documents the present behaviour of the table. The candidate disk is not
+    guaranteed to hold every cell within the radius (near base-face boundaries it
+    misses some: issue #342), so nothing here asserts completeness."""
+    level = 6
+    centre = hgn.lonlat_to_healpix(np.array([-5.0]), np.array([48.5]), level)
+    disk = np.asarray(hgn.kth_neighbourhood(centre, level, 4)).ravel()
+    cell_ids = np.unique(disk[disk >= 0]).astype(np.uint64)
+    sigma_km = 8.0
+
+    neighbours, log_t = decode.build_transitions(
+        cell_ids, level, [sigma_km], truncate=4.0, ellipsoid="WGS84"
+    )
+
+    for i in range(0, cell_ids.size, 7):
+        kept = np.isfinite(log_t[0][i])
+        metres = hgn.geodesic_distances(
+            np.full(kept.sum(), cell_ids[i]),
+            cell_ids[neighbours[0][i][kept]],
+            level,
+            ellipsoid="WGS84",
+        )
+        assert np.all(metres <= 4.0 * sigma_km * 1000 * (1 + 1e-9))
+        assert kept.any()
 
 
 @pytest.fixture

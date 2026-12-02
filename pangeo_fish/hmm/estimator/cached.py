@@ -13,6 +13,7 @@ from zarr.storage import LocalStore
 from pangeo_fish import tracks, utils
 from pangeo_fish.hmm.decode import mean_track, modal_track, viterbi, viterbi2
 from pangeo_fish.hmm.filter import _backward_zarr, _forward_zarr
+from pangeo_fish.hmm.lengths import length_to_km
 from pangeo_fish.storage import _with_dggs_attrs
 
 
@@ -38,7 +39,7 @@ class CachedEstimator:
         argument and returns the predictor instance.
     sigma : float, optional
         The primary model parameter: the standard deviation of the distance
-        per time unit traveled by the fish, in the same unit as the grid coordinates.
+        per time step traveled by the fish, in km (a number or a pint length).
     cache : str or zarr.Store
         Zarr store to write intermediate results to.
     """
@@ -48,6 +49,11 @@ class CachedEstimator:
 
     cache: str | os.PathLike | Store | None = None
     progress: bool = False
+
+    def __post_init__(self):
+        # km, or a pint length; a bare number below 0.1 km (radians?) is refused
+        if self.sigma is not None:
+            self.sigma = length_to_km(self.sigma)
 
     def to_dict(self):
         exclude = {"cache", "progress", "predictor_factory"}

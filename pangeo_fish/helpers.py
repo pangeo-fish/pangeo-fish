@@ -65,6 +65,7 @@ from pangeo_fish.sigma import (
     length_to_km,
     lengths_to_km,
     parameters_in_km,
+    sigma_variable_in_km,
     unit_keys,
 )
 from pangeo_fish.storage import _with_dggs_attrs
@@ -1734,9 +1735,11 @@ def compute_emission_pdf(
     differences_std : float
         Standard deviation that is applied to the data (passed to ``scipy.stats.norm.pdf``). It'd express the estimated certainty of the field of difference
     initial_std: float
-        Covariance for the initial event. It should reflect the certainty of the initial release area
+        Width of the initial event in radians, not km (it is a position spread, not the
+        movement ``sigma``). It should reflect the certainty of the initial release area
     recapture_std : float
-        Covariance for the end event (``fish_death`` or ``recapture``). It should reflect the certainty of the final recapture area
+        Width of the end event (``fish_death`` or ``recapture``) in radians, not km. It
+        should reflect the certainty of the final recapture area
     dims : list of str, default: ["cells"]
         The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``.
     chunk_time : int, default: 24
@@ -2291,14 +2294,23 @@ def _healpix_resolution_radians(level: int) -> float:
     return float(np.sqrt(4 * np.pi / (12 * 4 ** int(level))))
 
 
-def _grid_resolution_radians(ds: xr.Dataset) -> xr.DataArray:
-    """Mean HEALPix cell size in radians (square root of the cell area)."""
-    if "resolution" in ds.variables:
-        return ds["resolution"].pint.quantify()
-    return xr.DataArray(
-        ureg.Quantity(_healpix_resolution_radians(ds.dggs.grid_info.level), "radian"),
-        dims=None,
-    )
+def _states_sigma_in_km(states):
+    """``states`` with its ``sigma`` variable in km.
+
+    States written by earlier versions have a ``sigma`` variable in radians without
+    ``units``: it is converted, with a :py:class:`~pangeo_fish.sigma.SigmaUnitsWarning`.
+    """
+    if states is None or "sigma" not in states.data_vars:
+        return states
+    if states["sigma"].attrs.get("units") == SIGMA_UNITS:
+        return states
+    try:
+        ellipsoid = states.dggs.grid_info.ellipsoid
+    except Exception:
+        ellipsoid = (
+            states["cell_ids"].attrs.get("ellipsoid") if "cell_ids" in states else None
+        )
+    return states.assign(sigma=sigma_variable_in_km(states, ellipsoid))
 
 
 def _time_step_seconds(ds: xr.Dataset) -> float:
@@ -2440,11 +2452,11 @@ def optimize_pdf(
          The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``
     conv_method : str, default "FFTConv"
         Define the convolution used by the predictor. It can be:
-         -"LargeHealpixConv"=>"UpDownGaussian1DHealpix": convolution method based on working on upper cell size (Up) before going back to lower (Down),
-         -"HealpixConv"=>"Gaussian1DHealpix": Simple convolution, slow,\\
-         -"FFTConv"=>"FFTGaussian1DHealpix": Default, very fast, multiplies in fft space then comes back to real space,
-         -"HealpixAnalyseConv"=>"GaussianHealpixAnalyse": sparse operator from healpix-analyse (WGS84 only),
-         -"HealpixAnalyseLargeConv"=>"LargeGaussianHealpixAnalyse": large sigma, LargeConv.from_gaussian (WGS84 only),
+         -"LargeHealpixConv"=>"UpDownGaussian1DHealpix": convolution method based on working on upper cell size (Up) before going back to lower (Down); legacy conversion of sigma to radians,
+         -"HealpixConv"=>"Gaussian1DHealpix": Simple convolution, slow; legacy conversion of sigma to radians,\\
+         -"FFTConv"=>"FFTGaussian1DHealpix": Default, very fast, multiplies in fft space then comes back to real space; legacy conversion of sigma to radians,
+         -"HealpixAnalyseConv"=>"GaussianHealpixAnalyse": sparse operator from healpix-analyse (WGS84 only); sigma goes to the library in metres,
+         -"HealpixAnalyseLargeConv"=>"LargeGaussianHealpixAnalyse": large sigma, LargeConv.from_gaussian (WGS84 only); sigma goes to the library in metres,
 
      normalization : {"full_disc", "source"}, default "full_disc"
          Only for conv_method="HealpixAnalyseConv".
@@ -2529,8 +2541,8 @@ def optimize_pdf(
             FutureWarning,
             stacklevel=2,
         )
-    tolerance_km = length_to_km(tolerance, "tolerance", warn_small=False)
-    sigma_min_km = length_to_km(sigma_min, "sigma_min", stacklevel=3)
+    tolerance_km = length_to_km(tolerance, "tolerance", min_bare_km=0)
+    sigma_min_km = length_to_km(sigma_min, "sigma_min")
 
     if final and predictor_index in ds:
         raise NotImplementedError(
@@ -2610,9 +2622,7 @@ def optimize_pdf(
             xtol=(
                 None
                 if multivariate_xtol is None
-                else length_to_km(
-                    multivariate_xtol, "multivariate_xtol", warn_small=False
-                )
+                else length_to_km(multivariate_xtol, "multivariate_xtol", min_bare_km=0)
             ),
             ftol=multivariate_ftol,
         )
@@ -3168,6 +3178,7 @@ def decode_trajectories(
         )
         if states is None:
             raise FileNotFoundError(f"{target_root} has no states")
+        states = _states_sigma_in_km(states)
 
     trajectories = estimator.decode(
         emission,
@@ -3315,8 +3326,8 @@ def open_distributions(
     combined = runstore.open_step(
         target_root, "combined", storage_options=storage_options
     )
-    stored_states = runstore.open_step(
-        target_root, "states", storage_options=storage_options
+    stored_states = _states_sigma_in_km(
+        runstore.open_step(target_root, "states", storage_options=storage_options)
     )
     if combined is None or stored_states is None:
         raise FileNotFoundError(
@@ -3896,11 +3907,12 @@ def create_parameters(
         List of sigma values: the distance in km that the fish moves in one time
         step (the standard deviation of the Gaussian step, along one axis). A bare
         number is in km (below 0.1 km a
-        :py:class:`~pangeo_fish.sigma.SigmaUnitsWarning` says that it is probably
-        radians, the unit of earlier versions); a ``pint`` length is converted to
-        km; a ``pint`` angle is refused (convert it with ``sigma_km = sigma_rad *
-        R``, ``R`` being about 6371 km). The parameters carry ``sigma_units``
-        (``"km"``).
+        ``ValueError`` says that it is probably radians, the unit of earlier
+        versions); a ``pint`` length (any size) is converted to km; a ``pint`` angle
+        is refused. To reproduce a radians value of an earlier version use
+        :py:func:`pangeo_fish.hmm.legacy_radians.legacy_radians_to_km` (exact for a
+        sphere, an approximation on an ellipsoid). The parameters carry
+        ``sigma_units`` (``"km"``).
     sigma_indices : list[list[int]], optional
         Time indices associated with each sigma. If None, they are computed
         from ``predictor_indices``. Takes precedence over ``predictor_indices``.
@@ -3941,7 +3953,7 @@ def create_parameters(
     dict
         Parameters dictionary.
     """
-    sigma = lengths_to_km(sigma, "sigma", stacklevel=3)
+    sigma = lengths_to_km(sigma, "sigma")
     if class_name == "Foscat1DHealpix":
         raise ValueError(
             'class_name "Foscat1DHealpix" has been removed together with the foscat '
@@ -4085,6 +4097,8 @@ def hand_test_parameter(
         If neither ``sigma_indices`` nor ``predictor_indices`` is provided,
         or if ``class_name`` is unknown.
     """
+    # check sigma before anything is written
+    sigma_tested = lengths_to_km(sigma_tested, "sigma_tested")
     # Open the distributions
     if emission is None:
         emission = runstore.open_step(

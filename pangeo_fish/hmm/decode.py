@@ -11,6 +11,7 @@ from scipy.special import logsumexp
 
 from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.distributions import gaussian_kernel
+from pangeo_fish.hmm.lengths import KmLength, lengths_to_km
 
 logger = logging.getLogger(__name__)
 
@@ -364,6 +365,12 @@ def _smallest_step_m(cell_ids, level, ellipsoid):
     return float(np.nanmin(d))
 
 
+def _as_sequence(sigmas):
+    if hasattr(sigmas, "units") or isinstance(sigmas, (list, tuple)):
+        return sigmas
+    return np.atleast_1d(sigmas)
+
+
 def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
     """
     Neighbours and log-transition weights for each sigma (km per time step).
@@ -374,6 +381,15 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
 
     Pass the ellipsoid of the input cell IDs. For IDs from a legacy spherical
     grid, pass ``ellipsoid="sphere"``.
+
+    The candidate cells of each source are the disk of a number of rings chosen from
+    the smallest spacing between neighbouring centres; weights are kept for the
+    cells within ``truncate * sigma``.  The disk is not guaranteed to hold all of
+    them, near base-face boundaries in particular: on the shad A19845 grid (level
+    11) it misses 3.5 % of the entries of the 4 sigma ball at sigma = 5 cells (12.6
+    % with the nominal cell size of earlier versions).  The rows are normalised
+    over the cells found.  TODO: issue #342 (a table from the rows of
+    ``healpix_analyse.gaussian_filter_operator``).
 
     Returns
     -------
@@ -401,17 +417,25 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
     order = np.argsort(cell_ids)
     sorted_ids = cell_ids[order]
 
-    # smallest distance (m) between neighbouring centres, to choose the number of
-    # rings: a ring of cells is at least this much further out than the previous one
+    # Number of rings of the candidate disk, from the smallest distance (m) between
+    # neighbouring centres.  This does NOT guarantee that the disk holds every cell
+    # within ``truncate * sigma``: the rings are distorted near base-face
+    # boundaries and some cells inside the radius lie in a further ring.  Measured
+    # on the shad A19845 grid (level 11, 6467 cells) against brute-force geodesic
+    # distances, the disk misses 3.5 % of the entries of the 4 sigma ball at
+    # sigma = 5 cells (the former code, with the nominal cell size, 12.6 %).
+    # TODO: build the transition table from the rows of
+    # ``healpix_analyse.gaussian_filter_operator`` instead (issue #342, separate PR).
     pix_size = _smallest_step_m(cell_ids, level, ellipsoid)
 
     all_nbr, all_logT = [], []
 
-    sigmas_km = np.atleast_1d(np.asarray(sigmas, dtype=float))
+    # km: numbers or pint lengths; a bare number below 0.1 km (radians?) is refused
+    sigmas_km = lengths_to_km(_as_sequence(sigmas))
     for sigma_km in sigmas_km:
         sigma = float(sigma_km) * 1000.0  # metres from here
         radius = truncate * sigma
-        # kth_neighbourhood(ring=k) returns the full disk of radius k cells
+        # kth_neighbourhood(ring=k) returns the disk of k rings of cells
         rings = int(np.ceil(radius / pix_size)) + 1
 
         # full disk around each cell, shape (n, M), -1 is padding
@@ -493,8 +517,9 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
         (index into `sigmas`; as in the HMM filter, the transition from
         step ``t`` to step ``t + 1`` uses the index of step ``t``, so the
         index of the last step is not used); and 'cell_ids'.
-    sigmas : sequence of float
-        Standard deviations in km per time step.
+    sigmas : sequence of float or pint.Quantity
+        Standard deviations in km per time step (a bare number below 0.1 km is
+        refused).
     truncate : float, default 4.0
         Truncation radius in units of sigma.
     ellipsoid : ellipsoid-like, optional
@@ -513,7 +538,7 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     if level is None:
         level = emission.dggs.grid_info.level
 
-    sigmas = np.atleast_1d(np.asarray(sigmas, dtype=float))
+    sigmas = np.asarray(lengths_to_km(_as_sequence(sigmas)), dtype=float)
     cell_ids = np.asarray(emission["cell_ids"].values, dtype=np.uint64)
 
     pdf = emission["pdf"].transpose("time", "cells").values
@@ -538,7 +563,11 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     # Only build tables for sigmas used by outgoing transitions.
     unique_vals, sig_idx_u = np.unique(sigmas_r[sig_idx], return_inverse=True)
     neighbors, logT = build_transitions(
-        cell_ids, level, unique_vals, truncate=truncate, ellipsoid=ellipsoid
+        cell_ids,
+        level,
+        [KmLength(v) for v in unique_vals],  # checked above
+        truncate=truncate,
+        ellipsoid=ellipsoid,
     )
     rows = np.arange(n)
     # float64 like the work buffers: np.take(..., out=buf) refuses to cast

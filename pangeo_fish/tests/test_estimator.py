@@ -174,7 +174,7 @@ def test_old_updown_class_is_not_read_as_the_new_one(tmp_path):
     with pytest.raises(ValueError, match="comparison only"):
         _build_estimator(xr.Dataset(), str(tmp_path), None)
     with pytest.raises(ValueError, match="comparison only"):
-        create_parameters([0.0004], class_name="OldUpDownGaussian1DHealpix")
+        create_parameters([0.0004 * KM], class_name="OldUpDownGaussian1DHealpix")
 
 
 def test_removed_predictor_reported_before_converting_the_emission(

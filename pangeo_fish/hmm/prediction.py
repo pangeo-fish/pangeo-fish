@@ -12,6 +12,7 @@ from xdggs.grid import DGGSInfo
 
 from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
 from pangeo_fish.hmm.legacy_radians import legacy_km_to_radians
+from pangeo_fish.hmm.lengths import length_to_km
 
 
 def _predictor_ellipsoid(ellipsoid, cell_ids, grid_info):
@@ -136,6 +137,7 @@ class Gaussian1DHealpix(Predictor):
     ellipsoid: Any = None
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         import healpix_convolution as hc
         import healpix_convolution.padding
         import opt_einsum
@@ -240,6 +242,7 @@ class GaussianHealpixAnalyse(Predictor):
     blocked_cells: Any = None
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         from healpix_analyse import gaussian_filter_operator
 
         if self.normalization not in ("full_disc", "source"):
@@ -339,6 +342,7 @@ class OldUpDownGaussian1DHealpix(Predictor):
     dtype: any = torch.float32
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         import healpix_geo.nested as hpg_n
         from healpix_analyse import LargeConv
 
@@ -625,6 +629,7 @@ class UpDownGaussian1DHealpix(Predictor):
         return np.sqrt(np.sum(w * d2) / 2.0)  # per-axis sigma
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         nside = 2**self.grid_info.level
 
         self.ellipsoid = _predictor_ellipsoid(
@@ -812,6 +817,9 @@ class FFTGaussian1DHealpix(Predictor):
     projection: str = "conservative"
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
+        if self.max_sigma is not None:
+            self.max_sigma = length_to_km(self.max_sigma, "max_sigma", min_bare_km=0)
         from healpix_analyse import HealPixFFTConv
 
         if self.projection not in ("average", "conservative"):
@@ -1001,6 +1009,7 @@ class LargeGaussianHealpixAnalyse(Predictor):
     dtype: torch.dtype = torch.float32
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         from healpix_analyse import LargeConv
 
         ellipsoid = getattr(self.grid_info, "ellipsoid", None)
