@@ -141,7 +141,10 @@ def test_prediction_with_sigma_in_km_equals_the_one_in_radians(cells, name):
         y = np.asarray(predictor.predict(x), dtype=float).ravel()
 
     actual = [y.sum(), (y**2).sum(), y.max(), int(y.argmax())]
-    np.testing.assert_allclose(actual[:3], GOLDEN[name][:3], rtol=1e-9)
+    # the Down/Up layers of healpix-analyse run in float32: their last digits
+    # depend on the platform (2e-7 between macOS and Linux)
+    rtol = 1e-5 if name == "HealpixAnalyseLargeConv" else 1e-9
+    np.testing.assert_allclose(actual[:3], GOLDEN[name][:3], rtol=rtol)
     assert actual[3] == GOLDEN[name][3]
 
 
