@@ -644,9 +644,10 @@ def _copernicus_requests(dataset_id: str):
 
     Returns a list of ``(dataset_id, part, variables)``: the temperature
     dataset first (with ``zos`` when SSH is in the same dataset), then the
-    separate SSH dataset if any, and the static dataset last. Both
-    :func:`_open_copernicus_model` and :func:`list_reference_models` use it,
-    so they cannot disagree on what ``load_model`` needs.
+    separate SSH dataset if any, and the static dataset last. It follows
+    :func:`_resolve_copernicus_datasets`, as :func:`_open_copernicus_model`
+    does, and :func:`list_reference_models` uses it to check what
+    ``load_model`` needs.
     """
     temperature_id, ssh_id, static_id, static_part = _resolve_copernicus_datasets(
         dataset_id
