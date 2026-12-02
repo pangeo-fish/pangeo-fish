@@ -1,4 +1,5 @@
 import itertools
+import logging
 
 import dask
 import dask.array as da
@@ -10,6 +11,8 @@ from scipy.special import logsumexp
 
 from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.distributions import gaussian_kernel
+
+logger = logging.getLogger(__name__)
 
 
 def mean_track(X, coords=["latitude", "longitude"]):
@@ -442,10 +445,13 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
 
         # trim to the maximum number of valid neighbours
         K = max(int(in_dom.sum(axis=1).max()), 1)
-        print(
-            f"sigma={sigma:.4g} rad | rings={rings} | "
-            f"M(candidats)={disk.shape[1]} | K(valides)={K} | "
-            f"taille table ~{n * K * (4 + 4) / 1e6:.0f} Mo"
+        logger.debug(
+            "sigma=%.4g rad | rings=%s | candidates=%s | valid=%s | table ~%.0f MB",
+            sigma,
+            rings,
+            disk.shape[1],
+            K,
+            n * K * (4 + 4) / 1e6,
         )
         in_dom_s, w_s, loc_s = in_dom_s[:, :K], w_s[:, :K], loc_s[:, :K]
 
@@ -513,7 +519,6 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     predictor_index = np.asarray(emission["predictor_index"].values, dtype=int)
 
     T, n = pdf.shape
-    print(f"T={T},n={n}")
     # validate every index, including the last one that no transition uses
     if np.any((predictor_index < 0) | (predictor_index >= len(sigmas))):
         raise ValueError("predictor_index is out of range of the sigma list")
@@ -524,23 +529,14 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     with np.errstate(divide="ignore"):
         logE = np.log(np.nan_to_num(pdf, nan=0.0))
         logE[0] = np.log(np.nan_to_num(initial, nan=0.0))
-    print("début neighbors")
     # sigmas arrondis pour éviter les doublons dus au flottant
     sigmas_r = np.array([float(f"{s:.10g}") for s in sigmas])
 
     # Only build tables for sigmas used by outgoing transitions.
     unique_vals, sig_idx_u = np.unique(sigmas_r[sig_idx], return_inverse=True)
-    print(f"nombre de sigmas demandés : {len(sigmas)}")
-    print(f"sigmas uniques utilisés   : {len(unique_vals)}")
-    print(f"valeurs                   : {unique_vals}")
-    print(
-        f"transitions par sigma    : {np.bincount(sig_idx_u, minlength=len(unique_vals))}"
-    )
-    print(f"n={n}, T={T}, level={level}")
     neighbors, logT = build_transitions(
         cell_ids, level, unique_vals, truncate=truncate, ellipsoid=ellipsoid
     )
-    print("fin neighbors")
     rows = np.arange(n)
     # float64 like the work buffers: np.take(..., out=buf) refuses to cast
     M = np.where(ocean, logE[0], -np.inf).astype(np.float64, copy=False)

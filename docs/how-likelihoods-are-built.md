@@ -209,14 +209,29 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 
 | Option         | Default     | Effect                                                                                                                                                               |
 | -------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per continuous segment.                                                |
-| `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence, and `single_behav` is ignored.                                                    |
+| `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per segment (see below).                                               |
+| `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence (see below); `single_behav` is ignored.                                            |
 | `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 0.01. Not allowed with multi-sigma (`NotImplementedError`). |
 | `conv_method`  | `"FFTConv"` | See {doc}`choosing-conv-method`.                                                                                                                                     |
 
+The joint search (`multivariate=True`) maximises the likelihood of the whole sequence; the default path fits one sigma per behaviour on the sum of the scores of that behaviour's segments, each segment starting from the observed `pdf`, so its result is not guaranteed to be better than one sigma for the whole sequence.
+With `multivariate=True` every sigma starts from the optimum of one sigma fitted on the whole sequence (one extra bounded search).
+The search is controlled by three arguments of `optimize_pdf`:
+`multivariate_maxfev` (default: 200 evaluations per sigma; two sigmas needed about 130 and three to five needed 300 or more on a 36-step track),
+`multivariate_ftol` (default `1e-4`, the relative change of the objective between two iterations: this is what decides convergence),
+and `multivariate_xtol` (default `tolerance`, the tolerance of the line searches on the sigmas, which does not decide when the search stops).
+`params["optimizer"]` holds `success`, `nfev` and `message`, and an `OptimizationNotConvergedWarning` is emitted when the optimiser stops without reaching its tolerance.
+Each evaluation of the joint search runs the filter over the whole sequence: with two sigmas on a 36-step track at HEALPix level 11 it took about 130 evaluations (40 s with `LargeHealpixConv`), against about 45 short evaluations (5 s) for the default path.
+A fitted sigma at or near the lower bound (`1e-4` rad) means that no movement could be resolved at this grid level; it must not be reported as a fitted speed.
+Measured on shad A19845 at HEALPix level 11 with `LargeHealpixConv`: the kernel is the identity for sigma up to `1e-4` rad, and it delivers only 0.32 and 0.77 of the requested width at `1.5e-4` and `2e-4` rad.
+Below about one cell the value of sigma therefore follows the lower bound, not the data.
+
 Multi-sigma mode starts when the dataset has a `predictor_index` variable, one integer per time step.
+The values must be exactly `0, 1, ..., K-1`, because the filter, `compute_states` and the Viterbi decoder pick the sigma by the value: any other numbering raises a `ValueError`.
+With `single_behav=False` the sigmas are fitted per continuous segment, so the segments themselves must carry the values `0, 1, ..., K-1` in time order (one value per segment, for example `[0, 0, 1, 1, 2, 2]`); a sequence that revisits a behaviour (`[0, 1, 0, 1]`) needs `single_behav=True` or `multivariate=True`.
 `stamp_parameter_indices` builds it from a list of times (nearest time step).
 `stamp_parameter_indices_from_mask` builds it from a 0/1 mask, matched by position.
+A `predictor_index` with a single value, whatever it is, is one sigma.
 In multi-sigma mode, `ds.attrs["sigma_bounds"]` can give one speed range per behaviour, as a dictionary `{predictor value: (minimum speed, maximum speed)}`.
 `stamp_parameter_indices_from_mask(..., sigma_bounds_dict=...)` sets it.
 Every predictor value present in the data needs an entry, or `optimize_pdf` raises a `ValueError`; entries for values absent from the data are ignored.

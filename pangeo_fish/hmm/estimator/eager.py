@@ -359,7 +359,6 @@ class EagerEstimator:
 
             return utils.progress_status(modes)
 
-        print("début")
         decoded = [
             pipe(
                 [X, states],
@@ -370,7 +369,6 @@ class EagerEstimator:
             )
             for mode in maybe_show_progress(modes)
         ]
-        print("fin")
         if len(decoded) > 1:
             return mpd.TrajectoryCollection(decoded)
 
