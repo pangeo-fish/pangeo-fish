@@ -209,12 +209,14 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 
 | Option         | Default     | Effect                                                                                                                                                               |
 | -------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per continuous segment.                                                |
+| `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per continuous segment; the segments must be numbered `0..K-1` in time order in `predictor_index`, or a `ValueError` is raised. |
 | `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence, and `single_behav` is ignored.                                                    |
 | `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 0.01. Not allowed with multi-sigma (`NotImplementedError`). |
 | `conv_method`  | `"FFTConv"` | See {doc}`choosing-conv-method`.                                                                                                                                     |
 
 Multi-sigma mode starts when the dataset has a `predictor_index` variable, one integer per time step.
+The values must be exactly `0, 1, ..., K-1`, because the filter, `compute_states` and the Viterbi decoder pick the sigma by the value: any other numbering raises a `ValueError`.
+With `single_behav=False` the sigmas are fitted per continuous segment, so the segments themselves must carry the values `0, 1, ..., K-1` in time order (one value per segment, for example `[0, 0, 1, 1, 2, 2]`); a sequence that revisits a behaviour (`[0, 1, 0, 1]`) needs `single_behav=True` or `multivariate=True`.
 `stamp_parameter_indices` builds it from a list of times (nearest time step).
 `stamp_parameter_indices_from_mask` builds it from a 0/1 mask, matched by position.
 In multi-sigma mode, `ds.attrs["sigma_bounds"]` can give one speed range per behaviour, as a dictionary `{predictor value: (minimum speed, maximum speed)}`.

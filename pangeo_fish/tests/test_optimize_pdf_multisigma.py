@@ -417,3 +417,64 @@ def test_create_parameters_refuses_predictor_index_that_is_not_0_to_k_minus_1():
 
     params = create_parameters(sigma=[1e-3, 2e-3], predictor_indices=[0, 0, 1, 1])
     assert params["sigma_indices"] == [[0, 1], [2, 3]]
+
+
+@pytest.mark.parametrize("values", [[0, 1, 0, 1], [1, 1, 0, 0], [0, 0, 1, 0]])
+def test_single_behav_false_refuses_segments_not_numbered_in_time_order(
+    emission, values
+):
+    """One sigma is fitted per segment but the filter applies the sigma of the
+    behaviour value: with more segments than values, or segments out of order,
+    the sigmas were misapplied (or ``compute_states`` raised an ``IndexError``)."""
+    ds = emission.assign(predictor_index=("time", np.asarray(values, dtype=np.int32)))
+
+    with pytest.raises(ValueError, match="single_behav=False.*numbered 0, 1"):
+        _optimize(ds, single_behav=False)
+
+
+@pytest.mark.parametrize("kwargs", [{"single_behav": True}, {"multivariate": True}])
+def test_alternating_behaviours_are_fine_with_one_sigma_per_value(
+    emission, tmp_path, kwargs
+):
+    """The same alternating predictor_index works when the sigma is per value."""
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = emission.assign(
+        predictor_index=("time", np.array([0, 1, 0, 1], dtype=np.int32))
+    )
+
+    params, _ = _optimize(ds, save_parameters=True, target_root=run, **kwargs)
+
+    assert len(params["sigma"]) == 2
+    states = compute_states(
+        ds=ds, target_root=run, chunks={"time": 1, "cells": -1}, save=False
+    )
+    np.testing.assert_allclose(
+        states["states"].sum("cells", skipna=True).values, 1.0, atol=1e-6
+    )
+
+
+def test_single_behav_false_one_sigma_per_segment_numbered_in_order(emission, tmp_path):
+    """Segments numbered 0..K-1 in time order: the fitted sigmas are the ones the
+    states use."""
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = emission.assign(predictor_index=("time", MASK.astype(np.int32)))
+
+    params, _ = _optimize(ds, single_behav=False, save_parameters=True, target_root=run)
+
+    assert params["sigma_indices"] == [[0, 1], [2, 3]]
+    states = compute_states(
+        ds=ds, target_root=run, chunks={"time": 1, "cells": -1}, save=False
+    )
+    np.testing.assert_allclose(states["sigma"].values, np.repeat(params["sigma"], 2))
+
+
+def test_create_parameters_per_segment_requires_segments_numbered_in_order():
+    with pytest.raises(ValueError, match="single_behav=False.*numbered 0, 1"):
+        create_parameters(
+            sigma=[1e-3] * 4, predictor_indices=[0, 1, 0, 1], single_behav=False
+        )
+    # one sigma per value is fine
+    params = create_parameters(
+        sigma=[1e-3, 2e-3], predictor_indices=[0, 1, 0, 1], single_behav=True
+    )
+    assert params["sigma_indices"] == [[0, 2], [1, 3]]

@@ -43,7 +43,7 @@ from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
 from pangeo_fish.hmm.estimator import EagerEstimator
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
-from pangeo_fish.hmm.optimize.scipy import group_sigma_indices
+from pangeo_fish.hmm.optimize.scipy import detect_segments, group_sigma_indices
 from pangeo_fish.hmm.prediction import (
     FFTGaussian1DHealpix,
     Gaussian1DHealpix,
@@ -2467,7 +2467,9 @@ def optimize_pdf(
          multi-sigma optimization (``predictor_index`` in ``ds``).
     single_behav : bool, default: True
         Only used in multi-sigma mode when not multivariate. If False, one sigma
-        per continuous segment. If True, one sigma per predictor value, optimized
+        per continuous segment, which requires the segments to be numbered
+        ``0..K-1`` in time order in ``predictor_index`` (otherwise a ``ValueError``
+        is raised). If True, one sigma per predictor value, optimized
         on the summed score of its segments.
     multivariate : bool, default: False
         Only used in multi-sigma mode. If True, optimize all sigmas jointly with
@@ -2481,7 +2483,11 @@ def optimize_pdf(
         derived from ``maximum_speed``.
         The sigmas are numbered by ``predictor_index``, whose values must be
         exactly ``0, 1, ..., K-1`` (see :py:func:`stamp_parameter_indices_from_mask`);
-        otherwise a ``ValueError`` is raised.
+        otherwise a ``ValueError`` is raised. With ``single_behav=False`` each
+        continuous segment gets its own sigma, so the segments must be numbered
+        ``0, 1, ..., K-1`` in time order: the filter, ``compute_states`` and the
+        Viterbi decoder select the sigma by the value of ``predictor_index``, not
+        by the segment. Any other layout raises a ``ValueError``.
     multivariate_maxfev : int, default: 200
         Only with ``multivariate=True``. Maximum number of evaluations of the
         joint log-likelihood (each one runs the filter over the whole sequence).
@@ -2521,7 +2527,10 @@ def optimize_pdf(
     ds = ds.compute()
     _check_emission_mass(ds)
     if predictor_index in ds:
-        _check_predictor_index(ds[predictor_index].values)
+        _check_predictor_index(
+            ds[predictor_index].values,
+            segments=not multivariate and not single_behav,
+        )
 
     if "cells" in ds.dims:
         ds = to_healpix(ds)
@@ -2629,7 +2638,7 @@ def optimize_pdf(
     return params, ds
 
 
-def _check_predictor_index(values, *, n_sigma=None):
+def _check_predictor_index(values, *, n_sigma=None, segments=False):
     """Check that ``predictor_index`` selects the sigmas as the filter expects.
 
     The filter, ``compute_states`` and the Viterbi decoder pick the sigma of a
@@ -2643,11 +2652,15 @@ def _check_predictor_index(values, *, n_sigma=None):
     n_sigma : int, optional
         The number of sigmas to apply. If None (before a fit), the number of
         sigmas is the number of distinct values.
+    segments : bool, default: False
+        The sigmas are fitted per continuous segment (``single_behav=False``):
+        the segments must then be numbered ``0, 1, ...`` in time order.
 
     Raises
     ------
     ValueError
-        If the values are not exactly ``0, 1, ..., K-1``.
+        If the values are not exactly ``0, 1, ..., K-1``, or, with ``segments``,
+        if the continuous segments are not numbered ``0, 1, ..., K-1`` in time order.
     """
     values = np.asarray(values)
     if values.ndim != 1 or values.size == 0 or not np.all(np.isfinite(values)):
@@ -2670,6 +2683,19 @@ def _check_predictor_index(values, *, n_sigma=None):
             "with `predictor_index - predictor_index.min()` when the values are "
             "consecutive."
         )
+    if segments:
+        found = [int(values[start]) for start, _ in detect_segments(values)]
+        if found != list(range(len(found))):
+            raise ValueError(
+                "With single_behav=False one sigma is fitted per continuous segment, "
+                "but the filter, compute_states and the Viterbi decoder select the "
+                "sigma by the value of predictor_index. The segments must therefore "
+                "be numbered 0, 1, ..., K-1 in time order in predictor_index; the "
+                f"{len(found)} segments of this sequence carry the values {found}. "
+                "Number the segments 0..K-1 in predictor_index (one value per "
+                "segment), or use single_behav=True (one sigma per value) or "
+                "multivariate=True."
+            )
 
 
 def _save_parameters(params, target_root, storage_options=None):
@@ -3890,7 +3916,7 @@ def create_parameters(
     if sigma_indices is None:
         if predictor_indices is not None:
             if len(sigma) > 1:
-                _check_predictor_index(predictor_indices)
+                _check_predictor_index(predictor_indices, segments=not single_behav)
             sigma_indices = group_sigma_indices(
                 predictor_indices, single_behav=single_behav
             )
