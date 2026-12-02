@@ -5,8 +5,10 @@ ETN publishes its data as parquet files (https://www.lifewatch.be/etn/parquet/):
 - ``archival/archival_det/<project>/part-0.parquet``: long table of sensor records
   (``tag_id``, ``timestamp_utc``, ``measurement_type``, ``measurement_value``,
   ``measurement_unit``), with row groups sorted by tag
-- ``acoustic/animals/part-0.parquet``: animal metadata, including release and
-  recapture information (shared by the acoustic and archival projects)
+- ``archival/animals/part-0.parquet``: animal metadata of the archival projects,
+  including release and recapture information (before December 2026 these rows
+  were in ``acoustic/animals/part-0.parquet``, which still holds the acoustic
+  projects)
 - ``archival/tags/part-0.parquet``: tag model and sensor ranges
 
 :func:`open_etn_archival` converts one tag to the tag :py:class:`xarray.DataTree`
@@ -81,8 +83,17 @@ def _archival_data_url(project, root=ETN_PARQUET_ROOT):
     return f"{root}/archival/archival_det/{project}/part-0.parquet"
 
 
+#: ETN animals tables, archival projects first. ETN moved the archival projects
+#: from ``acoustic/animals`` to ``archival/animals`` in 2026; both are read so that
+#: older local copies of the export keep working.
+_ANIMALS_FILES = ("archival/animals/part-0.parquet", "acoustic/animals/part-0.parquet")
+
+
 def read_etn_animals(root=ETN_PARQUET_ROOT, storage_options=None):
-    """Read the ETN animals table, without its duplicated rows.
+    """Read the ETN animals tables, without their duplicated rows.
+
+    The rows of ``archival/animals`` and ``acoustic/animals`` are concatenated
+    (either file may be missing, e.g. in an older local copy of the export).
 
     Parameters
     ----------
@@ -96,7 +107,17 @@ def read_etn_animals(root=ETN_PARQUET_ROOT, storage_options=None):
     animals : pandas.DataFrame
         One row per animal and tag.
     """
-    animals = _read_parquet(f"{root}/acoustic/animals/part-0.parquet", storage_options)
+    tables = []
+    for name in _ANIMALS_FILES:
+        try:
+            tables.append(_read_parquet(f"{root}/{name}", storage_options))
+        except FileNotFoundError:
+            continue
+    if not tables:
+        raise FileNotFoundError(
+            f"no ETN animals table under {root} (looked for {', '.join(_ANIMALS_FILES)})"
+        )
+    animals = pd.concat(tables, ignore_index=True)
     return animals.drop_duplicates(["animal_id", "tag_serial_number"]).reset_index(
         drop=True
     )
@@ -277,10 +298,11 @@ def open_etn_archival(
     the capture position are used, with a warning. The end of the track
     (``fish_death`` event) is ``end_time``, else the ETN recapture time (the
     retrieval of the tag, which may be after the death of the fish), else the
-    last record. The ETN export has no recapture position: ``end_position``
-    defaults to ``NA``. The source of every value is stored in the
-    ``event_sources`` attribute, and the unit of ``pressure`` (derived from the
-    ETN label) in the ``pressure_unit`` attribute.
+    last record. The recapture position of the ETN export is not used (text
+    columns; latitude and longitude were swapped in ``shad_scheldt_dst`` in
+    December 2026): ``end_position`` defaults to ``NA``. The source of every
+    value is stored in the ``event_sources`` attribute, and the unit of
+    ``pressure`` (derived from the ETN label) in the ``pressure_unit`` attribute.
 
     A tag attached to several animals of ``project`` raises an error: pass
     ``animals`` restricted to the right animal.

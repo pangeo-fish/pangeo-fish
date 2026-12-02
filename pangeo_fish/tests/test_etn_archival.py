@@ -76,9 +76,10 @@ def etn_root(tmp_path):
         "release_latitude": np.nan,
         "recapture_date_time": pd.NaT,
     }
-    # the ETN animals table has duplicated rows
+    # the ETN animals table has duplicated rows; archival projects are in
+    # archival/animals (acoustic/animals before 2026, see test_read_etn_animals_layouts)
     animals = pd.DataFrame([animal, animal, second])
-    path = tmp_path / "acoustic" / "animals"
+    path = tmp_path / "archival" / "animals"
     path.mkdir(parents=True)
     animals.to_parquet(path / "part-0.parquet", index=False)
 
@@ -100,6 +101,32 @@ def etn_root(tmp_path):
 def test_read_etn_animals(etn_root):
     animals = read_etn_animals(etn_root)
     assert len(animals) == 2
+
+
+def test_read_etn_animals_layouts(etn_root, tmp_path):
+    archival = pd.read_parquet(f"{etn_root}/archival/animals/part-0.parquet")
+    acoustic = archival.iloc[[0]].assign(
+        animal_id=5, animal_project_code="acoustic_project", tag_serial_number="B1"
+    )
+
+    # current layout: rows of both files, duplicates across the files removed
+    path = tmp_path / "acoustic" / "animals"
+    path.mkdir(parents=True)
+    pd.concat([acoustic, archival.iloc[[0]]]).to_parquet(
+        path / "part-0.parquet", index=False
+    )
+    animals = read_etn_animals(etn_root)
+    assert sorted(animals["animal_id"]) == [1, 2, 5]
+
+    # layout before 2026: everything in acoustic/animals
+    old = tmp_path / "old"
+    (old / "acoustic" / "animals").mkdir(parents=True)
+    archival.to_parquet(old / "acoustic" / "animals" / "part-0.parquet", index=False)
+    animals = read_etn_animals(str(old))
+    assert sorted(animals["animal_id"]) == [1, 2]
+
+    with pytest.raises(FileNotFoundError, match="no ETN animals table"):
+        read_etn_animals(str(tmp_path / "empty"))
 
 
 @pytest.mark.parametrize(
