@@ -59,6 +59,14 @@ from pangeo_fish.io import (
     save_html_hvplot,
 )
 from pangeo_fish.pdf import combine_emission_pdf, normal
+from pangeo_fish.sigma import (
+    DEFAULT_SIGMA_MIN_KM,
+    SIGMA_UNITS,
+    length_to_km,
+    lengths_to_km,
+    parameters_in_km,
+    unit_keys,
+)
 from pangeo_fish.storage import _with_dggs_attrs
 from pangeo_fish.tags import (
     adapt_model_time,
@@ -66,8 +74,8 @@ from pangeo_fish.tags import (
     select_end_event,
     to_time_slice,
 )
-from pangeo_fish.utils import ellipsoid_params as _ellipsoid_params
 from pangeo_fish.utils import (
+    authalic_radius,
     ellipsoid_radius,
     haversine_distance,
     temporal_resolution,
@@ -2182,6 +2190,7 @@ def _get_predictor_factory(
                 weights_threshold=1e-8,
                 pad_kwargs={"mode": "constant", "constant_value": 0},
                 optimize_convolution=True,
+                ellipsoid=ellipsoid,
             )
         elif conv_method == "LargeHealpixConv":
             predictor = curry(
@@ -2271,32 +2280,10 @@ def _authalic_radius(ellipsoid=None) -> pint.Quantity:
     """Radius of the sphere with the same area as ``ellipsoid``.
 
     HEALPix cells have equal areas on this sphere, so it is the radius to use
-    for cell sizes (unlike :py:func:`earth_radius_from_ellipsoid`, which gives
-    the semi-major axis as a bound for displacements).
+    for cell sizes and for the conversion of ``sigma`` between km and radians (see
+    :py:func:`pangeo_fish.utils.authalic_radius`).
     """
-    params = _ellipsoid_params(ellipsoid)
-
-    if "radius" in params:
-        return ureg.Quantity(float(params["radius"]), "m").to("km")
-
-    a = params.get("semimajor_axis")
-    if a is None:
-        raise ValueError(f"cannot determine the Earth radius from {ellipsoid!r}")
-    a = float(a)
-    if params.get("inverse_flattening") is not None:
-        f = 1 / float(params["inverse_flattening"])
-    elif params.get("semiminor_axis") is not None:
-        f = 1 - float(params["semiminor_axis"]) / a
-    else:
-        raise ValueError(f"cannot determine the flattening of {ellipsoid!r}")
-
-    e2 = f * (2 - f)
-    if e2 == 0:
-        return ureg.Quantity(a, "m").to("km")
-    e = np.sqrt(e2)
-    # authalic latitude factor q at the pole (Snyder 1987, eq. 3-12)
-    q_p = (1 - e2) * (1 / (1 - e2) + np.log((1 + e) / (1 - e)) / (2 * e))
-    return ureg.Quantity(a * np.sqrt(q_p / 2), "m").to("km")
+    return ureg.Quantity(authalic_radius(ellipsoid), "m").to("km")
 
 
 def _healpix_resolution_radians(level: int) -> float:
@@ -2314,56 +2301,49 @@ def _grid_resolution_radians(ds: xr.Dataset) -> xr.DataArray:
     )
 
 
+def _time_step_seconds(ds: xr.Dataset) -> float:
+    """The time step of ``ds`` (the interval of its ``time`` coordinate), in seconds."""
+    timedelta = temporal_resolution(ds["time"]).pint.quantify().pint.to("s")
+    return float(timedelta.pint.magnitude)
+
+
+def _time_step_seconds_or_none(ds: xr.Dataset) -> float | None:
+    """The time step of ``ds`` in seconds, or None when its times are not regular."""
+    if "time" not in ds.dims or ds.sizes["time"] < 3:
+        return None
+    try:
+        return _time_step_seconds(ds)
+    except Exception:
+        return None
+
+
 def _get_max_sigma(
     ds: xr.Dataset,
-    earth_radius: pint.Quantity | None,
     adjustment_factor: float,
     maximum_speed: pint.Quantity,
-    as_radians: bool,
 ) -> float:
-    if earth_radius is None:
-        earth_radius = _earth_radius_from_grid(ds)
-    earth_radius_ = xr.DataArray(earth_radius, dims=None)
+    """Upper bound of sigma, in km per time step.
 
+    The distance the fish covers in one time step at ``maximum_speed``, times
+    ``adjustment_factor``. No radius is involved: sigma is a distance.
+    """
     timedelta = temporal_resolution(ds["time"]).pint.quantify().pint.to("h")
-    grid_resolution = earth_radius_ * _grid_resolution_radians(ds)
-
     maximum_speed_ = xr.DataArray(maximum_speed, dims=None).pint.to("km / h")
-    if as_radians:
-        max_grid_displacement = (
-            maximum_speed_ * timedelta * adjustment_factor / earth_radius_
-        )
-    else:  # in pixels
-        max_grid_displacement = (
-            maximum_speed_ * timedelta * adjustment_factor / grid_resolution
-        )
-    max_sigma = max_grid_displacement.pint.to("dimensionless").pint.magnitude
+    max_sigma = (maximum_speed_ * timedelta * adjustment_factor).pint.to("km")
 
-    return max_sigma.item()
+    return max_sigma.pint.magnitude.item()
 
 
 def _get_speed(
     ds: xr.Dataset,
     sigma: float,
-    earth_radius: pint.Quantity | None,
     adjustment_factor: float,
-    as_radians: bool,
 ) -> pint.Quantity:
-    if earth_radius is None:
-        earth_radius = _earth_radius_from_grid(ds)
-    earth_radius_ = xr.DataArray(earth_radius, dims=None)
-
+    """The speed, in km / h, whose displacement in one time step is ``sigma`` (km)."""
     timedelta = temporal_resolution(ds["time"]).pint.quantify().pint.to("h")
+    sigma_ = xr.DataArray(ureg.Quantity(sigma, "km"), dims=None)
 
-    if as_radians:
-        # sigma = speed * dt * adj / R
-        max_speed = sigma * earth_radius_ / (timedelta * adjustment_factor)
-    else:  # sigma en pixels
-        # sigma = speed * dt * adj / (R * res)
-        grid_resolution = earth_radius_ * _grid_resolution_radians(ds)
-        max_speed = sigma * grid_resolution / (timedelta * adjustment_factor)
-
-    return max_speed.pint.to("km / h")
+    return (sigma_ / (timedelta * adjustment_factor)).pint.to("km / h")
 
 
 def _check_emission_mass(ds: xr.Dataset, variable: str = "pdf") -> None:
@@ -2401,6 +2381,11 @@ def _check_emission_mass(ds: xr.Dataset, variable: str = "pdf") -> None:
     )
 
 
+#: Upper bound of sigma (km) when it is fitted on the final position: 0.01 rad, the
+#: bound of the versions that took radians, on the authalic sphere of WGS84.
+_FINAL_MAX_SIGMA_KM = 63.71
+
+
 def optimize_pdf(
     *,
     ds: xr.Dataset,
@@ -2409,6 +2394,7 @@ def optimize_pdf(
     maximum_speed: pint.Quantity,
     tolerance: float,
     earth_radius: pint.Quantity | None = None,
+    sigma_min: float | pint.Quantity = DEFAULT_SIGMA_MIN_KM,
     dims: list[str] = ["cells"],
     conv_method: str = "FFTConv",
     ellipsoid: str = None,
@@ -2438,12 +2424,18 @@ def optimize_pdf(
          Truncating factor for convolution process
      maximum_speed : pint.Quantity
          Maximum fish's velocity
-     tolerance : float
-         Tolerance level for the optimised parameter search computation
+     tolerance : float or pint.Quantity
+         Tolerance of the search for sigma, in km (a ``pint`` length is accepted).
+         The tolerance of the versions that searched sigma in radians
+         (``1e-6`` rad) is about 0.0064 km.
      earth_radius : pint.Quantity, optional
-         Radius of the Earth used for distance calculations. By default it is
-         derived from the ``ellipsoid`` of the HEALPix grid (the DGGS attributes
-         of ``cell_ids``), see :py:func:`earth_radius_from_ellipsoid`.
+         Ignored (a ``FutureWarning`` is emitted): sigma is a distance in km and
+         the search needs no radius.
+     sigma_min : float or pint.Quantity, default: 0.6371
+         Lower bound of the search for sigma, in km (a ``pint`` length is
+         accepted). The default is ``1e-4`` rad, the lower bound of the versions
+         that searched sigma in radians, on the authalic sphere of WGS84. Below it
+         no movement can be resolved at the grid levels used for tags.
      dims : list of str, default: ["cells"]
          The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``
     conv_method : str, default "FFTConv"
@@ -2464,7 +2456,8 @@ def optimize_pdf(
      final : bool, default: False
          If True, optimize sigma by matching the predicted final state to the
          observed final position (``score_final_pos``) instead of the standard
-         forward log-likelihood. Not currently supported together with
+         forward log-likelihood. The upper bound of sigma is then 63.71 km per
+         time step (0.01 rad). Not currently supported together with
          multi-sigma optimization (``predictor_index`` in ``ds``).
     single_behav : bool, default: True
         Only used in multi-sigma mode when not multivariate. If False, one sigma
@@ -2480,7 +2473,7 @@ def optimize_pdf(
         In multi-sigma mode, ``ds.attrs["sigma_bounds"]`` (set by
         :py:func:`stamp_parameter_indices_from_mask`) gives a maximum speed per
         predictor value; every predictor value in the data needs an entry.
-        Without it, every behaviour is searched between ``1e-4`` and the bound
+        Without it, every behaviour is searched between ``sigma_min`` and the bound
         derived from ``maximum_speed``.
         The sigmas are numbered by ``predictor_index``, whose values must be
         exactly ``0, 1, ..., K-1`` (see :py:func:`stamp_parameter_indices_from_mask`);
@@ -2500,8 +2493,8 @@ def optimize_pdf(
         is emitted and ``params["optimizer"]["success"]`` is False.
     multivariate_xtol : float, optional
         Only with ``multivariate=True``. Tolerance of the line searches on the
-        sigmas (absolute, in radians). It does not decide when the search stops.
-        Defaults to ``tolerance``.
+        sigmas (absolute, in km, or a ``pint`` length). It does not decide when the
+        search stops. Defaults to ``tolerance``.
     multivariate_ftol : float, default: 1e-4
         Only with ``multivariate=True``. The search stops when the objective
         changes by less than this relative amount between two iterations: this
@@ -2520,10 +2513,24 @@ def optimize_pdf(
      -------
      params : dict
          A dictionary containing the optimization results (mainly, the sigma value of the Brownian movement model).
+         ``sigma`` is a list of distances in km per time step, with
+         ``sigma_units`` (``"km"``), ``time_step_seconds`` (the interval of the
+         ``time`` coordinate of ``ds``) and ``sigma_km_per_day`` (``sigma *
+         sqrt(1 day / time step)``, a speed that does not depend on the time step).
          With ``multivariate=True``, the entry ``"optimizer"`` holds ``success``
          (whether the optimiser reached its tolerance), ``nfev`` and ``message``.
     """
     predictor_index = "predictor_index"
+
+    if earth_radius is not None:
+        warnings.warn(
+            "earth_radius is ignored: sigma is in km and needs no radius; the "
+            "conversion to angles uses the authalic radius of the grid ellipsoid.",
+            FutureWarning,
+            stacklevel=2,
+        )
+    tolerance_km = length_to_km(tolerance, "tolerance", warn_small=False)
+    sigma_min_km = length_to_km(sigma_min, "sigma_min", stacklevel=3)
 
     if final and predictor_index in ds:
         raise NotImplementedError(
@@ -2542,36 +2549,30 @@ def optimize_pdf(
 
     if "cells" in ds.dims:
         ds = to_healpix(ds)
-        as_radians = True
     else:
         raise ValueError("dims must be ['cells'], ['x','y'] is not used anymore")
-        as_radians = False
     if ellipsoid is None:
         info = getattr(ds.dggs, "grid_info", None)
         ellipsoid = getattr(info, "ellipsoid", None) or ds["cell_ids"].attrs.get(
             "ellipsoid"
         )
 
-    max_sigma = _get_max_sigma(
-        ds, earth_radius, adjustment_factor, maximum_speed, as_radians
-    )
+    max_sigma = _get_max_sigma(ds, adjustment_factor, maximum_speed)
     if final:
-        max_sigma = 0.01
+        max_sigma = _FINAL_MAX_SIGMA_KM
     sigma_bounds_dict = None
     if "predictor_index" in ds:
         speed_bounds_dict = ds.attrs.get("sigma_bounds", None)
         if speed_bounds_dict is None:
-            # no per-behaviour bounds: every behaviour uses (1e-4, max_sigma),
+            # no per-behaviour bounds: every behaviour uses (sigma_min, max_sigma),
             # derived from ``maximum_speed`` like the single-sigma case
             pass
         else:
             sigma_bounds_dict = {}
             for i in speed_bounds_dict.keys():
                 maximum_speed_i = speed_bounds_dict[i][1]
-                max_sigma_i = _get_max_sigma(
-                    ds, earth_radius, adjustment_factor, maximum_speed_i, as_radians
-                )
-                sigma_bounds_dict[i] = (1e-4, max_sigma_i)
+                max_sigma_i = _get_max_sigma(ds, adjustment_factor, maximum_speed_i)
+                sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
 
     # The largest sigma the optimiser can try bounds the convolution kernel.
     largest_sigma = max(
@@ -2594,8 +2595,8 @@ def optimize_pdf(
 
     optimizer = EagerBoundsSearch(
         estimator,
-        (1e-4, max_sigma),
-        optimizer_kwargs={"disp": 3, "xtol": tolerance},
+        (sigma_min_km, max_sigma),
+        optimizer_kwargs={"disp": 3, "xtol": tolerance_km},
         sigma_bounds=sigma_bounds_dict,
     )
 
@@ -2606,7 +2607,13 @@ def optimize_pdf(
             ds,
             predictor_index,
             maxfev=multivariate_maxfev,
-            xtol=multivariate_xtol,
+            xtol=(
+                None
+                if multivariate_xtol is None
+                else length_to_km(
+                    multivariate_xtol, "multivariate_xtol", warn_small=False
+                )
+            ),
             ftol=multivariate_ftol,
         )
     elif predictor_index in ds:
@@ -2618,6 +2625,7 @@ def optimize_pdf(
 
     params = optimized.to_dict()  # type: dict
     params = _update_params_dict(factory=predictor_factory, params=params)
+    params.update(unit_keys(params["sigma"], _time_step_seconds(ds)))
     if multivariate and predictor_index in ds:
         result = optimizer.multivariate_result
         params["optimizer"] = {
@@ -2632,6 +2640,7 @@ def optimize_pdf(
         | {
             "max_sigma": max_sigma,
             "sigma": params["sigma"],
+            "sigma_units": SIGMA_UNITS,
             "predictor_factory": params["predictor_factory"],
         }
     )
@@ -2861,6 +2870,14 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
                 "cell_ids"
             ].attrs.get("ellipsoid")
 
+    # sigma in km: parameters of earlier versions (radians) are converted here
+    params = parameters_in_km(
+        params,
+        ellipsoid,
+        time_step=_time_step_seconds_or_none(emission),
+        where=f"the parameters of {target_root}",
+    )
+
     # one sigma value: every time step uses the same predictor
     if len(params["sigma"]) == 1:
         emission = emission.assign(
@@ -3021,7 +3038,11 @@ def compute_states(
     -------
     states : xarray.Dataset
         The positional temporal probabilities. In case of multi-sigma
-        optimization, it also adds the variable "sigma".
+        optimization, it also adds the variable "sigma" (km per time step,
+        with the attribute ``units: "km"``; a ``sigma`` variable without
+        ``units``, in a store written by an earlier version, is in radians, see
+        :py:func:`pangeo_fish.sigma.sigma_variable_in_km`). The attributes
+        ``sigma`` and ``sigma_units`` give the sigma values of the run.
 
     See Also
     --------
@@ -3038,7 +3059,9 @@ def compute_states(
         states.to_dataset()
         .chunk(chunks)
         .assign_attrs(
-            emission.attrs | _get_package_versions() | {"sigma": params["sigma"]}
+            emission.attrs
+            | _get_package_versions()
+            | {"sigma": params["sigma"], "sigma_units": SIGMA_UNITS}
         )
     )  # type: xr.Dataset
 
@@ -3049,7 +3072,13 @@ def compute_states(
             for group_indices in emission.groupby("predictor_index").groups.values()
         ]
         sigma_var = _compute_sigma_var(sigma_indices, params["sigma"])
-        states = states.assign(sigma=("time", sigma_var))
+        states = states.assign(
+            sigma=(
+                "time",
+                sigma_var,
+                {"units": SIGMA_UNITS, "long_name": "movement scale per time step"},
+            )
+        )
 
     states = _with_dggs_attrs(states)
 
@@ -3805,7 +3834,8 @@ def stamp_parameter_indices_from_mask(
         Stored as ``attrs["sigma_bounds"]`` (not set if omitted).
         :py:func:`optimize_pdf` turns each maximum
         speed into the upper bound of that behaviour's sigma; the minimum speed is not
-        used (the lower bound is always ``1e-4``). If omitted, every behaviour uses the
+        used (the lower bound is the ``sigma_min`` of ``optimize_pdf``, 0.6371 km by
+        default). If omitted, every behaviour uses the
         bound derived from ``maximum_speed``.
     Returns
     -------
@@ -3854,6 +3884,7 @@ def create_parameters(
     save_parameters=False,
     storage_options=None,
     target_root=".",
+    time_step=None,
 ):
     """
     Create a parameters dictionary compatible with pangeo-fish and
@@ -3861,8 +3892,15 @@ def create_parameters(
 
     Parameters
     ----------
-    sigma : list[float]
-        List of sigma values.
+    sigma : list[float] or pint.Quantity
+        List of sigma values: the distance in km that the fish moves in one time
+        step (the standard deviation of the Gaussian step, along one axis). A bare
+        number is in km (below 0.1 km a
+        :py:class:`~pangeo_fish.sigma.SigmaUnitsWarning` says that it is probably
+        radians, the unit of earlier versions); a ``pint`` length is converted to
+        km; a ``pint`` angle is refused (convert it with ``sigma_km = sigma_rad *
+        R``, ``R`` being about 6371 km). The parameters carry ``sigma_units``
+        (``"km"``).
     sigma_indices : list[list[int]], optional
         Time indices associated with each sigma. If None, they are computed
         from ``predictor_indices``. Takes precedence over ``predictor_indices``.
@@ -3891,12 +3929,19 @@ def create_parameters(
         Storage options for S3.
     target_root : str, default="."
         Output directory.
+    time_step : timedelta-like, pint.Quantity or number, optional
+        The length of the time step that ``sigma`` is a distance per (a number is
+        in seconds). When given, the parameters carry ``time_step_seconds`` and
+        ``sigma_km_per_day`` (``sigma * sqrt(1 day / time step)``, a speed that
+        does not depend on the time step). ``hand_test_parameter`` takes it from
+        the emission.
 
     Returns
     -------
     dict
         Parameters dictionary.
     """
+    sigma = lengths_to_km(sigma, "sigma", stacklevel=3)
     if class_name == "Foscat1DHealpix":
         raise ValueError(
             'class_name "Foscat1DHealpix" has been removed together with the foscat '
@@ -3957,6 +4002,7 @@ def create_parameters(
         )
     params = {
         "sigma": sigma,
+        **unit_keys(sigma, time_step),
         "sigma_indices": sigma_indices,
         "predictors": predictors,
         "predictor_factory": predictor_factory,
@@ -3970,7 +4016,7 @@ def create_parameters(
 
 def hand_test_parameter(
     emission: xr.Dataset = None,
-    sigma_tested: list = [0.004],
+    sigma_tested: list = [25.0],
     sigma_indices: list[list[int]] = None,
     single_behav=True,
     Conv_method: str = "FFTGaussian1DHealpix",
@@ -3995,8 +4041,10 @@ def hand_test_parameter(
     emission : xr.Dataset, optional
         Emission dataset to use. If None (default), it is loaded from
         the combined emission of the run ``target_root``.
-    sigma_tested : list[float], default=[0.004]
-        List of sigma values to test.
+    sigma_tested : list[float] or pint.Quantity, default=[25.0]
+        List of sigma values to test, in km per time step (see
+        :py:func:`create_parameters`). The parameters carry the time step of the
+        emission.
     sigma_indices : list[list[int]], optional
         Time indices associated with each sigma. If None, they are computed
         from ``predictor_indices``. Takes precedence over ``predictor_indices``.
@@ -4070,6 +4118,7 @@ def hand_test_parameter(
         ),
         n_steps=n_steps,
         single_behav=single_behav,
+        time_step=_time_step_seconds_or_none(emission),
         class_name=Conv_method,
         target_root=saving_run,
         save_parameters=True,

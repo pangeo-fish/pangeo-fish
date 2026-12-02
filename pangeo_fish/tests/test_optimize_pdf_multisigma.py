@@ -17,7 +17,13 @@ from pangeo_fish.helpers import (
     optimize_pdf,
     stamp_parameter_indices_from_mask,
 )
+from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km as sigma_rad_to_km
 from pangeo_fish.hmm.optimize import OptimizationNotConvergedWarning
+from pangeo_fish.sigma import DEFAULT_SIGMA_MIN_KM
+
+# sigma and the tolerances are in km: the radians of the former tests, on the
+# authalic radius of WGS84
+KM = float(sigma_rad_to_km(1.0, "WGS84"))
 
 # the optimiser may try sigmas smaller than a cell near the lower bound
 pytestmark = pytest.mark.filterwarnings("ignore:sigma .* is below half a pixel")
@@ -75,7 +81,7 @@ def emission(cells):
 
 
 def _optimize(ds, **kwargs):
-    kwargs.setdefault("tolerance", 1e-3)
+    kwargs.setdefault("tolerance", 1e-3 * KM)
     return optimize_pdf(
         ds=ds,
         adjustment_factor=5,
@@ -107,9 +113,11 @@ def test_multi_sigma_without_sigma_bounds(emission, kwargs):
     sigmas = np.atleast_1d(params["sigma"])
     assert sigmas.size >= 2
     assert np.all(np.isfinite(sigmas))
-    # 60 km/day over 1 day, times the adjustment factor 5, on the WGS84 semi-major axis
-    upper = 5 * 60.0 / 6378.137
-    assert np.all((sigmas >= 1e-4 * (1 - 1e-6)) & (sigmas <= upper * (1 + 1e-6)))
+    # 60 km/day over 1 day, times the adjustment factor 5
+    upper = 5 * 60.0
+    assert np.all(
+        (sigmas >= DEFAULT_SIGMA_MIN_KM * (1 - 1e-6)) & (sigmas <= upper * (1 + 1e-6))
+    )
 
 
 class _Stop(Exception):
@@ -132,9 +140,9 @@ def captured_search(monkeypatch):
     return captured
 
 
-# speed over 1 day, times the adjustment factor 5, on the WGS84 semi-major axis
+# speed over 1 day, times the adjustment factor 5: a distance in km
 def _upper(speed_km_per_day):
-    return 5 * speed_km_per_day / 6378.137
+    return 5 * speed_km_per_day
 
 
 def test_bounds_without_sigma_bounds(emission, captured_search):
@@ -147,7 +155,7 @@ def test_bounds_without_sigma_bounds(emission, captured_search):
 
     assert captured_search["sigma_bounds"] is None
     lower, upper = captured_search["param_bounds"]
-    assert lower == 1e-4
+    assert lower == DEFAULT_SIGMA_MIN_KM
     np.testing.assert_allclose(upper, _upper(60.0), rtol=1e-6)
 
 
@@ -168,7 +176,7 @@ def test_bounds_from_sigma_bounds(emission, captured_search):
     assert set(sigma_bounds) == {0, 1}
     for key, speed in [(0, 60.0), (1, 2.0)]:
         lower, upper = sigma_bounds[key]
-        assert lower == 1e-4
+        assert lower == DEFAULT_SIGMA_MIN_KM
         np.testing.assert_allclose(upper, _upper(speed), rtol=1e-6)
 
 
@@ -278,7 +286,7 @@ def test_multivariate_options_and_convergence_are_reported(two_regimes):
     ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
 
     params, _ = _optimize(
-        ds, multivariate=True, multivariate_maxfev=300, multivariate_xtol=1e-2
+        ds, multivariate=True, multivariate_maxfev=300, multivariate_xtol=1e-2 * KM
     )
 
     assert params["optimizer"]["success"] is True
@@ -332,12 +340,12 @@ def test_multivariate_is_not_worse_than_one_sigma_end_to_end(two_regimes, tmp_pa
     run_two = runstore.run_path(tmp_path / "p.zarr", "T", "two")
 
     single, _ = _optimize(
-        two_regimes, save_parameters=True, target_root=run_single, tolerance=1e-6
+        two_regimes, save_parameters=True, target_root=run_single, tolerance=1e-6 * KM
     )
     two, _ = _optimize(
         ds,
         multivariate=True,
-        tolerance=1e-6,
+        tolerance=1e-6 * KM,
         save_parameters=True,
         target_root=run_two,
     )
@@ -413,9 +421,11 @@ def test_states_and_tracks_refuse_predictor_index_that_does_not_match_the_sigmas
 
 def test_create_parameters_refuses_predictor_index_that_is_not_0_to_k_minus_1():
     with pytest.raises(ValueError, match="0..1"):
-        create_parameters(sigma=[1e-3, 2e-3], predictor_indices=[1, 1, 2, 2])
+        create_parameters(sigma=[1e-3 * KM, 2e-3 * KM], predictor_indices=[1, 1, 2, 2])
 
-    params = create_parameters(sigma=[1e-3, 2e-3], predictor_indices=[0, 0, 1, 1])
+    params = create_parameters(
+        sigma=[1e-3 * KM, 2e-3 * KM], predictor_indices=[0, 0, 1, 1]
+    )
     assert params["sigma_indices"] == [[0, 1], [2, 3]]
 
 
@@ -471,11 +481,11 @@ def test_single_behav_false_one_sigma_per_segment_numbered_in_order(emission, tm
 def test_create_parameters_per_segment_requires_segments_numbered_in_order():
     with pytest.raises(ValueError, match="single_behav=False.*numbered 0, 1"):
         create_parameters(
-            sigma=[1e-3] * 4, predictor_indices=[0, 1, 0, 1], single_behav=False
+            sigma=[1e-3 * KM] * 4, predictor_indices=[0, 1, 0, 1], single_behav=False
         )
     # one sigma per value is fine
     params = create_parameters(
-        sigma=[1e-3, 2e-3], predictor_indices=[0, 1, 0, 1], single_behav=True
+        sigma=[1e-3 * KM, 2e-3 * KM], predictor_indices=[0, 1, 0, 1], single_behav=True
     )
     assert params["sigma_indices"] == [[0, 2], [1, 3]]
 
@@ -552,14 +562,16 @@ def test_multivariate_options_reach_scipy(two_regimes, monkeypatch):
     monkeypatch.setattr(scipy.optimize, "minimize", recording_minimize)
     ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
 
-    _optimize(ds, multivariate=True, multivariate_ftol=1e-1, multivariate_xtol=5e-3)
-    _optimize(ds, multivariate=True, tolerance=1e-3)
+    _optimize(
+        ds, multivariate=True, multivariate_ftol=1e-1, multivariate_xtol=5e-3 * KM
+    )
+    _optimize(ds, multivariate=True, tolerance=1e-3 * KM)
 
     assert seen[0]["ftol"] == 1e-1
-    assert seen[0]["xtol"] == 5e-3
+    assert seen[0]["xtol"] == pytest.approx(5e-3 * KM)
     assert seen[0]["maxfev"] == 400
     assert seen[1]["ftol"] == 1e-4
-    assert seen[1]["xtol"] == 1e-3
+    assert seen[1]["xtol"] == pytest.approx(1e-3 * KM)
 
 
 def test_multivariate_warning_reports_the_optimiser_message(two_regimes):
@@ -588,7 +600,7 @@ def test_multivariate_default_budget_scales_with_the_number_of_sigmas(two_regime
     with warnings.catch_warnings():
         warnings.simplefilter("error", OptimizationNotConvergedWarning)
         params, _ = _optimize(
-            ds, multivariate=True, tolerance=1e-6, multivariate_ftol=1e-8
+            ds, multivariate=True, tolerance=1e-6 * KM, multivariate_ftol=1e-8
         )
 
     assert len(params["sigma"]) == 3
@@ -613,7 +625,7 @@ def test_sigma_count_mismatch_is_reported_as_such(fitted_run, tmp_path):
             ds=shifted, target_root=run, chunks={"time": 1, "cells": -1}, save=False
         )
     with pytest.raises(ValueError, match=r"number of sigmas \(3\)"):
-        create_parameters(sigma=[1e-3] * 3, predictor_indices=[0, 0, 1, 1])
+        create_parameters(sigma=[1e-3 * KM] * 3, predictor_indices=[0, 0, 1, 1])
 
 
 def test_joint_search_logs_each_evaluation_at_debug_level(two_regimes, caplog):

@@ -305,7 +305,7 @@ class EagerBoundsSearch:
             :py:class:`OptimizationNotConvergedWarning` is emitted.
         xtol : float, optional
             Tolerance of the line searches on the sigmas (an absolute tolerance
-            on the sigmas, in radians). It does not decide when the search stops.
+            on the sigmas, in km). It does not decide when the search stops.
             Defaults to ``optimizer_kwargs["xtol"]``.
         ftol : float, optional
             Relative change of the objective between two iterations below which
