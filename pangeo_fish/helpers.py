@@ -2415,8 +2415,9 @@ def optimize_pdf(
     final: bool = False,
     single_behav: bool = True,
     multivariate: bool = False,
-    multivariate_maxfev: int = 200,
-    multivariate_tolerance: float | None = None,
+    multivariate_maxfev: int | None = None,
+    multivariate_xtol: float | None = None,
+    multivariate_ftol: float = 1e-4,
     save_parameters=False,
     storage_options: dict = None,
     target_root=".",
@@ -2488,18 +2489,24 @@ def optimize_pdf(
         ``0, 1, ..., K-1`` in time order: the filter, ``compute_states`` and the
         Viterbi decoder select the sigma by the value of ``predictor_index``, not
         by the segment. Any other layout raises a ``ValueError``.
-    multivariate_maxfev : int, default: 200
+    multivariate_maxfev : int, optional
         Only with ``multivariate=True``. Maximum number of evaluations of the
         joint log-likelihood (each one runs the filter over the whole sequence).
-        The search starts every sigma from the optimum of a single sigma fitted on
-        the whole sequence; with two sigmas on a 36-step track it converged
-        in about 130 evaluations (tolerance ``1e-6``, see ``multivariate_tolerance``).
-        If the limit is reached, a
+        Defaults to 200 per sigma: starting every sigma from the single-sigma
+        optimum, a 36-step track needed about 130 evaluations for two sigmas and
+        300 or more for three to five. When the optimiser stops for another reason
+        than its tolerance, a
         :py:class:`~pangeo_fish.hmm.optimize.scipy.OptimizationNotConvergedWarning`
         is emitted and ``params["optimizer"]["success"]`` is False.
-    multivariate_tolerance : float, optional
-        Only with ``multivariate=True``. Tolerance of the sigmas in the joint
-        search. Defaults to ``tolerance``.
+    multivariate_xtol : float, optional
+        Only with ``multivariate=True``. Tolerance of the line searches on the
+        sigmas (absolute, in radians). It does not decide when the search stops.
+        Defaults to ``tolerance``.
+    multivariate_ftol : float, default: 1e-4
+        Only with ``multivariate=True``. The search stops when the objective
+        changes by less than this relative amount between two iterations: this
+        is the convergence criterion (``1e-4`` of a log-likelihood of a few
+        hundred is a few hundredths).
      save_parameters : bool, default: False
          Whether to store the results as the ``parameters`` attribute of the run
      target_root : str, default: "."
@@ -2526,7 +2533,8 @@ def optimize_pdf(
 
     ds = ds.compute()
     _check_emission_mass(ds)
-    if predictor_index in ds:
+    # a single value (even one that is not 0) is one sigma, as before
+    if predictor_index in ds and np.unique(ds[predictor_index].values).size > 1:
         _check_predictor_index(
             ds[predictor_index].values,
             segments=not multivariate and not single_behav,
@@ -2598,7 +2606,8 @@ def optimize_pdf(
             ds,
             predictor_index,
             maxfev=multivariate_maxfev,
-            xtol=multivariate_tolerance,
+            xtol=multivariate_xtol,
+            ftol=multivariate_ftol,
         )
     elif predictor_index in ds:
         optimized, sigma_indices = optimizer.fit_multiple_single_parameters(
@@ -2609,7 +2618,7 @@ def optimize_pdf(
 
     params = optimized.to_dict()  # type: dict
     params = _update_params_dict(factory=predictor_factory, params=params)
-    if multivariate and predictor_index in ds and not final:
+    if multivariate and predictor_index in ds:
         result = optimizer.multivariate_result
         params["optimizer"] = {
             "success": bool(result.success),
@@ -2648,8 +2657,8 @@ def _check_predictor_index(values, *, n_sigma=None, segments=False):
     values : array-like of int
         The ``predictor_index`` of the emission, one value per time step.
     n_sigma : int, optional
-        The number of sigmas to apply. If None (before a fit), the number of
-        sigmas is the number of distinct values.
+        The number of sigmas of the parameters (when they exist already). If
+        None (before a fit), the number of sigmas is the number of distinct values.
     segments : bool, default: False
         The sigmas are fitted per continuous segment (``single_behav=False``):
         the segments must then be numbered ``0, 1, ...`` in time order.
@@ -2667,21 +2676,8 @@ def _check_predictor_index(values, *, n_sigma=None, segments=False):
         raise ValueError(
             f"predictor_index must hold integers, got {np.unique(values).tolist()}."
         )
-    unique = np.unique(values).astype(int).tolist()
-    n_expected = len(unique) if n_sigma is None else n_sigma
-    if unique != list(range(n_expected)):
-        what = (
-            f"exactly the integers 0..{n_expected - 1}, each used at least once"
-            if n_sigma is None
-            else f"the integers 0..{n_expected - 1} (one per sigma), each used at least once"
-        )
-        raise ValueError(
-            f"predictor_index must hold {what}: the value selects the sigma by "
-            f"position. Found {unique}. Renumber the behaviours from 0, for example "
-            "with `predictor_index - predictor_index.min()` when the values are "
-            "consecutive."
-        )
-    if segments:
+
+    def check_segments():
         found = [int(values[start]) for start, _ in detect_segments(values)]
         if found != list(range(len(found))):
             raise ValueError(
@@ -2694,6 +2690,34 @@ def _check_predictor_index(values, *, n_sigma=None, segments=False):
                 "segment), or use single_behav=True (one sigma per value) or "
                 "multivariate=True."
             )
+
+    if segments and n_sigma is not None:
+        check_segments()
+    unique = np.unique(values).astype(int).tolist()
+    n_expected = len(unique) if n_sigma is None else n_sigma
+    if unique != list(range(n_expected)):
+        if n_sigma is not None:
+            raise ValueError(
+                f"The number of sigmas ({n_sigma}) does not match the values of "
+                f"predictor_index: it must hold exactly the integers 0..{n_sigma - 1}"
+                f" (the value selects the sigma by position), found {unique}."
+            )
+        gaps = unique != list(range(min(unique), min(unique) + len(unique)))
+        hint = (
+            " The values have gaps: renumber them 0..K-1 (the keys of `sigma_bounds`"
+            " follow the same numbering)."
+            if gaps
+            else " Renumber them from 0, for example with `predictor_index -"
+            " predictor_index.min()` (the keys of `sigma_bounds` follow the same"
+            " numbering)."
+        )
+        raise ValueError(
+            f"predictor_index must hold exactly the integers 0..{n_expected - 1}, "
+            "each used at least once: the value selects the sigma by position. "
+            f"Found {unique}." + hint
+        )
+    if segments:
+        check_segments()
 
 
 def _save_parameters(params, target_root, storage_options=None):
@@ -3913,7 +3937,9 @@ def create_parameters(
     if sigma_indices is None:
         if predictor_indices is not None:
             if len(sigma) > 1:
-                _check_predictor_index(predictor_indices, segments=not single_behav)
+                _check_predictor_index(
+                    predictor_indices, n_sigma=len(sigma), segments=not single_behav
+                )
             sigma_indices = group_sigma_indices(
                 predictor_indices, single_behav=single_behav
             )
@@ -3925,9 +3951,9 @@ def create_parameters(
             )
     if len(sigma) != len(sigma_indices):
         raise ValueError(
-            f"Got {len(sigma)} sigma value(s) for {len(sigma_indices)} sigma index group(s). "
-            "With single_behav=False there must be one sigma per continuous segment; "
-            "use single_behav=True for one sigma per predictor value."
+            f"Got {len(sigma)} sigma value(s) for {len(sigma_indices)} sigma index group(s)"
+            " (one group per predictor value, or per continuous segment when the"
+            " groups are built with single_behav=False)."
         )
     params = {
         "sigma": sigma,

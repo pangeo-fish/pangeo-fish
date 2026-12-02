@@ -1,4 +1,5 @@
 import itertools
+import logging
 
 import dask
 import dask.array as da
@@ -10,6 +11,8 @@ from scipy.special import logsumexp
 
 from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.distributions import gaussian_kernel
+
+logger = logging.getLogger(__name__)
 
 
 def mean_track(X, coords=["latitude", "longitude"]):
@@ -442,6 +445,14 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
 
         # trim to the maximum number of valid neighbours
         K = max(int(in_dom.sum(axis=1).max()), 1)
+        logger.debug(
+            "sigma=%.4g rad | rings=%s | candidates=%s | valid=%s | table ~%.0f MB",
+            sigma,
+            rings,
+            disk.shape[1],
+            K,
+            n * K * (4 + 4) / 1e6,
+        )
         in_dom_s, w_s, loc_s = in_dom_s[:, :K], w_s[:, :K], loc_s[:, :K]
 
         nbr = np.where(in_dom_s, loc_s, np.arange(n)[:, None])

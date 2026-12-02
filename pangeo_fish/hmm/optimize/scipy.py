@@ -1,4 +1,5 @@
 import itertools
+import logging
 import warnings
 
 import more_itertools
@@ -12,6 +13,9 @@ except ImportError:
 
     def track(iterable, **kwargs):
         return iterable
+
+
+logger = logging.getLogger(__name__)
 
 
 class OptimizationNotConvergedWarning(UserWarning):
@@ -263,10 +267,10 @@ class EagerBoundsSearch:
         group_name: str = "predictor_index",
         x0=None,
         method: str = "Powell",
-        maxfev: int = 200,
+        maxfev: int | None = None,
         xtol=None,
         ftol=None,
-        disp: int = 1,
+        disp: int = 0,
     ):
         """Optimize one sigma per predictor value jointly on the whole sequence.
 
@@ -293,14 +297,21 @@ class EagerBoundsSearch:
         method : str, default: "Powell"
             Optimization method passed to ``scipy.optimize.minimize``. Use a
             method that does not require gradients.
-        maxfev : int, default: 200
-            Maximum number of evaluations of the objective. When it is reached
-            before the tolerance, an :py:class:`OptimizationNotConvergedWarning`
-            is emitted.
+        maxfev : int, optional
+            Maximum number of evaluations of the objective. Defaults to 200 per
+            sigma (``200 * K``): the joint search needs about 130 evaluations for
+            two sigmas, and 300 or more for three or more. When the optimiser
+            stops for another reason than its tolerance, an
+            :py:class:`OptimizationNotConvergedWarning` is emitted.
         xtol : float, optional
-            Tolerance on the sigmas. Defaults to ``optimizer_kwargs["xtol"]``.
+            Tolerance of the line searches on the sigmas (an absolute tolerance
+            on the sigmas, in radians). It does not decide when the search stops.
+            Defaults to ``optimizer_kwargs["xtol"]``.
         ftol : float, optional
-            Tolerance on the objective (``scipy`` default if None).
+            Relative change of the objective between two iterations below which
+            the search stops: this is what decides convergence. ``scipy``
+            default (``1e-4``) if None. For the log-likelihood of a sequence of
+            a few hundred in absolute value this is a few hundredths.
         disp : int, default: 0
             Verbosity passed to ``scipy.optimize.minimize``.
 
@@ -320,6 +331,9 @@ class EagerBoundsSearch:
         unique_values = sorted(set(predictor_indices.tolist()))
         self._check_sigma_bounds_cover(unique_values)
         bounds = [self._get_bounds_for_group(v) for v in unique_values]
+        # the filter selects the sigma by position: number the values 0..K-1
+        positions = np.searchsorted(unique_values, predictor_indices)
+        X = X.assign({group_name: ("time", positions.astype(np.int32))})
         if x0 is None:
             # every sigma starts from the single-sigma optimum
             single = self.fit_single_parameter(
@@ -335,6 +349,8 @@ class EagerBoundsSearch:
             x0 = [float(np.clip(single.sigma[0], *b)) for b in bounds]
 
         estimator = self.estimator
+        if maxfev is None:
+            maxfev = 200 * len(unique_values)
         if xtol is None:
             xtol = self.optimizer_kwargs["xtol"]
         if method == "Powell":
@@ -351,7 +367,7 @@ class EagerBoundsSearch:
         def f(sigmas):
             result = estimator.set_params(sigma=list(sigmas)).score(X)
             value = float(result.compute() if hasattr(result, "compute") else result)
-            print(f"sigmas = {sigmas}    score = {result}")
+            logger.debug("sigmas = %s    score = %s", sigmas, value)
             history.append((np.asarray(sigmas, dtype=float), value))
 
             return value
@@ -370,9 +386,10 @@ class EagerBoundsSearch:
         if not result.success:
             warnings.warn(
                 f"The joint optimisation of the sigmas stopped after {result.nfev} "
-                f"evaluations without converging ({result.message}). The sigmas "
-                "returned are the best ones evaluated, not an optimum: raise "
-                "`multivariate_maxfev` or `multivariate_tolerance`.",
+                f"evaluations without converging: {result.message} The sigmas "
+                "returned are the best ones evaluated, not an optimum. If the "
+                "evaluation limit was reached, raise `multivariate_maxfev`; the "
+                "stopping criterion is `multivariate_ftol`.",
                 OptimizationNotConvergedWarning,
                 stacklevel=2,
             )
@@ -467,7 +484,6 @@ class EagerBoundsSearch:
         # of all segments sharing that value. Each segment is initialized with
         # the observed pdf at its first time step.
         unique_values = sorted(set(predictor_indices[start] for start, _ in segments))
-        print(unique_values)
         sigmas = []
         group_indices = []
 
@@ -528,9 +544,6 @@ class EagerBoundsSearch:
                 state_val = float(final_info["state_value"])
                 final_val = float(final_info["final_value"])
                 diff = abs(final_val - state_val)
-                print(
-                    f"sigma {sigma} | final_value={final_val:.6f} | state_value={state_val:.6f} | diff={diff:.3e}"
-                )
                 return diff
 
             if not hasattr(result, "compute"):

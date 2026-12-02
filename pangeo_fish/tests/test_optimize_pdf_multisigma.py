@@ -17,7 +17,7 @@ from pangeo_fish.helpers import (
     optimize_pdf,
     stamp_parameter_indices_from_mask,
 )
-from pangeo_fish.hmm.optimize.scipy import OptimizationNotConvergedWarning
+from pangeo_fish.hmm.optimize import OptimizationNotConvergedWarning
 
 # the optimiser may try sigmas smaller than a cell near the lower bound
 pytestmark = pytest.mark.filterwarnings("ignore:sigma .* is below half a pixel")
@@ -278,7 +278,7 @@ def test_multivariate_options_and_convergence_are_reported(two_regimes):
     ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
 
     params, _ = _optimize(
-        ds, multivariate=True, multivariate_maxfev=300, multivariate_tolerance=1e-2
+        ds, multivariate=True, multivariate_maxfev=300, multivariate_xtol=1e-2
     )
 
     assert params["optimizer"]["success"] is True
@@ -290,7 +290,7 @@ def test_multivariate_warns_when_it_stops_at_the_evaluation_limit(two_regimes):
 
     with pytest.warns(OptimizationNotConvergedWarning, match="multivariate_maxfev"):
         params, _ = _optimize(
-            ds, multivariate=True, multivariate_maxfev=3, multivariate_tolerance=1e-8
+            ds, multivariate=True, multivariate_maxfev=3, multivariate_ftol=1e-12
         )
 
     assert params["optimizer"]["success"] is False
@@ -512,3 +512,114 @@ def test_optimize_pdf_with_sigma_bounds_prints_no_debug_dictionaries(emission, c
 
     out = capsys.readouterr().out
     assert "dictionnaire" not in out
+
+
+@pytest.mark.parametrize("kwargs", FIT_MODES)
+@pytest.mark.parametrize("value", [1, 3])
+def test_single_valued_predictor_index_is_one_sigma(emission, tmp_path, kwargs, value):
+    """A mask that is true on every day gives a predictor_index of all 1: one
+    sigma, as before the validation was added."""
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = emission.assign(
+        predictor_index=("time", np.full(N_STEPS, value, dtype=np.int32))
+    )
+
+    params, _ = _optimize(ds, save_parameters=True, target_root=run, **kwargs)
+
+    assert len(params["sigma"]) == 1
+    with pytest.warns(RuntimeWarning, match="filled with 0"):
+        states = compute_states(
+            ds=ds, target_root=run, chunks={"time": 1, "cells": -1}, save=False
+        )
+    np.testing.assert_allclose(
+        states["states"].sum("cells", skipna=True).values, 1.0, atol=1e-6
+    )
+
+
+def test_multivariate_options_reach_scipy(two_regimes, monkeypatch):
+    """``multivariate_ftol`` (the convergence criterion) and ``multivariate_xtol``
+    (the line-search tolerance) are passed to Powell, and the default evaluation
+    budget is 200 per sigma."""
+    import scipy.optimize
+
+    seen = []
+    original = scipy.optimize.minimize
+
+    def recording_minimize(*args, **kwargs):
+        seen.append(kwargs["options"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(scipy.optimize, "minimize", recording_minimize)
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    _optimize(ds, multivariate=True, multivariate_ftol=1e-1, multivariate_xtol=5e-3)
+    _optimize(ds, multivariate=True, tolerance=1e-3)
+
+    assert seen[0]["ftol"] == 1e-1
+    assert seen[0]["xtol"] == 5e-3
+    assert seen[0]["maxfev"] == 400
+    assert seen[1]["ftol"] == 1e-4
+    assert seen[1]["xtol"] == 1e-3
+
+
+def test_multivariate_warning_reports_the_optimiser_message(two_regimes):
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    with pytest.warns(OptimizationNotConvergedWarning) as record:
+        params, _ = _optimize(ds, multivariate=True, multivariate_maxfev=3)
+
+    message = str(
+        next(
+            r.message
+            for r in record
+            if issubclass(r.category, OptimizationNotConvergedWarning)
+        )
+    )
+    assert params["optimizer"]["message"] in message
+    assert "multivariate_ftol" in message
+
+
+def test_multivariate_default_budget_scales_with_the_number_of_sigmas(two_regimes):
+    """Three sigmas converge with the default evaluation budget, without warning
+    (the budget is 200 per sigma, not 200 in total)."""
+    mask = np.repeat([0, 1, 2], N_TWO_REGIMES // 3)
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=mask)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", OptimizationNotConvergedWarning)
+        params, _ = _optimize(
+            ds, multivariate=True, tolerance=1e-6, multivariate_ftol=1e-8
+        )
+
+    assert len(params["sigma"]) == 3
+    assert params["optimizer"]["success"] is True
+    # more than a budget of 200 in total would allow
+    assert 200 < params["optimizer"]["nfev"] <= 600
+
+
+def test_predictor_index_with_gaps_message_mentions_renumbering_and_bounds(emission):
+    ds = emission.assign(predictor_index=("time", np.array([0, 0, 2, 2], np.int32)))
+
+    with pytest.raises(ValueError, match="gaps.*sigma_bounds"):
+        _optimize(ds)
+
+
+def test_sigma_count_mismatch_is_reported_as_such(fitted_run, tmp_path):
+    run, ds = fitted_run
+    shifted = ds.assign(predictor_index=ds["predictor_index"] + 1)
+
+    with pytest.raises(ValueError, match=r"number of sigmas \(2\)"):
+        compute_states(
+            ds=shifted, target_root=run, chunks={"time": 1, "cells": -1}, save=False
+        )
+    with pytest.raises(ValueError, match=r"number of sigmas \(3\)"):
+        create_parameters(sigma=[1e-3] * 3, predictor_indices=[0, 0, 1, 1])
+
+
+def test_joint_search_logs_each_evaluation_at_debug_level(two_regimes, caplog):
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    with caplog.at_level("DEBUG", logger="pangeo_fish.hmm.optimize.scipy"):
+        _optimize(ds, multivariate=True, multivariate_ftol=1e-1)
+
+    assert any(r.getMessage().startswith("sigmas = ") for r in caplog.records)
