@@ -4,12 +4,14 @@ on:
     branches:
       - "main"
       - "release"
+      - "PRE_RELEASE"
       - "fix/pangeo-notebook-compat"
       - "feat/parameterized-demo-ci"
   pull_request:
     branches:
       - "main"
       - "release"
+      - "PRE_RELEASE"
       - "fix/pangeo-notebook-compat"
   workflow_dispatch: # allows triggering manually
 
