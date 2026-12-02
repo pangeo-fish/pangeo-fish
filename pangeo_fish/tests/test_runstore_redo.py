@@ -1,5 +1,6 @@
 """Deleting a step of a run and what depends on it (``delete_from_step``)."""
 
+import json
 import os
 import warnings
 
@@ -495,11 +496,18 @@ def test_a_plain_folder_is_never_deleted_from(tmp_path):
 # --- an interrupted deletion ----------------------------------------------------------
 
 
-def _stop_at(monkeypatch, name):
-    def stop(*args, **kwargs):
-        raise _Stopped()
+def _stop_at(monkeypatch, name, skip=0):
+    """Stop in ``runstore.<name>`` at its call number ``skip`` (0: the first call)."""
+    calls = []
+    original = getattr(runstore, name)
 
-    monkeypatch.setattr(runstore, name, stop)
+    def maybe(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > skip:
+            raise _Stopped()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runstore, name, maybe)
     return monkeypatch.undo
 
 
@@ -512,7 +520,8 @@ def test_interrupted_deletion_is_invisible_and_is_finished(
 ):
     project, run = _full_run(tmp_path)
     runstore.index_project(project)
-    undo = _stop_at(monkeypatch, point)
+    # the first put of attributes is the lock: stop at the one that finishes
+    undo = _stop_at(monkeypatch, point, skip=1 if point == "_put_group_attrs" else 0)
     with pytest.raises(_Stopped):
         runstore.delete_from_step(run, "tide_source")
     undo()
@@ -683,43 +692,93 @@ def test_a_run_without_a_record_deletes_what_the_table_lists(tmp_path):
     root = zarr.open_group(loc.store, path=loc.group, mode="a")
     del root.attrs[runstore.STEP_RECORD_ATTR]
     runstore.consolidate_run(run)
-    result = runstore.delete_from_step(run, "emission")
+    with pytest.warns(RuntimeWarning, match="emission.*without a step record"):
+        result = runstore.delete_from_step(run, "emission")
     assert result["unrecorded_steps"] == ["emission"]
     assert "differences_std" in runstore.read_run_attrs(run)  # not listed: kept
     assert "pdf_temperature" not in _content(run)[0]
-    with pytest.raises(runstore.RunExistsError, match="differences_std"):
+    with pytest.raises(runstore.RunExistsError, match="differences_std") as info:
         runstore.write_step(emission.assign_attrs(differences_std=1.0), run, "emission")
+    assert "earlier version" in str(info.value) and "delete_run" in str(info.value)
 
 
 # --- the order of the marks; a mark that cannot be read ------------------------------
 
 
-def test_the_run_is_locked_before_anything_is_marked(tmp_path, monkeypatch):
+class _StoreStopped(Exception):
+    """Raised inside a store put (an exception, so that the store's event loop survives)."""
+
+
+def _watch_puts(monkeypatch, key, stop_after_lock=False):
+    """Record the attributes of every metadata put of ``key`` (e.g. ``T/e/zarr.json``).
+
+    With ``stop_after_lock`` the first put that carries the redo mark is written
+    and then fails, as a process killed right after it.
+    """
+    from zarr.storage import LocalStore
+
+    original = LocalStore.set
+    puts = []
+
+    async def put(self, k, value, *args, **kwargs):
+        await original(self, k, value, *args, **kwargs)
+        if k == key:
+            attrs = json.loads(value.to_bytes())["attributes"]
+            puts.append(attrs)
+            if stop_after_lock and runstore.REDO_ATTR in attrs:
+                raise _StoreStopped()
+
+    monkeypatch.setattr(LocalStore, "set", put)
+    return puts
+
+
+def test_the_lock_is_one_metadata_write(tmp_path, monkeypatch):
+    # the redo mark and the list of hidden attributes are in the same put
     project, run = _full_run(tmp_path)
+    puts = _watch_puts(monkeypatch, "T/e/zarr.json")
+    runstore.delete_from_step(run, "parameters")
+    locks = [p for p in puts if runstore.REDO_ATTR in p]
+    assert locks, "the redo mark was never written"
+    assert runstore.PENDING_ATTR in locks[0]
+    assert "parameters" in locks[0][runstore.PENDING_ATTR]
 
-    def stop(*args, **kwargs):
-        raise _Stopped()
 
-    monkeypatch.setattr(runstore, "_mark_for_deletion", stop)
-    with pytest.raises(_Stopped):
+def test_the_run_is_locked_before_anything_is_marked(tmp_path, monkeypatch):
+    """A put that stops right after the lock leaves a locked run with nothing marked.
+
+    The stop is at the store (the first metadata write of the run group that
+    carries the redo mark), not in a function of the run store, so it holds
+    whatever the order of the code is.
+    """
+    project, run = _full_run(tmp_path)
+    _watch_puts(monkeypatch, "T/e/zarr.json", stop_after_lock=True)
+    with pytest.raises(_StoreStopped):
         runstore.delete_from_step(run, "parameters")
     monkeypatch.undo()
-    # no array is marked yet, but the run is locked and the attribute is hidden
     attrs = zarr.open_group(str(project), path="T/e", mode="r").attrs
-    assert runstore.REDO_ATTR in attrs
+    assert runstore.REDO_ATTR in attrs and "parameters" in attrs[runstore.PENDING_ATTR]
+    loc = runstore.run_location(run)
+    root = zarr.open_group(loc.store, path=loc.group, mode="r")
+    assert not [  # no array is marked yet
+        n for n in root.array_keys() if runstore.INCOMPLETE_ATTR in root[n].attrs
+    ]
     with pytest.raises(runstore.RunStoreError, match="being redone"):
         runstore.write_step(
             _healpix(["pdf", "initial", "final", "mask"]), run, "combined"
         )
     with pytest.raises(FileNotFoundError):
         runstore.read_parameters(run)
+    with pytest.warns(RuntimeWarning, match="being redone"):  # readers say so once
+        runstore.open_run(run)
+    with pytest.warns(RuntimeWarning, match="being redone"):
+        runstore.open_project(project)
     runstore.delete_from_step(run, "parameters")  # finishes it
     _check(run, set(ORDER) - GOES["parameters"])
     for node in ("parameters", "states", "tracks"):
         _write(run, node)
 
 
-@pytest.mark.parametrize("bad", [["nonsense"], "states", {"a": 1}])
+@pytest.mark.parametrize("bad", [["nonsense"], "states", {"a": 1}, 5, [1]])
 def test_an_unreadable_redo_mark_points_to_delete_run(tmp_path, bad):
     project = tmp_path / "p.zarr"
     run = runstore.run_path(project, "T", "e")
@@ -729,6 +788,8 @@ def test_an_unreadable_redo_mark_points_to_delete_run(tmp_path, bad):
     )
     with pytest.raises(runstore.RunStoreError, match="delete_run"):
         runstore.delete_from_step(run, "diff")
+    with pytest.raises(runstore.RunStoreError, match="delete_run"):
+        runstore.write_step(_healpix(["states"]), run, "states")  # not a TypeError
     runstore.delete_run(run)  # the way out
 
 
@@ -805,3 +866,103 @@ def test_the_warning_for_marked_arrays_depends_on_the_cause(tmp_path, monkeypatc
     runstore.consolidate_run(run)
     with pytest.warns(RuntimeWarning, match="replaces them"):
         runstore.open_run(run)
+
+
+# --- the record is written with the data; it is internal; it is not trusted ------------
+
+
+def test_a_write_stopped_after_its_data_still_has_its_record(tmp_path, monkeypatch):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    for node in ("diff", "emission", "combined", "parameters"):
+        _write(run, node)
+    undo = _stop_at(monkeypatch, "_put_group_attrs")  # after the arrays are complete
+    with pytest.raises(_Stopped):
+        runstore.write_step(_healpix(["states", "sigma"]), run, "states")
+    undo()
+    assert {"states", "sigma"} <= _content(run)[0]
+    result = runstore.delete_from_step(run, "parameters")
+    assert result["unrecorded_steps"] == []
+    assert "sigma" in result["variables"]
+    runstore.write_step(_healpix(["states", "sigma"]), run, "states")  # not refused
+
+
+def test_readers_do_not_return_the_step_record_or_marks(tmp_path):
+    project, run = _full_run(tmp_path)
+    internal = {
+        runstore.STEP_RECORD_ATTR,
+        runstore.PENDING_ATTR,
+        runstore.REDO_ATTR,
+        runstore.INCOMPLETE_ATTR,
+    }
+    raw = runstore.storage.get_group_attrs(str(project), group="T/e")
+    assert runstore.STEP_RECORD_ATTR in raw  # it is stored
+    assert not internal & set(runstore.read_run_attrs(run))
+    assert runstore.RUN_ATTR in raw and runstore.RUN_ATTR in runstore.read_run_attrs(
+        run
+    )
+    assert not internal & set(runstore.open_run(run).attrs)
+    assert not internal & set(runstore.open_step(run, "states").attrs)
+    assert not internal & set(runstore.open_terms(run).attrs)
+    tree = runstore.open_project(project)
+    assert not internal & set(tree["T/e"].attrs)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        runstore.RUN_ATTR,
+        runstore.STEP_RECORD_ATTR,
+        runstore.PENDING_ATTR,
+        runstore.REDO_ATTR,
+        runstore.DELETING_ATTR,
+        runstore.INCOMPLETE_ATTR,
+        "dggs",
+    ],
+)
+def test_reserved_attribute_names_are_refused(tmp_path, name):
+    _, run1 = _full_run(tmp_path, "a")
+    run2 = runstore.run_path(tmp_path / "b.zarr", "T", "e")
+    _write(run2, "diff")
+    before = runstore.storage.get_group_attrs(str(tmp_path / "b.zarr"), group="T/e")
+    with pytest.raises(runstore.RunStoreError, match="set by the run store itself"):
+        runstore.write_run_attrs(run2, {name: {"states": {"arrays": ["diff"]}}})
+    assert (
+        runstore.storage.get_group_attrs(str(tmp_path / "b.zarr"), group="T/e")
+        == before
+    )
+
+
+def test_a_forged_record_cannot_delete_what_must_stay(tmp_path):
+    project, run = _full_run(tmp_path)
+    forged = {
+        "states": {
+            "attributes": [
+                runstore.RUN_ATTR,
+                "resampling_info",
+                "experiment",
+                "dggs",
+                runstore.PENDING_ATTR,
+            ],
+            "arrays": ["diff", "XE", "pdf_temperature", "time", "cell_ids"],
+        }
+    }
+    runstore.storage.set_group_attrs(
+        str(project), {runstore.STEP_RECORD_ATTR: forged}, group="T/e"
+    )
+    runstore.delete_from_step(run, "states")
+    attrs = runstore.storage.get_group_attrs(str(project), group="T/e")
+    assert {runstore.RUN_ATTR, "resampling_info", "experiment", "dggs"} <= set(attrs)
+    assert {"diff", "XE", "pdf_temperature", "time", "cell_ids"} <= _content(run)[0]
+    assert "states" not in _content(run)[0]  # what the table lists goes
+    runstore.delete_run(run)  # still a run
+
+
+@pytest.mark.parametrize("bad", [5, {"states": 5}, {"nonsense": {"arrays": ["diff"]}}])
+def test_a_corrupted_record_is_ignored_with_a_warning(tmp_path, bad):
+    project, run = _full_run(tmp_path)
+    runstore.storage.set_group_attrs(
+        str(project), {runstore.STEP_RECORD_ATTR: bad}, group="T/e"
+    )
+    with pytest.warns(RuntimeWarning, match="cannot be read"):
+        runstore.delete_from_step(run, "states")
+    assert "states" not in _content(run)[0] and "diff" in _content(run)[0]

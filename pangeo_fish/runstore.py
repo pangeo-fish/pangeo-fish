@@ -320,7 +320,7 @@ class RunExistsError(RunStoreError):
     """
 
 
-def _exists_message(what, target_root, steps=()):
+def _exists_message(what, target_root, steps=(), earlier=False):
     """The refusal of a write; ``steps``: the step that owns ``what`` (named in the call to make)."""
     if steps:
         step = steps[0]
@@ -332,6 +332,13 @@ def _exists_message(what, target_root, steps=()):
         )
         return _exists_message(what, target_root).replace(
             "Write the new", call + "write the new", 1
+        )
+    if earlier:
+        return _exists_message(what, target_root) + (
+            ". This run was written by an earlier version (it has no step record),"
+            " so what a step wrote cannot be found by step: delete the run with"
+            " pangeo_fish.runstore.delete_run(target_root) (in a notebook:"
+            " prepare_run(target_root, overwrite=True)) and write it again"
         )
     return (
         f"{target_root} already has {what}: a run is only added to, its results are"
@@ -492,6 +499,14 @@ def _without_incomplete(ds, where, redoing=False):
     import warnings
 
     bad = [n for n, v in ds.variables.items() if INCOMPLETE_ATTR in v.attrs]
+    if redoing and not bad:
+        warnings.warn(
+            f"{where}: this run is being redone: a deletion of steps stopped. Call"
+            " pangeo_fish.runstore.delete_from_step(target_root, step) again to"
+            " finish it; what it deletes is still shown until then",
+            RuntimeWarning,
+            stacklevel=3,
+        )
     if not bad:
         return ds
     if redoing:
@@ -628,11 +643,15 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
         finally:
             existing.close()
         if taken:
-            owners = _owners(
-                "variables", taken, _step_record(loc, group, storage_options), complete
-            )
+            record = _step_record(loc, group, storage_options)
+            owners = _owners("variables", taken, record, complete)
             raise RunExistsError(
-                _exists_message(f"the variables {taken}", target_root, owners)
+                _exists_message(
+                    f"the variables {taken}",
+                    target_root,
+                    owners,
+                    earlier=not owners and record is None,
+                )
             )
     # the grid coordinates already stored stay in the dataset (to prepare its
     # metadata and chunks) but are not written again
@@ -641,7 +660,13 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     created = [n for n in to_write.variables if n not in keep]
     prepared = storage.prepare_dggs_zarr(to_write, time_chunk=time_chunk)
     stored_attrs = _run_attrs(loc, group, storage_options) if exists else {}
-    added = _step_attrs(prepared.attrs, stored_attrs, step, target_root)
+    added = _step_attrs(
+        prepared.attrs,
+        stored_attrs,
+        step,
+        target_root,
+        earlier=bool(complete) and STEP_RECORD_ATTR not in stored_attrs,
+    )
     if not created:
         return open_run(target_root, storage_options=storage_options)[step_vars]
     _ensure_group(loc, group, storage_options, run=True)
@@ -660,7 +685,16 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     # xarray replaces the group attributes with those of the dataset written:
     # give it all the run's attributes, so that nothing is lost if the process
     # dies during the write; the step's new ones are pending until it is done
-    pending = stored_attrs | added | ({PENDING_ATTR: sorted(added)} if added else {})
+    # the record goes with the data, in the same put that marks the arrays
+    # incomplete: a record without data is harmless (the deletion skips names that
+    # do not exist), data without a record would not be found by step
+    record = _record_step(stored_attrs.get(STEP_RECORD_ATTR), step, created, added)
+    pending = (
+        stored_attrs
+        | added
+        | {STEP_RECORD_ATTR: record}
+        | ({PENDING_ATTR: sorted(added)} if added else {})
+    )
     try:
         _write_arrays(loc, group, prepared.assign_attrs(pending), keep, storage_options)
     except BaseException:
@@ -669,7 +703,6 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
         consolidate_run(target_root, storage_options=storage_options)
         raise
     _mark_complete(loc, group, created, storage_options)
-    record = _record_step(stored_attrs.get(STEP_RECORD_ATTR), step, created, added)
     _put_group_attrs(
         loc, group, stored_attrs | added | {STEP_RECORD_ATTR: record}, storage_options
     )
@@ -727,6 +760,16 @@ REDO_ATTR = "pangeo_fish_redo_from"
 
 _MARKS = (INCOMPLETE_ATTR, PENDING_ATTR, DELETING_ATTR, REDO_ATTR)
 
+#: Attributes that are never taken from a step record, and never written by
+#: :py:func:`write_run_attrs` under these names when reserved (see
+#: :py:data:`_RESERVED_ATTRS`): the run marker, the run-level attributes, the
+#: internal marks and the grid attributes.
+_PROTECTED_ATTRS = frozenset((*_RUN_LEVEL_ATTRS, *_MARKS, *_GRID_ATTRS))
+
+#: Names :py:func:`write_run_attrs` refuses: the run marker, the step record, the
+#: internal marks and the grid attributes (set by the run store itself).
+_RESERVED_ATTRS = frozenset((RUN_ATTR, STEP_RECORD_ATTR, *_MARKS, *_GRID_ATTRS))
+
 
 def _clean_attrs(attrs):
     """The attributes of a run without those a killed write left pending."""
@@ -736,6 +779,11 @@ def _clean_attrs(attrs):
         for k, v in attrs.items()
         if k not in pending and k not in (PENDING_ATTR, REDO_ATTR)
     }
+
+
+def _public_attrs(attrs):
+    """The attributes of a run as readers see them: no mark, no step record."""
+    return {k: v for k, v in _clean_attrs(attrs).items() if k != STEP_RECORD_ATTR}
 
 
 def _run_attrs(loc, group, storage_options):
@@ -751,7 +799,7 @@ def _put_group_attrs(loc, group, attrs, storage_options):
         root.attrs.put(storage._json_safe(attrs))
 
 
-def _step_attrs(attrs, stored, step, target_root):
+def _step_attrs(attrs, stored, step, target_root, earlier=False):
     """The attributes a step adds to the run (one rule with :py:func:`write_run_attrs`).
 
     An attribute the run has may come again with the same value; another value
@@ -777,11 +825,13 @@ def _step_attrs(attrs, stored, step, target_root):
         if k in stored and k not in _GRID_ATTRS and not _same_json(stored[k], v)
     ]
     if taken:
+        owners = _owners("attributes", taken, stored.get(STEP_RECORD_ATTR))
         raise RunExistsError(
             _exists_message(
                 f"the attributes {taken} with other values",
                 target_root,
-                _owners("attributes", taken, stored.get(STEP_RECORD_ATTR)),
+                owners,
+                earlier=earlier and not owners,
             )
         )
     return {k: v for k, v in attrs.items() if k not in stored}
@@ -948,7 +998,7 @@ def _open_run_group(loc, group, storage_options, chunks, where):
     if DELETING_ATTR in run.attrs:
         raise RunStoreError(_deleting_message(where))
     redoing = REDO_ATTR in run.attrs
-    run.attrs = _clean_attrs(run.attrs)
+    run.attrs = _public_attrs(run.attrs)
     return _without_incomplete(run, where, redoing)
 
 
@@ -960,7 +1010,28 @@ def _deleting_message(target_root):
     )
 
 
+def _redo_nodes(value):
+    """The steps of a ``REDO_ATTR`` (``None`` if it is not a list of known steps)."""
+    if isinstance(value, list) and all(
+        isinstance(n, str) and n in REDO_DEPENDENCIES for n in value
+    ):
+        return value
+    return None
+
+
+def _unreadable_redo_message(target_root, value):
+    return (
+        f"{target_root} has a {REDO_ATTR!r} attribute that this version cannot"
+        f" read ({value!r}): a deletion of a step stopped and cannot be"
+        " finished. Delete the run with pangeo_fish.runstore.delete_run"
+        "(target_root) (or prepare_run(target_root, overwrite=True)) and write"
+        " it again"
+    )
+
+
 def _redo_message(target_root, nodes):
+    if _redo_nodes(nodes) is None:
+        return _unreadable_redo_message(target_root, nodes)
     return (
         f"{target_root} is being redone from {sorted(nodes)}: the deletion stopped"
         " and nothing is written to the run until it is finished. Call"
@@ -1184,6 +1255,14 @@ def write_run_attrs(target_root, attrs, *, storage_options=None):
     An attribute the run already has may be written again with the same value
     (nothing changes); another value is refused (:py:class:`RunExistsError`).
     """
+    reserved = sorted(k for k in attrs if k in _RESERVED_ATTRS)
+    if reserved:
+        raise RunStoreError(
+            f"{target_root}: {reserved} are set by the run store itself (the run"
+            " marker, the step record, the internal marks, the grid attributes) and"
+            " cannot be written with write_run_attrs; leave them out, e.g. when"
+            " copying the attributes of another run"
+        )
     loc = run_location(target_root)
     group = _group(loc)
     attrs = storage._json_safe(attrs)
@@ -1195,11 +1274,18 @@ def write_run_attrs(target_root, attrs, *, storage_options=None):
         k for k, v in attrs.items() if k in stored and not _same_json(stored[k], v)
     ]
     if taken:
+        owners = _owners("attributes", taken, stored.get(STEP_RECORD_ATTR))
+        earlier = (
+            STEP_RECORD_ATTR not in stored
+            and bool(_array_names(loc, group, storage_options))
+            and not owners
+        )
         raise RunExistsError(
             _exists_message(
                 f"the attributes {taken} with other values",
                 target_root,
-                _owners("attributes", taken, stored.get(STEP_RECORD_ATTR)),
+                owners,
+                earlier=earlier,
             )
         )
     new = {k: v for k, v in attrs.items() if k not in stored}
@@ -1213,9 +1299,12 @@ def write_run_attrs(target_root, attrs, *, storage_options=None):
 
 
 def read_run_attrs(target_root, *, storage_options=None):
-    """Return the attributes of the run group (an empty dict if it does not exist)."""
+    """Return the attributes of the run group (an empty dict if it does not exist).
+
+    Without the internal marks and the step record (:py:data:`STEP_RECORD_ATTR`).
+    """
     loc = run_location(target_root)
-    return _run_attrs(loc, _group(loc), storage_options)
+    return _public_attrs(_run_attrs(loc, _group(loc), storage_options))
 
 
 def _read_legacy_json(target_root, name, storage_options):
@@ -1479,10 +1568,19 @@ def open_project(project_store, *, storage_options=None, consolidated=False):
         storage_options=storage_options,
         consolidated=consolidated,
     )
+    redoing = [n.path for n in tree.subtree if REDO_ATTR in n.attrs]
+    if redoing:
+        warnings.warn(
+            f"{project_store}: runs being redone (a deletion of steps stopped):"
+            f" {redoing}; call pangeo_fish.runstore.delete_from_step again to finish"
+            " it",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     for node in tree.subtree:
-        if PENDING_ATTR in node.attrs or REDO_ATTR in node.attrs:
-            # attributes of a killed write, or of a step being deleted
-            node.attrs = _clean_attrs(dict(node.attrs))
+        if any(k in node.attrs for k in (PENDING_ATTR, REDO_ATTR, STEP_RECORD_ATTR)):
+            # attributes of a killed write or of a step being deleted, the record
+            node.attrs = _public_attrs(dict(node.attrs))
     bad_groups = [
         n.path
         for n in tree.subtree
@@ -1810,27 +1908,76 @@ def _is_term_of_a_study(name):
     return str(name).startswith(("pdf_", "has_pdf_")) and name not in owned
 
 
+def _valid_record(record, target_root=None):
+    """The entries of a step record that have the expected shape (others are ignored, with a warning)."""
+    import warnings
+
+    if record is None:
+        return {}
+    good, bad = {}, []
+    if not isinstance(record, dict):
+        bad = [record]
+    else:
+        for node, entry in record.items():
+            ok = (
+                node in REDO_DEPENDENCIES
+                and isinstance(entry, dict)
+                and all(
+                    isinstance(entry.get(k, []), list)
+                    and all(isinstance(n, str) for n in entry.get(k, []))
+                    for k in ("arrays", "attributes")
+                )
+            )
+            if ok:
+                good[node] = entry
+            else:
+                bad.append(node)
+    if bad:
+        warnings.warn(
+            f"{target_root}: the step record has entries that cannot be read"
+            f" ({bad!r}); they are ignored",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return good
+
+
 def _redo_plan(nodes, arrays, attrs, groups, record=None):
     """What deleting ``nodes`` removes from a run with these ``arrays``, ``attrs`` and ``groups``.
 
-    ``record``: the step record of the run (:py:data:`STEP_RECORD_ATTR`), which adds
-    what each step wrote to what the table lists. Returns ``(arrays, attributes,
-    groups)`` to delete, lists in a fixed order.
+    ``record``: the step record of the run (:py:data:`STEP_RECORD_ATTR`, already
+    validated), which adds what each step wrote to what the table lists. Nothing
+    is taken from it that the run store keeps for itself (the run marker, the
+    run-level and grid attributes, the internal marks, the grid coordinates) or
+    that a step which remains owns. Returns ``(arrays, attributes, groups)`` to
+    delete, lists in a fixed order.
     """
     nodes = set(nodes)
     record = record or {}
+    kept = [n for n in REDO_DEPENDENCIES if n not in nodes]
+
+    def listed(node, kind):
+        return set(REDO_DEPENDENCIES[node][kind])
+
+    def recorded(node, kind):
+        found = _recorded(record, node, "arrays" if kind == "variables" else kind)
+        protected = _GRID_COORDS if kind == "variables" else _PROTECTED_ATTRS
+        return found - set(protected)
+
+    # what a step that remains owns is never taken from the record of another
+    mine = {
+        kind: {n for k in kept for n in listed(k, kind) | recorded(k, kind)}
+        for kind in ("variables", "attributes")
+    }
 
     def owns(node, kind):
-        listed = set(REDO_DEPENDENCIES[node][kind])
-        return listed | _recorded(
-            record, node, "arrays" if kind == "variables" else kind
-        )
+        return listed(node, kind) | (recorded(node, kind) - mine[kind])
 
     # a shared variable stays while a step that remains (and is written) owns it
     still = set()
-    for name in REDO_DEPENDENCIES:
-        if name not in nodes and PRIMARY.get(name) in arrays:
-            still |= owns(name, "variables")
+    for name in kept:
+        if PRIMARY.get(name) in arrays:
+            still |= listed(name, "variables") | recorded(name, "variables")
     names = {v for n in nodes for v in owns(n, "variables")} - still
     gone = [a for a in arrays if a in names]
     if "emission" in nodes:
@@ -1926,17 +2073,9 @@ def delete_from_step(target_root, step, *, storage_options=None):
     )
     if DELETING_ATTR in raw:
         raise RunStoreError(_deleting_message(target_root))
-    pending_nodes = raw.get(REDO_ATTR, [])
-    if not isinstance(pending_nodes, list) or not set(pending_nodes) <= set(
-        REDO_DEPENDENCIES
-    ):
-        raise RunStoreError(
-            f"{target_root} has a {REDO_ATTR!r} attribute that this version cannot"
-            f" read ({pending_nodes!r}): a deletion of a step stopped and cannot be"
-            " finished. Delete the run with pangeo_fish.runstore.delete_run"
-            "(target_root) (or prepare_run(target_root, overwrite=True)) and write"
-            " it again"
-        )
+    pending_nodes = _redo_nodes(raw.get(REDO_ATTR, []))
+    if pending_nodes is None:
+        raise RunStoreError(_unreadable_redo_message(target_root, raw[REDO_ATTR]))
     nodes = _redo_closure({step} | set(pending_nodes))
     arrays = _array_names(loc, group, storage_options)
     children = _child_groups(loc, group, storage_options)
@@ -1944,7 +2083,7 @@ def delete_from_step(target_root, step, *, storage_options=None):
     attributes = _clean_attrs(raw) | {
         a: raw[a] for a in raw.get(PENDING_ATTR, []) if a in raw
     }
-    record = raw.get(STEP_RECORD_ATTR) or {}
+    record = _valid_record(raw.get(STEP_RECORD_ATTR), target_root)
     gone, lost, groups = _redo_plan(nodes, arrays, attributes, present, record)
     # steps written without a record (runs of earlier versions): only what the
     # table lists is deleted for them
@@ -1953,6 +2092,18 @@ def delete_from_step(target_root, step, *, storage_options=None):
         for n in nodes
         if PRIMARY.get(n) in arrays and not _recorded(record, n, "arrays")
     )
+    if unrecorded and (gone or lost or groups):
+        import warnings
+
+        warnings.warn(
+            f"{target_root}: the steps {unrecorded} were written without a step"
+            " record (an earlier version): only the variables and attributes the"
+            " table lists are deleted for them; an attribute or an extra array"
+            " they wrote may remain and then refuse the next write (delete_run"
+            " is the way out)",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     if not (gone or lost or groups or REDO_ATTR in raw):
         return {
             "steps": [],
@@ -1965,11 +2116,11 @@ def delete_from_step(target_root, step, *, storage_options=None):
     # after this leaves a run that nothing can be written to and that the next
     # call finishes; then mark the arrays and groups, then consolidate
     pending = sorted(set(raw.get(PENDING_ATTR, [])) | set(lost))
-    storage.set_group_attrs(
-        loc.store,
-        {REDO_ATTR: sorted(nodes)} | ({PENDING_ATTR: pending} if pending else {}),
-        group=group,
-        storage_options=storage_options,
+    _put_group_attrs(  # one put: one metadata write carries both
+        loc,
+        group,
+        raw | {REDO_ATTR: sorted(nodes)} | ({PENDING_ATTR: pending} if pending else {}),
+        storage_options,
     )
     _mark_for_deletion(loc, group, gone, groups, present, storage_options)
     consolidate_run(target_root, storage_options=storage_options)
