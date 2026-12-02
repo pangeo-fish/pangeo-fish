@@ -211,7 +211,7 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 | -------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per segment (see below).                                               |
 | `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence (see below); `single_behav` is ignored.                                            |
-| `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 0.01. Not allowed with multi-sigma (`NotImplementedError`). |
+| `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 63.71 km. Not allowed with multi-sigma (`NotImplementedError`). |
 | `conv_method`  | `"FFTConv"` | See {doc}`choosing-conv-method`.                                                                                                                                     |
 
 The joint search (`multivariate=True`) maximises the likelihood of the whole sequence; the default path fits one sigma per behaviour on the sum of the scores of that behaviour's segments, each segment starting from the observed `pdf`, so its result is not guaranteed to be better than one sigma for the whole sequence.
@@ -222,8 +222,8 @@ The search is controlled by three arguments of `optimize_pdf`:
 and `multivariate_xtol` (default `tolerance`, the tolerance of the line searches on the sigmas, which does not decide when the search stops).
 `params["optimizer"]` holds `success`, `nfev` and `message`, and an `OptimizationNotConvergedWarning` is emitted when the optimiser stops without reaching its tolerance.
 Each evaluation of the joint search runs the filter over the whole sequence: with two sigmas on a 36-step track at HEALPix level 11 it took about 130 evaluations (40 s with `LargeHealpixConv`), against about 45 short evaluations (5 s) for the default path.
-A fitted sigma at or near the lower bound (`1e-4` rad) means that no movement could be resolved at this grid level; it must not be reported as a fitted speed.
-Measured on shad A19845 at HEALPix level 11 with `LargeHealpixConv`: the kernel is the identity for sigma up to `1e-4` rad, and it delivers only 0.32 and 0.77 of the requested width at `1.5e-4` and `2e-4` rad.
+A fitted sigma at or near the lower bound (`sigma_min`, 0.6371 km) means that no movement could be resolved at this grid level; it must not be reported as a fitted speed.
+Measured on shad A19845 at HEALPix level 11 with `LargeHealpixConv`: the kernel is the identity for sigma up to 0.64 km, and it delivers only 0.32 and 0.77 of the requested width at 0.96 km and 1.27 km.
 Below about one cell the value of sigma therefore follows the lower bound, not the data.
 
 Multi-sigma mode starts when the dataset has a `predictor_index` variable, one integer per time step.
@@ -237,9 +237,39 @@ In multi-sigma mode, `ds.attrs["sigma_bounds"]` can give one speed range per beh
 Every predictor value present in the data needs an entry, or `optimize_pdf` raises a `ValueError`; entries for values absent from the data are ignored.
 Only the maximum speed is used.
 Without `sigma_bounds`, every behaviour uses the upper bound derived from `maximum_speed`.
-Sigma is searched in radians, from `1e-4` to `maximum_speed * time step * adjustment_factor / earth_radius`.
-By default `earth_radius` is the semi-major axis of the grid ellipsoid (6378.137 km for WGS84); it can be set with `earth_radius=`.
-In multi-sigma mode with `sigma_bounds`, each behaviour has its own upper bound, and the lower bound stays `1e-4`.
+Sigma is searched in km per time step, from `sigma_min` (default 0.6371 km) to `maximum_speed * time step * adjustment_factor`.
+No Earth radius is involved: the upper bound is the distance covered in one time step.
+`sigma_min` and `tolerance` are lengths in km, as numbers or as `pint` lengths.
+The default `sigma_min` is the `1e-4` rad lower bound of the versions that searched sigma in radians (1e-4 x 6371 km), so that fits do not change; the former `tolerance` of `1e-6` rad is about 0.0064 km.
+The `earth_radius` argument is ignored (a `FutureWarning` says so).
+In multi-sigma mode with `sigma_bounds`, each behaviour has its own upper bound, and the lower bound stays `sigma_min`.
+
+### Sigma is a length in km
+
+`sigma` is the distance in km that the fish moves in one time step (the standard deviation of the Gaussian step along one axis).
+It is the same number in `create_parameters(sigma=[...])`, `hand_test_parameter(sigma_tested=[...])`, the result of `optimize_pdf`, the parameters of a run and the `sigma` variable of the states.
+A `pint` length (`ureg.Quantity(5, "km")`, `"m"`, ...) is accepted wherever a number is; a `pint` angle (radians, degrees) is refused with the way to convert it.
+A bare number below 0.1 km (100 m per time step) raises a `SigmaUnitsWarning`: earlier versions took radians (0.004 rad is about 25 km), and this is the usual mistake.
+It is a warning, not an error; give a `pint` length to be explicit.
+
+The parameters carry their unit and the time step:
+
+| Key                 | Content                                                                                                 |
+| ------------------- | ------------------------------------------------------------------------------------------------------- |
+| `sigma`             | List of distances in km per time step                                                                   |
+| `sigma_units`       | `"km"`                                                                                                  |
+| `time_step_seconds` | Length of the time step (the interval of the `time` coordinate, or `time_step=` of `create_parameters`) |
+| `sigma_km_per_day`  | `sigma * sqrt(1 day / time step)`, a speed that does not depend on the time step (for reading)          |
+
+The conversion to what each library needs is not done by a radius.
+`healpix-analyse` takes the width in metres (`gaussian_filter_operator(sigma_m=...)` for `HealpixAnalyseConv`, `LargeConv.from_gaussian(sigma_m=...)` for `HealpixAnalyseLargeConv`), and Viterbi uses geodesic distances in metres on the ellipsoid of the grid (`healpix_geo.nested.geodesic_distances`).
+The predictors of `HealpixConv`, `LargeHealpixConv` and `FFTConv` (legacy, to be replaced by `healpix-analyse`, see issues #258, #259 and #270) need radians or pixels and go through one function, `pangeo_fish.hmm.legacy_radians`, with the radius of the sphere that has the area of the grid ellipsoid (6371.007 km for WGS84): exact on a sphere, an approximation on WGS84.
+
+Parameters written by earlier versions have no `sigma_units` and hold radians.
+They are still read, not refused: `sigma` (and the `max_sigma` of the predictor) are multiplied by that radius, a `SigmaUnitsWarning` says so, and the files are not changed.
+This covers `parameters.json` files and the runs of the run store.
+The `sigma` variable that earlier versions wrote with the states has no `units` attribute: `pangeo_fish.sigma.sigma_variable_in_km` reads it as radians.
+New states have `units: "km"` on `sigma` and `sigma_units` in their attributes.
 
 ### Tide likelihood
 

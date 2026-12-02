@@ -614,10 +614,17 @@ _RUN_LEVEL_ATTRS = (RUN_ATTR, PARAMETERS_ATTR, RESAMPLING_ATTR, EXPERIMENT_ATTR)
 #: Dataset attributes that record how one step was computed, not a setting of
 #: the run: ``comment`` (the package versions, :py:func:`pangeo_fish.helpers`),
 #: ``history`` (the attributes of the ocean model), and ``sigma``, ``max_sigma``,
-#: ``predictor_factory`` (the movement parameters a dataset was computed or fitted
-#: with; the run's own are its ``parameters``). They go to the variables the step
-#: writes, so each term keeps its own, and never refuse a write.
-PROVENANCE_ATTRS = ("comment", "history", "sigma", "max_sigma", "predictor_factory")
+#: ``sigma_units``, ``predictor_factory`` (the movement parameters a dataset was
+#: computed or fitted with; the run's own are its ``parameters``). They go to the
+#: variables the step writes, so each term keeps its own, and never refuse a write.
+PROVENANCE_ATTRS = (
+    "comment",
+    "history",
+    "sigma",
+    "max_sigma",
+    "sigma_units",
+    "predictor_factory",
+)
 
 #: Group attributes set by the writer from the grid (checked by the grid check).
 _GRID_ATTRS = ("dggs", "zarr_conventions", "Conventions")

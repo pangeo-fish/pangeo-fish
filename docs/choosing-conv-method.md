@@ -6,7 +6,7 @@ Pick it in `optimize_pdf(..., conv_method="...")`. If you do nothing, you get `F
 
 ## Sigma in kilometres
 
-Think of sigma as the distance a fish moves in one time step, in km. The methods have limits in cells, so you need both units.
+Sigma is the distance a fish moves in one time step, in km (earlier versions of pangeo-fish took radians: see {doc}`how-likelihoods-are-built`). The methods have limits in cells, so you need both units.
 
 One cell is `sqrt(pi/3) / 2**level` radians wide (the convention used in the checks). With the Earth radius of 6371 km this gives:
 
