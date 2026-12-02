@@ -106,15 +106,21 @@ def _predictor(name, cells, sigma_km):
 # measured on 2026-12-02 with the version that took radians (sigma in radians, the
 # same widths as below).  With sigma in km (radians x 6371.0071809) the numbers are
 # the same to round-off, for every conv_method.
+# The values of the three conv methods that go through the Down/Up layers of
+# healpix-analyse (LargeHealpixConv, OldUpDown, HealpixAnalyseLargeConv) were computed
+# on 2026-12-02 with healpix-analyse b577a88 (branch FISH): since b43360b the WGS84
+# stencil is centred on its cell, which moves them by 0.4 to 4 % from the release
+# 2026.11.1 (sums 0.904692, 0.934451 and 0.907170 there).  The other three do not
+# use these layers and are unchanged.
 GOLDEN = {
     "HealpixConv": [1.0000059446440805, 0.040641357492275446, 0.0740549482708988, 840],
     "LargeHealpixConv": [
-        0.9046917081878265,
-        0.0029238078798916297,
-        0.005578175609559618,
+        0.9215000222140681,
+        0.0029945412976852747,
+        0.005664569305524356,
         829,
     ],
-    "OldUpDown": [0.9344509712550864, 0.005101548790467593, 0.009239494264971072, 839],
+    "OldUpDown": [0.9535160343449179, 0.0052992475128277785, 0.009495681409150143, 840],
     "FFTConv": [0.9641301680135412, 0.008608650982080019, 0.01691845002022717, 843],
     "HealpixAnalyseConv": [
         0.9517763876564183,
@@ -123,9 +129,9 @@ GOLDEN = {
         840,
     ],
     "HealpixAnalyseLargeConv": [
-        0.9071696677701102,
-        0.0031941814903758336,
-        0.0059462254866957664,
+        0.9247030338291619,
+        0.0032712927443884427,
+        0.006023544352501631,
         829,
     ],
 }
@@ -295,32 +301,52 @@ def _every_entry(emission_cells):
     """Each place where a sigma enters without a helper: name, call(sigma)."""
     info = HealpixInfo(level=LEVEL, indexing_scheme="nested", ellipsoid="WGS84")
     ids = emission_cells
-    yield "Gaussian1DHealpix", lambda s: prediction.Gaussian1DHealpix(
-        cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+    yield (
+        "Gaussian1DHealpix",
+        lambda s: prediction.Gaussian1DHealpix(
+            cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+        ),
     )
-    yield "GaussianHealpixAnalyse", lambda s: prediction.GaussianHealpixAnalyse(
-        cell_ids=ids, grid_info=info, sigma=s
+    yield (
+        "GaussianHealpixAnalyse",
+        lambda s: prediction.GaussianHealpixAnalyse(
+            cell_ids=ids, grid_info=info, sigma=s
+        ),
     )
-    yield "LargeGaussianHealpixAnalyse", lambda s: (
-        prediction.LargeGaussianHealpixAnalyse(cell_ids=ids, grid_info=info, sigma=s)
+    yield (
+        "LargeGaussianHealpixAnalyse",
+        lambda s: prediction.LargeGaussianHealpixAnalyse(
+            cell_ids=ids, grid_info=info, sigma=s
+        ),
     )
-    yield "UpDownGaussian1DHealpix", lambda s: prediction.UpDownGaussian1DHealpix(
-        cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+    yield (
+        "UpDownGaussian1DHealpix",
+        lambda s: prediction.UpDownGaussian1DHealpix(
+            cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
+        ),
     )
-    yield "FFTGaussian1DHealpix", lambda s: prediction.FFTGaussian1DHealpix(
-        cell_ids=xr.DataArray(ids, dims="cells", attrs={"ellipsoid": "WGS84"}),
-        grid_info=info,
-        sigma=s,
-        ellipsoid="WGS84",
+    yield (
+        "FFTGaussian1DHealpix",
+        lambda s: prediction.FFTGaussian1DHealpix(
+            cell_ids=xr.DataArray(ids, dims="cells", attrs={"ellipsoid": "WGS84"}),
+            grid_info=info,
+            sigma=s,
+            ellipsoid="WGS84",
+        ),
     )
-    yield "build_transitions", lambda s: decode.build_transitions(
-        np.arange(12 * 4**2, dtype=np.uint64), 2, [s]
+    yield (
+        "build_transitions",
+        lambda s: decode.build_transitions(
+            np.arange(12 * 4**2, dtype=np.uint64), 2, [s]
+        ),
     )
-    yield "EagerEstimator", lambda s: EagerEstimator(
-        predictor_factory=lambda sigma: None, sigma=[s]
+    yield (
+        "EagerEstimator",
+        lambda s: EagerEstimator(predictor_factory=lambda sigma: None, sigma=[s]),
     )
-    yield "CachedEstimator", lambda s: CachedEstimator(
-        predictor_factory=lambda sigma: None, sigma=s
+    yield (
+        "CachedEstimator",
+        lambda s: CachedEstimator(predictor_factory=lambda sigma: None, sigma=s),
     )
 
 

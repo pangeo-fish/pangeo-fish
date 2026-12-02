@@ -251,11 +251,17 @@ def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
 # Mass of one prediction of the ``initial`` impulse, measured on 2026-11-30 (the same
 # with xdggs 0.6.0 and 0.7.0). An UpDownGaussian1DHealpix prediction does not
 # conserve the mass: the gather of healpix_analyse is row-normalised, which keeps a
-# constant field and not the mass. On a sphere the mass is kept for a small sigma and
-# grows with sigma; on WGS84 the stencil points are not on the cell centres and the
-# mass is larger (+0.6 % already at sigma = 0.05). This records the present behaviour,
-# it is not a requirement: if healpix_analyse changes, update the values (and see
-# the note on the likelihood in the review of 2026-11-30) rather than loosening them.
+# constant field and not the mass. The mass is kept for a small sigma and grows with
+# sigma. This records the present behaviour, it is not a requirement: if
+# healpix_analyse changes, update the values (and see the note on the likelihood in
+# the review of 2026-11-30) rather than loosening them.
+# The WGS84 values were computed on 2026-12-02 with healpix-analyse b577a88 (branch
+# FISH). With the release 2026.11.1 they were 1.006250, 1.031347 and 1.164211: its
+# WGS84 stencil was off its cell centre (+0.6 % already at sigma = 0.05). Since
+# b43360b ("centre the stencil on its cell on an ellipsoid") WGS84 is close to the
+# sphere (the same to 1e-4 at sigma = 0.05 and 0.1, 6e-4 apart at 0.2: 1.148458
+# against 1.147760), and since 6c753a5 (stencil geometry in float64) the value at
+# sigma = 0.2 is lower on every ellipsoid (sphere, macOS: 1.149735 before).
 # The sphere at sigma = 0.2 is left out: its mass depends on the platform (1.149735
 # on macOS, 1.157765 on the Linux runners of the CI, same package versions).
 @pytest.mark.parametrize(
@@ -263,9 +269,9 @@ def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
     [
         ("sphere", 0.05, 1.000001),
         ("sphere", 0.1, 1.026657),
-        ("WGS84", 0.05, 1.006250),
-        ("WGS84", 0.1, 1.031347),
-        ("WGS84", 0.2, 1.164211),
+        ("WGS84", 0.05, 1.000002),
+        ("WGS84", 0.1, 1.026738),
+        ("WGS84", 0.2, 1.148458),
     ],
 )
 def test_updown_predictor_mass(sample_dataset, ellipsoid, sigma, mass):

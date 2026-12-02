@@ -236,6 +236,30 @@ def grid_ellipsoid(obj, default=None):
     return canonical_ellipsoid(ellipsoid)
 
 
+def zuniq_ellipsoid(obj, default=None):
+    """Return the canonical ellipsoid recorded on a ``zuniq`` coordinate.
+
+    Parameters
+    ----------
+    obj : xarray.Dataset, xarray.DataArray, mapping
+        A dataset or array with a ``zuniq`` coordinate, or the attributes of that
+        coordinate.
+    default : optional
+        Used when no ellipsoid is recorded (``None``: the default of
+        :py:func:`canonical_ellipsoid`, with its warning).
+
+    Returns
+    -------
+    str or dict
+        See :py:func:`canonical_ellipsoid`.
+    """
+    try:
+        attrs = obj["zuniq"].attrs
+    except (KeyError, AttributeError, TypeError):
+        attrs = obj
+    return canonical_ellipsoid(attrs.get("ellipsoid", default))
+
+
 def grid_attrs(ds, *, record_missing=True):
     """Return the canonical grid attributes of the HEALPix dataset ``ds``.
 
