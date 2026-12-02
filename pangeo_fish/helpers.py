@@ -1,4 +1,5 @@
 import inspect
+import logging
 import os
 import re
 import sys
@@ -82,6 +83,8 @@ from pangeo_fish.utils import (
     temporal_resolution,
 )
 from pangeo_fish.visualization import filter_by_states, plot_map, render_frame
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "to_healpix",
@@ -2425,8 +2428,8 @@ def optimize_pdf(
     conv_method: str = "FFTConv",
     ellipsoid: str = None,
     final: bool = False,
-    single_behav: bool = True,
-    multivariate: bool = False,
+    single_behav: bool | None = None,
+    multivariate: bool | None = None,
     multivariate_maxfev: int | None = None,
     multivariate_xtol: float | None = None,
     multivariate_ftol: float = 1e-4,
@@ -2485,17 +2488,38 @@ def optimize_pdf(
          forward log-likelihood. The upper bound of sigma is then 63.71 km per
          time step (0.01 rad). Not currently supported together with
          multi-sigma optimization (``predictor_index`` in ``ds``).
-    single_behav : bool, default: True
-        Only used in multi-sigma mode when not multivariate. If False, one sigma
-        per continuous segment, which requires the segments to be numbered
-        ``0..K-1`` in time order in ``predictor_index`` (otherwise a ``ValueError``
-        is raised). If True, one sigma per predictor value, optimized
-        on the summed score of its segments.
-    multivariate : bool, default: False
-        Only used in multi-sigma mode. If True, optimize all sigmas jointly with
+    single_behav : bool, optional
+        Only used by the independent fit (see ``multivariate``). If True (the
+        value when None), one sigma per predictor value, optimized on the summed
+        score of its segments. If False, one sigma per continuous segment, which
+        requires the segments to be numbered ``0..K-1`` in time order in
+        ``predictor_index`` (otherwise a ``ValueError`` is raised). Passing
+        ``single_behav`` (True or False) without ``multivariate`` asks for the
+        independent fit.
+    multivariate : bool, optional
+        Used whenever ``predictor_index`` is in ``ds``. If None (default) and
+        ``single_behav`` is also None, the sigmas are optimized jointly (when
+        several are fitted). If None and ``single_behav`` is given, the
+        independent fit is used. If True, optimize all sigmas jointly with
         scipy.optimize.minimize on the whole sequence (one sigma per predictor
-        value), and ignore single_behav. If False, use the per-segment or
-        per-value sequential optimization selected by single_behav.
+        value) and ignore single_behav. If False, use the independent fit
+        selected by single_behav.
+        The joint search maximizes the likelihood of the whole track. It is never
+        worse than one sigma when the single-sigma optimum lies inside the bounds
+        of every behaviour (``sigma_bounds``), because it starts from that
+        optimum. It costs more evaluations: about 130 for two sigmas, 300 or more
+        for three to five.
+        The independent fit fits each segment on its own: a segment starts from
+        the observed pdf at its first step and is scored up to the first step of
+        the next segment. It is exact when the pdf of the first step of each later
+        segment is non-zero on one cell only (inside the mask) and that cell can be
+        reached, for example a GPS fix on one cell: the likelihood then
+        factorizes over the segments, the independent optimum equals the joint
+        optimum, and it needs fewer evaluations. It is a good approximation when
+        the known position is much narrower than the movement sigma of the
+        neighbouring segments. An acoustic detection usually covers several cells,
+        so it is not an exact case. Otherwise it is an approximation (each segment
+        forgets the track before it) and can be worse than one sigma.
         In multi-sigma mode, ``ds.attrs["sigma_bounds"]`` (set by
         :py:func:`stamp_parameter_indices_from_mask`) gives a maximum speed per
         predictor value; every predictor value in the data needs an entry.
@@ -2567,7 +2591,25 @@ def optimize_pdf(
     ds = ds.compute()
     _check_emission_mass(ds)
     # a single value (even one that is not 0) is one sigma, as before
-    if predictor_index in ds and np.unique(ds[predictor_index].values).size > 1:
+    several_sigmas = (
+        predictor_index in ds and np.unique(ds[predictor_index].values).size > 1
+    )
+    if multivariate is None:
+        # the joint search is the default for several sigmas; an explicit
+        # single_behav asks for the independent fit
+        multivariate = several_sigmas and single_behav is None
+    if single_behav is None:
+        single_behav = True
+    if several_sigmas:
+        logger.info(
+            "Fitting several sigmas with the %s.",
+            (
+                "joint search over the whole track"
+                if multivariate
+                else "independent fit per "
+                + ("behaviour" if single_behav else "segment")
+            ),
+        )
         _check_predictor_index(
             ds[predictor_index].values,
             segments=not multivariate and not single_behav,
