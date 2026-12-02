@@ -12,6 +12,7 @@ from pangeo_fish import runstore
 from pangeo_fish.helpers import (
     _build_estimator,
     compute_states,
+    create_parameters,
     decode_trajectories,
     optimize_pdf,
     stamp_parameter_indices_from_mask,
@@ -363,3 +364,56 @@ def test_multivariate_is_not_worse_than_one_sigma_end_to_end(two_regimes, tmp_pa
     assert len(tracks.trajectories) == 2
     for track in tracks.trajectories:
         assert len(track.df) == N_TWO_REGIMES
+
+
+@pytest.mark.parametrize("values", [[1, 1, 2, 2], [0, 0, 2, 2], [-1, -1, 0, 0]])
+@pytest.mark.parametrize("kwargs", FIT_MODES)
+def test_optimize_pdf_refuses_predictor_index_that_is_not_0_to_k_minus_1(
+    emission, kwargs, values
+):
+    """The filter selects the sigma by the value of ``predictor_index``: values
+    other than 0..K-1 used to fail with an ``IndexError`` in the filter."""
+    ds = emission.assign(predictor_index=("time", np.asarray(values, dtype=np.int32)))
+
+    with pytest.raises(ValueError, match="0..1"):
+        _optimize(ds, **kwargs)
+
+
+def test_optimize_pdf_refuses_predictor_index_with_non_integer_values(emission):
+    ds = emission.assign(predictor_index=("time", np.array([0.0, 0.0, 0.5, 0.5])))
+
+    with pytest.raises(ValueError, match="integers"):
+        _optimize(ds)
+
+
+@pytest.fixture
+def fitted_run(emission, tmp_path):
+    """A run with two fitted sigmas, and the emission it was fitted on."""
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = emission.assign(predictor_index=("time", MASK.astype(np.int32)))
+    _optimize(ds, save_parameters=True, target_root=run)
+    return run, ds
+
+
+@pytest.mark.parametrize("function", [compute_states, decode_trajectories])
+def test_states_and_tracks_refuse_predictor_index_that_does_not_match_the_sigmas(
+    fitted_run, function
+):
+    run, ds = fitted_run
+    shifted = ds.assign(predictor_index=ds["predictor_index"] + 1)
+
+    with pytest.raises(ValueError, match="0..1"):
+        function(
+            ds=shifted,
+            target_root=run,
+            chunks={"time": 1, "cells": -1},
+            save=False,
+        )
+
+
+def test_create_parameters_refuses_predictor_index_that_is_not_0_to_k_minus_1():
+    with pytest.raises(ValueError, match="0..1"):
+        create_parameters(sigma=[1e-3, 2e-3], predictor_indices=[1, 1, 2, 2])
+
+    params = create_parameters(sigma=[1e-3, 2e-3], predictor_indices=[0, 0, 1, 1])
+    assert params["sigma_indices"] == [[0, 1], [2, 3]]

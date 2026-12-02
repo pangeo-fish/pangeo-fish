@@ -2479,6 +2479,9 @@ def optimize_pdf(
         predictor value; every predictor value in the data needs an entry.
         Without it, every behaviour is searched between ``1e-4`` and the bound
         derived from ``maximum_speed``.
+        The sigmas are numbered by ``predictor_index``, whose values must be
+        exactly ``0, 1, ..., K-1`` (see :py:func:`stamp_parameter_indices_from_mask`);
+        otherwise a ``ValueError`` is raised.
     multivariate_maxfev : int, default: 200
         Only with ``multivariate=True``. Maximum number of evaluations of the
         joint log-likelihood (each one runs the filter over the whole sequence).
@@ -2517,6 +2520,8 @@ def optimize_pdf(
 
     ds = ds.compute()
     _check_emission_mass(ds)
+    if predictor_index in ds:
+        _check_predictor_index(ds[predictor_index].values)
 
     if "cells" in ds.dims:
         ds = to_healpix(ds)
@@ -2622,6 +2627,49 @@ def optimize_pdf(
     if save_parameters:
         _save_parameters(params, target_root, storage_options)
     return params, ds
+
+
+def _check_predictor_index(values, *, n_sigma=None):
+    """Check that ``predictor_index`` selects the sigmas as the filter expects.
+
+    The filter, ``compute_states`` and the Viterbi decoder pick the sigma of a
+    time step by *position*: the value of ``predictor_index`` is the index into
+    the list of sigmas.
+
+    Parameters
+    ----------
+    values : array-like of int
+        The ``predictor_index`` of the emission, one value per time step.
+    n_sigma : int, optional
+        The number of sigmas to apply. If None (before a fit), the number of
+        sigmas is the number of distinct values.
+
+    Raises
+    ------
+    ValueError
+        If the values are not exactly ``0, 1, ..., K-1``.
+    """
+    values = np.asarray(values)
+    if values.ndim != 1 or values.size == 0 or not np.all(np.isfinite(values)):
+        raise ValueError("predictor_index must be a non-empty 1-D array of integers.")
+    if not np.all(values == np.round(values)):
+        raise ValueError(
+            f"predictor_index must hold integers, got {np.unique(values).tolist()}."
+        )
+    unique = np.unique(values).astype(int).tolist()
+    n_expected = len(unique) if n_sigma is None else n_sigma
+    if unique != list(range(n_expected)):
+        what = (
+            f"exactly the integers 0..{n_expected - 1}, each used at least once"
+            if n_sigma is None
+            else f"the integers 0..{n_expected - 1} (one per sigma), each used at least once"
+        )
+        raise ValueError(
+            f"predictor_index must hold {what}: the value selects the sigma by "
+            f"position. Found {unique}. Renumber the behaviours from 0, for example "
+            "with `predictor_index - predictor_index.min()` when the values are "
+            "consecutive."
+        )
 
 
 def _save_parameters(params, target_root, storage_options=None):
@@ -2804,6 +2852,10 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             raise ValueError(
                 'The time indices for each sigma value is not defined in the `emission` (entry "predictor_index" is missing) and no indices found in the dictionary `params` (entry "sigma_indices" is missing).'
             )
+
+        _check_predictor_index(
+            emission[predictor_index].values, n_sigma=len(params["sigma"])
+        )
 
     predictor_kwargs = params["predictor_factory"].get("kwargs", {})
     truncate_raw = predictor_kwargs.get("truncate")
@@ -3837,6 +3889,8 @@ def create_parameters(
 
     if sigma_indices is None:
         if predictor_indices is not None:
+            if len(sigma) > 1:
+                _check_predictor_index(predictor_indices)
             sigma_indices = group_sigma_indices(
                 predictor_indices, single_behav=single_behav
             )
