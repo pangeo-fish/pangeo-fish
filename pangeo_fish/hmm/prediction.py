@@ -69,7 +69,9 @@ def _layer_adjoint(layer, values):
         )
         y = layer(x)
         cotangent = torch.as_tensor(values, dtype=y.dtype, device=y.device)
-        (adjoint,) = torch.autograd.grad(y, x, grad_outputs=cotangent.reshape(y.shape))
+        (adjoint,) = torch.autograd.grad(
+            y, x, grad_outputs=cotangent.reshape(y.shape)
+        )
     return adjoint.detach().cpu().numpy()
 
 
@@ -159,11 +161,12 @@ class Gaussian1DHealpix(Predictor):
         return np.where(mask, filtered, 0)
 
     def predict_backward(self, X, *, mask=None):
-        """Transpose of ``predict``: the kernel is transposed and the padding dropped."""
+        """Transpose of ``predict`` (transposed kernel, padding dropped)."""
         import opt_einsum
         from healpix_convolution.padding import ConstantPadding
 
-        if not isinstance(self.padder, ConstantPadding) or self.padder.constant_value != 0:
+        padder = self.padder
+        if not isinstance(padder, ConstantPadding) or padder.constant_value != 0:
             raise NotImplementedError(
                 "predict_backward needs zero constant padding; "
                 f"got {type(self.padder).__name__}."
