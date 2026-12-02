@@ -21,6 +21,7 @@ __all__ = [
     "haversine_distance",
     "ellipsoid_params",
     "ellipsoid_radius",
+    "authalic_radius",
     "reindex_ds",
 ]
 
@@ -160,6 +161,46 @@ def ellipsoid_radius(ellipsoid=None) -> float:
         raise ValueError(f"cannot determine the Earth radius from {ellipsoid!r}")
 
     return float(radius)
+
+
+def authalic_radius(ellipsoid=None) -> float:
+    """Return the radius (in meters) of the sphere with the same area as ``ellipsoid``.
+
+    HEALPix cells have equal areas on this sphere, so it is the radius that relates
+    the angles of the grid to distances (``distance = angle * radius``): the one
+    conversion of the movement scale ``sigma`` between km and radians (see
+    :py:mod:`pangeo_fish.hmm.legacy_radians`). For a sphere it is the radius, for WGS84
+    6371007.18 m.
+
+    Parameters
+    ----------
+    ellipsoid : str, dict, xdggs.ellipsoid.Sphere or xdggs.ellipsoid.Ellipsoid, optional
+        The ellipsoid the grid was built on. ``None`` is taken as ``"WGS84"``, with a
+        :py:class:`pangeo_fish.dggs.MissingEllipsoidWarning`.
+    """
+    params = ellipsoid_params(ellipsoid)
+
+    if "radius" in params:
+        return float(params["radius"])
+
+    a = params.get("semimajor_axis")
+    if a is None:
+        raise ValueError(f"cannot determine the Earth radius from {ellipsoid!r}")
+    a = float(a)
+    if params.get("inverse_flattening") is not None:
+        f = 1 / float(params["inverse_flattening"])
+    elif params.get("semiminor_axis") is not None:
+        f = 1 - float(params["semiminor_axis"]) / a
+    else:
+        raise ValueError(f"cannot determine the flattening of {ellipsoid!r}")
+
+    e2 = f * (2 - f)
+    if e2 == 0:
+        return a
+    e = np.sqrt(e2)
+    # authalic latitude factor q at the pole (Snyder 1987, eq. 3-12)
+    q_p = (1 - e2) * (1 / (1 - e2) + np.log((1 + e) / (1 - e)) / (2 * e))
+    return float(a * np.sqrt(q_p / 2))
 
 
 def haversine_distance(

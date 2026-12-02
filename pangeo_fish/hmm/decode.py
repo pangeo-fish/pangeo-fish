@@ -318,9 +318,11 @@ def viterbi2(emission, sigma):
 ### Healpix viterbi try ###
 
 
-def _angular_distances(cell_ids, disk, level, ellipsoid="WGS84"):
+def _geodesic_distances(cell_ids, disk, level, ellipsoid="WGS84"):
     """
-    Angular distances (radians) between each cell centre and its neighbourhood.
+    Geodesic distances (metres) between each cell centre and its neighbourhood.
+
+    Computed by ``healpix_geo.nested.geodesic_distances`` on ``ellipsoid``.
 
     Parameters
     ----------
@@ -337,40 +339,38 @@ def _angular_distances(cell_ids, disk, level, ellipsoid="WGS84"):
     Returns
     -------
     numpy.ndarray of float, shape (n, M)
-        Distances in radians, NaN where `disk` is padding.
+        Distances in metres, NaN where `disk` is padding.
     """
-    valid = disk >= 0
-
-    if ellipsoid == "sphere":
-        return np.asarray(hgn.angular_distances(cell_ids, disk, level))
-
-    # Ellipsoid case: geocentric angle between the centre vectors.
-    # This is not the geodesic distance on the ellipsoid; the difference is
-    # small but grows at high latitude.
-    ids = np.where(valid, disk, 0).astype(np.uint64)
-
-    # centre vectors of the sources, shape (n, 3)
-    pc = np.stack(
-        hgn.healpix_to_cartesian(cell_ids, level, ellipsoid=ellipsoid), axis=-1
+    return np.asarray(
+        hgn.geodesic_distances(
+            np.asarray(cell_ids, dtype=np.uint64),
+            np.asarray(disk, dtype=np.int64),
+            level,
+            ellipsoid=ellipsoid,
+        )
     )
-    # centre vectors of the neighbours, shape (n, M, 3)
-    pd = np.stack(
-        hgn.healpix_to_cartesian(ids.ravel(), level, ellipsoid=ellipsoid), axis=-1
-    ).reshape(ids.shape + (3,))
 
-    nc = np.linalg.norm(pc, axis=-1)  # (n,)
-    nd = np.linalg.norm(pd, axis=-1)  # (n, M)
-    dot = np.einsum("nmk,nk->nm", pd, pc)
 
-    cosang = dot / (nd * nc[:, None])
-    d = np.arccos(np.clip(cosang, -1.0, 1.0))
-
-    return np.where(valid, d, np.nan)
+def _smallest_step_m(cell_ids, level, ellipsoid):
+    """The smallest geodesic distance (m) between a cell centre and a neighbour."""
+    ring = np.asarray(
+        hgn.kth_neighbourhood(
+            np.asarray(cell_ids, dtype=np.uint64), level, 1, num_threads=0
+        ),
+        dtype=np.int64,
+    )
+    d = _geodesic_distances(cell_ids, ring, level, ellipsoid)
+    d = np.where(d > 0, d, np.nan)
+    return float(np.nanmin(d))
 
 
 def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
     """
-    Neighbours and log-transition weights for each sigma (radians).
+    Neighbours and log-transition weights for each sigma (km per time step).
+
+    Distances between cell centres are geodesic distances on ``ellipsoid`` in metres
+    (``healpix_geo.nested.geodesic_distances``), the unit of sigma: no Earth radius
+    is involved.
 
     Pass the ellipsoid of the input cell IDs. For IDs from a legacy spherical
     grid, pass ``ellipsoid="sphere"``.
@@ -401,12 +401,15 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
     order = np.argsort(cell_ids)
     sorted_ids = cell_ids[order]
 
-    # approximate cell size (radians), used to choose the number of rings
-    pix_size = np.sqrt(np.pi / 3) / (2**level)
+    # smallest distance (m) between neighbouring centres, to choose the number of
+    # rings: a ring of cells is at least this much further out than the previous one
+    pix_size = _smallest_step_m(cell_ids, level, ellipsoid)
 
     all_nbr, all_logT = [], []
 
-    for sigma in np.atleast_1d(np.asarray(sigmas, dtype=float)):
+    sigmas_km = np.atleast_1d(np.asarray(sigmas, dtype=float))
+    for sigma_km in sigmas_km:
+        sigma = float(sigma_km) * 1000.0  # metres from here
         radius = truncate * sigma
         # kth_neighbourhood(ring=k) returns the full disk of radius k cells
         rings = int(np.ceil(radius / pix_size)) + 1
@@ -418,8 +421,8 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
         )
         valid_hp = disk >= 0
 
-        # angular distances, NaN on padding
-        d = _angular_distances(cell_ids, disk, level, ellipsoid=ellipsoid)
+        # geodesic distances in metres, NaN on padding
+        d = _geodesic_distances(cell_ids, disk, level, ellipsoid=ellipsoid)
 
         # Gaussian log-weights, -inf outside the radius and on padding
         inside = valid_hp & np.isfinite(d) & (d <= radius)
@@ -446,8 +449,8 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
         # trim to the maximum number of valid neighbours
         K = max(int(in_dom.sum(axis=1).max()), 1)
         logger.debug(
-            "sigma=%.4g rad | rings=%s | candidates=%s | valid=%s | table ~%.0f MB",
-            sigma,
+            "sigma=%.4g km | rings=%s | candidates=%s | valid=%s | table ~%.0f MB",
+            sigma_km,
             rings,
             disk.shape[1],
             K,
@@ -491,7 +494,7 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
         step ``t`` to step ``t + 1`` uses the index of step ``t``, so the
         index of the last step is not used); and 'cell_ids'.
     sigmas : sequence of float
-        Standard deviations in radians.
+        Standard deviations in km per time step.
     truncate : float, default 4.0
         Truncation radius in units of sigma.
     ellipsoid : ellipsoid-like, optional

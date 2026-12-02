@@ -13,6 +13,8 @@ from pangeo_fish.hmm.filter import backward, forward, forward_backward
 
 LEVEL = 10
 CELL_RAD = np.sqrt(np.pi / 3) / 2**LEVEL
+# sigma is in km per time step: cells on the WGS84 radius
+CELL_KM = CELL_RAD * 6371.0071809
 N_STEPS = 6
 
 
@@ -45,7 +47,7 @@ def _grid_info():
 def _hmm_predictor(name, cells, land):
     from pangeo_fish.hmm import prediction
 
-    sigma = 3 * CELL_RAD
+    sigma = 3 * CELL_KM
     float32 = name.endswith("-float32")
     name = name.removesuffix("-float32")
     dtype = {} if float32 else {"dtype": torch.float64}
@@ -53,9 +55,10 @@ def _hmm_predictor(name, cells, land):
         return prediction.Gaussian1DHealpix(
             cell_ids=cells,
             grid_info=_grid_info(),
-            sigma=1.5 * CELL_RAD,
+            sigma=1.5 * CELL_KM,
             truncate=4.0,
             weights_threshold=1e-8,
+            ellipsoid="WGS84",
         )
     if name == "LargeHealpixConv":
         return prediction.UpDownGaussian1DHealpix(
@@ -77,7 +80,7 @@ def _hmm_predictor(name, cells, land):
         return prediction.FFTGaussian1DHealpix(
             cell_ids=xr.DataArray(cells, dims="cells", attrs={"ellipsoid": "WGS84"}),
             grid_info=_grid_info(),
-            sigma=1.5 * CELL_RAD,
+            sigma=1.5 * CELL_KM,
             ellipsoid="WGS84",
             max_sigma=10 * sigma,
             projection="average" if name.endswith("average") else "conservative",
@@ -86,14 +89,14 @@ def _hmm_predictor(name, cells, land):
         return prediction.GaussianHealpixAnalyse(
             cell_ids=cells,
             grid_info=_grid_info(),
-            sigma=1.5 * CELL_RAD,
+            sigma=1.5 * CELL_KM,
             normalization="source" if name.endswith("source") else "full_disc",
         )
     if name == "HealpixAnalyseConv-barrier":
         return prediction.GaussianHealpixAnalyse(
             cell_ids=cells,
             grid_info=_grid_info(),
-            sigma=1.5 * CELL_RAD,
+            sigma=1.5 * CELL_KM,
             land_barrier=True,
             blocked_cells=cells[land],
         )
