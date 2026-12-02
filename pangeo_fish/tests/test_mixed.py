@@ -148,7 +148,9 @@ def test_wet_fraction_range(bad):
     values = np.full(6, 0.5)
     values[2] = bad
     ds["wet_fraction"] = ("cells", values)
-    with pytest.raises(ValueError, match=r"wet_fraction must be in \(0, 1\]: position 2"):
+    with pytest.raises(
+        ValueError, match=r"wet_fraction must be in \(0, 1\]: position 2"
+    ):
         read_leaf_set(ds)
 
 
@@ -157,7 +159,9 @@ def test_contacts_unknown_leaf_and_missing_partner():
     ds = make_ds()
     ds["water_contact_from"] = ("water_contacts", np.array([z[0], z[1] + 1]))
     ds["water_contact_to"] = ("water_contacts", z[[1, 2]])
-    with pytest.raises(ValueError, match=r"water_contact_from has an unknown leaf at position 1"):
+    with pytest.raises(
+        ValueError, match=r"water_contact_from has an unknown leaf at position 1"
+    ):
         read_leaf_set(ds)
     ds = make_ds()
     ds["water_contact_from"] = ("water_contacts", z[[0]])
@@ -222,7 +226,9 @@ def test_descending_with_two_violations_names_the_first():
 
 
 def test_negative_id_has_its_own_message():
-    ds = make_ds().assign_coords(zuniq=("cells", np.array([-1, 5, 6, 7, 8, 9], dtype="int64")))
+    ds = make_ds().assign_coords(
+        zuniq=("cells", np.array([-1, 5, 6, 7, 8, 9], dtype="int64"))
+    )
     with pytest.raises(ValueError, match="zuniq must not be negative"):
         read_leaf_set(ds)
 
@@ -236,7 +242,9 @@ def test_mask_wet_fraction_and_contacts_on_a_wrong_dimension():
     bad = ds.assign(wet_fraction=("x", np.full(6, 0.5)))
     with pytest.raises(ValueError, match="wet_fraction must be on 'cells'"):
         read_leaf_set(bad)
-    bad = ds.assign(water_contact_from=("pairs", z[[0]]), water_contact_to=("pairs", z[[1]]))
+    bad = ds.assign(
+        water_contact_from=("pairs", z[[0]]), water_contact_to=("pairs", z[[1]])
+    )
     with pytest.raises(ValueError, match="dimension 'water_contacts'"):
         read_leaf_set(bad)
 

@@ -163,7 +163,9 @@ def _read_contacts(ds, zuniq):
             )
         var = ds[name]
         if var.dims != ("water_contacts",):
-            raise ValueError(f"{name} must be on the dimension 'water_contacts', got {var.dims}")
+            raise ValueError(
+                f"{name} must be on the dimension 'water_contacts', got {var.dims}"
+            )
         ids = _as_uint64(var.values, name)
         pos = np.searchsorted(zuniq, ids)
         known = pos < zuniq.size
@@ -304,7 +306,9 @@ def _term_zuniq(term, label):
     else:
         values = np.asarray(term)
     if values.ndim != 1:
-        raise ValueError(f"{label}: zuniq must be one-dimensional, got shape {values.shape}")
+        raise ValueError(
+            f"{label}: zuniq must be one-dimensional, got shape {values.shape}"
+        )
     return _as_uint64(values, f"{label}: zuniq")
 
 
@@ -330,7 +334,11 @@ def check_same_leaves(a, b, *more, names: tuple[Hashable, ...] | None = None) ->
         leaves in another order, or the first leaf that differs.
     """
     terms = (a, b, *more)
-    labels = tuple(names) if names is not None else tuple(f"term {i}" for i in range(len(terms)))
+    labels = (
+        tuple(names)
+        if names is not None
+        else tuple(f"term {i}" for i in range(len(terms)))
+    )
     if len(labels) != len(terms):
         raise ValueError(f"names has {len(labels)} labels for {len(terms)} terms")
     ref = _term_zuniq(a, labels[0])

@@ -190,7 +190,9 @@ def canonical_ellipsoid(ellipsoid):
     if not hasattr(ellipsoid, "items"):
         raise TypeError(f"cannot interpret {ellipsoid!r} as an ellipsoid")
 
-    params = {_PARAMETER_ALIASES.get(key, key): value for key, value in ellipsoid.items()}
+    params = {
+        _PARAMETER_ALIASES.get(key, key): value for key, value in ellipsoid.items()
+    }
     name = params.pop("name", None)
     params = {k: float(v) for k, v in params.items() if v is not None}
     if name is not None:
@@ -204,7 +206,11 @@ def canonical_ellipsoid(ellipsoid):
         # e.g. xdggs ``Ellipsoid(name=None)``: recognise a known ellipsoid
         for known in _KNOWN_NAMES:
             named = _named_parameters(known)
-            if named is not None and set(named) == set(params) and _same_parameters(params, named):
+            if (
+                named is not None
+                and set(named) == set(params)
+                and _same_parameters(params, named)
+            ):
                 return known
     return params
 
@@ -333,7 +339,9 @@ def with_cf_attrs(ds):
     for name, attrs in CF_ATTRS.items():
         if name in ds.variables:
             current = ds[name].attrs
-            ds[name].attrs = {k: v for k, v in attrs.items() if k not in current} | dict(current)
+            ds[name].attrs = {
+                k: v for k, v in attrs.items() if k not in current
+            } | dict(current)
     if "Conventions" not in ds.attrs:
         ds.attrs["Conventions"] = CF_CONVENTIONS
     return ds
