@@ -18,7 +18,7 @@ Copernicus Marine `>=2.4,<3` allows modern Click. Its own dependencies and those
 of s3fs and Zarr govern boto3/aiobotocore, aiohttp and numcodecs; Pangeo-Fish does
 not independently pin their transitive dependencies. Released HEALPix packages
 replace floating Git dependencies. CI tests the migrated lower bounds together
-on Python 3.11 and current dependencies on Python 3.13.
+on Python 3.12 and current dependencies on Python 3.13.
 
 ## Reproducible image and baseline
 
