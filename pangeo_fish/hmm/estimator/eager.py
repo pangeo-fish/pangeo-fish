@@ -8,8 +8,8 @@ from tlz.itertoolz import first
 from pangeo_fish import tracks, utils
 from pangeo_fish.hmm.decode import mean_track, modal_track, viterbi, viterbi_healpix
 from pangeo_fish.hmm.filter import forward_backward, score, score_final_pos
-from pangeo_fish.hmm.lengths import lengths_to_km
 from pangeo_fish.hmm.prediction import Predictor
+from pangeo_fish.lengths import lengths_to_km
 
 
 @dataclass

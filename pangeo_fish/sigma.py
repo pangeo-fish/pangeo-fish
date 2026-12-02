@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 
 from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km
-from pangeo_fish.hmm.lengths import (
+from pangeo_fish.lengths import (
     SMALL_SIGMA_KM,
     KmLength,
     _is_quantity,

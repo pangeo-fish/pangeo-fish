@@ -1735,11 +1735,15 @@ def compute_emission_pdf(
     differences_std : float
         Standard deviation that is applied to the data (passed to ``scipy.stats.norm.pdf``). It'd express the estimated certainty of the field of difference
     initial_std: float
-        Width of the initial event in radians, not km (it is a position spread, not the
-        movement ``sigma``). It should reflect the certainty of the initial release area
+        Width of the initial event in km (a number, or a ``pint`` length): the standard
+        deviation of the Gaussian of the geodesic distance to the release position, on
+        the ellipsoid of the grid. It should reflect the certainty of the initial
+        release area. A bare number below 0.1 km is refused (earlier versions took
+        radians). Stored as the attribute ``initial_std`` with ``initial_std_units``.
     recapture_std : float
-        Width of the end event (``fish_death`` or ``recapture``) in radians, not km. It
-        should reflect the certainty of the final recapture area
+        Width of the end event (``fish_death`` or ``recapture``) in km, as
+        ``initial_std``. It should reflect the certainty of the final recapture
+        area. Stored as ``recapture_std`` with ``recapture_std_units``.
     dims : list of str, default: ["cells"]
         The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``.
     chunk_time : int, default: 24
@@ -1776,6 +1780,10 @@ def compute_emission_pdf(
 
     if not is_2d:
         diff_ds = to_healpix(diff_ds)
+
+    # km, or pint lengths; a bare number below 0.1 km (radians?) is refused
+    initial_std = length_to_km(initial_std, "initial_std")
+    recapture_std = length_to_km(recapture_std, "recapture_std")
 
     grid = diff_ds[["latitude", "longitude"]].compute()
     initial_position = events_ds.sel(event_name="release")
@@ -1843,8 +1851,10 @@ def compute_emission_pdf(
     attrs.update(
         {
             "differences_std": differences_std,
-            "recapture_std": recapture_std,
-            "initial_std": initial_std,
+            "recapture_std": float(recapture_std),
+            "recapture_std_units": "km",
+            "initial_std": float(initial_std),
+            "initial_std_units": "km",
         }
     )
     emission_pdf = emission_pdf.assign_attrs(attrs)

@@ -11,7 +11,7 @@ from scipy.special import logsumexp
 
 from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.distributions import gaussian_kernel
-from pangeo_fish.hmm.lengths import KmLength, lengths_to_km
+from pangeo_fish.lengths import KmLength, lengths_to_km
 
 logger = logging.getLogger(__name__)
 

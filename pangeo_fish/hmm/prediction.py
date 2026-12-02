@@ -12,7 +12,7 @@ from xdggs.grid import DGGSInfo
 
 from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
 from pangeo_fish.hmm.legacy_radians import legacy_km_to_radians
-from pangeo_fish.hmm.lengths import length_to_km
+from pangeo_fish.lengths import length_to_km
 
 
 def _predictor_ellipsoid(ellipsoid, cell_ids, grid_info):

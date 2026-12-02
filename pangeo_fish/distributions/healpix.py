@@ -1,12 +1,13 @@
 import dataclasses
 
+import healpix_geo.nested as hgn
+import healpix_geo.ring as hgr
 import numpy as np
 import xarray as xr
 import xdggs  # noqa: F401
-from healpix_convolution.distances import _distances
-from healpix_convolution.kernels.gaussian import gaussian_function
 
-from pangeo_fish.dggs import resolve_ellipsoid
+from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
+from pangeo_fish.lengths import length_to_km
 
 
 def _decoded_grid_info(grid):
@@ -27,8 +28,13 @@ def _grid_info(grid):
     return grid_info
 
 
-def _angular_distances(grid, pos):
-    """Angular distance (in radians) from the cell containing ``pos`` to every cell.
+def _geodesic_distances(grid, pos):
+    """Geodesic distance (in metres) from the cell containing ``pos`` to every cell.
+
+    The distance is measured from the centre of the cell that contains ``pos`` (as
+    before), not from ``pos`` itself: the library gives distances between cell
+    centres.  It is computed by ``healpix_geo.nested.geodesic_distances`` on the
+    ellipsoid of the grid.
 
     Parameters
     ----------
@@ -40,21 +46,26 @@ def _angular_distances(grid, pos):
     Returns
     -------
     distances : xarray.DataArray
-        The great-circle distance between the center of the cell containing
-        ``pos`` and the center of every cell of ``grid``, along ``cells``.
+        The geodesic distance between the center of the cell containing ``pos`` and
+        the center of every cell of ``grid``, in metres, along ``cells``.
     """
     grid_info = _grid_info(grid)
 
     lon = pos["longitude"].data
     lat = pos["latitude"].data
     coord = grid.dggs.coord.variable
-    cell_ids = coord.data  # type: np.ndarray
-    center = np.reshape(grid_info.geographic2cell_ids(lon=lon, lat=lat), (1, 1))
-    distances = _distances(
-        center.astype(np.int64),
-        np.reshape(cell_ids.astype(np.int64), (1, -1)),
-        axis=-1,
-        grid_info=grid_info,
+    cell_ids = np.asarray(coord.data)  # type: np.ndarray
+    center = np.reshape(grid_info.geographic2cell_ids(lon=lon, lat=lat), (-1,))
+    center = np.asarray(center, dtype=np.uint64)
+    cell_ids = cell_ids.astype(np.uint64)
+    if grid_info.indexing_scheme == "ring":
+        center = np.asarray(hgr.to_nested(center, grid_info.level), dtype=np.uint64)
+        cell_ids = np.asarray(hgr.to_nested(cell_ids, grid_info.level), dtype=np.uint64)
+    distances = hgn.geodesic_distances(
+        center[:1],
+        np.reshape(cell_ids, (1, -1)),
+        grid_info.level,
+        ellipsoid=canonical_ellipsoid(grid_info.ellipsoid),
     )
 
     return xr.DataArray(
@@ -63,12 +74,19 @@ def _angular_distances(grid, pos):
 
 
 def normal_at(grid, pos, sigma):
+    """Gaussian of the geodesic distance to ``pos``, on the cells of ``grid``.
+
+    ``sigma`` is a length in km (a number, or a ``pint`` length); the distances come
+    from healpix-geo in metres, on the ellipsoid of the grid, and no Earth radius is
+    involved.  A bare number below 0.1 km is refused (radians of earlier versions).
+    """
     _decoded_grid_info(grid)
 
     if not pos:
         return None
 
-    distances = _angular_distances(grid, pos)
-    pdf = gaussian_function(np.reshape(distances.data, (1, -1)), sigma)
+    sigma_m = float(length_to_km(sigma, "sigma")) * 1000.0
+    distances = _geodesic_distances(grid, pos)
+    pdf = np.exp(-0.5 * (distances.data / sigma_m) ** 2)
 
     return distances.copy(data=np.reshape(pdf, (-1,)))

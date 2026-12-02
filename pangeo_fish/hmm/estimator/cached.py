@@ -13,7 +13,7 @@ from zarr.storage import LocalStore
 from pangeo_fish import tracks, utils
 from pangeo_fish.hmm.decode import mean_track, modal_track, viterbi, viterbi2
 from pangeo_fish.hmm.filter import _backward_zarr, _forward_zarr
-from pangeo_fish.hmm.lengths import length_to_km
+from pangeo_fish.lengths import length_to_km
 from pangeo_fish.storage import _with_dggs_attrs
 
 
