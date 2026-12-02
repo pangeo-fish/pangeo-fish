@@ -102,7 +102,7 @@ class TestHealpixEllipsoid:
 
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
-            distributions.healpix.normal_at(self._grid(None), self.POS, 10.0)
+            distributions.healpix.normal_at(self._grid(None), self.POS, 1000.0)
         assert [w.category for w in record] == [MissingEllipsoidWarning]
 
 
@@ -157,7 +157,9 @@ class TestPositionWidthInKm:
 
         new = distributions.healpix.normal_at(grid, self.POS, sigma_km).data
 
-        np.testing.assert_allclose(new / new.sum(), old / old.sum(), atol=1e-10)
+        # compared as returned: both are probabilities
+        assert new.sum() == pytest.approx(1.0)
+        np.testing.assert_allclose(new, old, atol=1e-10)
 
     @pytest.mark.parametrize("sigma_rad", [1e-3, 1e-2])
     def test_close_to_the_former_angles_on_wgs84(self, sigma_rad):
@@ -171,7 +173,7 @@ class TestPositionWidthInKm:
 
         new = distributions.healpix.normal_at(grid, self.POS, sigma_km).data
 
-        old, new = old / old.sum(), new / new.sum()
+        assert new.sum() == pytest.approx(1.0)
         assert np.abs(new - old).max() < 0.01 * old.max()
         assert np.abs(new - old).max() > 0  # not the same computation
 
@@ -193,3 +195,10 @@ class TestPositionWidthInKm:
         np.testing.assert_array_equal(in_km.data, in_m.data)
         # a small width is fine as a pint length
         distributions.healpix.normal_at(grid, self.POS, ureg.Quantity(50, "m"))
+
+    @pytest.mark.parametrize("sigma_km", [2.0, 50.0, 500.0, 5000.0])
+    @pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+    def test_the_distribution_sums_to_one(self, sigma_km, ellipsoid):
+        pdf = distributions.healpix.normal_at(self._grid(ellipsoid), self.POS, sigma_km)
+        assert float(pdf.sum()) == pytest.approx(1.0, rel=1e-12)
+        assert float(pdf.max()) <= 1.0

@@ -84,7 +84,10 @@ def check_event_position(
         containing the event to the nearest ocean cell),
         ``nearest_ocean_latitude`` / ``nearest_ocean_longitude`` (a possible
         pseudo-event position, in degrees), ``suggested_sigma`` (smallest
-        sigma whose ocean share reaches ``target_ocean_mass``) and ``ok``.
+        sigma whose ocean share reaches ``target_ocean_mass``, in km) and ``ok``.
+        A suggested sigma can be below 0.1 km on fine grids (level 14 and finer),
+        where a bare number would be refused as a width: pass it on as a length,
+        ``ureg.Quantity(float(report["suggested_sigma"]), "km")``.
         Values that cannot be computed (no ocean cell, no sigma reaching the
         target) are ``NaN``. When the position has a ``NaN`` latitude or
         longitude (unknown position), all values are ``NaN`` and ``ok`` is

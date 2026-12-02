@@ -635,3 +635,43 @@ def test_joint_search_logs_each_evaluation_at_debug_level(two_regimes, caplog):
         _optimize(ds, multivariate=True, multivariate_ftol=1e-1)
 
     assert any(r.getMessage().startswith("sigmas = ") for r in caplog.records)
+
+
+@pytest.mark.parametrize("kwargs", FIT_MODES)
+def test_a_sigma_min_below_100_m_given_as_pint_is_not_refused_in_the_search(
+    emission, tmp_path, kwargs
+):
+    """Trial values of the optimiser (plain floats) are trusted: the bounds were
+    checked once, and a width below 100 m is allowed as a pint length."""
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "small")
+    ds = emission.assign(predictor_index=("time", MASK.astype(np.int32)))
+
+    params, _ = optimize_pdf(
+        ds=ds,
+        adjustment_factor=1,
+        truncate=4.0,
+        # 0.06 km in one day: every trial value lies between 0.02 and 0.06 km
+        maximum_speed=ureg.Quantity(0.06, "km / day"),
+        tolerance=ureg.Quantity(1, "m"),
+        sigma_min=ureg.Quantity(20, "m"),
+        conv_method="FFTConv",
+        save_parameters=True,
+        target_root=run,
+        **kwargs,
+    )
+
+    sigmas = np.atleast_1d(params["sigma"])
+    assert sigmas.size == 2
+    assert np.all((sigmas >= 0.02 * (1 - 1e-6)) & (sigmas <= 0.06 * (1 + 1e-6)))
+    assert np.all(sigmas < 0.1)
+    # the stored result reads back (km are trusted when stored)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator, _, stored = _build_estimator(ds, run, None)
+    assert stored["sigma_units"] == "km"
+    np.testing.assert_allclose(estimator.sigma, sigmas)
+
+
+def test_a_sigma_min_below_100_m_as_a_bare_number_is_refused(emission):
+    with pytest.raises(ValueError, match="radians"):
+        _optimize(emission, sigma_min=0.02)

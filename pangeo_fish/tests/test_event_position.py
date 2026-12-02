@@ -268,6 +268,51 @@ class TestComputeEmissionPdf:
                 diff_ds=_diff_ds(ds), events_ds=events, **(kwargs | {name: -1.0})
             )
 
+    def test_no_end_event_needs_no_recapture_std(self):
+        ds = _grid()
+        ocean = _latlon(_ocean_point(ds))
+        events = _events(ocean, (np.nan, np.nan))
+
+        emission, _ = helpers.compute_emission_pdf(
+            diff_ds=_diff_ds(ds),
+            events_ds=events,
+            differences_std=1.0,
+            initial_std=2.0,
+            recapture_std=None,
+        )
+
+        assert "final" not in emission
+        assert "recapture_std" not in emission.attrs
+        assert emission.attrs["initial_std_units"] == "km"
+
+    def test_stored_initial_and_final_are_probabilities(self):
+        ds = _grid()
+        ocean = _latlon(_ocean_point(ds))
+        events = _events(ocean, ocean)
+
+        emission, _ = helpers.compute_emission_pdf(
+            diff_ds=_diff_ds(ds),
+            events_ds=events,
+            differences_std=1.0,
+            initial_std=50.0,
+            recapture_std=500.0,
+        )
+
+        assert float(emission["initial"].sum()) == pytest.approx(1.0)
+        assert float(emission["final"].sum()) == pytest.approx(1.0)
+
+    def test_suggested_sigma_below_100_m_can_be_passed_on_as_a_length(self):
+        ds = _grid()
+        pos = _land_point(ds)
+        with pytest.warns(UserWarning):
+            report = check_event_position(
+                grid=ds, position=pos, sigma=tiny(1e-5), mask=ds["ocean_mask"]
+            )
+        suggested = ureg.Quantity(float(report["suggested_sigma"]), "km")
+        helpers.distrib.healpix.normal_at(ds, pos=pos, sigma=suggested)
+        # a small suggestion given as a length is not refused
+        helpers.distrib.healpix.normal_at(ds, pos=pos, sigma=ureg.Quantity(0.01, "km"))
+
     def test_uses_ocean_mask(self):
         # the check uses the same mask as the filter (``ocean_mask``), not H0
         ds = _grid()

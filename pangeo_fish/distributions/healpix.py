@@ -78,7 +78,8 @@ def normal_at(grid, pos, sigma):
 
     ``sigma`` is a length in km (a number, or a ``pint`` length); the distances come
     from healpix-geo in metres, on the ellipsoid of the grid, and no Earth radius is
-    involved.  A bare number below 0.1 km is refused (radians of earlier versions).
+    involved.  The result is normalised (it sums to 1).  A bare number below 0.1 km is
+    refused (radians of earlier versions).
     """
     _decoded_grid_info(grid)
 
@@ -88,5 +89,6 @@ def normal_at(grid, pos, sigma):
     sigma_m = float(length_to_km(sigma, "sigma")) * 1000.0
     distances = _geodesic_distances(grid, pos)
     pdf = np.exp(-0.5 * (distances.data / sigma_m) ** 2)
+    pdf = pdf / np.sum(pdf)  # a probability: sums to 1, as before
 
     return distances.copy(data=np.reshape(pdf, (-1,)))

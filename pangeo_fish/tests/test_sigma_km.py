@@ -655,3 +655,13 @@ def test_hand_test_parameter_stores_km_and_the_time_step(emission, tmp_path):
     assert params["time_step_seconds"] == 86400.0
     stored = runstore.read_parameters(f"{tmp_path}__manual")
     assert stored["sigma_km_per_day"] == pytest.approx([190.0])
+
+
+def test_the_recommended_legacy_conversion_can_be_passed_on_whatever_its_size():
+    small = legacy_radians_to_km(1e-5, "WGS84")  # 0.0637 km
+    assert small < 0.1
+    params = create_parameters(sigma=[small], n_steps=3)
+    assert params["sigma"] == [pytest.approx(1e-5 * R_KM)]
+    assert length_to_km(small) == small
+    # arrays stay arrays
+    assert np.shape(legacy_radians_to_km(np.array([1e-5, 2e-5]), "WGS84")) == (2,)

@@ -217,7 +217,6 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 | `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence (see below); `single_behav` is ignored.                                                |
 | `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 63.71 km. Not allowed with multi-sigma (`NotImplementedError`). |
 | `conv_method`  | `"FFTConv"` | See {doc}`choosing-conv-method`.                                                                                                                                         |
-| -------------  | ----------- | --------------------------------                                                                                                                                         |
 
 The joint search (`multivariate=True`) maximises the likelihood of the whole sequence; the default path fits one sigma per behaviour on the sum of the scores of that behaviour's segments, each segment starting from the observed `pdf`, so its result is not guaranteed to be better than one sigma for the whole sequence.
 With `multivariate=True` every sigma starts from the optimum of one sigma fitted on the whole sequence (one extra bounded search).
@@ -299,7 +298,7 @@ Parameters written by earlier versions have no `sigma_units` and hold radians.
 They are still read, not refused: `sigma` (and the `max_sigma` of the predictor) are converted with the legacy conversion, a `SigmaUnitsWarning` says so, and the files are not changed.
 This covers `parameters.json` files and the runs of the run store.
 Runs written after this change must not be opened with earlier versions: they would read km as radians.
-The `sigma` variable that earlier versions wrote with the states has no `units` attribute: `compute_states` and `decode_trajectories` read it as radians (`pangeo_fish.sigma.sigma_variable_in_km`) and convert it, with a warning.
+The `sigma` variable that earlier versions wrote with the states has no `units` attribute: `decode_trajectories` and `open_distributions` read it as radians (`pangeo_fish.sigma.sigma_variable_in_km`) and convert it, with a warning.
 New states have `units: "km"` on `sigma` and `sigma_units` in their attributes.
 
 ### Tide likelihood

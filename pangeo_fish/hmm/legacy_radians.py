@@ -27,6 +27,7 @@ they were computed and no new code should use it.
 
 import numpy as np
 
+from pangeo_fish.lengths import KmLength
 from pangeo_fish.utils import authalic_radius
 
 __all__ = ["legacy_radius_km", "legacy_km_to_radians", "legacy_radians_to_km"]
@@ -47,5 +48,9 @@ def legacy_km_to_radians(sigma_km, ellipsoid=None):
 
 
 def legacy_radians_to_km(sigma_rad, ellipsoid=None):
-    """Legacy: the radians of earlier versions to km."""
-    return np.asarray(sigma_rad, dtype=float)[()] * legacy_radius_km(ellipsoid)
+    """Legacy: the radians of earlier versions to km (a scalar is trusted km)."""
+    result = np.asarray(sigma_rad, dtype=float)[()] * legacy_radius_km(ellipsoid)
+    if np.ndim(result) == 0:
+        # trusted km: it can be passed on to create_parameters, whatever its size
+        return KmLength(result)
+    return result

@@ -1783,7 +1783,6 @@ def compute_emission_pdf(
 
     # km, or pint lengths; a bare number below 0.1 km (radians?) is refused
     initial_std = length_to_km(initial_std, "initial_std")
-    recapture_std = length_to_km(recapture_std, "recapture_std")
 
     grid = diff_ds[["latitude", "longitude"]].compute()
     initial_position = events_ds.sel(event_name="release")
@@ -1796,6 +1795,8 @@ def compute_emission_pdf(
     if final_position[["longitude", "latitude"]].to_dataarray().isnull().all():
         final_probability = None
     else:
+        # only validated when there is an end position to use it on
+        recapture_std = length_to_km(recapture_std, "recapture_std")
         final_probability = distrib.healpix.normal_at(
             grid, pos=final_position, sigma=recapture_std
         )
@@ -1851,11 +1852,14 @@ def compute_emission_pdf(
     attrs.update(
         {
             "differences_std": differences_std,
-            "recapture_std": float(recapture_std),
-            "recapture_std_units": "km",
             "initial_std": float(initial_std),
             "initial_std_units": "km",
         }
+        | (
+            {"recapture_std": float(recapture_std), "recapture_std_units": "km"}
+            if final_probability is not None
+            else {}
+        )
     )
     emission_pdf = emission_pdf.assign_attrs(attrs)
     if "cell_ids" in diff_ds.coords and "cell_ids" in emission_pdf.coords:
