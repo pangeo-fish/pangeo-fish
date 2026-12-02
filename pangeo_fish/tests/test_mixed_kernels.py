@@ -56,7 +56,9 @@ def make_ds(*, gap=True, river=True, wet=False, ellipsoid="WGS84"):
     def around(cell):
         ids = np.array([cell], dtype="uint64")
         return {
-            int(v) for v in np.asarray(healpix_geo.nested.neighbours(ids, LEVEL)).ravel() if v >= 0
+            int(v)
+            for v in np.asarray(healpix_geo.nested.neighbours(ids, LEVEL)).ravel()
+            if v >= 0
         }
 
     # the gap shares an edge with the mouth: of two touching leaves, an edge pair has
@@ -100,7 +102,9 @@ def touching_pairs(leaves):
     From the NESTED neighbours at the finer leaf's level: the neighbour is the
     other leaf, or its child, or its parent.
     """
-    index = {(int(lv), int(i)): k for k, (lv, i) in enumerate(zip(leaves.levels, leaves.ids))}
+    index = {
+        (int(lv), int(i)): k for k, (lv, i) in enumerate(zip(leaves.levels, leaves.ids))
+    }
     first, second = [], []
     for k, (lv, i) in enumerate(zip(leaves.levels, leaves.ids)):
         around = healpix_geo.nested.neighbours(np.array([i], dtype="uint64"), int(lv))
@@ -113,7 +117,9 @@ def touching_pairs(leaves):
             if other is not None and other != k:
                 first.append(k)
                 second.append(other)
-    pairs = {(a, b) for a, b in zip(first, second)} | {(b, a) for a, b in zip(first, second)}
+    pairs = {(a, b) for a, b in zip(first, second)} | {
+        (b, a) for a, b in zip(first, second)
+    }
     pairs = np.array(sorted(pairs))
     return pairs[:, 0], pairs[:, 1]
 
@@ -201,7 +207,9 @@ def test_river_reaches_the_sea_only_through_the_gap(leaves):
 
     river = np.flatnonzero(leaves.levels == LEVEL + 1)
     outer = at_level(rings[3])
-    gap = np.flatnonzero(~leaves.blocked & np.isin(np.arange(len(leaves)), at_level(rings[2])))
+    gap = np.flatnonzero(
+        ~leaves.blocked & np.isin(np.arange(len(leaves)), at_level(rings[2]))
+    )
     assert gap.size == 1
 
     open_gap = dense(MixedWaterKernels(leaves).operator(60.0))
@@ -277,7 +285,9 @@ def test_operator_from_stored_distances_equals_the_direct_build(land_handling):
     """Fails if the radius is not reused exactly, or if a setting is lost on the way."""
     leaves = read_leaf_set(make_ds(wet=True))
     max_step_km = 300.0
-    kernels = MixedWaterKernels(leaves, land_handling=land_handling, max_step_km=max_step_km)
+    kernels = MixedWaterKernels(
+        leaves, land_handling=land_handling, max_step_km=max_step_km
+    )
     for sigma_km in (30.0, 75.0):
         sigma_m = sigma_km * 1000.0
         truncate = max_step_km * 1000.0 / sigma_m
@@ -384,7 +394,9 @@ def test_a_reordered_term_raises_before_any_computation(monkeypatch, leaves):
     spy = Spy(monkeypatch)
     kernels = MixedWaterKernels(leaves)
     predictor = GaussianMixedHealpixAnalyse(kernels, SIGMA_KM)
-    ok = xr.DataArray(state(leaves), dims="cells", coords={"zuniq": ("cells", leaves.zuniq)})
+    ok = xr.DataArray(
+        state(leaves), dims="cells", coords={"zuniq": ("cells", leaves.zuniq)}
+    )
     assert predictor.predict(ok).sum() == pytest.approx(1.0)
     spy.calls.clear()
     kernels = MixedWaterKernels(leaves)
@@ -406,7 +418,9 @@ def test_predict_keeps_dtype_and_applies_the_mask(kernels, leaves):
     mask = ~leaves.blocked & (np.arange(len(leaves)) % 2 == 0)
     full = predictor.predict(x)
     assert full.dtype == np.float32
-    np.testing.assert_array_equal(predictor.predict(x, mask=mask), np.where(mask, full, 0))
+    np.testing.assert_array_equal(
+        predictor.predict(x, mask=mask), np.where(mask, full, 0)
+    )
 
 
 def test_the_library_error_about_the_leaf_set_is_passed_on_with_context():

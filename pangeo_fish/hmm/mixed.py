@@ -107,9 +107,13 @@ class MixedWaterKernels:
         maxsize: int = 3,
     ):
         if land_handling not in LAND_HANDLING:
-            raise ValueError(f"land_handling must be one of {LAND_HANDLING}, got {land_handling!r}")
+            raise ValueError(
+                f"land_handling must be one of {LAND_HANDLING}, got {land_handling!r}"
+            )
         if shortest_path not in SHORTEST_PATH:
-            raise ValueError(f"shortest_path must be one of {SHORTEST_PATH}, got {shortest_path!r}")
+            raise ValueError(
+                f"shortest_path must be one of {SHORTEST_PATH}, got {shortest_path!r}"
+            )
         if int(maxsize) != maxsize or maxsize < 1:
             raise ValueError(f"maxsize must be a positive integer, got {maxsize!r}")
         if leaf_set.ellipsoid not in ELLIPSOIDS:
