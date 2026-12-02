@@ -1,5 +1,8 @@
 """The ``device`` argument of the helpers that build a predictor."""
 
+import os
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -21,20 +24,6 @@ requires_cuda = pytest.mark.skipif(
 # "cpu" runs everywhere, "cuda" only where PyTorch sees a GPU
 DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
 TORCH_CONV_METHODS = ["FFTConv", "LargeHealpixConv", "HealpixAnalyseLargeConv"]
-
-
-@pytest.fixture(autouse=True)
-def _no_geometry_cache_write(monkeypatch):
-    """Keep the geometry cache of healpix-analyse (``~/.cache/healpixconv``) as it is.
-
-    The cache keeps the weights in float32 and its key ignores the dtype. These
-    tests build float32 convolutions on the same cells as the float64 golden
-    values of ``test_sigma_km.py``; if they wrote the cache first, a later float64
-    layer would load rounded weights (relative difference of a few 1e-6).
-    """
-    from healpix_analyse import convol
-
-    monkeypatch.setattr(convol, "_save_geometry_cache", lambda *args, **kwargs: None)
 
 
 @pytest.fixture(scope="module")
@@ -358,3 +347,15 @@ def test_optimize_and_compute_states_on_the_device(
     np.testing.assert_allclose(
         actual, expected, rtol=1e-3, atol=1e-6 * np.abs(expected).max()
     )
+
+
+def test_the_geometry_cache_of_healpix_analyse_is_not_used(emission):
+    # see conftest.py: a float32 build must leave nothing behind
+    root = Path(os.environ["HEALPIXCONV_CACHE"])
+    helpers._get_predictor_factory(
+        helpers.to_healpix(emission),
+        truncate=None,
+        dims=["cells"],
+        conv_method="LargeHealpixConv",
+    )(sigma=SIGMA_KM)
+    assert not root.exists()
