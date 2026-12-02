@@ -591,9 +591,21 @@ def test_multivariate_warning_reports_the_optimiser_message(two_regimes):
     assert "multivariate_ftol" in message
 
 
-def test_multivariate_default_budget_scales_with_the_number_of_sigmas(two_regimes):
+def test_multivariate_default_budget_scales_with_the_number_of_sigmas(
+    two_regimes, monkeypatch
+):
     """Three sigmas converge with the default evaluation budget, without warning
     (the budget is 200 per sigma, not 200 in total)."""
+    import scipy.optimize
+
+    seen = []
+    original = scipy.optimize.minimize
+
+    def recording_minimize(*args, **kwargs):
+        seen.append(kwargs["options"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(scipy.optimize, "minimize", recording_minimize)
     mask = np.repeat([0, 1, 2], N_TWO_REGIMES // 3)
     ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=mask)
 
@@ -605,8 +617,10 @@ def test_multivariate_default_budget_scales_with_the_number_of_sigmas(two_regime
 
     assert len(params["sigma"]) == 3
     assert params["optimizer"]["success"] is True
-    # more than a budget of 200 in total would allow
-    assert 200 < params["optimizer"]["nfev"] <= 600
+    # The number of evaluations actually used depends on the platform (196 on
+    # Linux, more than 200 on macOS), so the budget itself is checked.
+    assert seen[0]["maxfev"] == 600
+    assert params["optimizer"]["nfev"] <= 600
 
 
 def test_predictor_index_with_gaps_message_mentions_renumbering_and_bounds(emission):
