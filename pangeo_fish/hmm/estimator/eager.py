@@ -6,9 +6,15 @@ from tlz.functoolz import compose_left, curry, pipe
 from tlz.itertoolz import first
 
 from pangeo_fish import tracks, utils
-from pangeo_fish.hmm.decode import mean_track, modal_track, viterbi, viterbi_healpix
+from pangeo_fish.hmm.decode import (
+    mean_track,
+    modal_track,
+    viterbi,
+    viterbi_healpix,
+    viterbi_mixed_healpix,
+)
 from pangeo_fish.hmm.filter import forward_backward, score, score_final_pos
-from pangeo_fish.hmm.prediction import Predictor
+from pangeo_fish.hmm.prediction import GaussianMixedHealpixAnalyse, Predictor
 from pangeo_fish.lengths import lengths_to_km
 
 
@@ -52,6 +58,26 @@ class EagerEstimator:
             Mapping of parameter name to new value.
         """
         return replace(self, **params)
+
+    @staticmethod
+    def _refuse_viterbi_on_mixed_grid(data):
+        raise ValueError(
+            'mode "viterbi" is not available on a mixed-level grid (a zuniq'
+            ' coordinate): use mode "viterbi_healpix"'
+        )
+
+    def _viterbi_mixed_healpix(self, emission):
+        """Decode on a mixed-level grid with the kernels shared by the predictors."""
+        predictors = self.predictors if self.predictors else self._get_predictors()
+        if not all(isinstance(p, GaussianMixedHealpixAnalyse) for p in predictors):
+            raise ValueError(
+                'mode "viterbi_healpix" on a mixed-level grid (a zuniq coordinate)'
+                " needs the predictor GaussianMixedHealpixAnalyse"
+            )
+        kernels = predictors[0].kernels
+        if any(p.kernels is not kernels for p in predictors):
+            raise ValueError("the predictors do not share one kernels object")
+        return viterbi_mixed_healpix(emission, kernels, self.sigma)
 
     def _viterbi_ellipsoid(self):
         """Return the predictor's ellipsoid, or None to use the emission grid."""
@@ -303,7 +329,11 @@ class EagerEstimator:
             - ``"mode"``: use the maximum of the state probabilities as decoded state.
             - ``"viterbi"``: use the Viterbi algorithm to determine the most probable states.
             - ``"viterbi_healpix"``: decode the most probable HEALPix track with transitions
-              truncated at four standard deviations.
+              truncated at four standard deviations. A dataset with a ``zuniq``
+              coordinate is a mixed-level grid for the estimator (also a one-level
+              leaf set): the mode then needs the predictor
+              ``GaussianMixedHealpixAnalyse`` and the sigma-free ``"viterbi"`` is
+              refused.
 
             If a list of methods is given, decode using all methods in sequence.
 
@@ -342,6 +372,13 @@ class EagerEstimator:
                 ),
             ),
         }
+        if "zuniq" in X.coords:
+            # a mixed-level grid: the sigma-free "viterbi" does not exist there, and
+            # "viterbi_healpix" runs on the movement kernels of the predictor
+            decoders["viterbi"] = self._refuse_viterbi_on_mixed_grid
+            decoders["viterbi_healpix"] = compose_left(
+                first, self._viterbi_mixed_healpix
+            )
         if not isinstance(mode, list):
             modes = [mode]
         else:
