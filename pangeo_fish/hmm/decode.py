@@ -493,6 +493,30 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
     return tuple(all_nbr), tuple(all_logT)
 
 
+def _transition_sigma_indices(predictor_index, n_sigmas):
+    """Index of the sigma of each transition ``t - 1 -> t``, after validation.
+
+    Every index is validated, including the last one that no transition uses.
+    As in the HMM filter, the transition from step ``t - 1`` to step ``t`` uses
+    the index of step ``t - 1``.
+
+    Parameters
+    ----------
+    predictor_index : numpy.ndarray of int, shape (T,)
+        The index into the list of sigmas, one per time step.
+    n_sigmas : int
+        Length of the list of sigmas.
+
+    Returns
+    -------
+    numpy.ndarray of int, shape (T - 1,)
+        ``predictor_index[:-1]``.
+    """
+    if np.any((predictor_index < 0) | (predictor_index >= n_sigmas)):
+        raise ValueError("predictor_index is out of range of the sigma list")
+    return predictor_index[:-1]
+
+
 def _grid_ellipsoid(emission):
     """Ellipsoid of the HEALPix grid of ``emission`` (the default if not recorded)."""
     try:
@@ -547,11 +571,7 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     predictor_index = np.asarray(emission["predictor_index"].values, dtype=int)
 
     T, n = pdf.shape
-    # validate every index, including the last one that no transition uses
-    if np.any((predictor_index < 0) | (predictor_index >= len(sigmas))):
-        raise ValueError("predictor_index is out of range of the sigma list")
-    # the transition t - 1 -> t uses the index of step t - 1
-    sig_idx = predictor_index[:-1]
+    sig_idx = _transition_sigma_indices(predictor_index, len(sigmas))
 
     # emissions in log space; the first step uses the initial distribution
     with np.errstate(divide="ignore"):
@@ -607,6 +627,147 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
             "cell_ids": ("time", cell_path),
             "longitude": ("time", np.asarray(lon)),
             "latitude": ("time", np.asarray(lat)),
+        },
+        coords={"time": emission["time"].values},
+    )
+
+
+@numba.njit
+def _viterbi_csr_step(
+    previous, row_offsets, columns, log_weights, log_emission, ocean, best, sources
+):
+    """One max-product step over a CSR operator (rows are targets, columns sources).
+
+    Writes into ``best`` the best score of each target leaf (-inf on a leaf that is
+    not ocean) and into ``sources`` the leaf it comes from. A target without a
+    finite score keeps source 0 and score -inf, which the backtracking never reads.
+    """
+    for target in range(previous.size):
+        top = -np.inf
+        origin = 0
+        for k in range(row_offsets[target], row_offsets[target + 1]):
+            source = columns[k]
+            score = previous[source] + log_weights[k]
+            if score > top:
+                top = score
+                origin = source
+        sources[target] = origin
+        if ocean[target]:
+            best[target] = top + log_emission[target]
+        else:
+            best[target] = -np.inf
+
+
+def viterbi_mixed_healpix(emission, kernels, sigmas):
+    """
+    Viterbi decoding on a mixed-level grid, with a sigma that may change per step.
+
+    The transitions are the rows of ``kernels.operator(sigma)``: the weight of
+    moving from leaf ``j`` to leaf ``i`` is ``A[i, j]``, as in the forward pass of
+    the HMM, so the path that is returned is the most probable one of that model.
+    A zero weight is not a transition. Nothing is built here: no neighbour search,
+    no second operator.
+
+    Parameters
+    ----------
+    emission : xarray.Dataset
+        Dimensions (time, cells) for ``pdf``; ``initial`` on cells; a ``zuniq``
+        coordinate on cells, on the leaves of ``kernels.leaf_set`` in the same order
+        (a different order raises before any computation); optional ``mask`` on
+        cells (True = ocean; leaves that the leaf set blocks are never visited);
+        optional ``predictor_index`` on time (index into ``sigmas``; the transition
+        from step ``t - 1`` to step ``t`` uses the index of step ``t - 1``, so the
+        index of the last step is not used). Without ``predictor_index`` there must
+        be one sigma. ``final`` is not used, as in :py:func:`viterbi_healpix`.
+    kernels : pangeo_fish.hmm.mixed.MixedWaterKernels
+        The movement kernels, the same object as the one of the predictor.
+    sigmas : sequence of float or pint.Quantity
+        Standard deviations in km per time step (a bare number below 0.1 km is
+        refused).
+
+    Returns
+    -------
+    xarray.Dataset
+        Most probable track, with ``zuniq``, ``longitude`` and ``latitude`` on time.
+        The centres come from the leaf set (healpix-geo, on its ellipsoid).
+
+    Raises
+    ------
+    ValueError
+        If the leaves of ``emission`` are not those of ``kernels``, if
+        ``predictor_index`` is out of range, or if every path has zero probability.
+
+    Notes
+    -----
+    The scores are float64. The log weights of every sigma in use are kept for the
+    whole pass (8 bytes per non-zero weight), next to the operators that the kernel
+    cache holds. The back-pointers take the smallest unsigned integer type that
+    holds a leaf position (``numpy.min_scalar_type``: 2 bytes for fewer than 65536
+    leaves), for ``T * n_leaves`` entries.
+    """
+    from pangeo_fish.mixed import check_same_leaves
+
+    leaf_set = kernels.leaf_set
+    # before any computation: with numpy arrays inside, nothing else would check it
+    check_same_leaves(leaf_set, emission, names=("the kernel leaf set", "emission"))
+
+    sigmas = np.asarray(lengths_to_km(_as_sequence(sigmas)), dtype=float)
+    pdf = emission["pdf"].transpose("time", "cells").values
+    initial = emission["initial"].transpose("cells").values
+    T, n = pdf.shape
+
+    ocean = ~np.asarray(leaf_set.blocked, dtype=bool)
+    if "mask" in emission:
+        ocean = ocean & np.asarray(emission["mask"].transpose("cells").values, bool)
+
+    if "predictor_index" in emission:
+        predictor_index = np.asarray(emission["predictor_index"].values, dtype=int)
+    elif len(sigmas) == 1:
+        predictor_index = np.zeros(T, dtype=int)
+    else:
+        raise ValueError("predictor_index is needed when there are several sigmas")
+    sig_idx = _transition_sigma_indices(predictor_index, len(sigmas))
+
+    # sigmas rounded against float noise; only the sigmas of a transition are built
+    sigmas_r = np.array([float(f"{s:.10g}") for s in sigmas])
+    unique_vals, sig_idx_u = np.unique(sigmas_r[sig_idx], return_inverse=True)
+    transitions = []
+    for sigma in unique_vals:
+        operator = kernels.operator(float(sigma))
+        if operator.n_columns != n or len(operator.row_offsets) != n + 1:
+            raise ValueError("the operator does not have one row and column per leaf")
+        with np.errstate(divide="ignore"):
+            log_weights = np.log(np.asarray(operator.weights, dtype=np.float64))
+        transitions.append((operator.row_offsets, operator.column_indices, log_weights))
+
+    def log_of(values):
+        with np.errstate(divide="ignore"):
+            return np.log(np.nan_to_num(np.asarray(values, dtype=np.float64), nan=0.0))
+
+    # the first step uses the initial distribution
+    score = np.where(ocean, log_of(initial), -np.inf)
+    back = np.zeros((T, n), dtype=np.min_scalar_type(max(n - 1, 0)))
+    best = np.empty(n, dtype=np.float64)
+    for t in range(1, T):
+        # the transition t - 1 -> t uses the index of the step it starts from
+        _viterbi_csr_step(
+            score, *transitions[sig_idx_u[t - 1]], log_of(pdf[t]), ocean, best, back[t]
+        )
+        score, best = best, score
+
+    if not np.isfinite(score).any():
+        raise ValueError("no feasible path: all final scores are zero")
+
+    path = np.empty(T, dtype=np.int64)
+    path[-1] = np.argmax(score)
+    for t in range(T - 1, 0, -1):
+        path[t - 1] = back[t, path[t]]
+
+    return xr.Dataset(
+        {
+            "zuniq": ("time", leaf_set.zuniq[path], emission["zuniq"].attrs),
+            "longitude": ("time", leaf_set.lon[path]),
+            "latitude": ("time", leaf_set.lat[path]),
         },
         coords={"time": emission["time"].values},
     )
