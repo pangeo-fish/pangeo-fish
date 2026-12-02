@@ -79,12 +79,14 @@ def test_eager_estimator_score(sample_dataset, predictor_factory, sigma):
     estimator = EagerEstimator(predictor_factory=predictor_factory, sigma=None)
     score = estimator.set_params(sigma=sigma).score(sample_dataset)
     assert isinstance(score, float), "Score should be a float."
-    assert score >= sample_dataset.sizes["time"], (
-        "Score should be equal to or bigger than the number of timesteps."
-    )
+    assert (
+        score >= sample_dataset.sizes["time"]
+    ), "Score should be equal to or bigger than the number of timesteps."
 
 
-@pytest.mark.parametrize("sigma", [[0.0001 * KM], [0.01 * KM], [0.005 * KM], [0.02 * KM]])
+@pytest.mark.parametrize(
+    "sigma", [[0.0001 * KM], [0.01 * KM], [0.005 * KM], [0.02 * KM]]
+)
 def test_eager_estimator_predict_proba(sample_dataset, predictor_factory, sigma):
     """
     Test that `predict_proba` computes positive state probabilities summing to 1 for each time step.
@@ -92,12 +94,12 @@ def test_eager_estimator_predict_proba(sample_dataset, predictor_factory, sigma)
     estimator = EagerEstimator(predictor_factory=predictor_factory, sigma=sigma)
     state_probabilities = estimator.predict_proba(sample_dataset)
     print(state_probabilities[9])
-    assert (state_probabilities > 0).sum() > 0, (
-        "Probabilities should contain valid positive values."
-    )
-    assert np.allclose(state_probabilities.sum(axis=1), 1), (
-        "The sum for each time step should be 1."
-    )
+    assert (
+        state_probabilities > 0
+    ).sum() > 0, "Probabilities should contain valid positive values."
+    assert np.allclose(
+        state_probabilities.sum(axis=1), 1
+    ), "The sum for each time step should be 1."
 
 
 @pytest.mark.parametrize("bounds", [(1e-4, 1), (1, 5), (0.1, 10)])
@@ -175,7 +177,9 @@ def test_old_updown_class_is_not_read_as_the_new_one(tmp_path):
         create_parameters([0.0004 * KM], class_name="OldUpDownGaussian1DHealpix")
 
 
-def test_removed_predictor_reported_before_converting_the_emission(tmp_path, sample_dataset):
+def test_removed_predictor_reported_before_converting_the_emission(
+    tmp_path, sample_dataset
+):
     """The removal message comes first, also for an emission with a cells dim."""
     import json
 
@@ -212,7 +216,9 @@ def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset)
 
 
 @pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
-@pytest.mark.parametrize("class_name", ["UpDownGaussian1DHealpix", "OldUpDownGaussian1DHealpix"])
+@pytest.mark.parametrize(
+    "class_name", ["UpDownGaussian1DHealpix", "OldUpDownGaussian1DHealpix"]
+)
 def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
     sample_dataset, class_name, ellipsoid
 ):
@@ -227,7 +233,9 @@ def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
     sigma = float(sigma_rad_to_km(0.05, ellipsoid))
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # no MissingEllipsoidWarning
-        predictor = cls(cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=sigma)
+        predictor = cls(
+            cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=sigma
+        )
     assert predictor.ellipsoid == ellipsoid
 
     explicit = cls(
