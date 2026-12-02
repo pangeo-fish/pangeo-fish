@@ -289,9 +289,7 @@ def test_torch_predict_backward_works_in_inference_mode(coast, name):
 
 # --- small matrix predictors: on-disk estimator and several sigmas -------------
 
-T1 = np.array(
-    [[0.7, 0.2, 0, 0], [0.3, 0.5, 0.3, 0], [0, 0.3, 0.7, 0], [0, 0, 0, 1]]
-)
+T1 = np.array([[0.7, 0.2, 0, 0], [0.3, 0.5, 0.3, 0], [0, 0.3, 0.7, 0], [0, 0, 0, 1]])
 T2 = np.array(
     [[0.4, 0.1, 0.2, 0], [0.4, 0.6, 0.1, 0], [0.2, 0.3, 0.7, 0], [0, 0, 0, 1]]
 )
