@@ -2179,12 +2179,59 @@ def _blocked_cells(ds: xr.Dataset):
     return np.asarray(ds["cell_ids"].values)[~ocean]
 
 
+# conv_method values whose predictor uses numpy / scipy instead of PyTorch
+_CPU_ONLY_CONV_METHODS = ("HealpixConv", "HealpixAnalyseConv")
+_TORCH_CONV_METHODS = ("FFTConv", "LargeHealpixConv", "HealpixAnalyseLargeConv")
+
+
+def _check_device(device: str | torch.device, conv_method: str | None = None) -> None:
+    """Validate the CPU or CUDA device before building the predictor."""
+    if device is None:
+        raise ValueError('device must not be None. Use "cpu" or "cuda".')
+    try:
+        resolved = torch.device(device)
+    except (RuntimeError, TypeError) as err:
+        raise ValueError(
+            f'Unknown device {device!r}. Use "cpu" or "cuda" (or "cuda:<index>").'
+        ) from err
+    if resolved.type == "cpu":
+        return
+    if resolved.type != "cuda":
+        raise ValueError(
+            f'Unsupported device {device!r}. Use "cpu" or "cuda" (or "cuda:<index>").'
+        )
+    if conv_method is not None and conv_method not in (
+        *_CPU_ONLY_CONV_METHODS,
+        *_TORCH_CONV_METHODS,
+    ):
+        return  # the predictor factory reports the unknown method itself
+    if conv_method in _CPU_ONLY_CONV_METHODS:
+        raise ValueError(
+            f'conv_method="{conv_method}" runs on the CPU only (numpy/scipy), so '
+            f'device={device!r} cannot be used. Use device="cpu", or one of the '
+            'PyTorch methods: "FFTConv", "LargeHealpixConv" or '
+            '"HealpixAnalyseLargeConv".'
+        )
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            f"device={device!r} was requested, but PyTorch sees no CUDA device "
+            f"(torch {torch.__version__}, built for CUDA: {torch.version.cuda}). "
+            "Check the CUDA build of PyTorch and the GPUs visible to this process "
+            '(see the installation guide), or use device="cpu".'
+        )
+    if resolved.index is not None and resolved.index >= torch.cuda.device_count():
+        raise RuntimeError(
+            f"device={device!r} was requested, but PyTorch sees only "
+            f"{torch.cuda.device_count()} CUDA device(s)."
+        )
+
+
 def _get_predictor_factory(
     ds: xr.Dataset,
     truncate: float | None,
     dims: list[str],
     conv_method: str,
-    device: str = "cpu",
+    device: str | torch.device = "cpu",
     ellipsoid=None,
     max_sigma: float | None = None,
     normalization: str = "full_disc",
@@ -2195,6 +2242,7 @@ def _get_predictor_factory(
         raise ValueError("dims must be ['cells'], ['x','y'] is not used anymore")
 
     elif dims == ["cells"]:
+        _check_device(device, conv_method)
         if ellipsoid is None:
             ellipsoid = ds["cell_ids"].attrs.get("ellipsoid")
         if conv_method == "HealpixConv":
@@ -2439,6 +2487,7 @@ def optimize_pdf(
     normalization: str = "full_disc",
     land_barrier: bool = False,
     projection: str = "conservative",
+    device: str | torch.device = "cpu",
     **kwargs,
 ) -> dict:
     """Optimize a temporal probability distribution.
@@ -2482,6 +2531,13 @@ def optimize_pdf(
          are passed as blocked cells.
      projection : {"conservative", "average"}, default "conservative"
          Only for conv_method="FFTConv".
+     device : str or torch.device, default "cpu"
+         Device that runs the convolution, e.g. ``"cuda"`` for a GPU (this needs
+         the CUDA build of PyTorch). Only the PyTorch methods can use a GPU:
+         ``"FFTConv"``, ``"LargeHealpixConv"`` and ``"HealpixAnalyseLargeConv"``.
+         ``"HealpixConv"`` and ``"HealpixAnalyseConv"`` run on the CPU only and
+         raise a ValueError for another device. The predictions are returned as
+         numpy arrays on the CPU whatever the device.
      final : bool, default: False
          If True, optimize sigma by matching the predicted final state to the
          observed final position (``score_final_pos``) instead of the standard
@@ -2572,6 +2628,9 @@ def optimize_pdf(
     """
     predictor_index = "predictor_index"
 
+    # before loading the emission: a wrong device should fail at once
+    _check_device(device, conv_method)
+
     if earth_radius is not None:
         warnings.warn(
             "earth_radius is ignored: sigma is in km and needs no radius; the "
@@ -2656,6 +2715,7 @@ def optimize_pdf(
         normalization=normalization,
         land_barrier=land_barrier,
         projection=projection,
+        device=device,
     )
 
     estimator = EagerEstimator(sigma=None, predictor_factory=predictor_factory)
@@ -2867,7 +2927,13 @@ def _compute_predictor_indices(indices: list[list[int]]):
     return np.array(acc).astype(np.int32)
 
 
-def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
+def _build_estimator(
+    emission,
+    target_root,
+    storage_options,
+    ellipsoid=None,
+    device: str | torch.device = "cpu",
+):
     """Build the ``EagerEstimator`` from the parameters of the run and the emission.
 
     Converts the emission to HEALPix if needed, makes sure the
@@ -2884,6 +2950,9 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
         Additional information to open the run.
     ellipsoid : optional
         Ellipsoid used by the HEALPix grid. Inferred from the emission if None.
+    device : str or torch.device, default "cpu"
+        Device that runs the convolution. A ``device`` recorded in the parameters
+        of the run is not used: it describes the machine of the optimization.
 
     Returns
     -------
@@ -3010,6 +3079,7 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             conv_method="HealpixAnalyseLargeConv",
             dims=["cells"],
             ellipsoid=ellipsoid,
+            device=device,
         )
     elif "GaussianHealpixAnalyse" in cls_name:
         predictor_factory = _get_predictor_factory(
@@ -3018,6 +3088,7 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             conv_method="HealpixAnalyseConv",
             dims=["cells"],
             ellipsoid=ellipsoid,
+            device=device,
             normalization=normalization,
             land_barrier=land_barrier,
         )
@@ -3032,6 +3103,7 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             conv_method="LargeHealpixConv",
             dims=["cells"],
             ellipsoid=ellipsoid,
+            device=device,
         )
     elif "FFTGaussian1DHealpix" in cls_name:
         predictor_factory = _get_predictor_factory(
@@ -3040,6 +3112,7 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             conv_method="FFTConv",
             dims=["cells"],
             ellipsoid=ellipsoid,
+            device=device,
             max_sigma=max_sigma,
             projection=projection,
         )
@@ -3050,6 +3123,7 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             conv_method="HealpixConv",
             dims=["cells"],
             ellipsoid=ellipsoid,
+            device=device,
         )
     else:
         raise RuntimeError("Could not infer predictor's class from the `.json` file.")
@@ -3068,6 +3142,7 @@ def compute_states(
     chunks,
     ellipsoid=None,
     save=True,
+    device: str | torch.device = "cpu",
     **kwargs,
 ):
     """Compute the positional temporal probabilities (states) of the fish.
@@ -3099,6 +3174,11 @@ def compute_states(
         Ellipsoid used by the HEALPix grid. Inferred from the emission if None.
     save : bool, default: True
         Whether to save the ``states`` distribution in the run.
+    device : str or torch.device, default: "cpu"
+        Device that runs the convolution, e.g. ``"cuda"`` for a GPU; see
+        `optimize_pdf`. It does not have to be the device used by
+        `optimize_pdf`: a ``device`` recorded in the parameters of the run is not
+        used. The states are returned on the CPU.
 
     Returns
     -------
@@ -3115,9 +3195,10 @@ def compute_states(
     decode_trajectories
     pangeo_fish.hmm.estimator.EagerEstimator.predict_proba
     """
+    _check_device(device)  # before loading the emission
     emission = _load_emission(ds, target_root, storage_options, chunks)
     estimator, emission, params = _build_estimator(
-        emission, target_root, storage_options, ellipsoid
+        emission, target_root, storage_options, ellipsoid, device=device
     )
 
     states = estimator.predict_proba(emission)  # type: xr.DataArray
@@ -3165,6 +3246,7 @@ def decode_trajectories(
     ellipsoid=None,
     additional_track_quantities=["speed", "distance"],
     save=True,
+    device: str | torch.device = "cpu",
     **kwargs,
 ):
     """Decode the trajectories from the states of the fish.
@@ -3199,6 +3281,9 @@ def decode_trajectories(
         Additional quantities to compute from the decoded tracks.
     save : bool, default: True
         Whether to save the trajectories under ``trajectories.parq``.
+    device : str or torch.device, default: "cpu"
+        Decoding runs on the CPU: only ``"cpu"`` is accepted, any other device
+        raises a ``ValueError``.
 
     Returns
     -------
@@ -3219,6 +3304,15 @@ def decode_trajectories(
 
     from pangeo_fish import tracks
 
+    try:
+        on_cpu = torch.device(device).type == "cpu"
+    except (RuntimeError, TypeError):
+        on_cpu = False
+    if not on_cpu:
+        raise ValueError(
+            f"decode_trajectories runs on the CPU, so device={device!r} cannot be "
+            'used. Use device="cpu" (the default).'
+        )
     emission = _load_emission(ds, target_root, storage_options, chunks)
     estimator, emission, _ = _build_estimator(
         emission, target_root, storage_options, ellipsoid
