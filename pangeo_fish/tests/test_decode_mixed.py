@@ -115,6 +115,13 @@ def test_exact_against_brute_force(leaves, kernels, seed):
     matrix = dense(kernels.operator(SIGMA_KM))
     (best, second), expected = brute_force(leaves, [matrix] * (steps - 1), pdf, initial)
     assert np.isfinite(best) and best - second > 1e-6  # a unique best path
+    # pdf[0] is not used (the first step is the initial distribution) and a NaN in the
+    # last step is a zero: neither may change the arg-max path
+    pdf[0] = 0.0
+    pdf[-1, np.flatnonzero(~leaves.blocked)[:5]] = np.nan
+    (best2, _), expected2 = brute_force(leaves, [matrix] * (steps - 1), pdf, initial)
+    assert np.isfinite(best2)
+    expected, best = expected2, best2
     emission = emission_for(leaves, pdf, initial, np.zeros(steps))
     track = viterbi_mixed_healpix(emission, kernels, [SIGMA_KM])
     actual = np.searchsorted(leaves.zuniq, track["zuniq"].values)
@@ -236,6 +243,82 @@ def test_predictor_index_and_sigma_validation(leaves, kernels):
         emission_for(leaves, pdf, initial, np.zeros(3)), kernels, [SIGMA_KM]
     )
     xr.testing.assert_identical(track, with_index)
+
+
+def test_sigma_is_used_exactly_so_the_cache_is_shared(leaves, monkeypatch):
+    """Fails if the decoder rounds sigma: a fitted sigma would build a second operator
+    (the cache keys on the exact value) and the model would not be the filter's."""
+    fresh = MixedWaterKernels(leaves)
+    sigma = 37.123456789012345
+    pdf, initial = random_inputs(leaves, 4, seed=6, zeros=False)
+    GaussianMixedHealpixAnalyse(fresh, sigma=sigma).predict(initial)
+    spy = Spy(monkeypatch)
+    emission = emission_for(leaves, pdf, initial, np.zeros(4))
+    viterbi_mixed_healpix(emission, fresh, [sigma])
+    assert spy.calls["multiorder_filter_operator"] == 0
+    assert fresh.cached_sigmas == [pytest.approx(sigma)]
+
+
+def test_sigma_equal_to_the_cap_decodes(leaves):
+    """Fails if the sigma handed to the kernels differs from the predictor's: with
+    ``max_step_km = 200 / 3`` a rounded sigma is wider than the cap and is refused."""
+    cap = 200 / 3
+    capped = MixedWaterKernels(leaves, max_step_km=cap)
+    pdf, initial = random_inputs(leaves, 3, seed=8, zeros=False)
+    GaussianMixedHealpixAnalyse(capped, sigma=cap).predict(initial)  # the filter works
+    emission = emission_for(leaves, pdf, initial, np.zeros(3))
+    track = viterbi_mixed_healpix(emission, capped, [cap])
+    assert track.sizes["time"] == 3
+
+
+def test_first_step_is_not_masked_like_the_forward_filter(leaves, kernels):
+    """Fails if the initial step is restricted to the emission mask: the forward
+    filter does not mask the initial state, so mass on a leaf the mask marks dry
+    (not blocked) is a valid start and the decoder must not say "no feasible path"."""
+    pdf, initial = random_inputs(leaves, 3, seed=9, zeros=False)
+    dry = int(np.flatnonzero(~leaves.blocked)[0])
+    initial = np.zeros(len(leaves))
+    initial[dry] = 1.0
+    mask = ~leaves.blocked
+    mask[dry] = False
+    emission = emission_for(leaves, pdf, initial, np.zeros(3))
+    emission["mask"] = ("cells", mask)
+    track = viterbi_mixed_healpix(emission, kernels, SIGMA_KM)
+    path = np.searchsorted(leaves.zuniq, track["zuniq"].values)
+    assert path[0] == dry
+    assert mask[path[1:]].all()
+
+
+@pytest.mark.parametrize("land_handling", ["lattice", "none"])
+def test_first_step_never_starts_on_a_blocked_leaf(land_handling):
+    """Fails if blocked leaves are allowed at the first step. With one time step no
+    operator row is read, so only the guard on the blocked leaves keeps the path on
+    water (initial: 0.9 on a blocked leaf, 0.1 on water, no mask)."""
+    leaves = read_leaf_set(make_ds())
+    kernels = MixedWaterKernels(leaves, land_handling=land_handling)
+    initial = np.zeros(len(leaves))
+    initial[np.flatnonzero(leaves.blocked)[0]] = 0.9
+    water = int(np.flatnonzero(~leaves.blocked)[0])
+    initial[water] = 0.1
+    emission = emission_for(leaves, np.ones((1, len(leaves))), initial)
+    del emission["mask"]
+    track = viterbi_mixed_healpix(emission, kernels, SIGMA_KM)
+    assert np.searchsorted(leaves.zuniq, track["zuniq"].values).tolist() == [water]
+
+
+def test_negative_probabilities_are_refused(leaves, kernels):
+    """Fails if a negative emission or initial value is accepted: its log is NaN and
+    the final arg-max could pick that leaf (the forward filter does not clip)."""
+    pdf, initial = random_inputs(leaves, 3, seed=10, zeros=False)
+    last = np.flatnonzero(~leaves.blocked)[0]
+    bad = pdf.copy()
+    bad[-1, last] = -1e-12
+    with pytest.raises(ValueError, match="pdf has negative values"):
+        viterbi_mixed_healpix(emission_for(leaves, bad, initial), kernels, SIGMA_KM)
+    neg = initial.copy()
+    neg[last] = -0.1
+    with pytest.raises(ValueError, match="initial has negative values"):
+        viterbi_mixed_healpix(emission_for(leaves, pdf, neg), kernels, SIGMA_KM)
 
 
 def test_misaligned_emission_raises_before_any_computation(leaves, monkeypatch):
@@ -403,6 +486,7 @@ def test_csr_step_by_hand():
         np.log([0.3, 0.3, 0.0, 0.0]),
     )
     assert list(sources[:2]) == [1, 1]
+    assert sources[2] == 0
     assert best[2] == -np.inf and best[3] == -np.inf
 
 
@@ -411,6 +495,23 @@ def mixed_estimator(kernels, sigma=(SIGMA_KM,)):
         predictor_factory=curry(GaussianMixedHealpixAnalyse, kernels=kernels),
         sigma=list(sigma),
     )
+
+
+def test_estimator_refuses_predictors_with_different_kernels(leaves, kernels):
+    """Fails if two predictors with their own kernels objects are accepted: the
+    decoder would use the operators of only one of them."""
+    other = MixedWaterKernels(leaves)
+    made = iter([kernels, other])
+    estimator = EagerEstimator(
+        predictor_factory=lambda sigma: GaussianMixedHealpixAnalyse(
+            kernels=next(made), sigma=sigma
+        ),
+        sigma=[SIGMA_KM, NARROW_KM],
+    )
+    pdf, initial = random_inputs(leaves, 3, seed=11, zeros=False)
+    emission = emission_for(leaves, pdf, initial, np.zeros(3))
+    with pytest.raises(ValueError, match="do not share one kernels object"):
+        estimator.decode(emission, mode="viterbi_healpix", additional_quantities=None)
 
 
 def test_estimator_dispatch(leaves, kernels):

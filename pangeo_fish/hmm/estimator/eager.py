@@ -329,7 +329,11 @@ class EagerEstimator:
             - ``"mode"``: use the maximum of the state probabilities as decoded state.
             - ``"viterbi"``: use the Viterbi algorithm to determine the most probable states.
             - ``"viterbi_healpix"``: decode the most probable HEALPix track with transitions
-              truncated at four standard deviations.
+              truncated at four standard deviations. A dataset with a ``zuniq``
+              coordinate is a mixed-level grid for the estimator (also a one-level
+              leaf set): the mode then needs the predictor
+              ``GaussianMixedHealpixAnalyse`` and the sigma-free ``"viterbi"`` is
+              refused.
 
             If a list of methods is given, decode using all methods in sequence.
 
