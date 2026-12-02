@@ -109,11 +109,7 @@ def brute_force(leaves, matrix_list, pdf, initial):
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_exact_against_brute_force(leaves, kernels, seed):
-    """Fails if the decoder is not the arg-max path of the forward model.
-
-    This also fails if the operator is read the wrong way round (columns as targets):
-    the weights are not symmetric between the coarse and the refined leaves.
-    """
+    """Fails if the decoder is not the arg-max path of the forward model."""
     steps = 4
     pdf, initial = random_inputs(leaves, steps, seed)
     matrix = dense(kernels.operator(SIGMA_KM))
@@ -131,6 +127,32 @@ def test_exact_against_brute_force(leaves, kernels, seed):
     assert list(track.dims) == ["time"]
     xr.testing.assert_identical(track["time"], emission["time"])
     assert track["zuniq"].attrs == {"ellipsoid": "WGS84"}
+
+
+def test_operator_is_read_with_rows_as_targets(leaves, kernels):
+    """Fails if the operator is read the wrong way round (columns as targets).
+
+    The weights are not symmetric between the coarse and the refined leaves. With a
+    flat emission only the transitions decide, so a start leaf is taken for which
+    the best path of ``A`` and the best path of ``A.T`` differ.
+    """
+    steps = 3
+    matrix = dense(kernels.operator(SIGMA_KM))
+    pdf = np.ones((steps, len(leaves)))
+    different = []
+    for start in np.flatnonzero(~leaves.blocked):
+        initial = np.zeros(len(leaves))
+        initial[start] = 1.0
+        (best, second), right = brute_force(leaves, [matrix] * 2, pdf, initial)
+        _, wrong = brute_force(leaves, [matrix.T] * 2, pdf, initial)
+        if best - second > 1e-9 and not np.array_equal(right, wrong):
+            different.append((initial, right))
+    assert different
+    initial, right = different[0]
+    emission = emission_for(leaves, pdf, initial, np.zeros(steps))
+    track = viterbi_mixed_healpix(emission, kernels, [SIGMA_KM])
+    actual = np.searchsorted(leaves.zuniq, track["zuniq"].values)
+    np.testing.assert_array_equal(actual, right)
 
 
 def test_path_stays_in_water(leaves, kernels):
