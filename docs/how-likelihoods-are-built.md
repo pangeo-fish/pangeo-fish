@@ -48,7 +48,7 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
 - `pdf` is the normal density of `diff` with mean 0 and standard deviation `differences_std` (`scipy.stats.norm.pdf`).
   `differences_std` has the unit of `diff`, the model temperature unit.
 - `initial` is a Gaussian around the `release` position.
-  Its width is `initial_std`, in radians.
+  Its width is `initial_std`, in radians (not km: it is a position spread, not the movement `sigma`).
   It is a function of the angular distance between each cell centre and the centre of the cell that holds the position.
 - `final` is the same for the end position, with width `recapture_std`.
   The end position is the `fish_death` row of the tagging events, or the `recapture` row when there is no `fish_death` row (`fish_death` wins when both are present).
@@ -207,12 +207,13 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 
 ### `optimize_pdf`
 
-| Option         | Default     | Effect                                                                                                                                                               |
-| -------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per segment (see below).                                               |
-| `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence (see below); `single_behav` is ignored.                                            |
+| Option         | Default     | Effect                                                                                                                                                                   |
+| -------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per segment (see below).                                                   |
+| `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence (see below); `single_behav` is ignored.                                                |
 | `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 63.71 km. Not allowed with multi-sigma (`NotImplementedError`). |
-| `conv_method`  | `"FFTConv"` | See {doc}`choosing-conv-method`.                                                                                                                                     |
+| `conv_method` | `"FFTConv"` | See {doc}`choosing-conv-method`. |
+| ------------- | ----------- | -------------------------------- |
 
 The joint search (`multivariate=True`) maximises the likelihood of the whole sequence; the default path fits one sigma per behaviour on the sum of the scores of that behaviour's segments, each segment starting from the observed `pdf`, so its result is not guaranteed to be better than one sigma for the whole sequence.
 With `multivariate=True` every sigma starts from the optimum of one sigma fitted on the whole sequence (one extra bounded search).
@@ -238,9 +239,10 @@ Every predictor value present in the data needs an entry, or `optimize_pdf` rais
 Only the maximum speed is used.
 Without `sigma_bounds`, every behaviour uses the upper bound derived from `maximum_speed`.
 Sigma is searched in km per time step, from `sigma_min` (default 0.6371 km) to `maximum_speed * time step * adjustment_factor`.
-No Earth radius is involved: the upper bound is the distance covered in one time step.
+No Earth radius is involved: the upper bound is the distance covered in one time step, exactly speed times time step.
+Earlier versions divided it by the semi-major axis of the ellipsoid and converted the result with the authalic radius, so on WGS84 the upper bound is now 0.11 % larger.
 `sigma_min` and `tolerance` are lengths in km, as numbers or as `pint` lengths.
-The default `sigma_min` is the `1e-4` rad lower bound of the versions that searched sigma in radians (1e-4 x 6371 km), so that fits do not change; the former `tolerance` of `1e-6` rad is about 0.0064 km.
+The default `sigma_min` is the `1e-4` rad lower bound of the versions that searched sigma in radians (1e-4 x 6371 km), so that the lower bound, and the fits that end on it, do not change; the former `tolerance` of `1e-6` rad is about 0.006371 km.
 The `earth_radius` argument is ignored (a `FutureWarning` says so).
 In multi-sigma mode with `sigma_bounds`, each behaviour has its own upper bound, and the lower bound stays `sigma_min`.
 
@@ -249,8 +251,11 @@ In multi-sigma mode with `sigma_bounds`, each behaviour has its own upper bound,
 `sigma` is the distance in km that the fish moves in one time step (the standard deviation of the Gaussian step along one axis).
 It is the same number in `create_parameters(sigma=[...])`, `hand_test_parameter(sigma_tested=[...])`, the result of `optimize_pdf`, the parameters of a run and the `sigma` variable of the states.
 A `pint` length (`ureg.Quantity(5, "km")`, `"m"`, ...) is accepted wherever a number is; a `pint` angle (radians, degrees) is refused with the way to convert it.
-A bare number below 0.1 km (100 m per time step) raises a `SigmaUnitsWarning`: earlier versions took radians (0.004 rad is about 25 km), and this is the usual mistake.
-It is a warning, not an error; give a `pint` length to be explicit.
+A bare number below 0.1 km (100 m per time step) raises a `ValueError`: earlier versions took radians (0.004 rad is about 25 km), and this is the usual mistake.
+The check is made wherever sigma enters: the helpers, `EagerEstimator` and `CachedEstimator`, every predictor and the Viterbi decoder.
+A `pint` length passes whatever its size (`ureg.Quantity(50, "m")`), and so do values stored in parameters with `sigma_units: "km"`.
+Negative values, zero and NaN are refused.
+To reproduce a radians value of an earlier version, use `pangeo_fish.hmm.legacy_radians.legacy_radians_to_km(sigma_rad, ellipsoid)` (exact for a sphere, an approximation on an ellipsoid).
 
 The parameters carry their unit and the time step:
 
@@ -259,16 +264,38 @@ The parameters carry their unit and the time step:
 | `sigma`             | List of distances in km per time step                                                                   |
 | `sigma_units`       | `"km"`                                                                                                  |
 | `time_step_seconds` | Length of the time step (the interval of the `time` coordinate, or `time_step=` of `create_parameters`) |
-| `sigma_km_per_day`  | `sigma * sqrt(1 day / time step)`, a speed that does not depend on the time step (for reading)          |
+| `sigma_km_per_day`  | Derived: `sigma * sqrt(1 day / time step)`, a diffusion scale for reading (not a speed)                 |
 
-The conversion to what each library needs is not done by a radius.
-`healpix-analyse` takes the width in metres (`gaussian_filter_operator(sigma_m=...)` for `HealpixAnalyseConv`, `LargeConv.from_gaussian(sigma_m=...)` for `HealpixAnalyseLargeConv`), and Viterbi uses geodesic distances in metres on the ellipsoid of the grid (`healpix_geo.nested.geodesic_distances`).
-The predictors of `HealpixConv`, `LargeHealpixConv` and `FFTConv` (legacy, to be replaced by `healpix-analyse`, see issues #258, #259 and #270) need radians or pixels and go through one function, `pangeo_fish.hmm.legacy_radians`, with the radius of the sphere that has the area of the grid ellipsoid (6371.007 km for WGS84): exact on a sphere, an approximation on WGS84.
+`sigma_km_per_day` is derived: it is ignored on input and recomputed from `sigma` and `time_step_seconds` when parameters are read (a stored value that disagrees warns).
+It scales with the square root of time, as the displacement of a random walk does, so it is a diffusion scale: it is not a speed and cannot be compared with `maximum_speed`.
+When the time step of the emission differs from the stored one, the emission's wins and a warning says so, since sigma is a distance per time step.
+
+Which library receives the width, by `conv_method`:
+
+| `conv_method`             | Predictor                      | Width of sigma                                                          |
+| ------------------------- | ------------------------------ | ----------------------------------------------------------------------- |
+| `HealpixAnalyseConv`      | `GaussianHealpixAnalyse`       | metres: `gaussian_filter_operator(sigma_m=...)`                         |
+| `HealpixAnalyseLargeConv` | `LargeGaussianHealpixAnalyse`  | metres: `LargeConv.from_gaussian(sigma_m=...)`                          |
+| `FFTConv` (default)       | `FFTGaussian1DHealpix`         | legacy conversion to radians, then pixels                               |
+| `LargeHealpixConv`        | `UpDownGaussian1DHealpix`      | legacy conversion to radians                                            |
+| `HealpixConv`             | `Gaussian1DHealpix`            | legacy conversion to radians                                            |
+| Viterbi (`viterbi_healpix`) | `build_transitions`          | metres: `healpix_geo.nested.geodesic_distances` on the grid ellipsoid   |
+
+The legacy conversion (`pangeo_fish.hmm.legacy_radians`) divides by the radius of the sphere that has the area of the grid ellipsoid (6371.007 km for WGS84): exact on a sphere, an approximation on WGS84.
+Those three predictors are to be replaced by `healpix-analyse` (issues #258, #259 and #270).
+Inside `healpix-analyse`, `LargeConv.from_gaussian(sigma_m=...)` converts metres with the library's own cell size.
+Legacy paths that are not changed: the planar command line (`pangeo_fish/cli/main.py`, `cli/prepare.py`) works in pixels and writes parameters without `sigma_units`, which the reader would take as radians; `initial_std` and `recapture_std` stay in radians (a position spread, not the movement sigma).
+
+Viterbi transition tables: the candidate cells of each source are the disk of a number of rings chosen from the smallest spacing between neighbouring centres.
+The disk is not guaranteed to hold every cell within 4 sigma, near base-face boundaries in particular.
+Measured on the shad A19845 grid (level 11, 6467 cells) against brute-force geodesic distances, at sigma = 5 cells it misses 3.5 % of the entries of the 4 sigma ball (12.6 % with the nominal cell size of earlier versions).
+A table built from the rows of `healpix_analyse.gaussian_filter_operator` is planned (issue #342).
 
 Parameters written by earlier versions have no `sigma_units` and hold radians.
-They are still read, not refused: `sigma` (and the `max_sigma` of the predictor) are multiplied by that radius, a `SigmaUnitsWarning` says so, and the files are not changed.
+They are still read, not refused: `sigma` (and the `max_sigma` of the predictor) are converted with the legacy conversion, a `SigmaUnitsWarning` says so, and the files are not changed.
 This covers `parameters.json` files and the runs of the run store.
-The `sigma` variable that earlier versions wrote with the states has no `units` attribute: `pangeo_fish.sigma.sigma_variable_in_km` reads it as radians.
+Runs written after this change must not be opened with earlier versions: they would read km as radians.
+The `sigma` variable that earlier versions wrote with the states has no `units` attribute: `compute_states` and `decode_trajectories` read it as radians (`pangeo_fish.sigma.sigma_variable_in_km`) and convert it, with a warning.
 New states have `units: "km"` on `sigma` and `sigma_units` in their attributes.
 
 ### Tide likelihood

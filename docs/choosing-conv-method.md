@@ -20,6 +20,8 @@ One cell is `sqrt(pi/3) / 2**level` radians wide (the convention used in the che
 
 So at level 10, sigma = 4 cells is about 25 km per step.
 
+What the library receives: `HealpixAnalyseConv` and `HealpixAnalyseLargeConv` get the width in metres (`sigma_m`). `FFTConv` (the default), `LargeHealpixConv` and `HealpixConv` convert it to radians with the legacy conversion of `pangeo_fish.hmm.legacy_radians` (exact on a sphere, an approximation on WGS84); these three are to be replaced by `healpix-analyse` (issues #258, #259 and #270). See {doc}`how-likelihoods-are-built`.
+
 ## Quick choice
 
 | Your case                            | Use                                       |
