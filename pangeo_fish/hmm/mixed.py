@@ -18,6 +18,7 @@ Two ways to build the operator of a sigma, chosen by ``max_step_km``:
 
 from __future__ import annotations
 
+import threading
 import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -67,15 +68,19 @@ class MixedWaterKernels:
         ``wet_fraction`` and ``contacts`` go to the library unchanged.
     land_handling : {"lattice", "none"}, default: "lattice"
         ``"lattice"``: ``correction="lattice"`` with the blocked leaves as land
-        (dry leaves are in the set). ``"none"``: no correction, dry leaves are
-        absent from the set.
+        (dry leaves are in the set). ``"none"``: no lattice correction; the leaves
+        that the mask marks dry are still blocked, and a place without a leaf is
+        land.
     shortest_path : {"scipy", "builtin"}, default: "scipy"
         The shortest path search of the library.
     max_step_km : float or pint.Quantity, optional
-        Kernel radius per time step. When given, the distances are computed once
-        (now) and every sigma reuses them; ``truncate`` is ignored and each sigma
-        uses ``truncate = max_step_km / sigma``, so a sigma above ``max_step_km``
-        gets a kernel cut within one sigma.
+        Hard cap on the kernel radius per time step. When given, the distances are
+        computed once (now) and every sigma reuses them. ``truncate`` is ignored and
+        each sigma uses ``truncate = max_step_km / sigma``. A sigma above
+        ``max_step_km`` raises a ``ValueError``: the width may not exceed the cap.
+        Between the two, when ``4 * sigma`` (the usual cut) exceeds ``max_step_km``,
+        the kernel is the Gaussian cut at ``max_step_km``. A cap, or a sigma, below
+        the spacing of the leaves gives the identity operator without any warning.
     truncate : float, default: 4.0
         Kernel radius in units of sigma, used when ``max_step_km`` is not given.
     ellipsoid : {"WGS84", "sphere"}, optional
@@ -84,7 +89,8 @@ class MixedWaterKernels:
     maxsize : int, default: 3
         Number of sigmas whose operators are kept (least recently used leaves
         first). Set it to at least the number of distinct sigmas of a run:
-        with fewer, a pass over the time steps rebuilds operators.
+        with fewer, a pass over the time steps rebuilds operators (a full
+        shortest path search each when ``max_step_km`` is not given).
 
     Notes
     -----
@@ -92,7 +98,7 @@ class MixedWaterKernels:
     transpose once the backward pass asked for it (about twice the memory of the
     operator). With ``max_step_km`` the distances (one pair per leaf pair within
     the radius) are kept as long as the object lives; they are not counted in
-    ``maxsize``. Nothing else is cached.
+    ``maxsize``. Nothing else is cached. The cache is guarded by a lock.
     """
 
     def __init__(
@@ -116,6 +122,11 @@ class MixedWaterKernels:
             )
         if int(maxsize) != maxsize or maxsize < 1:
             raise ValueError(f"maxsize must be a positive integer, got {maxsize!r}")
+        if leaf_set.blocked.all():
+            raise ValueError(
+                "every leaf is blocked: the operator would be empty and every state"
+                " zero. Check the mask of the leaf set."
+            )
         if leaf_set.ellipsoid not in ELLIPSOIDS:
             raise ValueError(
                 f"the ellipsoid must be one of {ELLIPSOIDS}, got {leaf_set.ellipsoid!r}"
@@ -156,6 +167,7 @@ class MixedWaterKernels:
             "ellipsoid": leaf_set.ellipsoid,
         }
         self._entries: OrderedDict[float, _Entry] = OrderedDict()
+        self._lock = threading.Lock()
         self._distances = None
         if self.max_step_km is not None:
             try:
@@ -167,6 +179,18 @@ class MixedWaterKernels:
                 )
             except ValueError as error:
                 raise _library_error(error) from error
+
+    @property
+    def settings(self) -> dict:
+        """The plain settings, for the record of a run (no arrays, no operators)."""
+        return {
+            "land_handling": self.land_handling,
+            "shortest_path": self.shortest_path,
+            "max_step_km": self.max_step_km,
+            "truncate": self.truncate,
+            "kernel_cache_size": self.maxsize,
+            "ellipsoid": self.leaf_set.ellipsoid,
+        }
 
     @property
     def cached_sigmas(self) -> list[float]:
@@ -199,7 +223,14 @@ class MixedWaterKernels:
         )
 
     def _entry(self, sigma_km) -> _Entry:
-        sigma_m = float(length_to_km(sigma_km, "sigma")) * 1000.0
+        sigma_km = float(length_to_km(sigma_km, "sigma"))
+        if self.max_step_km is not None and sigma_km > self.max_step_km:
+            raise ValueError(
+                f"sigma={sigma_km:g} km is wider than max_step_km={self.max_step_km:g}"
+                " km: the kernel would be cut within one sigma and the likelihood"
+                " flat in sigma. Raise max_step_km, or lower the upper bound of sigma."
+            )
+        sigma_m = sigma_km * 1000.0
         entry = self._entries.get(sigma_m)
         if entry is None:
             entry = _Entry(self._build(sigma_m))
@@ -212,11 +243,15 @@ class MixedWaterKernels:
 
     def operator(self, sigma_km):
         """The forward operator for ``sigma_km`` (a ``healpix_analyse.FilterOperator``)."""
-        return self._entry(sigma_km).operator
+        with self._lock:
+            return self._entry(sigma_km).operator
 
     def transpose(self, sigma_km):
         """The transpose of :py:meth:`operator`, for the backward pass."""
-        entry = self._entry(sigma_km)
-        if entry.transpose is None:
-            entry.transpose = healpix_analyse.transpose_filter_operator(entry.operator)
-        return entry.transpose
+        with self._lock:
+            entry = self._entry(sigma_km)
+            if entry.transpose is None:
+                entry.transpose = healpix_analyse.transpose_filter_operator(
+                    entry.operator
+                )
+            return entry.transpose

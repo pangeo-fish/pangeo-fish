@@ -323,9 +323,13 @@ class GaussianMixedHealpixAnalyse(Predictor):
 
     The operators come from a :py:class:`pangeo_fish.hmm.mixed.MixedWaterKernels`,
     which builds one per sigma and keeps a bounded number of them. The predictor
-    holds no operator itself, so the memory stays bounded by that cache. The
-    weights that leave one leaf sum to one: the total of a state is conserved, and
-    blocked leaves neither receive nor give weight.
+    holds no operator itself, so the memory stays bounded by that cache.
+
+    The state is a probability MASS per leaf, not a density. The operator moves
+    mass in proportion to leaf area times wet fraction, and the weights that leave
+    one leaf sum to one: the total mass is conserved. Mass on a blocked leaf and NaN
+    are dropped, as in the uniform predictor, so an initial distribution must be
+    built as mass per leaf and must not sit on blocked leaves.
 
     ``sigma`` is in km per time step. ``predict`` computes ``A @ X`` and
     ``predict_backward`` ``A.T @ X``, with the transpose from the library. This

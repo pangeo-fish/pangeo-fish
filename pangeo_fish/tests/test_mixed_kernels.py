@@ -170,7 +170,7 @@ class Spy:
 
 
 def test_closed_wall_lets_no_weight_across(kernels, leaves):
-    """Fails if the blocked leaves or the lattice correction do not reach the library."""
+    """Fails if the blocked leaves do not reach the library (nothing else cuts the wall)."""
     closed = MixedWaterKernels(read_leaf_set(make_ds(gap=False)))
     closed_leaves = closed.leaf_set
     first, second = touching_pairs(closed_leaves)
@@ -351,7 +351,7 @@ def test_the_cache_keeps_at_most_maxsize_sigmas(monkeypatch, leaves):
         MixedWaterKernels(leaves, maxsize=0)
 
 
-def test_sphere_is_for_regression_and_warns_once(monkeypatch):
+def test_sphere_is_for_regression_and_warns_once():
     """Fails if the ellipsoid is not passed on, is not warned about, or can mismatch."""
     ds = make_ds(ellipsoid="sphere")
     with pytest.warns(UserWarning, match="sphere") as record:
@@ -437,7 +437,9 @@ def test_the_library_error_about_the_leaf_set_is_passed_on_with_context():
     )
     ds = xr.Dataset(coords={"zuniq": ("cells", np.sort(z), {"ellipsoid": "WGS84"})})
     kernels = MixedWaterKernels(read_leaf_set(ds))
-    with pytest.raises(ValueError, match="cannot be used for the movement kernel"):
+    with pytest.raises(
+        ValueError, match="cannot be used for the movement kernel.*overlaps"
+    ):
         kernels.operator(SIGMA_KM)
 
 
@@ -454,7 +456,7 @@ def test_arguments_are_checked(leaves, kwargs, match):
         MixedWaterKernels(leaves, **kwargs)
 
 
-def test_the_factory_builds_the_predictor(monkeypatch):
+def test_the_factory_builds_the_predictor():
     """Fails if the method is unknown to the factory or settings are not passed on."""
     ds = make_ds()
     factory = helpers._get_predictor_factory(
@@ -505,3 +507,140 @@ def test_the_factory_is_cpu_only_for_this_method():
         device="cpu",
         normalization="source",
     )
+
+
+def test_a_sigma_wider_than_the_cap_is_refused_and_a_cut_is_accepted(leaves):
+    """Fails if a sigma above max_step_km is accepted, or the cut case is refused."""
+    kernels = MixedWaterKernels(leaves, max_step_km=100.0)
+    for call in (kernels.operator, kernels.transpose):
+        with pytest.raises(ValueError, match="wider than max_step_km.*Raise"):
+            call(150.0)
+    assert kernels.cached_sigmas == []
+    # 4 * 60 km exceeds the cap: the Gaussian is cut at 100 km, which is accepted
+    cut = kernels.operator(60.0)
+    free = ~leaves.blocked
+    np.testing.assert_allclose(dense(cut)[:, free].sum(axis=0), 1.0, atol=1e-12)
+    kernels.operator(100.0)  # equal to the cap is allowed
+
+
+def test_the_factory_refuses_max_sigma_above_the_cap_before_any_distance(monkeypatch):
+    """Fails if max_sigma above max_step_km is accepted, or distances are computed first."""
+    spy = Spy(monkeypatch)
+    args = (make_ds(), None, ["cells"], "HealpixAnalyseMixedConv")
+    with pytest.raises(ValueError, match="wider than max_step_km"):
+        helpers._get_predictor_factory(
+            *args, normalization="source", max_step_km=100.0, max_sigma=500.0
+        )
+    assert sum(spy.calls.values()) == 0
+    helpers._get_predictor_factory(
+        *args, normalization="source", max_step_km=100.0, max_sigma=100.0
+    )
+
+
+def test_the_factory_passes_the_cache_size_and_the_settings(monkeypatch):
+    """Fails if a factory argument does not reach the kernels or the library."""
+    spy_args = {}
+    original = healpix_analyse.multiorder_filter_operator
+
+    def spy(*args, **kwargs):
+        spy_args.update(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(healpix_analyse, "multiorder_filter_operator", spy)
+    factory = helpers._get_predictor_factory(
+        make_ds(),
+        3.0,
+        ["cells"],
+        "HealpixAnalyseMixedConv",
+        normalization="source",
+        shortest_path="builtin",
+        kernel_cache_size=5,
+    )
+    kernels = factory(sigma=SIGMA_KM).kernels
+    assert kernels.maxsize == 5 and kernels.truncate == 3.0
+    kernels.operator(SIGMA_KM)
+    assert spy_args["shortest_path"] == "builtin" and spy_args["truncate"] == 3.0
+
+
+def test_the_factory_checks_the_ellipsoid_against_the_dataset():
+    """Fails if the ellipsoid argument is not checked against the leaf set."""
+    with pytest.raises(ValueError, match="differs"):
+        helpers._get_predictor_factory(
+            make_ds(),
+            None,
+            ["cells"],
+            "HealpixAnalyseMixedConv",
+            normalization="source",
+            ellipsoid="sphere",
+        )
+
+
+def test_the_factory_refuses_land_barrier_for_this_method():
+    """Fails if land_barrier is ignored silently by the mixed method."""
+    with pytest.raises(ValueError, match="land_handling"):
+        helpers._get_predictor_factory(
+            make_ds(),
+            None,
+            ["cells"],
+            "HealpixAnalyseMixedConv",
+            normalization="source",
+            land_barrier=True,
+        )
+
+
+def test_every_leaf_blocked_is_refused():
+    """Fails if an empty operator is accepted (the next division would be by zero)."""
+    ds = make_ds()
+    ds["mask"] = ("cells", np.zeros(ds.sizes["cells"], dtype=bool))
+    with pytest.raises(ValueError, match="every leaf is blocked"):
+        MixedWaterKernels(read_leaf_set(ds))
+
+
+def test_the_record_of_a_run_has_the_settings_and_not_the_kernels():
+    """Fails if the kernels object is recorded as text, or a setting is lost."""
+    factory = helpers._get_predictor_factory(
+        make_ds(),
+        3.0,
+        ["cells"],
+        "HealpixAnalyseMixedConv",
+        normalization="source",
+        land_handling="none",
+        shortest_path="builtin",
+        max_step_km=250.0,
+        kernel_cache_size=4,
+    )
+    kwargs = helpers._update_params_dict(factory, {})["predictor_factory"]["kwargs"]
+    assert "kernels" not in kwargs
+    assert not any("object at 0x" in v for v in kwargs.values())
+    assert kwargs["land_handling"] == "none"
+    assert kwargs["shortest_path"] == "builtin"
+    assert kwargs["max_step_km"] == "250.0"
+    assert kwargs["truncate"] == "3.0"
+    assert kwargs["kernel_cache_size"] == "4"
+    assert kwargs["ellipsoid"] == "WGS84"
+
+
+def test_the_helpers_refuse_a_mixed_grid_clearly(tmp_path):
+    """Fails if a helper reaches a cell_ids lookup instead of the clear error."""
+    ds = make_ds()
+    kwargs = {
+        "adjustment_factor": 1.0,
+        "truncate": None,
+        "maximum_speed": helpers.ureg.Quantity(1.0, "km/hour"),
+        "tolerance": 1e-3,
+    }
+    with pytest.raises(ValueError, match="mixed-level grids.*optimize_pdf"):
+        helpers.optimize_pdf(ds=ds, **kwargs)
+    with pytest.raises(ValueError, match="mixed-level grids.*optimize_pdf"):
+        helpers.optimize_pdf(
+            ds=ds.drop_vars("zuniq"), conv_method="HealpixAnalyseMixedConv", **kwargs
+        )
+    for call in (
+        lambda: helpers._build_estimator(ds, str(tmp_path), None),
+        lambda: helpers.compute_states(ds=ds, target_root=str(tmp_path), chunks={}),
+        lambda: helpers.decode_trajectories(
+            ds=ds, target_root=str(tmp_path), chunks={}, save=False
+        ),
+    ):
+        with pytest.raises(ValueError, match="mixed-level grids.*compute_states"):
+            call()
