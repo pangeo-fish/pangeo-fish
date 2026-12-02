@@ -175,10 +175,17 @@ the steps after it that the run has (`"bathy"` on a run without bathymetry delet
 again); only when neither the step nor any step after it has anything in the run
 is it a no-op returning empty lists. An unknown step is a `ValueError`.
 
-Besides the table, `write_step` records in the run attribute `pangeo_fish_step_record`
+An attribute (or a coordinate) that two sibling steps both carry belongs to the step
+that wrote it first, so redoing that step removes it for both. Besides the table,
+`write_step` records in the run attribute `pangeo_fish_step_record`
 which arrays each step created and which attributes it added (e.g. `sigma` of the
 states, `differences_std` of the emission), and `delete_from_step` deletes exactly
-these as well, so that nothing a step wrote is left to refuse the next write. A run
+these as well, so that nothing a step wrote is left to refuse the next write. The record is internal: readers
+(`read_run_attrs`, `open_run`, `open_project`, ...) do not return it, `write_run_attrs`
+refuses it and the other names the run store sets itself, and a record entry is never
+taken for what the run store keeps for itself (the run marker, the run-level and grid
+attributes, the grid coordinates) or for what a remaining step owns. It is stored
+in the `zarr.json` of the run group, so a viewer that reads that file sees it. A run
 written before this record has none: only what the table lists is deleted for it
 (other attributes and variables are kept), and the returned `unrecorded_steps`
 names the steps concerned.
@@ -190,7 +197,8 @@ written), and `redo_from` must be set back to `None` afterwards, since it delete
 each time the first cells run. The variant runs a notebook writes
 (`<experiment>__hand_sigma...`, `<experiment>__two_sigma`) are copies of the combined
 pdf: the notebooks delete and rewrite them when `overwrite` or `redo_from` is set
-(`overwrite=overwrite or redo_from is not None`). A redo does not touch the files
+(`overwrite=overwrite or redo_from is not None`), so preparing a variant with
+`redo_from` rewrites the whole variant run. A redo does not touch the files
 folder of the run (HTML, figures: {py:func}`~pangeo_fish.runstore.files_root`); they are
 overwritten by the cells that write them again. Do not redo while another process
 writes the run.
