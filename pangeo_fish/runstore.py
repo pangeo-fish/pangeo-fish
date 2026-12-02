@@ -58,6 +58,16 @@ import xarray as xr
 
 from pangeo_fish import storage
 
+#: The variables of a mixed-level leaf set that go with its ``zuniq`` coordinate
+#: (:py:func:`pangeo_fish.mixed.read_leaf_set`): the share of each leaf that is
+#: water, and the pairs of leaves joined by water (on the dimension
+#: ``water_contacts``). A run on a uniform grid has none of them.
+_LEAF_SET_VARIABLES = {
+    "wet_fraction": "wet_fraction",
+    "water_contact_from": "water_contact_from",
+    "water_contact_to": "water_contact_to",
+}
+
 #: Variable names in the run group, per step: ``{working name: name in the store}``.
 STEPS = {
     "diff": {"diff": "diff", "XE": "XE", "H0": "H0", "ocean_mask": "ocean_mask"},
@@ -66,6 +76,7 @@ STEPS = {
         "initial": "initial",
         "final": "final",
         "mask": "mask",
+        **_LEAF_SET_VARIABLES,
     },
     "bathy": {"pdf_bathy": "pdf_bathy"},
     "acoustic": {"acoustic": "pdf_acoustic"},
@@ -82,6 +93,7 @@ STEPS = {
         "final": "final",
         "mask": "mask",
         "predictor_index": "predictor_index",
+        **_LEAF_SET_VARIABLES,
     },
     "states": {"states": "states"},
 }
@@ -296,7 +308,7 @@ INCOMPLETE_ATTR = "pangeo_fish_incomplete"
 #: Variables written by more than one step (``emission`` and ``combined``). A
 #: step may write them again with the same values (they are then not
 #: rewritten); other values are refused like any stored variable.
-SHARED = ("initial", "final", "mask")
+SHARED = ("initial", "final", "mask", *_LEAF_SET_VARIABLES)
 
 #: Coordinates every step of a run shares (checked by :py:func:`_check_same_coords`).
 _GRID_COORDS = ("time", "cell_ids", "zuniq")

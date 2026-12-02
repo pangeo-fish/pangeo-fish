@@ -38,12 +38,12 @@ import pangeo_fish.distributions as distrib
 from pangeo_fish import runstore, storage
 from pangeo_fish.acoustic import emission_probability
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.dggs import resolve_ellipsoid
+from pangeo_fish.dggs import resolve_ellipsoid, zuniq_ellipsoid
 from pangeo_fish.diff import diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
 from pangeo_fish.hmm.estimator import EagerEstimator
-from pangeo_fish.hmm.mixed import MixedWaterKernels
+from pangeo_fish.hmm.mixed import LAND_HANDLING, SHORTEST_PATH, MixedWaterKernels
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
 from pangeo_fish.hmm.optimize.scipy import detect_segments, group_sigma_indices
 from pangeo_fish.hmm.prediction import (
@@ -61,7 +61,7 @@ from pangeo_fish.io import (
     read_stations,
     save_html_hvplot,
 )
-from pangeo_fish.mixed import read_leaf_set
+from pangeo_fish.mixed import check_same_leaves, read_leaf_set
 from pangeo_fish.pdf import combine_emission_pdf, normal
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
@@ -121,22 +121,46 @@ __all__ = [
 ]
 
 
+def _healpix_analyse_source():
+    """Version and git commit of the installed ``healpix-analyse``.
+
+    The commit comes from ``direct_url.json`` of the distribution (``pip install
+    git+...``); it is ``None`` for a release from an index or a local copy. The
+    version is that of the installed distribution, which a copy put first on
+    ``PYTHONPATH`` does not change.
+    """
+    import json
+    from importlib.metadata import distribution
+
+    dist = distribution("healpix-analyse")
+    commit = None
+    try:
+        direct = json.loads(dist.read_text("direct_url.json") or "null")
+        commit = ((direct or {}).get("vcs_info") or {}).get("commit_id")
+    except (ValueError, AttributeError):
+        pass
+    return {"version": dist.version, "commit": commit}
+
+
 def _get_package_versions():
     # reference for the chosen key
     # https://cfconventions.org/Data/cf-conventions/cf-conventions-1.12/cf-conventions.html#description-of-file-contents
-    return {
-        "comment": ", ".join(
-            [
-                f"{package} == {version(package)}"
-                for package in [
-                    "pangeo-fish",
-                    "healpix-convolution",
-                    "xarray",
-                    "xhealpixify",
-                ]
-            ]
-        )
-    }
+    packages = []
+    for package in [
+        "pangeo-fish",
+        "healpix-convolution",
+        "healpix-analyse",
+        "healpix-geo",
+        "xdggs",
+        "xarray",
+        "xhealpixify",
+    ]:
+        text = f"{package} == {version(package)}"
+        if package == "healpix-analyse":
+            commit = _healpix_analyse_source()["commit"]
+            text += f" (git {commit})" if commit else " (no git commit)"
+        packages.append(text)
+    return {"comment": ", ".join(packages)}
 
 
 def _add_package_versions(ds: xr.Dataset):
@@ -230,14 +254,64 @@ def _s3_path_to_str(path: Path):
     return re.sub(r"^s3:/([^/])", r"s3://\1", str(path))
 
 
-def _refuse_mixed_grid(ds=None, conv_method=None, what="this helper"):
-    if conv_method == "HealpixAnalyseMixedConv" or (
-        ds is not None and "zuniq" in ds.coords
-    ):
+def _is_mixed_grid(ds) -> bool:
+    """A dataset on a mixed-level grid (a ``zuniq`` coordinate)."""
+    return "zuniq" in ds.coords
+
+
+def _check_grid_matches_method(ds, conv_method):
+    """A ``zuniq`` grid goes with ``HealpixAnalyseMixedConv`` and nothing else."""
+    mixed = _is_mixed_grid(ds)
+    if mixed and conv_method != "HealpixAnalyseMixedConv":
         raise ValueError(
-            f"mixed-level grids (a zuniq coordinate, conv_method="
-            f'"HealpixAnalyseMixedConv") are not supported by {what} yet.'
+            "the dataset is on a mixed-level grid (a zuniq coordinate): use"
+            f' conv_method="HealpixAnalyseMixedConv", not "{conv_method}".'
         )
+    if not mixed and conv_method == "HealpixAnalyseMixedConv":
+        raise ValueError(
+            'conv_method="HealpixAnalyseMixedConv" needs a mixed-level grid: a'
+            " dataset with a zuniq coordinate on the dimension cells."
+        )
+
+
+def _factory_kernels(factory):
+    """The ``MixedWaterKernels`` of a predictor factory, or ``None``."""
+    return (getattr(factory, "keywords", None) or {}).get("kernels")
+
+
+def _check_leaves(emission, factory, states=None):
+    """The emission (and ``states``) are on the leaves of the kernels, in order.
+
+    The leaf order is the order of the arrays handed to the HMM, which only sees
+    numpy arrays: a reordered term would be combined position by position.
+    """
+    kernels = _factory_kernels(factory)
+    if kernels is None:
+        return
+    terms, names = [emission], ["emission"]
+    if states is not None:
+        terms.append(states)
+        names.append("states")
+    check_same_leaves(kernels.leaf_set, *terms, names=("kernel leaf set", *names))
+
+
+def _parse_none(value):
+    return None if value is None or str(value) == "None" else value
+
+
+def _mixed_settings(kwargs, n_sigma):
+    """The settings of ``MixedWaterKernels`` as recorded in the parameters of a run."""
+    max_step = _parse_none(kwargs.get("max_step_km"))
+    cache = _parse_none(kwargs.get("kernel_cache_size"))
+    truncate = _parse_none(kwargs.get("truncate"))
+    return {
+        "land_handling": kwargs.get("land_handling") or "lattice",
+        "shortest_path": kwargs.get("shortest_path") or "scipy",
+        "max_step_km": None if max_step is None else float(max_step),
+        "kernel_cache_size": max(3, n_sigma) if cache is None else int(cache),
+        "truncate": None if truncate is None else float(truncate),
+        "ellipsoid": _parse_none(kwargs.get("ellipsoid")),
+    }
 
 
 def _update_params_dict(factory, params: dict):
@@ -266,6 +340,7 @@ def _update_params_dict(factory, params: dict):
     kernels = _inspect_curry_obj(factory).get("kernels")
     if kernels is not None:  # the settings, not the object with its operators
         kwargs |= {k: str(v) for k, v in kernels.settings.items()}
+        kwargs["normalization"] = "source"
 
     return params | {"predictor_factory": {"class": str(factory), "kwargs": kwargs}}
 
@@ -2551,6 +2626,10 @@ def optimize_pdf(
     land_barrier: bool = False,
     projection: str = "conservative",
     device: str | torch.device = "cpu",
+    land_handling: str = "lattice",
+    shortest_path: str = "scipy",
+    max_step_km: float | pint.Quantity | None = None,
+    kernel_cache_size: int | None = None,
     **kwargs,
 ) -> dict:
     """Optimize a temporal probability distribution.
@@ -2586,6 +2665,7 @@ def optimize_pdf(
          -"FFTConv"=>"FFTGaussian1DHealpix": Default, very fast, multiplies in fft space then comes back to real space; legacy conversion of sigma to radians,
          -"HealpixAnalyseConv"=>"GaussianHealpixAnalyse": sparse operator from healpix-analyse (WGS84 only); sigma goes to the library in metres,
          -"HealpixAnalyseLargeConv"=>"LargeGaussianHealpixAnalyse": large sigma, LargeConv.from_gaussian (WGS84 only); sigma goes to the library in metres,
+         -"HealpixAnalyseMixedConv"=>"GaussianMixedHealpixAnalyse": mixed-level grid (a ``zuniq`` coordinate on ``cells``), CPU only, mass conserving; the only method for such a grid; sigma goes to the library in metres,
 
      normalization : {"full_disc", "source"}, default "full_disc"
          Only for conv_method="HealpixAnalyseConv".
@@ -2594,6 +2674,17 @@ def optimize_pdf(
          are passed as blocked cells.
      projection : {"conservative", "average"}, default "conservative"
          Only for conv_method="FFTConv".
+     land_handling : {"lattice", "none"}, default "lattice"
+         Only for conv_method="HealpixAnalyseMixedConv" (a dataset with a ``zuniq``
+         coordinate): see :py:class:`pangeo_fish.hmm.mixed.MixedWaterKernels`.
+     shortest_path : {"scipy", "builtin"}, default "scipy"
+         Only for conv_method="HealpixAnalyseMixedConv".
+     max_step_km : float or pint.Quantity, optional
+         Only for conv_method="HealpixAnalyseMixedConv": hard cap on the kernel
+         radius per time step. The upper bound of every sigma is lowered to it.
+     kernel_cache_size : int, optional
+         Only for conv_method="HealpixAnalyseMixedConv": number of sigmas whose
+         operators are kept. Default: the number of distinct sigmas, at least 3.
      device : str or torch.device, default "cpu"
          Device that runs the convolution, e.g. ``"cuda"`` for a GPU (this needs
          the CUDA build of PyTorch). Only the PyTorch methods can use a GPU:
@@ -2693,7 +2784,11 @@ def optimize_pdf(
 
     # before loading the emission: a wrong device should fail at once
     _check_device(device, conv_method)
-    _refuse_mixed_grid(ds, conv_method, "optimize_pdf")
+    _check_grid_matches_method(ds, conv_method)
+    mixed = conv_method == "HealpixAnalyseMixedConv"
+    if mixed:
+        # the other methods have their own default; this one conserves the mass
+        normalization = "source"
 
     if earth_radius is not None:
         warnings.warn(
@@ -2738,19 +2833,34 @@ def optimize_pdf(
             segments=not multivariate and not single_behav,
         )
 
-    if "cells" in ds.dims:
-        ds = to_healpix(ds)
-    else:
+    if "cells" not in ds.dims:
         raise ValueError("dims must be ['cells'], ['x','y'] is not used anymore")
-    if ellipsoid is None:
-        info = getattr(ds.dggs, "grid_info", None)
-        ellipsoid = getattr(info, "ellipsoid", None) or ds["cell_ids"].attrs.get(
-            "ellipsoid"
-        )
+    if mixed:
+        # no to_healpix, no ds.dggs: the leaves are described by zuniq
+        if ellipsoid is None:
+            ellipsoid = zuniq_ellipsoid(ds)
+    else:
+        ds = to_healpix(ds)
+        if ellipsoid is None:
+            info = getattr(ds.dggs, "grid_info", None)
+            ellipsoid = getattr(info, "ellipsoid", None) or ds["cell_ids"].attrs.get(
+                "ellipsoid"
+            )
 
     max_sigma = _get_max_sigma(ds, adjustment_factor, maximum_speed)
     if final:
         max_sigma = _FINAL_MAX_SIGMA_KM
+    cap_km = None
+    if mixed and max_step_km is not None:
+        # a sigma wider than the kernel radius is refused by the kernels: the
+        # search must not try it
+        cap_km = float(length_to_km(max_step_km, "max_step_km", min_bare_km=0))
+        if sigma_min_km >= cap_km:
+            raise ValueError(
+                f"sigma_min={float(sigma_min_km):g} km is not below max_step_km="
+                f"{cap_km:g} km: there is no sigma to search. Raise max_step_km."
+            )
+        max_sigma = min(max_sigma, cap_km)
     sigma_bounds_dict = None
     if "predictor_index" in ds:
         speed_bounds_dict = ds.attrs.get("sigma_bounds", None)
@@ -2763,12 +2873,17 @@ def optimize_pdf(
             for i in speed_bounds_dict.keys():
                 maximum_speed_i = speed_bounds_dict[i][1]
                 max_sigma_i = _get_max_sigma(ds, adjustment_factor, maximum_speed_i)
+                if cap_km is not None:
+                    max_sigma_i = min(max_sigma_i, cap_km)
                 sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
 
     # The largest sigma the optimiser can try bounds the convolution kernel.
     largest_sigma = max(
         [max_sigma] + [upper for _, upper in (sigma_bounds_dict or {}).values()]
     )
+    if kernel_cache_size is None:
+        n_sigmas = np.unique(ds[predictor_index].values).size if several_sigmas else 1
+        kernel_cache_size = max(3, int(n_sigmas))
     predictor_factory = _get_predictor_factory(
         ds=ds,
         truncate=truncate,
@@ -2780,9 +2895,25 @@ def optimize_pdf(
         land_barrier=land_barrier,
         projection=projection,
         device=device,
+        land_handling=land_handling,
+        shortest_path=shortest_path,
+        max_step_km=max_step_km,
+        kernel_cache_size=kernel_cache_size,
     )
+    if mixed:
+        _check_leaves(ds, predictor_factory)
+        if several_sigmas and max_step_km is None:
+            logger.info(
+                "Mixed-level grid: every new sigma is a kernel build over the whole"
+                " leaf set (kept in a cache of %d sigma(s)).",
+                kernel_cache_size,
+            )
 
-    estimator = EagerEstimator(sigma=None, predictor_factory=predictor_factory)
+    estimator = EagerEstimator(
+        sigma=None,
+        predictor_factory=predictor_factory,
+        spatial_dims=["cells"] if mixed else None,
+    )
     # ds.attrs["max_sigma"] = max_sigma  # limitation of the helper
 
     optimizer = EagerBoundsSearch(
@@ -2824,6 +2955,13 @@ def optimize_pdf(
             "message": str(result.message),
         }
     params.update(_get_package_versions())
+    if mixed:
+        leaves = _factory_kernels(predictor_factory).leaf_set
+        params["healpix_analyse"] = _healpix_analyse_source()
+        params["leaf_set"] = {
+            "n_leaves": len(leaves),
+            "n_blocked": int(leaves.blocked.sum()),
+        }
 
     ds = ds.assign_attrs(
         ds.attrs
@@ -3036,7 +3174,7 @@ def _build_estimator(
         If the predictor class is not recognized.
     """
     predictor_index = "predictor_index"
-    _refuse_mixed_grid(emission, what="compute_states and decode_trajectories")
+    mixed = _is_mixed_grid(emission)
 
     params = runstore.read_parameters(target_root, storage_options=storage_options)
 
@@ -3046,10 +3184,13 @@ def _build_estimator(
             " them with create_parameters."
         )
     factory_class = str(params["predictor_factory"].get("class"))
-    if "GaussianMixedHealpixAnalyse" in factory_class:
-        _refuse_mixed_grid(
-            conv_method="HealpixAnalyseMixedConv",
-            what="compute_states and decode_trajectories",
+    saved_mixed = "GaussianMixedHealpixAnalyse" in factory_class
+    if mixed != saved_mixed:
+        raise ValueError(
+            f"the emission is {'' if mixed else 'not '}on a mixed-level grid (a zuniq"
+            f" coordinate) but the parameters of {target_root} were fitted with"
+            f" {factory_class!r}: a run keeps one grid, and"
+            " GaussianMixedHealpixAnalyse is the only predictor of a mixed-level grid."
         )
     if "Foscat1DHealpix" in factory_class:
         raise ValueError(
@@ -3067,7 +3208,11 @@ def _build_estimator(
             'or "FFTGaussian1DHealpix" (conv_method="FFTConv") instead.'
         )
     # after the checks above, so that a removed predictor is reported first
-    if "cells" in emission.dims:
+    if mixed:
+        # no to_healpix, no ds.dggs: the leaves are described by zuniq
+        if ellipsoid is None:
+            ellipsoid = zuniq_ellipsoid(emission)
+    elif "cells" in emission.dims:
         emission = to_healpix(emission)
         if ellipsoid is None:
             info = getattr(emission.dggs, "grid_info", None)
@@ -3142,7 +3287,29 @@ def _build_estimator(
     projection = predictor_kwargs.get("projection") or "conservative"
 
     cls_name = params["predictor_factory"]["class"]  # type: str
-    if "LargeGaussianHealpixAnalyse" in cls_name:
+    if mixed:
+        # the settings the run was fitted with, not the defaults of today
+        settings = _mixed_settings(predictor_kwargs, len(params["sigma"]))
+        recorded = settings.pop("ellipsoid")
+        if recorded is not None and zuniq_ellipsoid({"ellipsoid": recorded}) != (
+            zuniq_ellipsoid({"ellipsoid": ellipsoid})
+        ):
+            raise ValueError(
+                f"the parameters of {target_root} were fitted on the ellipsoid"
+                f" {recorded!r} but the emission is on {ellipsoid!r}: the kernel"
+                " must use the ellipsoid of the leaves it was fitted on."
+            )
+        predictor_factory = _get_predictor_factory(
+            emission,
+            conv_method="HealpixAnalyseMixedConv",
+            dims=["cells"],
+            ellipsoid=ellipsoid,
+            device=device,
+            normalization="source",
+            **settings,
+        )
+        _check_leaves(emission, predictor_factory)
+    elif "LargeGaussianHealpixAnalyse" in cls_name:
         predictor_factory = _get_predictor_factory(
             emission,
             truncate=truncate,
@@ -3199,7 +3366,9 @@ def _build_estimator(
         raise RuntimeError("Could not infer predictor's class from the `.json` file.")
 
     estimator = EagerEstimator(
-        sigma=params["sigma"], predictor_factory=predictor_factory
+        sigma=params["sigma"],
+        predictor_factory=predictor_factory,
+        spatial_dims=["cells"] if mixed else None,
     )
     return estimator, emission, params
 
@@ -3388,6 +3557,18 @@ def decode_trajectories(
         emission, target_root, storage_options, ellipsoid
     )
     needs_states = not set(track_modes) <= {"viterbi", "viterbi_healpix"}
+    if _is_mixed_grid(emission):
+        if set(track_modes) != {"viterbi_healpix"}:
+            raise ValueError(
+                "on a mixed-level grid (a zuniq coordinate) the only track mode is"
+                f' ["viterbi_healpix"], got {list(track_modes)}: "mean", "mode" and'
+                ' "viterbi" are not available there.'
+            )
+        # the decoder reads the movement kernels, not the states; states of
+        # another leaf set (or the same leaves in another order) are still an error
+        if states is not None:
+            _check_leaves(emission, estimator.predictor_factory, states)
+        states, needs_states = None, False
     if states is None and needs_states:
         if target_root is None:
             raise ValueError(
@@ -3407,6 +3588,9 @@ def decode_trajectories(
         progress=False,
         additional_quantities=additional_track_quantities,
     )
+
+    if isinstance(trajectories, mpd.Trajectory):  # one mode gives one trajectory
+        trajectories = mpd.TrajectoryCollection([trajectories])
 
     # --- FIX longitude [0, 360] -> [-180, 180] ---
     def _wrap_lon(traj):
@@ -4116,6 +4300,10 @@ def create_parameters(
     storage_options=None,
     target_root=".",
     time_step=None,
+    land_handling="lattice",
+    shortest_path="scipy",
+    max_step_km=None,
+    kernel_cache_size=None,
 ):
     """
     Create a parameters dictionary compatible with pangeo-fish and
@@ -4145,7 +4333,8 @@ def create_parameters(
         "Gaussian1DHealpix",
         "FFTGaussian1DHealpix",
         "GaussianHealpixAnalyse",
-        "LargeGaussianHealpixAnalyse"
+        "LargeGaussianHealpixAnalyse",
+        "GaussianMixedHealpixAnalyse" (a mixed-level grid, see ``land_handling``)
     single_behav : bool, default=True
         Only used when ``sigma_indices`` is None. If False, one list of time
         indices per continuous segment. If True, one list per predictor value.
@@ -4167,6 +4356,18 @@ def create_parameters(
         ``sigma_km_per_day`` (``sigma * sqrt(1 day / time step)``, a speed that
         does not depend on the time step). ``hand_test_parameter`` takes it from
         the emission.
+    land_handling : {"lattice", "none"}, default: "lattice"
+        Only for ``class_name="GaussianMixedHealpixAnalyse"``; recorded in the
+        predictor factory and read back by ``compute_states`` and
+        ``decode_trajectories``.
+    shortest_path : {"scipy", "builtin"}, default: "scipy"
+        Only for ``GaussianMixedHealpixAnalyse``.
+    max_step_km : float or pint.Quantity, optional
+        Only for ``GaussianMixedHealpixAnalyse``: the cap on the kernel radius per
+        time step, in km. Without it the radius follows sigma.
+    kernel_cache_size : int, optional
+        Only for ``GaussianMixedHealpixAnalyse``: number of sigmas whose operators
+        are kept. Default: the number of sigmas, at least 3.
 
     Returns
     -------
@@ -4191,10 +4392,40 @@ def create_parameters(
         "FFTGaussian1DHealpix",
         "GaussianHealpixAnalyse",
         "LargeGaussianHealpixAnalyse",
+        "GaussianMixedHealpixAnalyse",
     ]:
         raise ValueError(
-            f'Unknown class_name "{class_name}". Expected "Gaussian1DHealpix", "FFTGaussian1DHealpix", "UpDownGaussian1DHealpix", "GaussianHealpixAnalyse" or "LargeGaussianHealpixAnalyse".'
+            f'Unknown class_name "{class_name}". Expected "Gaussian1DHealpix", "FFTGaussian1DHealpix", "UpDownGaussian1DHealpix", "GaussianHealpixAnalyse", "LargeGaussianHealpixAnalyse" or "GaussianMixedHealpixAnalyse".'
         )
+    if class_name == "GaussianMixedHealpixAnalyse" and predictor_factory is None:
+        if land_handling not in LAND_HANDLING:
+            raise ValueError(
+                f"land_handling must be one of {LAND_HANDLING}, got {land_handling!r}"
+            )
+        if shortest_path not in SHORTEST_PATH:
+            raise ValueError(
+                f"shortest_path must be one of {SHORTEST_PATH}, got {shortest_path!r}"
+            )
+        predictor_factory = {
+            "class": class_name,
+            "kwargs": {
+                "land_handling": land_handling,
+                "shortest_path": shortest_path,
+                "max_step_km": (
+                    None
+                    if max_step_km is None
+                    else float(length_to_km(max_step_km, "max_step_km", min_bare_km=0))
+                ),
+                "truncate": 4.0,
+                "kernel_cache_size": (
+                    max(3, len(sigma))
+                    if kernel_cache_size is None
+                    else kernel_cache_size
+                ),
+                "ellipsoid": "WGS84",
+                "normalization": "source",
+            },
+        }
     if predictor_factory is None:
         predictor_factory = {
             "class": class_name,

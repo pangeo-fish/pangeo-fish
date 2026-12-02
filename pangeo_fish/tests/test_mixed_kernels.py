@@ -618,29 +618,3 @@ def test_the_record_of_a_run_has_the_settings_and_not_the_kernels():
     assert kwargs["truncate"] == "3.0"
     assert kwargs["kernel_cache_size"] == "4"
     assert kwargs["ellipsoid"] == "WGS84"
-
-
-def test_the_helpers_refuse_a_mixed_grid_clearly(tmp_path):
-    """Fails if a helper reaches a cell_ids lookup instead of the clear error."""
-    ds = make_ds()
-    kwargs = {
-        "adjustment_factor": 1.0,
-        "truncate": None,
-        "maximum_speed": helpers.ureg.Quantity(1.0, "km/hour"),
-        "tolerance": 1e-3,
-    }
-    with pytest.raises(ValueError, match="mixed-level grids.*optimize_pdf"):
-        helpers.optimize_pdf(ds=ds, **kwargs)
-    with pytest.raises(ValueError, match="mixed-level grids.*optimize_pdf"):
-        helpers.optimize_pdf(
-            ds=ds.drop_vars("zuniq"), conv_method="HealpixAnalyseMixedConv", **kwargs
-        )
-    for call in (
-        lambda: helpers._build_estimator(ds, str(tmp_path), None),
-        lambda: helpers.compute_states(ds=ds, target_root=str(tmp_path), chunks={}),
-        lambda: helpers.decode_trajectories(
-            ds=ds, target_root=str(tmp_path), chunks={}, save=False
-        ),
-    ):
-        with pytest.raises(ValueError, match="mixed-level grids.*compute_states"):
-            call()

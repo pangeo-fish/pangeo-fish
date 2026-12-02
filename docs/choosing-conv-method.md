@@ -30,6 +30,7 @@ What the library receives: `HealpixAnalyseConv` and `HealpixAnalyseLargeConv` ge
 | Fish that move little per step       | `HealpixAnalyseConv`                      |
 | Islands, headlands, narrow channels  | `HealpixAnalyseConv`, `land_barrier=True` |
 | Domain larger than 10 degrees radius | `HealpixAnalyseLargeConv`                 |
+| Rivers or estuaries narrower than a cell (mixed-level grid) | `HealpixAnalyseMixedConv` |
 
 ## 1. Supported by measurements
 
@@ -108,9 +109,33 @@ For `FFTConv`, `projection="conservative"` keeps the total at 1.00000 in the bou
 - Long-distance migrants. `FFTConv` stops at 10 degrees radius. The accuracy of `HealpixAnalyseLargeConv` was measured only up to the sigma above. Splitting the domain into smaller patches is not implemented.
 - Islands combined with large steps. The direct sum runs out of memory, and no method does both today.
 
-## 3. In development
+## 3. Mixed-level grids: `HealpixAnalyseMixedConv`
 
-Fish that enter rivers narrower than one cell need a mixed-level operator (`multiorder_filter_operator` in `healpix-analyse`). It is not yet connected to `pangeo-fish`.
+Fish that enter rivers narrower than one cell need leaves of several levels: coarse in the open sea, fine in the river. Such a grid is a dataset with a `zuniq` coordinate on the dimension `cells` (the level is coded in the id). `HealpixAnalyseMixedConv` is the only method for it, and a `zuniq` grid refuses every other `conv_method`. The predictor is `GaussianMixedHealpixAnalyse`; the operator comes from `multiorder_filter_operator` of `healpix-analyse` and is built on WGS84 (`ellipsoid="WGS84"`, read from the attribute of `zuniq`; `"sphere"` is for regression tests and warns).
+
+What the leaf set holds: `zuniq` (unique, ascending: use `.sortby("zuniq")`), `mask` (bool, `False` is land), and optionally `wet_fraction` (on `cells`, in (0, 1]) and the pairs of leaves joined by water, `water_contact_from` and `water_contact_to` (zuniq ids on the dimension `water_contacts`). The workflow helpers check the leaf set and that every term is on the same leaves in the same order; nothing is reordered silently.
+
+Arguments of `optimize_pdf` and `create_parameters` (and of `compute_states` and `decode_trajectories`, which read them back from the parameters of the run, never from today's defaults):
+
+| Argument            | Default     | Meaning |
+| ------------------- | ----------- | ------- |
+| `land_handling`     | `"lattice"` | `"lattice"`: the lattice correction, dry leaves are in the set and blocked (`blocked=~mask`). `"none"`: no correction; the places without a leaf are land, as in the studies so far. |
+| `shortest_path`     | `"scipy"`   | The shortest-path search through water (`"builtin"` is about four times slower). |
+| `max_step_km`       | `None`      | Hard cap on the kernel radius per time step, in km. The distances through water are then computed once and every sigma reuses them. The upper bound of sigma is lowered to it. Without it the radius is `truncate` times sigma and every new sigma is a full build. |
+| `kernel_cache_size` | number of sigmas, at least 3 | How many sigmas keep their operator (and its transpose, made for the backward pass). Fewer than the sigmas of a run means a rebuild at each pass. |
+
+Units: sigma is a distance in km per time step, as for the other methods, and goes to the library in metres (`sigma_m = 1000 * sigma`). No Earth radius is involved. The normalisation is `"source"` (the weights that leave a leaf sum to 1, so the mass is kept); it is set for you.
+
+Cost (measured by the planning study on the archived `o15_hyb` leaf set, a single sigma, `shortest_path="scipy"`, **on the sphere; not yet re-measured on WGS84**). At sigma 20 km per step: 15.8 thousand leaves without land (`"none"`) took 17 s and 4.7 GB at peak (35.8 million entries); 19.0 thousand leaves with the lattice took 109 s and 14.2 GB (42.3 million). At sigma 50 km: 44 s and 13 GB (102 million) against 272 s and 20 GB (127 million). The operator of each sigma is kept in memory (about 5 GB at 127 million entries, estimated), so a joint search over several sigmas on a large leaf set is slow and heavy without `max_step_km`; the run logs this once.
+
+Limits:
+
+- CPU only (numpy, scipy). The code accepts no GPU: `device="cuda"` raises a `ValueError`.
+- `decode_trajectories` offers `track_modes=["viterbi_healpix"]` only (the decoder runs on the same operators); `"mean"`, `"mode"` and the sigma-free `"viterbi"` are refused.
+- A sigma below the spacing of the leaves gives an operator that leaves a leaf almost alone, with no warning.
+- A sigma above `max_step_km` raises an error.
+
+`"lattice"` or `"none"`? Use `"lattice"` when the dry leaves are in the set (they are blocked and the kernel does not cross them); it cost about 6 times more than `"none"` in the measurement above. Use `"none"` when the set holds water leaves only. `HealpixAnalyseConv` with `land_barrier=True` (section "Islands, headlands, narrow channels") is the single-level counterpart and is unchanged.
 
 ## Running on a GPU (`device`)
 
@@ -122,6 +147,7 @@ Fish that enter rivers narrower than one cell need a mixed-level operator (`mult
 | `LargeHealpixConv`        | yes                         |
 | `HealpixAnalyseLargeConv` | yes                         |
 | `HealpixAnalyseConv`      | no: CPU only (numpy, scipy) |
+| `HealpixAnalyseMixedConv` | no: CPU only (numpy, scipy) |
 | `HealpixConv`             | no: CPU only (numpy)        |
 
 - A CPU-only method with a CUDA device raises a `ValueError`.

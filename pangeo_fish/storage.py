@@ -247,8 +247,9 @@ def _zuniq_metadata(ds):
         raise ValueError(f"zuniq ids cannot be decoded: {error}") from error
     attrs = dict(ds.zuniq.attrs)
     ds["zuniq"].attrs = {"long_name": "HEALPix zuniq cell id (level encoded in the id)"}
-    if attrs.get("ellipsoid") is not None:
-        ds["zuniq"].attrs["ellipsoid"] = canonical_ellipsoid(attrs["ellipsoid"])
+    # always recorded (WGS84, with a warning, when the dataset gives none): the
+    # leaf centres and the movement kernel depend on it
+    ds["zuniq"].attrs["ellipsoid"] = canonical_ellipsoid(attrs.get("ellipsoid"))
     return {
         "name": "healpix",
         "refinement_level": None,
@@ -605,6 +606,12 @@ def open_healpix_zarr(
         )
     if chunks:
         ds = ds.chunk({dim: size for dim, size in chunks.items() if dim in ds.dims})
+    if grid_kind(ds) == "zuniq":
+        # the same checks as the movement kernel makes (sorted, unique, decodable,
+        # mask, wet fraction, contacts): a damaged store fails here, not in the HMM
+        from pangeo_fish.mixed import read_leaf_set
+
+        read_leaf_set(ds)
     # a store that does not record its ellipsoid stays so: the default ellipsoid is
     # recorded when a store is written, not when it is read
     return with_grid_attrs(ds, record_missing=False)
