@@ -210,9 +210,12 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 | Option         | Default     | Effect                                                                                                                                                               |
 | -------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per continuous segment; the segments must be numbered `0..K-1` in time order in `predictor_index`, or a `ValueError` is raised. |
-| `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence, and `single_behav` is ignored.                                                    |
+| `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence, starting from the single-sigma optimum, and `single_behav` is ignored. The search stops after `multivariate_maxfev` evaluations (default 200) or when the tolerance `multivariate_tolerance` (default: `tolerance`) is reached; `params["optimizer"]` tells whether it converged, and an `OptimizationNotConvergedWarning` is emitted if it did not. |
 | `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 0.01. Not allowed with multi-sigma (`NotImplementedError`). |
 | `conv_method`  | `"FFTConv"` | See {doc}`choosing-conv-method`.                                                                                                                                     |
+
+The joint search (`multivariate=True`) maximises the likelihood of the whole sequence; the default path fits one sigma per behaviour on the sum of the scores of that behaviour's segments, each segment starting from the observed `pdf`, so its result is not guaranteed to be better than one sigma for the whole sequence.
+Each evaluation of the joint search runs the filter over the whole sequence: with two sigmas on a 36-step track at HEALPix level 11 it took about 130 evaluations (40 s with `LargeHealpixConv`), against about 45 short evaluations (5 s) for the default path.
 
 Multi-sigma mode starts when the dataset has a `predictor_index` variable, one integer per time step.
 The values must be exactly `0, 1, ..., K-1`, because the filter, `compute_states` and the Viterbi decoder pick the sigma by the value: any other numbering raises a `ValueError`.
