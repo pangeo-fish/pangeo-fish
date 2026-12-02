@@ -9,6 +9,10 @@ import xdggs  # noqa: F401
 from pangeo_fish.hmm import decode
 from pangeo_fish.hmm.decode import build_transitions, viterbi_healpix
 from pangeo_fish.hmm.filter import forward
+from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km as sigma_rad_to_km
+
+# sigma is in km: the radians of the former tests, on the WGS84 radius
+KM = float(sigma_rad_to_km(1.0, "WGS84"))
 
 
 def sigma_indices_used_by_the_filter(predictor_index, n):
@@ -37,7 +41,7 @@ def sigma_indices_used_by_the_filter(predictor_index, n):
 def test_multisigma_transitions_and_exact_viterbi(dtype):
     level = 2
     cells = np.arange(12 * 4**level, dtype=np.uint64)
-    sigmas = [0.02, 0.15]
+    sigmas = [0.02 * KM, 0.15 * KM]
     neighbors, weights = build_transitions(cells, level, sigmas)
     assert neighbors[0].shape[1] != neighbors[1].shape[1]
     for s, sigma in enumerate(sigmas):
@@ -115,7 +119,7 @@ def test_multisigma_transitions_and_exact_viterbi(dtype):
     xr.testing.assert_identical(actual.time, emission.time)
 
 
-@pytest.mark.parametrize("indices, expected_sigmas", [([1], []), ([0, 1], [0.02])])
+@pytest.mark.parametrize("indices, expected_sigmas", [([1], []), ([0, 1], [0.02 * KM])])
 def test_viterbi_skips_sigma_used_only_at_final_step(
     monkeypatch, indices, expected_sigmas
 ):
@@ -139,9 +143,11 @@ def test_viterbi_skips_sigma_used_only_at_final_step(
         return build_transitions(cell_ids, level, sigmas, **kwargs)
 
     monkeypatch.setattr(decode, "build_transitions", record_transitions)
-    actual = viterbi_healpix(emission, [0.02, 0.15], level=level, ellipsoid="WGS84")
+    actual = viterbi_healpix(
+        emission, [0.02 * KM, 0.15 * KM], level=level, ellipsoid="WGS84"
+    )
 
-    assert built_sigmas == expected_sigmas
+    assert built_sigmas == pytest.approx(expected_sigmas)
     np.testing.assert_array_equal(actual.cell_ids, [5] * len(indices))
 
 
@@ -161,4 +167,6 @@ def test_viterbi_rejects_out_of_range_final_index():
         coords={"cell_ids": ("cells", cells), "time": np.arange(3)},
     )
     with pytest.raises(ValueError, match="out of range"):
-        viterbi_healpix(emission, [0.02, 0.15], level=level, ellipsoid="WGS84")
+        viterbi_healpix(
+            emission, [0.02 * KM, 0.15 * KM], level=level, ellipsoid="WGS84"
+        )

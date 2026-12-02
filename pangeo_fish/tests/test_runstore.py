@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 import zarr
+from pint_xarray import unit_registry as ureg
 
 from pangeo_fish import runstore, storage
 
@@ -1227,8 +1228,8 @@ def test_real_workflow_attributes_never_refuse_a_step(tmp_path, monkeypatch):
             diff_ds=diff,
             events_ds=events,
             differences_std=1.0,
-            initial_std=1e-5,
-            recapture_std=1e-5,
+            initial_std=ureg.Quantity(0.0637, "km"),
+            recapture_std=ureg.Quantity(0.0637, "km"),
             check_positions=False,
             save=True,
             target_root=run,

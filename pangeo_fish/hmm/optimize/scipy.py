@@ -7,6 +7,8 @@ import numpy as np
 import scipy.optimize
 import xarray as xr
 
+from pangeo_fish.lengths import KmLength
+
 try:
     from rich.progress import track
 except ImportError:
@@ -16,6 +18,11 @@ except ImportError:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _trusted(values):
+    """Trial and fitted sigmas as checked km: the bounds were checked by the caller."""
+    return [KmLength(v) for v in np.atleast_1d(np.asarray(values, dtype=float))]
 
 
 class OptimizationNotConvergedWarning(UserWarning):
@@ -240,7 +247,7 @@ class EagerBoundsSearch:
 
         def f(sigma, X):
             # computing is important to avoid recomputing as many times as the result is used
-            result = self.estimator.set_params(sigma=[sigma]).score(X)
+            result = self.estimator.set_params(sigma=_trusted([sigma])).score(X)
             if not hasattr(result, "compute"):
                 return float(result)
 
@@ -259,7 +266,7 @@ class EagerBoundsSearch:
             f, lower, upper, args=(X,), **self.optimizer_kwargs
         )
 
-        return self.estimator.set_params(sigma=[result.item()])
+        return self.estimator.set_params(sigma=_trusted([result.item()]))
 
     def fit_multivariate_parameter(
         self,
@@ -305,7 +312,7 @@ class EagerBoundsSearch:
             :py:class:`OptimizationNotConvergedWarning` is emitted.
         xtol : float, optional
             Tolerance of the line searches on the sigmas (an absolute tolerance
-            on the sigmas, in radians). It does not decide when the search stops.
+            on the sigmas, in km). It does not decide when the search stops.
             Defaults to ``optimizer_kwargs["xtol"]``.
         ftol : float, optional
             Relative change of the objective between two iterations below which
@@ -365,7 +372,7 @@ class EagerBoundsSearch:
         history = []
 
         def f(sigmas):
-            result = estimator.set_params(sigma=list(sigmas)).score(X)
+            result = estimator.set_params(sigma=_trusted(sigmas)).score(X)
             value = float(result.compute() if hasattr(result, "compute") else result)
             logger.debug("sigmas = %s    score = %s", sigmas, value)
             history.append((np.asarray(sigmas, dtype=float), value))
@@ -397,7 +404,7 @@ class EagerBoundsSearch:
         self.multivariate_result = result
         self.multivariate_converged = bool(result.success)
         self.multivariate_history = history
-        return estimator.set_params(sigma=best_sigmas.tolist()), sigma_indices
+        return estimator.set_params(sigma=_trusted(best_sigmas)), sigma_indices
 
     def fit_multiple_single_parameters(
         self,
@@ -510,7 +517,9 @@ class EagerBoundsSearch:
                             np.zeros(subset["time"].size).astype(np.int32),
                         ),
                     )
-                    result = self.estimator.set_params(sigma=[sigma]).score(subset)
+                    result = self.estimator.set_params(sigma=_trusted([sigma])).score(
+                        subset
+                    )
                     total += float(
                         result.compute() if hasattr(result, "compute") else result
                     )
@@ -528,7 +537,7 @@ class EagerBoundsSearch:
                 [i for start, end in group_segments for i in range(start, end)]
             )
         return (
-            self.estimator.set_params(sigma=sigmas),
+            self.estimator.set_params(sigma=_trusted(sigmas)),
             group_indices,
         )
 
@@ -536,7 +545,9 @@ class EagerBoundsSearch:
         """Optimize sigma so that predicted final state matches the observed final value."""
 
         def f(sigma, X):
-            result = self.estimator.set_params(sigma=[sigma]).score_final_pos(X)
+            result = self.estimator.set_params(sigma=_trusted([sigma])).score_final_pos(
+                X
+            )
 
             # on suppose que score() met à disposition un dict final_info
             final_info = getattr(self.estimator, "last_info", None)
@@ -554,7 +565,7 @@ class EagerBoundsSearch:
         result = scipy.optimize.fminbound(
             f, lower, upper, args=(X,), **self.optimizer_kwargs
         )
-        return self.estimator.set_params(sigma=[result.item()])
+        return self.estimator.set_params(sigma=_trusted([result.item()]))
 
 
 class TargetBoundsSearch:
@@ -605,7 +616,7 @@ class TargetBoundsSearch:
 
         def f(sigma, X):
             # computing is important to avoid recomputing as many times as the result is used
-            result = self.estimator.set_params(sigma=sigma).score(X)
+            result = self.estimator.set_params(sigma=_trusted(sigma)).score(X)
             if not hasattr(result, "compute"):
                 return float(result)
 
@@ -635,4 +646,6 @@ class TargetBoundsSearch:
             )
             sigma = None
 
-        return self.estimator.set_params(sigma=sigma)
+        return self.estimator.set_params(
+            sigma=None if sigma is None else _trusted(sigma)
+        )

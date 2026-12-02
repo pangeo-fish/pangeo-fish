@@ -3,11 +3,21 @@ import warnings
 import healpix_geo
 import numpy as np
 import pandas as pd
+import pint_xarray
 import pytest
 import xarray as xr
 
 from pangeo_fish import helpers
 from pangeo_fish.diagnostics import check_event_position
+
+ureg = pint_xarray.unit_registry
+KM = 6370.997  # km per radian on the sphere of these grids: radians of the former tests
+
+
+def tiny(rad):
+    """A width below 0.1 km, as a pint length (a bare number would be refused)."""
+    return ureg.Quantity(rad * KM, "km")
+
 
 LEVEL = 8
 PARENT_LEVEL = 3
@@ -55,17 +65,16 @@ class TestCheckEventPosition:
 
         with pytest.warns(UserWarning, match="release probability") as record:
             report = check_event_position(
-                grid=ds, position=pos, sigma=1e-5, mask=ds["ocean_mask"]
+                grid=ds, position=pos, sigma=tiny(1e-5), mask=ds["ocean_mask"]
             )
 
         assert isinstance(report, xr.Dataset)
         assert not report["ok"]
         assert report["ocean_mass"] < 1e-6
         assert report["distance_to_ocean"] > 0
-        assert report["distance_to_ocean"].attrs["units"] == "rad"
-        # km only in the warning, with the radius of the grid's ellipsoid
-        radius_km = helpers.earth_radius_from_ellipsoid("sphere").magnitude
-        distance_km = float(report["distance_to_ocean"]) * radius_km
+        assert report["distance_to_ocean"].attrs["units"] == "km"
+        assert report["suggested_sigma"].attrs["units"] == "km"
+        distance_km = float(report["distance_to_ocean"])
         assert f"{distance_km:.3g} km away" in str(record[0].message)
 
         # the nearest ocean cell is an ocean cell of the grid
@@ -89,7 +98,7 @@ class TestCheckEventPosition:
     def test_matches_normal_at(self):
         ds = _grid()
         pos = _land_point(ds)
-        sigma = 2e-3
+        sigma = 2e-3 * KM
         mask = ds["ocean_mask"] > 0
 
         report = check_event_position(
@@ -106,13 +115,16 @@ class TestCheckEventPosition:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             report = check_event_position(
-                grid=ds, position=_ocean_point(ds), sigma=1e-5, mask=ds["ocean_mask"]
+                grid=ds,
+                position=_ocean_point(ds),
+                sigma=tiny(1e-5),
+                mask=ds["ocean_mask"],
             )
 
         assert report["ok"]
         assert float(report["ocean_mass"]) == pytest.approx(1.0)
         assert report["distance_to_ocean"] == 0
-        assert report["suggested_sigma"] == 1e-5
+        assert float(report["suggested_sigma"]) == pytest.approx(1e-5 * KM)
 
     def test_without_ocean(self):
         ds = _grid()
@@ -121,7 +133,7 @@ class TestCheckEventPosition:
             report = check_event_position(
                 grid=ds,
                 position=_land_point(ds),
-                sigma=1e-3,
+                sigma=1e-3 * KM,
                 mask=xr.zeros_like(ds["ocean_mask"]),
                 event_name="recapture",
             )
@@ -136,7 +148,10 @@ class TestCheckEventPosition:
 
         with pytest.warns(UserWarning, match="position is unknown"):
             report = check_event_position(
-                grid=ds, position=_position(lat, lon), sigma=1e-3, mask=ds["ocean_mask"]
+                grid=ds,
+                position=_position(lat, lon),
+                sigma=1e-3 * KM,
+                mask=ds["ocean_mask"],
             )
 
         assert not report["ok"]
@@ -147,9 +162,17 @@ class TestCheckEventPosition:
     def test_sigma_must_be_positive(self, sigma):
         ds = _grid()
 
-        with pytest.raises(ValueError, match="sigma must be positive"):
+        with pytest.raises(ValueError, match="finite positive"):
             check_event_position(
                 grid=ds, position=_ocean_point(ds), sigma=sigma, mask=ds["ocean_mask"]
+            )
+
+    def test_radians_sized_sigma_is_refused(self):
+        ds = _grid()
+
+        with pytest.raises(ValueError, match="radians"):
+            check_event_position(
+                grid=ds, position=_ocean_point(ds), sigma=2e-3, mask=ds["ocean_mask"]
             )
 
 
@@ -181,7 +204,7 @@ def _latlon(pos):
 
 
 class TestComputeEmissionPdf:
-    kwargs = dict(differences_std=1.0, initial_std=1e-5, recapture_std=1e-5)
+    kwargs = dict(differences_std=1.0, initial_std=tiny(1e-5), recapture_std=tiny(1e-5))
 
     def test_warns_for_release_and_recapture(self):
         ds = _grid()
@@ -204,6 +227,91 @@ class TestComputeEmissionPdf:
                 check_positions=False,
                 **self.kwargs,
             )
+
+    def test_the_widths_are_km_and_carry_their_unit(self):
+        ds = _grid()
+        ocean = _latlon(_ocean_point(ds))
+        events = _events(ocean, ocean)
+
+        emission, _ = helpers.compute_emission_pdf(
+            diff_ds=_diff_ds(ds),
+            events_ds=events,
+            differences_std=1.0,
+            initial_std=ureg.Quantity(2000, "m"),
+            recapture_std=5.0,
+        )
+
+        assert emission.attrs["initial_std"] == 2.0
+        assert emission.attrs["initial_std_units"] == "km"
+        assert emission.attrs["recapture_std"] == 5.0
+        assert emission.attrs["recapture_std_units"] == "km"
+
+    @pytest.mark.parametrize("name", ["initial_std", "recapture_std"])
+    def test_radians_sized_or_angle_widths_are_refused(self, name):
+        ds = _grid()
+        ocean = _latlon(_ocean_point(ds))
+        events = _events(ocean, ocean)
+        kwargs = dict(differences_std=1.0, initial_std=1.0, recapture_std=1.0)
+
+        with pytest.raises(ValueError, match=f"{name}=0.0001.*radians"):
+            helpers.compute_emission_pdf(
+                diff_ds=_diff_ds(ds), events_ds=events, **(kwargs | {name: 1e-4})
+            )
+        with pytest.raises(ValueError, match="legacy_radians_to_km"):
+            helpers.compute_emission_pdf(
+                diff_ds=_diff_ds(ds),
+                events_ds=events,
+                **(kwargs | {name: ureg.Quantity(1e-4, "rad")}),
+            )
+        with pytest.raises(ValueError, match="finite positive"):
+            helpers.compute_emission_pdf(
+                diff_ds=_diff_ds(ds), events_ds=events, **(kwargs | {name: -1.0})
+            )
+
+    def test_no_end_event_needs_no_recapture_std(self):
+        ds = _grid()
+        ocean = _latlon(_ocean_point(ds))
+        events = _events(ocean, (np.nan, np.nan))
+
+        emission, _ = helpers.compute_emission_pdf(
+            diff_ds=_diff_ds(ds),
+            events_ds=events,
+            differences_std=1.0,
+            initial_std=2.0,
+            recapture_std=None,
+        )
+
+        assert "final" not in emission
+        assert "recapture_std" not in emission.attrs
+        assert emission.attrs["initial_std_units"] == "km"
+
+    def test_stored_initial_and_final_are_probabilities(self):
+        ds = _grid()
+        ocean = _latlon(_ocean_point(ds))
+        events = _events(ocean, ocean)
+
+        emission, _ = helpers.compute_emission_pdf(
+            diff_ds=_diff_ds(ds),
+            events_ds=events,
+            differences_std=1.0,
+            initial_std=50.0,
+            recapture_std=500.0,
+        )
+
+        assert float(emission["initial"].sum()) == pytest.approx(1.0)
+        assert float(emission["final"].sum()) == pytest.approx(1.0)
+
+    def test_suggested_sigma_below_100_m_can_be_passed_on_as_a_length(self):
+        ds = _grid()
+        pos = _land_point(ds)
+        with pytest.warns(UserWarning):
+            report = check_event_position(
+                grid=ds, position=pos, sigma=tiny(1e-5), mask=ds["ocean_mask"]
+            )
+        suggested = ureg.Quantity(float(report["suggested_sigma"]), "km")
+        helpers.distrib.healpix.normal_at(ds, pos=pos, sigma=suggested)
+        # a small suggestion given as a length is not refused
+        helpers.distrib.healpix.normal_at(ds, pos=pos, sigma=ureg.Quantity(0.01, "km"))
 
     def test_uses_ocean_mask(self):
         # the check uses the same mask as the filter (``ocean_mask``), not H0
@@ -302,7 +410,7 @@ class TestComputeEmissionPdf:
 
 
 class TestTemperatureEvidenceFlag:
-    kwargs = dict(differences_std=1.0, initial_std=1e-5, recapture_std=1e-5)
+    kwargs = dict(differences_std=1.0, initial_std=tiny(1e-5), recapture_std=tiny(1e-5))
 
     def _emission(self, nan_steps=()):
         ds = _grid()

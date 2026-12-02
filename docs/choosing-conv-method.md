@@ -6,7 +6,7 @@ Pick it in `optimize_pdf(..., conv_method="...")`. If you do nothing, you get `F
 
 ## Sigma in kilometres
 
-Think of sigma as the distance a fish moves in one time step, in km. The methods have limits in cells, so you need both units.
+Sigma is the distance a fish moves in one time step, in km (earlier versions of pangeo-fish took radians: see {doc}`how-likelihoods-are-built`). The methods have limits in cells, so you need both units.
 
 One cell is `sqrt(pi/3) / 2**level` radians wide (the convention used in the checks). With the Earth radius of 6371 km this gives:
 
@@ -19,6 +19,8 @@ One cell is `sqrt(pi/3) / 2**level` radians wide (the convention used in the che
 | 12            | 1.59           |
 
 So at level 10, sigma = 4 cells is about 25 km per step.
+
+What the library receives: `HealpixAnalyseConv` and `HealpixAnalyseLargeConv` get the width in metres (`sigma_m`). `FFTConv` (the default), `LargeHealpixConv` and `HealpixConv` convert it to radians with the legacy conversion of `pangeo_fish.hmm.legacy_radians` (exact on a sphere, an approximation on WGS84); these three are to be replaced by `healpix-analyse` (issues #258, #259 and #270). See {doc}`how-likelihoods-are-built`.
 
 ## Quick choice
 

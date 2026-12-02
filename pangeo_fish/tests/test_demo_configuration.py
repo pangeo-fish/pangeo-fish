@@ -38,7 +38,8 @@ def test_common_defaults_are_identical():
     assert base["ellipsoid"] == "WGS84"
     assert base["bbox"] == {"latitude": [46, 51.5], "longitude": [-7, 0]}
     assert base["refinement_level"] == 10
-    assert base["tolerance"] == 1e-6
+    assert base["tolerance"] == 0.006371  # km (1e-6 rad before)
+    assert base["initial_std"] == base["recapture_std"] == 0.6371  # km (1e-4 rad)
     assert base["track_modes"] == ["viterbi_healpix", "mode", "mean"]
     assert base["comparison_track_modes"] == ["mode", "mean"]
 

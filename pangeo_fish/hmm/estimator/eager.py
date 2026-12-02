@@ -9,6 +9,7 @@ from pangeo_fish import tracks, utils
 from pangeo_fish.hmm.decode import mean_track, modal_track, viterbi, viterbi_healpix
 from pangeo_fish.hmm.filter import forward_backward, score, score_final_pos
 from pangeo_fish.hmm.prediction import Predictor
+from pangeo_fish.lengths import lengths_to_km
 
 
 @dataclass
@@ -24,13 +25,18 @@ class EagerEstimator:
         argument and returns the predictor instance.
     sigma : array of float, optional
         The primary model parameter: the standard deviation of the distance
-        per time unit traveled by the fish, in the same unit as the grid coordinates.
+        per time step traveled by the fish, in km (numbers or pint lengths).
     """
 
     predictor_factory: callable
     sigma: list[float] | None = None
 
     predictors: list[Predictor] | None = field(default=None, init=False)
+
+    def __post_init__(self):
+        # km, or pint lengths; a bare number below 0.1 km (radians?) is refused
+        if self.sigma is not None:
+            self.sigma = lengths_to_km(self.sigma)
 
     def to_dict(self):
         exclude = {"predictor_factory"}

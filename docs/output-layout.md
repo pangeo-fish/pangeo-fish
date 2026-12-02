@@ -252,7 +252,8 @@ read from another run carries that run's `parameters`). `sources` is taken only
 from the `combined` step: it lists the terms of `pdf_combined`. The attributes
 that record how one step was computed (`comment`, the package versions;
 `history`, the attributes of the ocean model; `sigma`, `max_sigma`,
-`predictor_factory`, the movement parameters a dataset was computed with) are
+`sigma_units`, `predictor_factory`, the movement parameters a dataset was computed
+with; sigma is in km per time step, in radians in runs of earlier versions) are
 not settings of the run: they go to the variables the step writes, so each term
 keeps its own (a diff regridded by one version and an emission computed after an
 upgrade), and they never refuse a write.

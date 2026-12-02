@@ -30,10 +30,10 @@ def test_hand_sigma_copy_rechunked_multisigma_data(tmp_path, emissions):
     params = hand_test_parameter(
         target_root=str(tmp_path),
         saving_root="/manual",
-        sigma_tested=[0.03],
+        sigma_tested=[190.0],
         default_chunk_dims={"time": 1, "cells": -1},
     )
-    assert params["sigma"] == [0.03]
+    assert params["sigma"] == [190.0]
     assert params["sigma_indices"] == [[0, 1, 2]]
     from pangeo_fish import runstore
 
@@ -44,13 +44,13 @@ def test_hand_sigma_copy_rechunked_multisigma_data(tmp_path, emissions):
         np.testing.assert_array_equal(actual[name].values, source[name].values)
     # The run store adds CF attributes (standard_name) to time.
     np.testing.assert_array_equal(actual.time.values, source.time.values)
-    assert runstore.read_parameters(manual)["sigma"] == [0.03]
+    assert runstore.read_parameters(manual)["sigma"] == [190.0]
     # the same variant again is refused (a run is only added to)
     with pytest.raises(runstore.RunExistsError):
         hand_test_parameter(
-            target_root=str(tmp_path), saving_root="/manual", sigma_tested=[0.05]
+            target_root=str(tmp_path), saving_root="/manual", sigma_tested=[320.0]
         )
-    assert runstore.read_parameters(manual)["sigma"] == [0.03]
+    assert runstore.read_parameters(manual)["sigma"] == [190.0]
 
 
 class MatrixPredictor:
@@ -179,8 +179,8 @@ def test_cached_healpix_convolution(tmp_path):
 
     ds = sample_dataset.__wrapped__()
     factory = predictor_factory.__wrapped__(ds)
-    eager = EagerEstimator(factory, sigma=[0.001]).predict_proba(ds)
-    cached = CachedEstimator(factory, sigma=0.001, cache=tmp_path / "healpix")
+    eager = EagerEstimator(factory, sigma=[6.4]).predict_proba(ds)
+    cached = CachedEstimator(factory, sigma=6.4, cache=tmp_path / "healpix")
     actual = cached.predict_proba(ds).compute()
     # EagerEstimator intentionally masks zeros; the cache preserves them. Compare
     # numerical probabilities on ocean cells, without changing either convention.

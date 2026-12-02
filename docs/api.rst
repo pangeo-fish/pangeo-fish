@@ -237,6 +237,30 @@ Searches
    TargetBoundsSearch
    OptimizationNotConvergedWarning
 
+Movement scale (sigma)
+----------------------
+
+.. currentmodule:: pangeo_fish.sigma
+.. autosummary::
+   :toctree: generated
+
+   length_to_km
+   lengths_to_km
+   parameters_in_km
+   sigma_variable_in_km
+   sigma_km_per_day
+   unit_keys
+   time_step_to_seconds
+   SigmaUnitsWarning
+
+.. currentmodule:: pangeo_fish.hmm.legacy_radians
+.. autosummary::
+   :toctree: generated
+
+   legacy_radians_to_km
+   legacy_km_to_radians
+   legacy_radius_km
+
 
 Low-level Functions
 -------------------

@@ -10,10 +10,12 @@ from xdggs.ellipsoid import Ellipsoid
 from pangeo_fish.dggs import MissingEllipsoidWarning
 from pangeo_fish.hmm import decode
 from pangeo_fish.hmm.estimator.eager import EagerEstimator
+from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km as sigma_rad_to_km
 from pangeo_fish.hmm.prediction import FFTGaussian1DHealpix, UpDownGaussian1DHealpix
 
 level = 6
-sigma = 0.02
+# km per time step: 0.02 rad on the WGS84 radius
+sigma = float(sigma_rad_to_km(0.02, "WGS84"))
 
 
 def create_emission(ellipsoid, as_attribute=False):

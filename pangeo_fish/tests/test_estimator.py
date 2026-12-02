@@ -6,8 +6,12 @@ import xdggs  # noqa: F401
 from tlz.functoolz import curry
 
 from pangeo_fish.hmm.estimator import EagerEstimator
+from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km as sigma_rad_to_km
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
 from pangeo_fish.hmm.prediction import Gaussian1DHealpix
+
+# sigma is in km: the radians of the former tests, on the WGS84 radius
+KM = float(sigma_rad_to_km(1.0, "WGS84"))
 
 
 @pytest.fixture
@@ -63,10 +67,11 @@ def predictor_factory(sample_dataset):
         weights_threshold=1e-8,
         pad_kwargs={"mode": "constant", "constant_value": 0},
         optimize_convolution=True,
+        ellipsoid="WGS84",
     )
 
 
-@pytest.mark.parametrize("sigma", [[0.0004], [0.0002]])
+@pytest.mark.parametrize("sigma", [[0.0004 * KM], [0.0002 * KM]])
 def test_eager_estimator_score(sample_dataset, predictor_factory, sigma):
     """
     Test that the score method returns a float and meets expected criteria for given sigma values.
@@ -79,7 +84,9 @@ def test_eager_estimator_score(sample_dataset, predictor_factory, sigma):
     ), "Score should be equal to or bigger than the number of timesteps."
 
 
-@pytest.mark.parametrize("sigma", [[0.0001], [0.01], [0.005], [0.02]])
+@pytest.mark.parametrize(
+    "sigma", [[0.0001 * KM], [0.01 * KM], [0.005 * KM], [0.02 * KM]]
+)
 def test_eager_estimator_predict_proba(sample_dataset, predictor_factory, sigma):
     """
     Test that `predict_proba` computes positive state probabilities summing to 1 for each time step.
@@ -108,7 +115,7 @@ def test_eager_bounds_search(sample_dataset, predictor_factory, bounds, toleranc
     assert isinstance(optimizer, EagerBoundsSearch)
 
 
-@pytest.mark.parametrize("tolerance", [1e-3, 1e-4])
+@pytest.mark.parametrize("tolerance", [1e-3 * KM, 1e-4 * KM])
 def test_fit_sigma(sample_dataset, predictor_factory, tolerance):
     """
     Test that the `fit` method of EagerBoundsSearch finds a valid sigma without NaN values.
@@ -116,7 +123,7 @@ def test_fit_sigma(sample_dataset, predictor_factory, tolerance):
     estimator = EagerEstimator(sigma=None, predictor_factory=predictor_factory)
     optimizer = EagerBoundsSearch(
         estimator,
-        (1e-4, 0.0004905038455501491),
+        (1e-4 * KM, 0.0004905038455501491 * KM),
         optimizer_kwargs={"disp": 3, "xtol": tolerance},
     )
     optimized = optimizer.fit_single_parameter(sample_dataset)
@@ -167,7 +174,7 @@ def test_old_updown_class_is_not_read_as_the_new_one(tmp_path):
     with pytest.raises(ValueError, match="comparison only"):
         _build_estimator(xr.Dataset(), str(tmp_path), None)
     with pytest.raises(ValueError, match="comparison only"):
-        create_parameters([0.0004], class_name="OldUpDownGaussian1DHealpix")
+        create_parameters([0.0004 * KM], class_name="OldUpDownGaussian1DHealpix")
 
 
 def test_removed_predictor_reported_before_converting_the_emission(
@@ -193,7 +200,7 @@ def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset)
         predictor = UpDownGaussian1DHealpix(
             cell_ids=sample_dataset["cell_ids"].data,
             grid_info=sample_dataset.dggs.grid_info,
-            sigma=0.05,
+            sigma=0.05 * KM,
         )
     assert predictor.ellipsoid == "WGS84"
 
@@ -201,7 +208,7 @@ def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset)
     explicit = UpDownGaussian1DHealpix(
         cell_ids=sample_dataset["cell_ids"].data,
         grid_info=sample_dataset.dggs.grid_info,
-        sigma=0.05,
+        sigma=0.05 * KM,
         ellipsoid="WGS84",
     )
     state = sample_dataset["initial"].values
@@ -223,17 +230,18 @@ def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
 
     cls = getattr(prediction, class_name)
     grid_info = replace(sample_dataset.dggs.grid_info, ellipsoid=ellipsoid)
+    sigma = float(sigma_rad_to_km(0.05, ellipsoid))
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # no MissingEllipsoidWarning
         predictor = cls(
-            cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=0.05
+            cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=sigma
         )
     assert predictor.ellipsoid == ellipsoid
 
     explicit = cls(
         cell_ids=sample_dataset["cell_ids"].data,
         grid_info=grid_info,
-        sigma=0.05,
+        sigma=sigma,
         ellipsoid=ellipsoid,
     )
     state = sample_dataset["initial"].values
@@ -266,7 +274,7 @@ def test_updown_predictor_mass(sample_dataset, ellipsoid, sigma, mass):
     predictor = UpDownGaussian1DHealpix(
         cell_ids=sample_dataset["cell_ids"].data,
         grid_info=sample_dataset.dggs.grid_info,
-        sigma=sigma,
+        sigma=float(sigma_rad_to_km(sigma, ellipsoid)),  # the table is in radians
         ellipsoid=ellipsoid,
     )
     state = sample_dataset["initial"].values

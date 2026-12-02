@@ -2,7 +2,6 @@ import numpy as np
 import pytest
 import xarray as xr
 import xdggs  # noqa: F401
-from healpix_convolution.distances import _distances
 from healpix_convolution.tests.test_kernels import fit_polynomial
 
 from pangeo_fish import distributions
@@ -41,33 +40,22 @@ class TestHealpix:
             xr.Dataset({"longitude": 10, "latitude": 60}),
         ),
     )
-    @pytest.mark.parametrize("sigma", (1e-2, 1, 5))
+    @pytest.mark.parametrize("sigma", (100.0, 6000.0, 30000.0))  # km
     def test_normal_at(self, grid, grid_info, pos, sigma):
         grid_ = grid.dggs.decode(grid_info=grid_info)
-        grid_info_ = grid_.dggs.grid_info
 
         pdf = distributions.healpix.normal_at(grid_, pos, sigma).dggs.decode(
             grid_info=grid_info
         )
 
-        lon = pos["longitude"].data
-        lat = pos["latitude"].data
-        expected_center = grid_info_.geographic2cell_ids(lon=lon, lat=lat)
-        cell_ids = grid["cell_ids"].data
-
         center = pdf.dggs.cell_centers().reset_coords().weighted(pdf.fillna(0)).mean()
         print(center)
         print(pos)
 
-        distances = _distances(
-            np.reshape(expected_center, (1, 1)),
-            np.reshape(cell_ids, (1, -1)),
-            axis=-1,
-            grid_info=grid_info_,
-        )
+        distances = distributions.healpix._geodesic_distances(grid_, pos)
 
         assert (pdf > 0).sum() > 5
-        x = np.squeeze(distances)
+        x = np.squeeze(distances.data) / 1000.0  # km
         y = pdf.fillna(0).data
         polynomial = fit_polynomial(x, y, deg=2)
         actual_sigma = np.sqrt(-1 / 2 / polynomial.coef[2])
@@ -92,19 +80,19 @@ class TestHealpixEllipsoid:
         from pangeo_fish.dggs import MissingEllipsoidWarning
 
         with pytest.warns(MissingEllipsoidWarning, match="not recorded"):
-            actual = distributions.healpix._angular_distances(
+            actual = distributions.healpix._geodesic_distances(
                 self._grid(None), self.POS
             )
-        expected = distributions.healpix._angular_distances(
+        expected = distributions.healpix._geodesic_distances(
             self._grid("WGS84"), self.POS
         )
         np.testing.assert_array_equal(actual.data, expected.data)
 
     def test_recorded_sphere_is_not_the_default(self):
-        sphere = distributions.healpix._angular_distances(
+        sphere = distributions.healpix._geodesic_distances(
             self._grid("sphere"), self.POS
         )
-        wgs84 = distributions.healpix._angular_distances(self._grid("WGS84"), self.POS)
+        wgs84 = distributions.healpix._geodesic_distances(self._grid("WGS84"), self.POS)
         assert not np.array_equal(sphere.data, wgs84.data)
 
     def test_normal_at_warns_once(self):
@@ -114,5 +102,103 @@ class TestHealpixEllipsoid:
 
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
-            distributions.healpix.normal_at(self._grid(None), self.POS, 0.1)
+            distributions.healpix.normal_at(self._grid(None), self.POS, 1000.0)
         assert [w.category for w in record] == [MissingEllipsoidWarning]
+
+
+class TestPositionWidthInKm:
+    """The width of a position is km, measured with geodesic distances in metres."""
+
+    LEVEL = 8
+    POS = xr.Dataset({"longitude": 3.5, "latitude": 51.4})
+
+    def _grid(self, ellipsoid):
+        import healpix_geo.nested as hgn
+
+        centre = hgn.lonlat_to_healpix(
+            np.array([3.5]), np.array([51.4]), self.LEVEL, ellipsoid=ellipsoid
+        )
+        ring = np.asarray(hgn.kth_neighbourhood(centre, self.LEVEL, 30))[0]
+        ids = np.unique(ring[ring >= 0].astype(np.int64))
+        grid = xr.Dataset(coords={"cell_ids": ("cells", ids)})
+        info = {
+            "grid_name": "healpix",
+            "level": self.LEVEL,
+            "indexing_scheme": "nested",
+            "ellipsoid": ellipsoid,
+        }
+        return grid.dggs.decode(grid_info=info)
+
+    @staticmethod
+    def _old(grid, pos, sigma_rad):
+        """The former computation: angle between cell vectors, Gaussian in radians."""
+        from healpix_convolution.distances import _distances
+        from healpix_convolution.kernels.gaussian import gaussian_function
+
+        info = grid.dggs.grid_info
+        center = info.geographic2cell_ids(
+            lon=pos["longitude"].data, lat=pos["latitude"].data
+        )
+        distances = _distances(
+            np.reshape(center, (1, 1)).astype(np.int64),
+            np.reshape(grid["cell_ids"].data, (1, -1)).astype(np.int64),
+            axis=-1,
+            grid_info=info,
+        )
+        return np.reshape(gaussian_function(distances, sigma_rad), (-1,))
+
+    @pytest.mark.parametrize("sigma_rad", [1e-3, 1e-2])
+    def test_equal_to_the_former_angles_on_a_sphere(self, sigma_rad):
+        from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km
+
+        grid = self._grid("sphere")
+        old = self._old(grid, self.POS, sigma_rad)
+        sigma_km = float(legacy_radians_to_km(sigma_rad, "sphere"))
+
+        new = distributions.healpix.normal_at(grid, self.POS, sigma_km).data
+
+        # compared as returned: both are probabilities
+        assert new.sum() == pytest.approx(1.0)
+        np.testing.assert_allclose(new, old, atol=1e-10)
+
+    @pytest.mark.parametrize("sigma_rad", [1e-3, 1e-2])
+    def test_close_to_the_former_angles_on_wgs84(self, sigma_rad):
+        # geodesic metres instead of the geocentric angle times a radius: measured
+        # 0.4 % of the peak (2026-12-02); the tolerance documents it
+        from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km
+
+        grid = self._grid("WGS84")
+        old = self._old(grid, self.POS, sigma_rad)
+        sigma_km = float(legacy_radians_to_km(sigma_rad, "WGS84"))
+
+        new = distributions.healpix.normal_at(grid, self.POS, sigma_km).data
+
+        assert new.sum() == pytest.approx(1.0)
+        assert np.abs(new - old).max() < 0.01 * old.max()
+        assert np.abs(new - old).max() > 0  # not the same computation
+
+    def test_input_rules(self):
+        import pint_xarray
+
+        ureg = pint_xarray.unit_registry
+        grid = self._grid("WGS84")
+
+        with pytest.raises(ValueError, match="radians"):
+            distributions.healpix.normal_at(grid, self.POS, 1e-4)
+        with pytest.raises(ValueError, match="legacy_radians_to_km"):
+            distributions.healpix.normal_at(grid, self.POS, ureg.Quantity(1e-4, "rad"))
+        for bad in (-1.0, float("nan")):
+            with pytest.raises(ValueError, match="finite positive"):
+                distributions.healpix.normal_at(grid, self.POS, bad)
+        in_km = distributions.healpix.normal_at(grid, self.POS, 2.0)
+        in_m = distributions.healpix.normal_at(grid, self.POS, ureg.Quantity(2000, "m"))
+        np.testing.assert_array_equal(in_km.data, in_m.data)
+        # a small width is fine as a pint length
+        distributions.healpix.normal_at(grid, self.POS, ureg.Quantity(50, "m"))
+
+    @pytest.mark.parametrize("sigma_km", [2.0, 50.0, 500.0, 5000.0])
+    @pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+    def test_the_distribution_sums_to_one(self, sigma_km, ellipsoid):
+        pdf = distributions.healpix.normal_at(self._grid(ellipsoid), self.POS, sigma_km)
+        assert float(pdf.sum()) == pytest.approx(1.0, rel=1e-12)
+        assert float(pdf.max()) <= 1.0

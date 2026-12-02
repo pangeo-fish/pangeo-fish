@@ -11,8 +11,8 @@ import numpy as np
 import xarray as xr
 
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.distributions.healpix import _angular_distances
-from pangeo_fish.helpers import _earth_radius_from_grid
+from pangeo_fish.distributions.healpix import _geodesic_distances
+from pangeo_fish.lengths import length_to_km
 from pangeo_fish.tags import reshape_by_bins
 
 __all__ = [
@@ -58,9 +58,10 @@ def check_event_position(
     position : mapping
         Event position with ``latitude`` and ``longitude`` (degrees), e.g.
         ``tag["tagging_events"].ds.sel(event_name="release")``.
-    sigma : float
-        Standard deviation of the Gaussian, in radians (``initial_std`` or
-        ``recapture_std``).
+    sigma : float or pint.Quantity
+        Standard deviation of the Gaussian, in km (``initial_std`` or
+        ``recapture_std``): a number, or a ``pint`` length. A bare number below
+        0.1 km is refused (radians of earlier versions).
     mask : xarray.DataArray
         Ocean mask along ``cells`` (``True`` / ``1`` on ocean cells), e.g. the
         ``ocean_mask`` of the diff dataset.
@@ -78,12 +79,15 @@ def check_event_position(
     Returns
     -------
     report : xarray.Dataset
-        Scalar variables, angles in radians: ``ocean_mass`` (share of the
+        Scalar variables, distances in km: ``ocean_mass`` (share of the
         Gaussian on ocean cells, 0 to 1), ``distance_to_ocean`` (from the cell
         containing the event to the nearest ocean cell),
         ``nearest_ocean_latitude`` / ``nearest_ocean_longitude`` (a possible
         pseudo-event position, in degrees), ``suggested_sigma`` (smallest
-        sigma whose ocean share reaches ``target_ocean_mass``) and ``ok``.
+        sigma whose ocean share reaches ``target_ocean_mass``, in km) and ``ok``.
+        A suggested sigma can be below 0.1 km on fine grids (level 14 and finer),
+        where a bare number would be refused as a width: pass it on as a length,
+        ``ureg.Quantity(float(report["suggested_sigma"]), "km")``.
         Values that cannot be computed (no ocean cell, no sigma reaching the
         target) are ``NaN``. When the position has a ``NaN`` latitude or
         longitude (unknown position), all values are ``NaN`` and ``ok`` is
@@ -95,8 +99,7 @@ def check_event_position(
         If ``sigma`` is not positive, or the mask does not have one value per
         cell.
     """
-    if not sigma > 0:
-        raise ValueError(f"sigma must be positive (in radians), got {sigma!r}")
+    sigma = float(length_to_km(sigma, "sigma"))
     latitude = float(np.asarray(position["latitude"]))
     longitude = float(np.asarray(position["longitude"]))
     if not (np.isfinite(latitude) and np.isfinite(longitude)):
@@ -104,10 +107,10 @@ def check_event_position(
         report = xr.Dataset(
             {
                 "ocean_mass": ((), np.nan),
-                "distance_to_ocean": ((), np.nan, {"units": "rad"}),
+                "distance_to_ocean": ((), np.nan, {"units": "km"}),
                 "nearest_ocean_latitude": ((), np.nan, {"units": "degrees_north"}),
                 "nearest_ocean_longitude": ((), np.nan, {"units": "degrees_east"}),
-                "suggested_sigma": ((), np.nan, {"units": "rad"}),
+                "suggested_sigma": ((), np.nan, {"units": "km"}),
                 "ok": ((), False),
             }
         )
@@ -120,7 +123,7 @@ def check_event_position(
             )
         return report
 
-    distances = _angular_distances(grid, position).data
+    distances = _geodesic_distances(grid, position).data / 1000.0  # km
     is_ocean = np.asarray(mask.data, dtype=float)
     is_ocean = np.where(np.isnan(is_ocean), 0.0, is_ocean) > 0
     if is_ocean.shape != distances.shape:
@@ -160,21 +163,19 @@ def check_event_position(
     report = xr.Dataset(
         {
             "ocean_mass": ((), ocean_mass),
-            "distance_to_ocean": ((), distance_to_ocean, {"units": "rad"}),
+            "distance_to_ocean": ((), distance_to_ocean, {"units": "km"}),
             "nearest_ocean_latitude": ((), nearest_lat, {"units": "degrees_north"}),
             "nearest_ocean_longitude": ((), nearest_lon, {"units": "degrees_east"}),
-            "suggested_sigma": ((), suggested_sigma, {"units": "rad"}),
+            "suggested_sigma": ((), suggested_sigma, {"units": "km"}),
             "ok": ((), ok),
         }
     )
 
     if warn and not ok:
-        # km only in the message; the radius comes from the grid's ellipsoid
-        radius_km = float(_earth_radius_from_grid(grid).magnitude)
         position_text = f"({latitude:.4f} N, {longitude:.4f} E)"
         message = (
             f"Only {ocean_mass:.3g} of the {event_name} probability "
-            f"(sigma = {sigma:.3g} rad ≈ {sigma * radius_km:.3g} km) lies on ocean "
+            f"(sigma = {sigma:.3g} km) lies on ocean "
             f"cells: the {event_name} position {position_text} is on land or "
             "outside the ocean mask of the model."
         )
@@ -188,13 +189,13 @@ def check_event_position(
             )
             message += (
                 f" The nearest ocean cell{nearest_text} is "
-                f"{distance_to_ocean * radius_km:.3g} km away."
+                f"{distance_to_ocean:.3g} km away."
                 " Consider using that cell as a pseudo-event position"
             )
             if np.isfinite(suggested_sigma):
                 message += (
-                    f", or a sigma of at least {suggested_sigma:.3g} rad "
-                    f"(≈ {suggested_sigma * radius_km:.3g} km), which puts "
+                    f", or a sigma of at least {suggested_sigma:.3g} km, "
+                    f"which puts "
                     f"{target_ocean_mass:.0%} of the mass on ocean cells"
                 )
             message += "."

@@ -85,27 +85,26 @@ def test_save_zarr_without_dggs_index(tmp_path):
     assert attrs["ellipsoid"] == "sphere"
 
 
-def test_get_max_sigma_derives_earth_radius():
+def test_get_max_sigma_is_the_distance_covered_in_a_time_step():
+    # one hour per time step: no Earth radius is involved, whatever the ellipsoid
+    speed = ureg.Quantity(60, "km / h")
+    for ellipsoid in ("sphere", "WGS84"):
+        ds = helpers.to_healpix(_healpix_dataset(ellipsoid=ellipsoid))
+        assert helpers._get_max_sigma(ds, 1.0, speed) == pytest.approx(60)
+        assert helpers._get_max_sigma(ds, 0.5, speed) == pytest.approx(30)
+        in_days = ureg.Quantity(24 * 60, "km / day")
+        assert helpers._get_max_sigma(ds, 1.0, in_days) == pytest.approx(60)
+
+
+def test_get_speed_is_the_inverse_of_get_max_sigma():
     ds = helpers.to_healpix(_healpix_dataset(ellipsoid="sphere"))
     speed = ureg.Quantity(60, "km / h")
 
-    derived = helpers._get_max_sigma(ds, None, 1.0, speed, as_radians=True)
-    explicit = helpers._get_max_sigma(
-        ds, ureg.Quantity(6371, "km"), 1.0, speed, as_radians=True
-    )
+    sigma = helpers._get_max_sigma(ds, 0.5, speed)
 
-    assert derived == pytest.approx(60 / 6370.997)
-    assert derived == pytest.approx(explicit, rel=1e-4)
-
-
-def test_get_max_sigma_without_resolution_coordinate():
-    ds = helpers.to_healpix(_healpix_dataset(ellipsoid="sphere"))
-    speed = ureg.Quantity(60, "km / h")
-
-    in_pixels = helpers._get_max_sigma(ds, None, 1.0, speed, as_radians=False)
-
-    cell_size = 6370.997 * np.sqrt(4 * np.pi / (12 * 4**2))
-    assert in_pixels == pytest.approx(60 / cell_size)
+    speed_back = helpers._get_speed(ds, sigma, 0.5)
+    assert speed_back.pint.magnitude.item() == pytest.approx(60)
+    assert str(speed_back.pint.units) == "kilometer / hour"
 
 
 def test_with_dggs_attrs_from_index_only():
