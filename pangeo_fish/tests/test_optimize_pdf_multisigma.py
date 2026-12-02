@@ -478,3 +478,37 @@ def test_create_parameters_per_segment_requires_segments_numbered_in_order():
         sigma=[1e-3, 2e-3], predictor_indices=[0, 1, 0, 1], single_behav=True
     )
     assert params["sigma_indices"] == [[0, 2], [1, 3]]
+
+
+def test_decoding_prints_nothing(fitted_run, capsys):
+    """The French debug prints of the decoders are gone."""
+    run, ds = fitted_run
+    capsys.readouterr()
+
+    decode_trajectories(
+        ds=ds,
+        target_root=run,
+        chunks={"time": 1, "cells": -1},
+        track_modes=["mean", "viterbi_healpix"],
+        save=False,
+        states=compute_states(
+            ds=ds, target_root=run, chunks={"time": 1, "cells": -1}, save=False
+        ),
+    )
+
+    assert capsys.readouterr().out == ""
+
+
+def test_optimize_pdf_with_sigma_bounds_prints_no_debug_dictionaries(emission, capsys):
+    bounds = {
+        0: (0, ureg.Quantity(60, "km / day")),
+        1: (0, ureg.Quantity(30, "km / day")),
+    }
+    ds = stamp_parameter_indices_from_mask(
+        pdf=emission, mask=MASK, sigma_bounds_dict=bounds
+    )
+
+    _optimize(ds)
+
+    out = capsys.readouterr().out
+    assert "dictionnaire" not in out

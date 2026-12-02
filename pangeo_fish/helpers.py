@@ -2564,8 +2564,6 @@ def optimize_pdf(
                     ds, earth_radius, adjustment_factor, maximum_speed_i, as_radians
                 )
                 sigma_bounds_dict[i] = (1e-4, max_sigma_i)
-            print(f"dictionnaire des vitesses:{speed_bounds_dict}")
-            print(f"dictionnaire des sigma:{sigma_bounds_dict}")
 
     # The largest sigma the optimiser can try bounds the convolution kernel.
     largest_sigma = max(
@@ -3107,7 +3105,6 @@ def decode_trajectories(
         emission, target_root, storage_options, ellipsoid
     )
     needs_states = not set(track_modes) <= {"viterbi", "viterbi_healpix"}
-    print(needs_states)
     if states is None and needs_states:
         if target_root is None:
             raise ValueError(
