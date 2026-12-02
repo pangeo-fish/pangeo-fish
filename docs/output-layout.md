@@ -135,20 +135,20 @@ target_root = runstore.prepare_run(
 `tracks`. Each owns variables, attributes, child groups or tracks of the run, and
 comes after the steps it is computed from:
 
-| step          | owns                                                                | comes after                        |
-| ------------- | ------------------------------------------------------------------- | ---------------------------------- |
-| `model_grid`  | child group `model_grid`                                            |                                    |
-| `diff`        | `diff`, `XE`, `H0`, `ocean_mask`, attribute `resampling_info`       | `model_grid`                       |
-| `emission`    | `pdf_temperature`, `has_pdf_temperature`, `initial`, `final`, `mask` | `diff`                             |
-| `bathy`       | `pdf_bathy`, `has_pdf_bathy`                                        | `emission`                         |
-| `acoustic`    | `pdf_acoustic`, `has_pdf_acoustic`                                  | `emission`                         |
-| `light`       | `pdf_light`, `has_pdf_light`                                        | `emission`                         |
-| `tide_source` | child group `sources/tide`                                          | `diff`                             |
-| `tide`        | `pdf_tide`, `has_pdf_tide`, `tide_found`, `tide_has_likelihood`, `tide_behav_found`, attributes `tide_method`, `tide_model` | `emission`, `tide_source` |
-| `combined`    | `pdf_combined`, `predictor_index`, `initial`, `final`, `mask`, attributes `sources`, `sigma_bounds` | `emission`, `bathy`, `acoustic`, `light`, `tide` |
-| `parameters`  | attribute `parameters`                                              | `combined`                         |
-| `states`      | `states`                                                            | `combined`, `parameters`           |
-| `tracks`      | the group `tracks` and every track                                  | `combined`, `parameters`, `states` |
+| step          | owns                                                                                                                        | comes after                                      |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `model_grid`  | child group `model_grid`                                                                                                    |                                                  |
+| `diff`        | `diff`, `XE`, `H0`, `ocean_mask`, attribute `resampling_info`                                                               | `model_grid`                                     |
+| `emission`    | `pdf_temperature`, `has_pdf_temperature`, `initial`, `final`, `mask`                                                        | `diff`                                           |
+| `bathy`       | `pdf_bathy`, `has_pdf_bathy`                                                                                                | `emission`                                       |
+| `acoustic`    | `pdf_acoustic`, `has_pdf_acoustic`                                                                                          | `emission`                                       |
+| `light`       | `pdf_light`, `has_pdf_light`                                                                                                | `emission`                                       |
+| `tide_source` | child group `sources/tide`                                                                                                  | `diff`                                           |
+| `tide`        | `pdf_tide`, `has_pdf_tide`, `tide_found`, `tide_has_likelihood`, `tide_behav_found`, attributes `tide_method`, `tide_model` | `emission`, `tide_source`                        |
+| `combined`    | `pdf_combined`, `predictor_index`, `initial`, `final`, `mask`, attributes `sources`, `sigma_bounds`                         | `emission`, `bathy`, `acoustic`, `light`, `tide` |
+| `parameters`  | attribute `parameters`                                                                                                      | `combined`                                       |
+| `states`      | `states`                                                                                                                    | `combined`, `parameters`                         |
+| `tracks`      | the group `tracks` and every track                                                                                          | `combined`, `parameters`, `states`               |
 
 (`runstore.REDO_DEPENDENCIES` is this table.) Deleting a step deletes the steps
 that come after it, directly or not: `"parameters"` leaves the differences, the
@@ -169,15 +169,31 @@ in `pangeo_fish_redo_from`) and the metadata of the run is consolidated, so that
 readers leave it out as soon as the deletion starts. Then it is deleted, the marks
 are removed, and the metadata is consolidated again. If the deletion stops, the
 run cannot be written until it is finished: call `delete_from_step` again (also
-with another step: both are deleted). Deleting a step the run does not have does
-nothing and returns empty lists; an unknown step is a `ValueError`.
+with another step: both are deleted). A step the run does not have still deletes
+the steps after it that the run has (`"bathy"` on a run without bathymetry deletes
+`combined`, `parameters`, `states` and `tracks`: adding a term means combining
+again); only when neither the step nor any step after it has anything in the run
+is it a no-op returning empty lists. An unknown step is a `ValueError`.
+
+Besides the table, `write_step` records in the run attribute `pangeo_fish_step_record`
+which arrays each step created and which attributes it added (e.g. `sigma` of the
+states, `differences_std` of the emission), and `delete_from_step` deletes exactly
+these as well, so that nothing a step wrote is left to refuse the next write. A run
+written before this record has none: only what the table lists is deleted for it
+(other attributes and variables are kept), and the returned `unrecorded_steps`
+names the steps concerned.
 
 The run is still only added to: after the deletion, the steps are written again
 as usual. In a notebook the cells of the steps that were kept must be skipped, as
 when a notebook is resumed in the middle (they would be refused as already
-written). The variant runs a notebook writes (`<experiment>__hand_sigma...`) are
-copies of the combined pdf and are not touched by `redo_from`: use
-`overwrite = True` for them.
+written), and `redo_from` must be set back to `None` afterwards, since it deletes
+each time the first cells run. The variant runs a notebook writes
+(`<experiment>__hand_sigma...`, `<experiment>__two_sigma`) are copies of the combined
+pdf: the notebooks delete and rewrite them when `overwrite` or `redo_from` is set
+(`overwrite=overwrite or redo_from is not None`). A redo does not touch the files
+folder of the run (HTML, figures: {py:func}`~pangeo_fish.runstore.files_root`); they are
+overwritten by the cells that write them again. Do not redo while another process
+writes the run.
 
 A refit or a hand-picked sigma of a run is a sibling run, not a child group:
 `runstore.variant_path(target_root, "two_sigma")` gives
