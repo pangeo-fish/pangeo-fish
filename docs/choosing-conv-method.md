@@ -24,13 +24,13 @@ What the library receives: `HealpixAnalyseConv` and `HealpixAnalyseLargeConv` ge
 
 ## Quick choice
 
-| Your case                            | Use                                       |
-| ------------------------------------ | ----------------------------------------- |
-| Most runs (default)                  | `FFTConv`, `projection="conservative"`    |
-| Fish that move little per step       | `HealpixAnalyseConv`                      |
-| Islands, headlands, narrow channels  | `HealpixAnalyseConv`, `land_barrier=True` |
-| Domain larger than 10 degrees radius | `HealpixAnalyseLargeConv`                 |
-| Rivers or estuaries narrower than a cell (mixed-level grid) | `HealpixAnalyseMixedConv` |
+| Your case                                                   | Use                                       |
+| ----------------------------------------------------------- | ----------------------------------------- |
+| Most runs (default)                                         | `FFTConv`, `projection="conservative"`    |
+| Fish that move little per step                              | `HealpixAnalyseConv`                      |
+| Islands, headlands, narrow channels                         | `HealpixAnalyseConv`, `land_barrier=True` |
+| Domain larger than 10 degrees radius                        | `HealpixAnalyseLargeConv`                 |
+| Rivers or estuaries narrower than a cell (mixed-level grid) | `HealpixAnalyseMixedConv`                 |
 
 ## 1. Supported by measurements
 
@@ -117,11 +117,11 @@ What the leaf set holds: `zuniq` (unique, ascending: use `.sortby("zuniq")`), `m
 
 Arguments of `optimize_pdf` and `create_parameters` (and of `compute_states` and `decode_trajectories`, which read them back from the parameters of the run, never from today's defaults):
 
-| Argument            | Default     | Meaning |
-| ------------------- | ----------- | ------- |
-| `land_handling`     | `"lattice"` | `"lattice"`: the lattice correction, dry leaves are in the set and blocked (`blocked=~mask`). `"none"`: no correction, the weights come from uncorrected graph distances. See below. |
-| `shortest_path`     | `"scipy"`   | The shortest-path search through water (`"builtin"` is about four times slower). |
-| `max_step_km`       | `None`      | Hard cap on the kernel radius per time step, in km. The distances through water are then computed once and every sigma reuses them. The upper bound of sigma is lowered to it. Without it the radius is `truncate` times sigma and every new sigma is a full build. |
+| Argument            | Default                                                                             | Meaning                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `land_handling`     | `"lattice"`                                                                         | `"lattice"`: the lattice correction, dry leaves are in the set and blocked (`blocked=~mask`). `"none"`: no correction, the weights come from uncorrected graph distances. See below.                                                                                                                                                                                           |
+| `shortest_path`     | `"scipy"`                                                                           | The shortest-path search through water (`"builtin"` is about four times slower).                                                                                                                                                                                                                                                                                               |
+| `max_step_km`       | `None`                                                                              | Hard cap on the kernel radius per time step, in km. The distances through water are then computed once and every sigma reuses them. The upper bound of sigma is lowered to it. Without it the radius is `truncate` times sigma and every new sigma is a full build.                                                                                                            |
 | `kernel_cache_size` | at least 3; the number of sigmas K, or K + 1 for the joint search in `optimize_pdf` | How many sigmas keep their operator (and its transpose, made for the backward pass). The joint search changes one sigma at a time, so an evaluation needs the K sigmas in use and the trial one: with K the least recently used operator is dropped while still needed and is rebuilt (103 builds instead of 75 for K = 4). `compute_states` and `decode_trajectories` need K. |
 
 Units: sigma is a distance in km per time step, as for the other methods, and goes to the library in metres (`sigma_m = 1000 * sigma`). No Earth radius is involved. The normalisation is `"source"` (the weights that leave a leaf sum to 1, so the mass is kept); it is set for you.
