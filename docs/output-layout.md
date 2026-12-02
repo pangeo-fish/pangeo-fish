@@ -82,7 +82,9 @@ A run is **only added to**: a step, child group, track or attribute the run
 already has is refused with {py:class}`~pangeo_fish.runstore.RunExistsError`
 (nothing is written then), so stored results are never replaced in place. A
 recomputation goes to a new run (another id, or a variant, below), or the old run
-is deleted first with {py:func}`~pangeo_fish.runstore.delete_run`. To run a
+is deleted first with {py:func}`~pangeo_fish.runstore.delete_run`, or only a part
+of it with {py:func}`~pangeo_fish.runstore.delete_from_step` (see "Redoing a part
+of a run", below). To run a
 notebook from the top again for the same run, set `overwrite = True` in its
 parameter cell; its first cells then call
 
@@ -110,6 +112,96 @@ run, {py:func}`~pangeo_fish.runstore.open_project` leaves it out, and
 `delete_run` (or `prepare_run(..., overwrite=True)`) finishes it. Sibling runs, the tag group and the project root are not
 touched (the consolidated metadata of the parents that list the run is
 rewritten); the files folder of the run is kept.
+
+### Redoing a part of a run
+
+`overwrite` deletes the whole run. To recompute only a part (another sigma, another
+convolution method), delete one step and the steps that depend on it, and keep what
+is upstream:
+
+```python
+runstore.delete_from_step(target_root, "parameters")  # also deletes states and tracks
+# in a notebook, in its first cells (redo_from = "parameters" in the parameter cell):
+target_root = runstore.prepare_run(
+    runstore.run_path("s3://bucket/project.zarr", "A19124", experiment),
+    redo_from=redo_from,  # None: nothing is deleted
+    storage_options=storage_options,
+)
+```
+
+`overwrite=True` and `redo_from` together are an error. The steps are
+`model_grid`, `diff`, `emission`, `bathy`, `acoustic`, `light`, `tide_source`
+(the child group `sources/tide`), `tide`, `combined`, `parameters`, `states` and
+`tracks`. Each owns variables, attributes, child groups or tracks of the run, and
+comes after the steps it is computed from:
+
+| step          | owns                                                                                                                        | comes after                                      |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `model_grid`  | child group `model_grid`                                                                                                    |                                                  |
+| `diff`        | `diff`, `XE`, `H0`, `ocean_mask`, attribute `resampling_info`                                                               | `model_grid`                                     |
+| `emission`    | `pdf_temperature`, `has_pdf_temperature`, `initial`, `final`, `mask`                                                        | `diff`                                           |
+| `bathy`       | `pdf_bathy`, `has_pdf_bathy`                                                                                                | `emission`                                       |
+| `acoustic`    | `pdf_acoustic`, `has_pdf_acoustic`                                                                                          | `emission`                                       |
+| `light`       | `pdf_light`, `has_pdf_light`                                                                                                | `emission`                                       |
+| `tide_source` | child group `sources/tide`                                                                                                  | `diff`                                           |
+| `tide`        | `pdf_tide`, `has_pdf_tide`, `tide_found`, `tide_has_likelihood`, `tide_behav_found`, attributes `tide_method`, `tide_model` | `emission`, `tide_source`                        |
+| `combined`    | `pdf_combined`, `predictor_index`, `initial`, `final`, `mask`, attributes `sources`, `sigma_bounds`                         | `emission`, `bathy`, `acoustic`, `light`, `tide` |
+| `parameters`  | attribute `parameters`                                                                                                      | `combined`                                       |
+| `states`      | `states`                                                                                                                    | `combined`, `parameters`                         |
+| `tracks`      | the group `tracks` and every track                                                                                          | `combined`, `parameters`, `states`               |
+
+(`runstore.REDO_DEPENDENCIES` is this table.) Deleting a step deletes the steps
+that come after it, directly or not: `"parameters"` leaves the differences, the
+emission terms and the combined pdf; `"bathy"` also deletes `combined`,
+`parameters`, `states` and `tracks`, but keeps `acoustic` and `tide`. `initial`,
+`final` and `mask` stay as long as `emission` or `combined` remains. Nothing else
+is deleted: the attributes and groups no step owns (e.g. `experiment`, another
+`sources/<name>`), the files folder and the other runs. The grid coordinates and
+attributes go only with the last array of the run, so that a redo from `diff` may
+use another grid. The terms of a study (`pdf_<name>`, see `open_terms`) are
+deleted with `emission`, since they are computed on its grid.
+
+`delete_from_step` has the guards of `delete_run` (a run of a project store written
+by the run store, no other runs inside, no symbolic links; a plain folder is
+refused, as for `overwrite=True`). What it deletes is marked first (arrays and
+groups `pangeo_fish_incomplete`, attributes `pangeo_fish_pending_attrs`, the steps
+in `pangeo_fish_redo_from`) and the metadata of the run is consolidated, so that
+readers leave it out as soon as the deletion starts. Then it is deleted, the marks
+are removed, and the metadata is consolidated again. If the deletion stops, the
+run cannot be written until it is finished: call `delete_from_step` again (also
+with another step: both are deleted). A step the run does not have still deletes
+the steps after it that the run has (`"bathy"` on a run without bathymetry deletes
+`combined`, `parameters`, `states` and `tracks`: adding a term means combining
+again); only when neither the step nor any step after it has anything in the run
+is it a no-op returning empty lists. An unknown step is a `ValueError`.
+
+An attribute (or a coordinate) that two sibling steps both carry belongs to the step
+that wrote it first, so redoing that step removes it for both. Besides the table,
+`write_step` records in the run attribute `pangeo_fish_step_record`
+which arrays each step created and which attributes it added (e.g. `sigma` of the
+states, `differences_std` of the emission), and `delete_from_step` deletes exactly
+these as well, so that nothing a step wrote is left to refuse the next write. The record is internal: readers
+(`read_run_attrs`, `open_run`, `open_project`, ...) do not return it, `write_run_attrs`
+refuses it and the other names the run store sets itself, and a record entry is never
+taken for what the run store keeps for itself (the run marker, the run-level and grid
+attributes, the grid coordinates) or for what a remaining step owns. It is stored
+in the `zarr.json` of the run group, so a viewer that reads that file sees it. A run
+written before this record has none: only what the table lists is deleted for it
+(other attributes and variables are kept), and the returned `unrecorded_steps`
+names the steps concerned.
+
+The run is still only added to: after the deletion, the steps are written again
+as usual. In a notebook the cells of the steps that were kept must be skipped, as
+when a notebook is resumed in the middle (they would be refused as already
+written), and `redo_from` must be set back to `None` afterwards, since it deletes
+each time the first cells run. The variant runs a notebook writes
+(`<experiment>__hand_sigma...`, `<experiment>__two_sigma`) are copies of the combined
+pdf: the notebooks delete and rewrite them when `overwrite` or `redo_from` is set
+(`overwrite=overwrite or redo_from is not None`), so preparing a variant with
+`redo_from` rewrites the whole variant run. A redo does not touch the files
+folder of the run (HTML, figures: {py:func}`~pangeo_fish.runstore.files_root`); they are
+overwritten by the cells that write them again. Do not redo while another process
+writes the run.
 
 A refit or a hand-picked sigma of a run is a sibling run, not a child group:
 `runstore.variant_path(target_root, "two_sigma")` gives

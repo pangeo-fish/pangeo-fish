@@ -966,6 +966,10 @@ def test_process_killed_during_the_compute_keeps_every_attribute(tmp_path):
             _healpix(["states"]).assign_attrs(note="again"), run, "states"
         )
     assert runstore.read_run_attrs(run) == before | {"note": "again"}
+    record = runstore.storage.get_group_attrs(tmp_path / "p.zarr", group="T/e")[
+        runstore.STEP_RECORD_ATTR
+    ]  # the step is recorded once written
+    assert record["states"] == {"arrays": ["states"], "attributes": ["note"]}
     with pytest.raises(runstore.RunExistsError, match="parameters"):
         runstore.write_parameters(run, {"sigma": [0.5]})
     runstore.delete_run(run)  # still a run

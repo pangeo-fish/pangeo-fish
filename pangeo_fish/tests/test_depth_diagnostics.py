@@ -85,11 +85,12 @@ class TestDiagnoseDepthVsBathymetry:
                 time=MODEL_TIME,
                 reference_bathymetry=reference,
             )
-        assert "reference bathymetry has deep enough cells at 2" in str(
-            record[0].message
-        )
+        # other libraries may warn first (e.g. NumPy deprecations with an old xarray)
+        (text,) = [
+            str(w.message) for w in record if "2 of 3 time steps" in str(w.message)
+        ]
+        assert "reference bathymetry has deep enough cells at 2" in text
 
-        text = str(record[0].message)
         assert "does not remove these cells" in text
         assert "would remove" not in text
         assert "relative_depth_threshold=0" not in text

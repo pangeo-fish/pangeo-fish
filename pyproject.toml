@@ -5,17 +5,16 @@ description = "Utilities for fish geolocation"
 readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 classifiers = [
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
   # core scientific stack
   # Modern BinGrouper and Zarr-Python 3 integration; exercised in container CI.
-  "xarray>=2025.7.1,<2027",
+  "xarray>=2025.8.0,<2027",
   "pandas",
   # row-group ``filters`` of the ETN parquet readers
   "pyarrow",
@@ -43,7 +42,7 @@ dependencies = [
   "shapely",
   "movingpandas==0.21.3",
   "xhealpixify",
-  "xdggs==0.6.0",
+  "xdggs>=0.7",
   "healpix-convolution",
   "cf_xarray>=0.10.4",
   "pint",

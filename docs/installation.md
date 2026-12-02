@@ -2,6 +2,8 @@
 
 This documentation covers the installation process of `pangeo-fish` in a virtual Python environment.
 
+`pangeo-fish` requires Python 3.12 or newer (xdggs 0.7 and later do not support older versions).
+
 In the following, we expect Conda to be installed on your Linux-based system.
 
 For Windows users, we recommend WSL (2.0).
