@@ -119,10 +119,10 @@ Arguments of `optimize_pdf` and `create_parameters` (and of `compute_states` and
 
 | Argument            | Default     | Meaning |
 | ------------------- | ----------- | ------- |
-| `land_handling`     | `"lattice"` | `"lattice"`: the lattice correction, dry leaves are in the set and blocked (`blocked=~mask`). `"none"`: no correction; the places without a leaf are land, as in the studies so far. |
+| `land_handling`     | `"lattice"` | `"lattice"`: the lattice correction, dry leaves are in the set and blocked (`blocked=~mask`). `"none"`: no correction, the weights come from uncorrected graph distances. See below. |
 | `shortest_path`     | `"scipy"`   | The shortest-path search through water (`"builtin"` is about four times slower). |
 | `max_step_km`       | `None`      | Hard cap on the kernel radius per time step, in km. The distances through water are then computed once and every sigma reuses them. The upper bound of sigma is lowered to it. Without it the radius is `truncate` times sigma and every new sigma is a full build. |
-| `kernel_cache_size` | number of sigmas, at least 3 | How many sigmas keep their operator (and its transpose, made for the backward pass). Fewer than the sigmas of a run means a rebuild at each pass. |
+| `kernel_cache_size` | at least 3; the number of sigmas K, or K + 1 for the joint search in `optimize_pdf` | How many sigmas keep their operator (and its transpose, made for the backward pass). The joint search changes one sigma at a time, so an evaluation needs the K sigmas in use and the trial one: with K the least recently used operator is dropped while still needed and is rebuilt (103 builds instead of 75 for K = 4). `compute_states` and `decode_trajectories` need K. |
 
 Units: sigma is a distance in km per time step, as for the other methods, and goes to the library in metres (`sigma_m = 1000 * sigma`). No Earth radius is involved. The normalisation is `"source"` (the weights that leave a leaf sum to 1, so the mass is kept); it is set for you.
 
@@ -135,7 +135,7 @@ Limits:
 - A sigma below the spacing of the leaves gives an operator that leaves a leaf almost alone, with no warning.
 - A sigma above `max_step_km` raises an error.
 
-`"lattice"` or `"none"`? Use `"lattice"` when the dry leaves are in the set (they are blocked and the kernel does not cross them); it cost about 6 times more than `"none"` in the measurement above. Use `"none"` when the set holds water leaves only. `HealpixAnalyseConv` with `land_barrier=True` (section "Islands, headlands, narrow channels") is the single-level counterpart and is unchanged.
+`"lattice"` (the default) is the setting to use. On a one-level leaf set it agrees with the uniform `HealpixAnalyseConv(normalization="source")` to about 0.3 % of the largest weight. `"none"` uses uncorrected graph distances: it differs from the uniform operator by about 10 % of the largest weight and fits a sigma 2 to 4 % higher, so its sigmas are not comparable with those of uniform-grid runs. These numbers were measured on a 49-leaf level-7 test set only. `"none"` is also about 6 times faster in the cost measurement above. `HealpixAnalyseConv` with `land_barrier=True` (section "Islands, headlands, narrow channels") is the single-level counterpart and is unchanged.
 
 ## Running on a GPU (`device`)
 

@@ -263,7 +263,12 @@ def test_kernels_and_leaf_arrays_are_not_serialised(workflow):
         "n_leaves": len(workflow["leaves"]),
         "n_blocked": int(workflow["leaves"].blocked.sum()),
     }
-    assert set(params["healpix_analyse"]) == {"version", "commit"}
+    assert set(params["healpix_analyse"]) == {
+        "version",
+        "commit",
+        "module_path",
+        "matches_distribution",
+    }
 
 
 def test_default_kernel_cache_holds_every_sigma():
@@ -312,7 +317,8 @@ def test_max_step_km_caps_the_search():
 
 def test_a_reordered_emission_raises_through_the_helpers(workflow):
     """Fails if a reversed emission is accepted: the HMM only sees numpy arrays and
-    would combine the terms position by position."""
+    would combine the terms position by position. The protection is the "strictly
+    ascending" check of ``read_leaf_set``, which every helper runs on its emission."""
     emission = workflow["emission"].isel(cells=slice(None, None, -1))
     with pytest.raises(ValueError, match="ascending"):
         fit(emission)
@@ -418,24 +424,44 @@ def test_writer_records_the_ellipsoid_of_zuniq(tmp_path):
     emission, _ = make_emission()
     emission["zuniq"].attrs.pop("ellipsoid")
     root = str(tmp_path / "run.zarr")
-    with pytest.warns(Warning, match="ellipsoid"):
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         runstore.write_step(emission, root, "combined")
+    assert sum(issubclass(w.category, MissingEllipsoidWarning) for w in caught) == 1
     back = runstore.open_step(root, "combined")
     assert back["zuniq"].attrs["ellipsoid"] == "WGS84"
 
 
-def test_reading_a_damaged_leaf_set_fails_at_the_read(tmp_path):
-    """Fails if the Zarr read does not validate zuniq as ``read_leaf_set`` does."""
+def test_an_interrupted_write_of_the_leaf_set_is_dropped_with_a_warning(tmp_path):
+    """Fails if the Zarr read validates the leaf set: an incomplete ``wet_fraction``
+    (NaN, marked) must be left out with the run store's warning, not raise a
+    leaf-set error."""
+    import zarr
+
+    root = str(tmp_path / "run.zarr")
     emission, _ = make_emission()
-    reversed_store = str(tmp_path / "reversed.zarr")
+    runstore.write_step(emission, root, "combined")
+    loc = runstore.run_location(root)
+    group = zarr.open_group(loc.store, path=loc.group, mode="a")
+    group["wet_fraction"][:] = np.nan
+    group["wet_fraction"].attrs[runstore.INCOMPLETE_ATTR] = True
+    runstore.consolidate_run(root)
+    with pytest.warns(RuntimeWarning, match="wet_fraction"):
+        back = runstore.open_run(root)
+    assert "wet_fraction" not in back.variables
+
+
+def test_a_store_with_a_damaged_leaf_set_still_opens(tmp_path):
+    """The plain read does not validate; the helpers do, when they build kernels."""
+    emission, _ = make_emission()
+    store = str(tmp_path / "reversed.zarr")
     emission.isel(cells=slice(None, None, -1)).drop_dims("water_contacts").to_zarr(
-        reversed_store, zarr_format=3
+        store, zarr_format=3
     )
-    with pytest.raises(ValueError, match="ascending"):
-        storage.open_healpix_zarr(reversed_store)
-    good = str(tmp_path / "good.zarr")
-    emission.drop_dims("water_contacts").to_zarr(good, zarr_format=3)
-    assert storage.open_healpix_zarr(good)["zuniq"].size == emission["zuniq"].size
+    opened = storage.open_healpix_zarr(store)
+    assert opened["zuniq"].size == emission["zuniq"].size
 
 
 # --- the versions -----------------------------------------------------------------
@@ -467,10 +493,8 @@ def test_healpix_analyse_commit_comes_from_direct_url(monkeypatch):
         }
     )
     monkeypatch.setattr(metadata, "distribution", lambda name: Dist(git))
-    assert helpers._healpix_analyse_source() == {
-        "version": "2026.12.0",
-        "commit": "05c5d95abc",
-    }
+    source = helpers._healpix_analyse_source()
+    assert (source["version"], source["commit"]) == ("2026.12.0", "05c5d95abc")
     assert "(git 05c5d95abc)" in helpers._get_package_versions()["comment"]
     for none in (None, json.dumps({"url": "file:///x", "dir_info": {}})):
         monkeypatch.setattr(metadata, "distribution", lambda name, d=none: Dist(d))
@@ -479,3 +503,150 @@ def test_healpix_analyse_commit_comes_from_direct_url(monkeypatch):
 
 def test_helpers_no_longer_refuse_the_mixed_grid():
     assert not hasattr(helpers, "_refuse_mixed_grid")
+
+
+def test_healpix_analyse_source_reports_the_imported_module(monkeypatch, tmp_path):
+    """Fails if the record describes the distribution only: a copy on PYTHONPATH
+    must be flagged (``matches_distribution`` False) and named (``module_path``)."""
+    import importlib.metadata as metadata
+    from pathlib import Path
+
+    class Dist:
+        version = "2026.12.0"
+
+        def __init__(self, location):
+            self.location = location
+
+        def read_text(self, name):
+            return None  # no direct_url.json
+
+        def locate_file(self, path):
+            return self.location
+
+    module_dir = Path(healpix_analyse.__file__).resolve().parent
+    monkeypatch.setattr(metadata, "distribution", lambda name: Dist(module_dir.parent))
+    inside = helpers._healpix_analyse_source()
+    assert inside["matches_distribution"] is True
+    assert inside["module_path"] == str(Path(healpix_analyse.__file__).resolve())
+    assert inside["commit"] is None
+    monkeypatch.setattr(metadata, "distribution", lambda name: Dist(tmp_path))
+    outside = helpers._healpix_analyse_source()
+    assert outside["matches_distribution"] is False
+    assert "module imported from" in helpers._get_package_versions()["comment"]
+
+
+def test_missing_package_metadata_records_none_instead_of_crashing(monkeypatch):
+    """Fails if a package without metadata raises PackageNotFoundError."""
+    import importlib.metadata as metadata
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "distribution", missing)
+    monkeypatch.setattr(helpers, "version", missing)
+    source = helpers._healpix_analyse_source()
+    assert source["version"] is None and source["commit"] is None
+    assert source["matches_distribution"] is None
+    assert source["module_path"] is not None
+    assert "healpix-geo == None" in helpers._get_package_versions()["comment"]
+
+
+def test_joint_search_cache_holds_the_trial_sigma_too():
+    """Fails if the joint fit keeps K slots: one sigma changes at a time, so an
+    evaluation needs the K in use and the trial one."""
+    indices = [0, 0, 1, 1, 2, 2, 3, 3]
+    emission, _ = make_emission(steps=len(indices), indices=indices)
+    from pangeo_fish.hmm.optimize import OptimizationNotConvergedWarning
+
+    with pytest.warns(OptimizationNotConvergedWarning):
+        params, _ = fit(
+            emission, multivariate=True, multivariate_maxfev=2, tolerance=20.0
+        )
+    assert params["predictor_factory"]["kwargs"]["kernel_cache_size"] == "5"
+
+
+def test_a_recorded_ellipsoid_that_differs_from_the_emission_raises(tmp_path):
+    """Fails if parameters fitted on another ellipsoid are applied to these leaves."""
+    emission, _ = make_emission()
+    root = str(tmp_path / "run.zarr")
+    runstore.write_step(emission, root, "combined")
+    helpers.create_parameters(
+        [SIGMA_KM],
+        n_steps=STEPS,
+        class_name="GaussianMixedHealpixAnalyse",
+        ellipsoid="sphere",
+        save_parameters=True,
+        target_root=root,
+    )
+    with pytest.raises(ValueError, match="ellipsoid"):
+        helpers.compute_states(target_root=root, chunks=CHUNKS, save=False)
+
+
+def test_a_uniform_emission_with_mixed_parameters_raises(tmp_path):
+    """The other direction of the grid / saved class check."""
+    emission, _ = make_emission()
+    root = str(tmp_path / "run.zarr")
+    helpers.create_parameters(
+        [SIGMA_KM],
+        n_steps=STEPS,
+        class_name="GaussianMixedHealpixAnalyse",
+        save_parameters=True,
+        target_root=root,
+    )
+    uniform = emission.drop_vars("zuniq").assign_coords(
+        cell_ids=("cells", np.arange(emission.sizes["cells"]))
+    )
+    with pytest.raises(ValueError, match="not on a mixed-level grid"):
+        helpers._build_estimator(uniform, root, None)
+
+
+@pytest.mark.filterwarnings("ignore:sigma .* is below half a pixel")
+def test_a_single_track_mode_on_the_uniform_grid_is_a_collection(tmp_path):
+    """Fails if one mode returns a bare Trajectory to ``decode_trajectories``."""
+    import movingpandas as mpd
+
+    from pangeo_fish.tests import test_optimize_pdf_multisigma as uniform
+
+    cells = uniform.cells.__wrapped__()
+    emission = uniform.emission.__wrapped__(cells)
+    root = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    uniform._optimize(emission, save_parameters=True, target_root=root)
+    helpers.compute_states(ds=emission, target_root=root, chunks=CHUNKS)
+    tracks = helpers.decode_trajectories(
+        ds=emission,
+        target_root=root,
+        chunks=CHUNKS,
+        track_modes=["mean"],
+        save=False,
+    )
+    assert isinstance(tracks, mpd.TrajectoryCollection)
+    assert len(tracks.trajectories) == 1
+
+
+def test_create_parameters_records_what_the_kernels_will_use():
+    base = {"n_steps": STEPS, "class_name": "GaussianMixedHealpixAnalyse"}
+    emission, _ = make_emission()
+    kwargs = helpers.create_parameters([SIGMA_KM], emission=emission, **base)[
+        "predictor_factory"
+    ]["kwargs"]
+    assert kwargs["ellipsoid"] == "WGS84" and kwargs["truncate"] == 4.0
+    kwargs = helpers.create_parameters([SIGMA_KM], truncate=3.0, **base)[
+        "predictor_factory"
+    ]["kwargs"]
+    assert kwargs["truncate"] == 3.0
+    # the ellipsoid of the emission, and a different one asked for
+    sphere = emission.assign_coords(
+        zuniq=emission["zuniq"].assign_attrs(ellipsoid="sphere")
+    )
+    got = helpers.create_parameters([SIGMA_KM], emission=sphere, **base)
+    assert got["predictor_factory"]["kwargs"]["ellipsoid"] == "sphere"
+    with pytest.raises(ValueError, match="differs from the ellipsoid"):
+        helpers.create_parameters(
+            [SIGMA_KM], emission=emission, ellipsoid="sphere", **base
+        )
+    with pytest.raises(ValueError, match="kernel_cache_size"):
+        helpers.create_parameters([SIGMA_KM], kernel_cache_size=0, **base)
+    with pytest.raises(ValueError, match="wider than max_step_km"):
+        helpers.create_parameters([SIGMA_KM], max_step_km=SIGMA_KM / 2, **base)
+    capped = helpers.create_parameters([SIGMA_KM], max_step_km=100.0, **base)
+    assert capped["predictor_factory"]["kwargs"]["truncate"] is None

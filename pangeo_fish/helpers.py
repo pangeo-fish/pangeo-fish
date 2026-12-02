@@ -122,27 +122,60 @@ __all__ = [
 
 
 def _healpix_analyse_source():
-    """Version and git commit of the installed ``healpix-analyse``.
+    """Where the ``healpix-analyse`` in use comes from.
 
-    The commit comes from ``direct_url.json`` of the distribution (``pip install
-    git+...``); it is ``None`` for a release from an index or a local copy. The
-    version is that of the installed distribution, which a copy put first on
-    ``PYTHONPATH`` does not change.
+    ``version`` and ``commit`` are those of the installed distribution (the commit
+    from ``direct_url.json``, i.e. ``pip install git+...``; ``None`` for a release
+    from an index, or without that file). ``module_path`` is the file of the module
+    actually imported, and ``matches_distribution`` tells whether it lies in the
+    distribution's location: a copy put first on ``PYTHONPATH`` does not, and then
+    ``version`` and ``commit`` describe another code than the one that ran.
+    Without metadata, ``version``, ``commit`` and ``matches_distribution`` are
+    ``None``.
     """
     import json
-    from importlib.metadata import distribution
+    from importlib.metadata import PackageNotFoundError, distribution
 
-    dist = distribution("healpix-analyse")
+    try:
+        import healpix_analyse
+
+        module_path = str(Path(healpix_analyse.__file__).resolve())
+    except Exception:
+        module_path = None
+    try:
+        dist = distribution("healpix-analyse")
+    except PackageNotFoundError:
+        return {
+            "version": None,
+            "commit": None,
+            "module_path": module_path,
+            "matches_distribution": None,
+        }
     commit = None
     try:
         direct = json.loads(dist.read_text("direct_url.json") or "null")
         commit = ((direct or {}).get("vcs_info") or {}).get("commit_id")
     except (ValueError, AttributeError):
         pass
-    return {"version": dist.version, "commit": commit}
+    matches = None
+    if module_path is not None:
+        try:
+            matches = Path(module_path).is_relative_to(
+                Path(str(dist.locate_file(""))).resolve()
+            )
+        except Exception:
+            matches = None
+    return {
+        "version": dist.version,
+        "commit": commit,
+        "module_path": module_path,
+        "matches_distribution": matches,
+    }
 
 
 def _get_package_versions():
+    from importlib.metadata import PackageNotFoundError
+
     # reference for the chosen key
     # https://cfconventions.org/Data/cf-conventions/cf-conventions-1.12/cf-conventions.html#description-of-file-contents
     packages = []
@@ -155,10 +188,16 @@ def _get_package_versions():
         "xarray",
         "xhealpixify",
     ]:
-        text = f"{package} == {version(package)}"
+        try:
+            text = f"{package} == {version(package)}"
+        except PackageNotFoundError:
+            text = f"{package} == None"
         if package == "healpix-analyse":
-            commit = _healpix_analyse_source()["commit"]
+            source = _healpix_analyse_source()
+            commit = source["commit"]
             text += f" (git {commit})" if commit else " (no git commit)"
+            if source["matches_distribution"] is False:
+                text += f" (module imported from {source['module_path']})"
         packages.append(text)
     return {"comment": ", ".join(packages)}
 
@@ -2883,7 +2922,9 @@ def optimize_pdf(
     )
     if kernel_cache_size is None:
         n_sigmas = np.unique(ds[predictor_index].values).size if several_sigmas else 1
-        kernel_cache_size = max(3, int(n_sigmas))
+        # the joint search changes one sigma at a time: an evaluation needs the
+        # K sigmas in use and the trial one, else the LRU drops one still needed
+        kernel_cache_size = max(3, int(n_sigmas) + (1 if multivariate else 0))
     predictor_factory = _get_predictor_factory(
         ds=ds,
         truncate=truncate,
@@ -2901,7 +2942,6 @@ def optimize_pdf(
         kernel_cache_size=kernel_cache_size,
     )
     if mixed:
-        _check_leaves(ds, predictor_factory)
         if several_sigmas and max_step_km is None:
             logger.info(
                 "Mixed-level grid: every new sigma is a kernel build over the whole"
@@ -3308,7 +3348,6 @@ def _build_estimator(
             normalization="source",
             **settings,
         )
-        _check_leaves(emission, predictor_factory)
     elif "LargeGaussianHealpixAnalyse" in cls_name:
         predictor_factory = _get_predictor_factory(
             emission,
@@ -4304,6 +4343,9 @@ def create_parameters(
     shortest_path="scipy",
     max_step_km=None,
     kernel_cache_size=None,
+    truncate=4.0,
+    ellipsoid=None,
+    emission=None,
 ):
     """
     Create a parameters dictionary compatible with pangeo-fish and
@@ -4367,7 +4409,17 @@ def create_parameters(
         time step, in km. Without it the radius follows sigma.
     kernel_cache_size : int, optional
         Only for ``GaussianMixedHealpixAnalyse``: number of sigmas whose operators
-        are kept. Default: the number of sigmas, at least 3.
+        are kept (at least 1). Default: the number of sigmas, at least 3.
+    truncate : float, default: 4.0
+        Only for ``GaussianMixedHealpixAnalyse`` without ``max_step_km``: the kernel
+        radius in units of sigma (ignored, and not recorded, with ``max_step_km``).
+    ellipsoid : {"WGS84", "sphere"}, optional
+        Only for ``GaussianMixedHealpixAnalyse``. Must equal the ellipsoid of
+        ``zuniq`` when ``emission`` is given. Default: that of ``emission``, else
+        ``"WGS84"``.
+    emission : xarray.Dataset, optional
+        Only for ``GaussianMixedHealpixAnalyse``: the dataset with the ``zuniq``
+        coordinate, to take the ellipsoid from.
 
     Returns
     -------
@@ -4406,23 +4458,45 @@ def create_parameters(
             raise ValueError(
                 f"shortest_path must be one of {SHORTEST_PATH}, got {shortest_path!r}"
             )
+        if kernel_cache_size is not None and (
+            int(kernel_cache_size) != kernel_cache_size or kernel_cache_size < 1
+        ):
+            raise ValueError(
+                f"kernel_cache_size must be a positive integer, got {kernel_cache_size!r}"
+            )
+        cap_km = (
+            None
+            if max_step_km is None
+            else float(length_to_km(max_step_km, "max_step_km", min_bare_km=0))
+        )
+        if cap_km is not None and max(sigma) > cap_km:
+            raise ValueError(
+                f"sigma={float(max(sigma)):g} km is wider than max_step_km={cap_km:g}"
+                " km: the kernel would be cut within one sigma and the likelihood"
+                " flat in sigma. Raise max_step_km, or lower the upper bound of sigma."
+            )
+        recorded = zuniq_ellipsoid(emission) if emission is not None else None
+        if ellipsoid is not None:
+            ellipsoid = zuniq_ellipsoid({"ellipsoid": ellipsoid})
+            if recorded is not None and ellipsoid != recorded:
+                raise ValueError(
+                    f"ellipsoid={ellipsoid!r} differs from the ellipsoid of the"
+                    f" emission's zuniq ({recorded!r})"
+                )
+        ellipsoid = ellipsoid or recorded or zuniq_ellipsoid({"ellipsoid": "WGS84"})
         predictor_factory = {
             "class": class_name,
             "kwargs": {
                 "land_handling": land_handling,
                 "shortest_path": shortest_path,
-                "max_step_km": (
-                    None
-                    if max_step_km is None
-                    else float(length_to_km(max_step_km, "max_step_km", min_bare_km=0))
-                ),
-                "truncate": 4.0,
+                "max_step_km": cap_km,
+                "truncate": None if cap_km is not None else float(truncate),
                 "kernel_cache_size": (
                     max(3, len(sigma))
                     if kernel_cache_size is None
                     else kernel_cache_size
                 ),
-                "ellipsoid": "WGS84",
+                "ellipsoid": ellipsoid,
                 "normalization": "source",
             },
         }
