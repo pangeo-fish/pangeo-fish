@@ -258,9 +258,10 @@ def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
 # The WGS84 values were computed on 2026-12-02 with healpix-analyse b577a88 (branch
 # FISH). With the release 2026.11.1 they were 1.006250, 1.031347 and 1.164211: its
 # WGS84 stencil was off its cell centre (+0.6 % already at sigma = 0.05). Since
-# b43360b ("centre the stencil on its cell on an ellipsoid") WGS84 gives the sphere
-# values, and since 6c753a5 (stencil geometry in float64) the value at sigma = 0.2
-# is lower on every ellipsoid.
+# b43360b ("centre the stencil on its cell on an ellipsoid") WGS84 is close to the
+# sphere (the same to 1e-4 at sigma = 0.05 and 0.1, 6e-4 apart at 0.2: 1.148458
+# against 1.147760), and since 6c753a5 (stencil geometry in float64) the value at
+# sigma = 0.2 is lower on every ellipsoid (sphere, macOS: 1.149735 before).
 # The sphere at sigma = 0.2 is left out: its mass depends on the platform (1.149735
 # on macOS, 1.157765 on the Linux runners of the CI, same package versions).
 @pytest.mark.parametrize(
