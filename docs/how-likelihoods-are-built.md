@@ -216,8 +216,8 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 | `single_behav` | `True`      | Multi-sigma only, not multivariate. `True`: one sigma per predictor value. `False`: one sigma per segment (see below).                                                   |
 | `multivariate` | `False`     | Multi-sigma only. `True`: all sigmas are optimised together on the whole sequence (see below); `single_behav` is ignored.                                                |
 | `final`        | `False`     | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 63.71 km. Not allowed with multi-sigma (`NotImplementedError`). |
-| `conv_method` | `"FFTConv"` | See {doc}`choosing-conv-method`. |
-| ------------- | ----------- | -------------------------------- |
+| `conv_method`  | `"FFTConv"` | See {doc}`choosing-conv-method`.                                                                                                                                         |
+| -------------  | ----------- | --------------------------------                                                                                                                                         |
 
 The joint search (`multivariate=True`) maximises the likelihood of the whole sequence; the default path fits one sigma per behaviour on the sum of the scores of that behaviour's segments, each segment starting from the observed `pdf`, so its result is not guaranteed to be better than one sigma for the whole sequence.
 With `multivariate=True` every sigma starts from the optimum of one sigma fitted on the whole sequence (one extra bounded search).
@@ -276,14 +276,14 @@ When the time step of the emission differs from the stored one, the emission's w
 
 Which library receives the width, by `conv_method`:
 
-| `conv_method`             | Predictor                      | Width of sigma                                                          |
-| ------------------------- | ------------------------------ | ----------------------------------------------------------------------- |
-| `HealpixAnalyseConv`      | `GaussianHealpixAnalyse`       | metres: `gaussian_filter_operator(sigma_m=...)`                         |
-| `HealpixAnalyseLargeConv` | `LargeGaussianHealpixAnalyse`  | metres: `LargeConv.from_gaussian(sigma_m=...)`                          |
-| `FFTConv` (default)       | `FFTGaussian1DHealpix`         | legacy conversion to radians, then pixels                               |
-| `LargeHealpixConv`        | `UpDownGaussian1DHealpix`      | legacy conversion to radians                                            |
-| `HealpixConv`             | `Gaussian1DHealpix`            | legacy conversion to radians                                            |
-| Viterbi (`viterbi_healpix`) | `build_transitions`          | metres: `healpix_geo.nested.geodesic_distances` on the grid ellipsoid   |
+| `conv_method`               | Predictor                     | Width of sigma                                                        |
+| --------------------------- | ----------------------------- | --------------------------------------------------------------------- |
+| `HealpixAnalyseConv`        | `GaussianHealpixAnalyse`      | metres: `gaussian_filter_operator(sigma_m=...)`                       |
+| `HealpixAnalyseLargeConv`   | `LargeGaussianHealpixAnalyse` | metres: `LargeConv.from_gaussian(sigma_m=...)`                        |
+| `FFTConv` (default)         | `FFTGaussian1DHealpix`        | legacy conversion to radians, then pixels                             |
+| `LargeHealpixConv`          | `UpDownGaussian1DHealpix`     | legacy conversion to radians                                          |
+| `HealpixConv`               | `Gaussian1DHealpix`           | legacy conversion to radians                                          |
+| Viterbi (`viterbi_healpix`) | `build_transitions`           | metres: `healpix_geo.nested.geodesic_distances` on the grid ellipsoid |
 
 The legacy conversion (`pangeo_fish.hmm.legacy_radians`) divides by the radius of the sphere that has the area of the grid ellipsoid (6371.007 km for WGS84): exact on a sphere, an approximation on WGS84.
 Those three predictors are to be replaced by `healpix-analyse` (issues #258, #259 and #270).
