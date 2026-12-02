@@ -23,6 +23,20 @@ DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
 TORCH_CONV_METHODS = ["FFTConv", "LargeHealpixConv", "HealpixAnalyseLargeConv"]
 
 
+@pytest.fixture(autouse=True)
+def _no_geometry_cache_write(monkeypatch):
+    """Keep the geometry cache of healpix-analyse (``~/.cache/healpixconv``) as it is.
+
+    The cache keeps the weights in float32 and its key ignores the dtype. These
+    tests build float32 convolutions on the same cells as the float64 golden
+    values of ``test_sigma_km.py``; if they wrote the cache first, a later float64
+    layer would load rounded weights (relative difference of a few 1e-6).
+    """
+    from healpix_analyse import convol
+
+    monkeypatch.setattr(convol, "_save_geometry_cache", lambda *args, **kwargs: None)
+
+
 @pytest.fixture(scope="module")
 def emission():
     centre = nested.lonlat_to_healpix(
