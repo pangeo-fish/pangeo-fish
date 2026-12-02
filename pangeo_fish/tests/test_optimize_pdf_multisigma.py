@@ -714,16 +714,6 @@ def test_joint_search_is_the_default_for_several_sigmas(two_regimes, tmp_path):
     assert default_loglik == pytest.approx(joint_loglik)
 
 
-def test_default_is_not_worse_than_one_sigma(two_regimes, tmp_path):
-    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
-
-    _, single_loglik = _sigma_and_loglik(two_regimes, tmp_path, "single")
-    default, default_loglik = _sigma_and_loglik(ds, tmp_path, "default")
-
-    assert len(default["sigma"]) == 2
-    assert default_loglik >= single_loglik - 1e-6
-
-
 def test_multivariate_false_is_the_independent_fit(two_regimes, tmp_path):
     ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
 
@@ -756,6 +746,18 @@ def test_single_behav_false_alone_is_the_independent_fit_per_segment(
         _optimize(bad, single_behav=False)
 
 
+def test_single_behav_true_alone_is_the_per_behaviour_independent_fit(
+    two_regimes, tmp_path
+):
+    ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
+
+    alone, _ = _sigma_and_loglik(ds, tmp_path, "alone", single_behav=True)
+    explicit, _ = _sigma_and_loglik(ds, tmp_path, "explicit", **INDEPENDENT)
+
+    assert "optimizer" not in alone
+    np.testing.assert_allclose(alone["sigma"], explicit["sigma"])
+
+
 def test_default_logs_the_method(two_regimes, caplog):
     ds = stamp_parameter_indices_from_mask(pdf=two_regimes, mask=TWO_REGIMES_MASK)
     with caplog.at_level("INFO", logger="pangeo_fish.helpers"):
@@ -763,42 +765,109 @@ def test_default_logs_the_method(two_regimes, caplog):
     assert any("joint search" in r.getMessage() for r in caplog.records)
 
 
-def _moving_regimes_with_known_boundary(cells, two_regimes):
-    """Two regimes that both move, and a position known at the boundary.
+def _moving_regimes(cells, two_regimes, first_step=0.4, second_step=0.8):
+    """Two regimes that both move by a resolvable amount (degrees per time step).
 
-    The peak moves by 0.1 degrees per step in the first segment and by 0.5 in the
-    second. The last step of the first segment and the first step of the second
-    are pinned to one cell."""
+    Both steps are well above one cell, so neither sigma falls in the range where
+    the kernel is the identity."""
     lon, lat = nested.healpix_to_lonlat(cells, LEVEL, ellipsoid="WGS84")
     lon0, lat0 = np.mean(lon), np.mean(lat)
     half = N_TWO_REGIMES // 2
     pdf = np.zeros((N_TWO_REGIMES, cells.size))
     for step in range(N_TWO_REGIMES):
-        shift = 0.1 * step if step < half else 0.1 * half + 0.5 * (step - half)
-        d2 = (lon - (lon0 - 1.0 + shift)) ** 2 + (lat - lat0) ** 2
+        shift = (
+            first_step * step
+            if step < half
+            else first_step * half + second_step * (step - half)
+        )
+        d2 = (lon - (lon0 - 1.5 + shift)) ** 2 + (lat - lat0) ** 2
         p = np.exp(-d2 / (2 * 0.15**2))
         pdf[step] = p / p.sum()
-    pinned = np.zeros(cells.size)
-    pinned[np.argmax(pdf[half - 1])] = 1.0
-    pdf[half - 1] = pinned
-    pdf[half] = pinned
     return two_regimes.assign(pdf=(("time", "cells"), pdf), initial=("cells", pdf[0]))
 
 
-def test_independent_fit_and_joint_search_agree_when_the_boundary_is_known(
+def _pin(ds, steps, cell_of=None):
+    """Concentrate the pdf of ``steps`` on one cell each (the maximum of the pdf)."""
+    pdf = ds["pdf"].values.copy()
+    for step in steps:
+        cell = np.argmax(pdf[step]) if cell_of is None else cell_of[step]
+        pdf[step] = 0.0
+        pdf[step, cell] = 1.0
+    return ds.assign(pdf=(("time", "cells"), pdf))
+
+
+HALF = N_TWO_REGIMES // 2
+
+
+def test_independent_fit_equals_the_joint_search_when_the_first_step_is_known(
     cells, two_regimes, tmp_path
 ):
-    """With the position known at the boundary, the independent fit and the joint
-    search agree on the second sigma and on the joint log-likelihood.
+    """The pdf of the first step of the second segment is one cell: the likelihood
+    is the sum of one term per segment, and the independent fit finds the joint
+    optimum.
 
-    The independent fit restarts the second segment from the observed pdf of the
-    last step of the first segment (``initial = pdf[start - 1]``). The pdf of the
-    first step of the second segment and the transition into it are not scored
-    there, whereas the joint search scores them with the first sigma. Both steps
-    are therefore pinned to the same cell: the filtered state is then that cell
-    for any sigma, and the log-likelihood is the sum of one term per segment.
+    Measured: sigmas 19.6121 and 45.1319 km in both methods (relative difference
+    below 1e-12), joint log-likelihood -38.7389 in both. The tolerances (1e-4
+    relative, 1e-8 absolute) leave a wide margin for other platforms.
     """
-    pinned = _moving_regimes_with_known_boundary(cells, two_regimes)
+    moving = _moving_regimes(cells, two_regimes)
+    ds = stamp_parameter_indices_from_mask(
+        pdf=_pin(moving, [HALF]), mask=TWO_REGIMES_MASK
+    )
+
+    independent, independent_loglik = _sigma_and_loglik(
+        ds, tmp_path, "independent", **INDEPENDENT
+    )
+    joint, joint_loglik = _sigma_and_loglik(ds, tmp_path, "joint")
+
+    np.testing.assert_allclose(independent["sigma"], joint["sigma"], rtol=1e-4)
+    assert independent_loglik == pytest.approx(joint_loglik, abs=1e-8)
+    # the sigmas are resolved: above the lower bound and below the upper one
+    assert np.all(np.asarray(independent["sigma"]) > 5 * DEFAULT_SIGMA_MIN_KM)
+
+
+def test_joint_score_is_the_sum_of_the_segment_scores_when_the_first_step_is_known(
+    cells, two_regimes, tmp_path
+):
+    """Without any optimiser: for several pairs of sigmas the joint score minus the
+    score of segment A (up to and including the first step of B) minus the score
+    of segment B (from that step) is the same constant."""
+    from pangeo_fish.hmm.optimize.scipy import EagerBoundsSearch, _trusted
+
+    moving = _moving_regimes(cells, two_regimes)
+    ds = stamp_parameter_indices_from_mask(
+        pdf=_pin(moving, [HALF]), mask=TWO_REGIMES_MASK
+    )
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "identity")
+    _optimize(ds, save_parameters=True, target_root=run, **INDEPENDENT)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator, emission, _ = _build_estimator(ds, run, None)
+    first = EagerBoundsSearch._segment_subset(emission, 0, HALF)
+    second = EagerBoundsSearch._segment_subset(emission, HALF, N_TWO_REGIMES)
+
+    def score(data, sigma):
+        return float(estimator.set_params(sigma=_trusted(sigma)).score(data))
+
+    differences = [
+        score(emission, [a, b]) - score(first, [a]) - score(second, [b])
+        for a, b in [(3.0, 20.0), (10.0, 40.0), (25.0, 12.0)]
+    ]
+    np.testing.assert_allclose(differences, differences[0], atol=1e-6)
+
+
+def test_independent_fit_with_known_positions_on_both_sides_of_the_boundary(
+    cells, two_regimes, tmp_path
+):
+    """Positions known at the last step of the first segment and at the first step
+    of the second, in different cells. The old handling scored the pair as if the
+    fish had not moved: the product of the two pdfs was 0 and the fit returned the
+    upper bound of the sigma. Now the crossing is scored with the first sigma."""
+    moving = _moving_regimes(cells, two_regimes)
+    pinned = _pin(moving, [HALF - 1, HALF])
+    cell_before = int(np.argmax(pinned["pdf"].values[HALF - 1]))
+    cell_after = int(np.argmax(pinned["pdf"].values[HALF]))
+    assert cell_before != cell_after
     ds = stamp_parameter_indices_from_mask(pdf=pinned, mask=TWO_REGIMES_MASK)
 
     independent, independent_loglik = _sigma_and_loglik(
@@ -806,10 +875,10 @@ def test_independent_fit_and_joint_search_agree_when_the_boundary_is_known(
     )
     joint, joint_loglik = _sigma_and_loglik(ds, tmp_path, "joint")
 
-    # Measured: the second sigma agrees to 2e-6 relative and the log-likelihoods to
-    # 1e-11. The tolerances leave room for the optimisers' own stopping rules.
-    np.testing.assert_allclose(independent["sigma"][1], joint["sigma"][1], rtol=1e-3)
-    assert independent_loglik == pytest.approx(joint_loglik, abs=1e-6)
-    # The first sigma is below one cell here (the kernel is the identity there), so
-    # the likelihood is flat in it and only its value in the log-likelihood is checked.
-    assert max(independent["sigma"][0], joint["sigma"][0]) < 5.0
+    # Measured: sigmas 18.7529 and 45.1319 km in both methods, log-likelihood
+    # -38.2511. The old handling returned the upper bound (300 km).
+    upper = 5 * 60.0
+    assert np.all(np.isfinite(independent["sigma"]))
+    assert np.all(np.asarray(independent["sigma"]) < 0.9 * upper)
+    np.testing.assert_allclose(independent["sigma"], joint["sigma"], rtol=1e-4)
+    assert independent_loglik == pytest.approx(joint_loglik, abs=1e-8)

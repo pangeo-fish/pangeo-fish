@@ -406,6 +406,36 @@ class EagerBoundsSearch:
         self.multivariate_history = history
         return estimator.set_params(sigma=_trusted(best_sigmas)), sigma_indices
 
+    @staticmethod
+    def _segment_subset(X, start, end):
+        """The data that scores the segment ``[start, end)`` on its own.
+
+        The filter takes the state at the first step as ``initial``, and the
+        transition into step ``t`` uses the sigma of ``predictor_index[t - 1]``.
+        The transition from the last step of a segment into the first step ``s`` of
+        the next one therefore uses the sigma of the segment. So a segment (except
+        the last) is scored up to and including step ``s``, and the next segment
+        starts from the observed pdf at step ``s``, normalised, as its state at
+        that step. When the pdf at ``s`` is concentrated in one cell (a known
+        position) the likelihood is then the sum of one term per segment, and
+        fitting the segments independently gives the joint optimum. When it is
+        broad, this is an approximation: the track before ``s`` is forgotten.
+        The first segment keeps the real ``initial``.
+        """
+        n_time = X["time"].size
+        if start == 0:
+            initial = X["initial"]
+        else:
+            first = X["pdf"].isel(time=start).fillna(0)
+            total = first.sum()
+            initial = first / total.where(total > 0, 1.0)
+        stop = end + 1 if end < n_time else end
+        subset = X.isel(time=slice(start, stop))
+        return subset.assign(
+            initial=initial,
+            predictor_index=("time", np.zeros(subset["time"].size).astype(np.int32)),
+        )
+
     def fit_multiple_single_parameters(
         self,
         X: xr.Dataset,
@@ -415,8 +445,9 @@ class EagerBoundsSearch:
         """Optimize parameters by continuous temporal segments.
 
         Each continuous segment with the same predictor index is optimized
-        independently using its group-specific bounds. State is chained
-        between segments to maintain temporal continuity.
+        independently using its group-specific bounds. Each segment starts
+        from the observed pdf at its first step and is scored up to the first
+        step of the next segment (see ``_segment_subset``).
 
         .. note::
             Unlike the previous approach, non-consecutive indices
@@ -454,31 +485,17 @@ class EagerBoundsSearch:
             # One sigma per continuous segment, each optimized independently
 
             estimators = []
-            previous_initial = X["initial"]
 
-            # Optimize each segment sequentially
+            # Optimize each segment independently
             for start, end in segments:
-                # Extract the segment
-                subset = X.isel(time=slice(start, end))
+                subset = self._segment_subset(X, start, end)
                 group_value = predictor_indices[start]
-
-                # Pass the initial state from the previous segment
-                subset = subset.assign(
-                    initial=previous_initial,
-                    predictor_index=(
-                        "time",
-                        np.zeros(subset["time"].size).astype(np.int32),
-                    ),
-                )
                 # Get bounds for this group
                 bounds = self._get_bounds_for_group(group_value)
 
                 # Optimize this segment's parameter
                 estimated = self.fit_single_parameter(subset, bounds=bounds)
                 estimators.append(estimated)
-
-                # Update initial state for next segment using final state of current segment
-                previous_initial = subset["pdf"].isel(time=-1).fillna(0)
 
             # Aggregate all optimized parameters
             estimated_params = [e.sigma for e in estimators]
@@ -489,7 +506,7 @@ class EagerBoundsSearch:
 
         # One sigma per predictor value, optimized on the summed log-likelihood
         # of all segments sharing that value. Each segment is initialized with
-        # the observed pdf at its first time step.
+        # the observed pdf at its first time step (see ``_segment_subset``).
         unique_values = sorted(set(predictor_indices[start] for start, _ in segments))
         sigmas = []
         group_indices = []
@@ -505,18 +522,7 @@ class EagerBoundsSearch:
             def total_score(sigma, group_segments=group_segments):
                 total = 0.0
                 for start, end in group_segments:
-                    subset = X.isel(time=slice(start, end))
-                    subset = subset.assign(
-                        initial=(
-                            X["initial"]
-                            if start == 0
-                            else X["pdf"].isel(time=start - 1).fillna(0)
-                        ),
-                        predictor_index=(
-                            "time",
-                            np.zeros(subset["time"].size).astype(np.int32),
-                        ),
-                    )
+                    subset = self._segment_subset(X, start, end)
                     result = self.estimator.set_params(sigma=_trusted([sigma])).score(
                         subset
                     )

@@ -2494,25 +2494,29 @@ def optimize_pdf(
         score of its segments. If False, one sigma per continuous segment, which
         requires the segments to be numbered ``0..K-1`` in time order in
         ``predictor_index`` (otherwise a ``ValueError`` is raised). Passing
-        ``single_behav=False`` without ``multivariate`` asks for the independent
-        fit per segment.
+        ``single_behav`` (True or False) without ``multivariate`` asks for the
+        independent fit.
     multivariate : bool, optional
-        Only used in multi-sigma mode, where several sigmas are fitted. If None
-        (default), the sigmas are optimized jointly (see below), unless
-        ``single_behav=False`` is given, which selects the independent fit. If
-        True, optimize all sigmas jointly with scipy.optimize.minimize on the
-        whole sequence (one sigma per predictor value) and ignore single_behav.
-        If False, use the independent fit selected by single_behav.
-        The joint search maximizes the likelihood of the whole track and is never
-        worse than one sigma, because it starts from the single-sigma optimum. It
-        costs more evaluations: about 130 for two sigmas, 300 or more for three to
-        five. The independent fit restarts every segment from the observed pdf. It
-        is the right choice when the positions at the segment boundaries are known
-        much more narrowly than the fish can move in the neighbouring segments
-        (acoustic detection, GPS): the likelihood then factorizes over the
-        segments, the independent optimum equals the joint optimum (up to the one
-        transition across each boundary, which it does not score), and it is
-        faster. Otherwise it is an approximation that can be worse than one sigma.
+        Used whenever ``predictor_index`` is in ``ds``. If None (default) and
+        ``single_behav`` is also None, the sigmas are optimized jointly (when
+        several are fitted). If None and ``single_behav`` is given, the
+        independent fit is used. If True, optimize all sigmas jointly with
+        scipy.optimize.minimize on the whole sequence (one sigma per predictor
+        value) and ignore single_behav. If False, use the independent fit
+        selected by single_behav.
+        The joint search maximizes the likelihood of the whole track. It is never
+        worse than one sigma when the single-sigma optimum lies inside the bounds
+        of every behaviour (``sigma_bounds``), because it starts from that
+        optimum. It costs more evaluations: about 130 for two sigmas, 300 or more
+        for three to five.
+        The independent fit fits each segment on its own: a segment starts from
+        the observed pdf at its first step and is scored up to the first step of
+        the next segment. It is the right choice when the pdf of the first step of
+        each later segment is concentrated on one cell (a known position, for
+        example an acoustic detection or a GPS fix). The likelihood then
+        factorizes over the segments, the independent optimum equals the joint
+        optimum, and it needs fewer evaluations. Otherwise it is an approximation
+        (each segment forgets the track before it) and can be worse than one sigma.
         In multi-sigma mode, ``ds.attrs["sigma_bounds"]`` (set by
         :py:func:`stamp_parameter_indices_from_mask`) gives a maximum speed per
         predictor value; every predictor value in the data needs an entry.
@@ -2588,9 +2592,9 @@ def optimize_pdf(
         predictor_index in ds and np.unique(ds[predictor_index].values).size > 1
     )
     if multivariate is None:
-        # the joint search is the default for several sigmas; single_behav=False
-        # explicitly asks for the independent fit per segment
-        multivariate = several_sigmas and single_behav is not False
+        # the joint search is the default for several sigmas; an explicit
+        # single_behav asks for the independent fit
+        multivariate = several_sigmas and single_behav is None
     if single_behav is None:
         single_behav = True
     if several_sigmas:

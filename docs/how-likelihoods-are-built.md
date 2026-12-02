@@ -213,22 +213,21 @@ When, in every cell of a time step, the acoustic value is 0 or the temperature `
 
 | Option         | Default         | Effect                                                                                                                                                                                         |
 | -------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `single_behav` | `None` (`True`) | Used by the independent fit only. `True`: one sigma per predictor value. `False`: one sigma per segment (see below). `single_behav=False` without `multivariate` asks for the independent fit. |
-| `multivariate` | `None`          | Multi-sigma only. `None`: the joint search, unless `single_behav=False`. `True`: the joint search (see below); `single_behav` is ignored. `False`: the independent fit.                        |
+| `single_behav` | `None` (`True`) | Used by the independent fit only. `True`: one sigma per predictor value. `False`: one sigma per segment (see below). Passing it without `multivariate` asks for the independent fit. |
+| `multivariate` | `None`      | `None`: the joint search when several sigmas are fitted, unless `single_behav` is given (then the independent fit). `True`: the joint search; `single_behav` is ignored. `False`: the independent fit. |
 | `final`        | `False`         | `True`: sigma is fitted on the final position instead of the forward likelihood. The upper bound is then 63.71 km. Not allowed with multi-sigma (`NotImplementedError`).                       |
 | `conv_method`  | `"FFTConv"`     | See {doc}`choosing-conv-method`.                                                                                                                                                               |
 
-When several sigmas are fitted, the default is the joint search (`multivariate=None`, or `multivariate=True`).
-It maximises the likelihood of the whole sequence and is never worse than one sigma, because it starts from the single-sigma optimum.
+When several sigmas are fitted, the default is the joint search (`multivariate=None` and `single_behav=None`, or `multivariate=True`).
+It maximises the likelihood of the whole sequence.
+It is never worse than one sigma when the single-sigma optimum lies inside the bounds of every behaviour (`sigma_bounds`), because it starts from that optimum.
 `optimize_pdf` logs at info level which method it uses.
-The independent fit (`multivariate=False`) fits one sigma per behaviour on the sum of the scores of that behaviour's segments (`single_behav=True`), or one sigma per segment (`single_behav=False`).
-Each segment starts from the observed `pdf` of the step before it, so its result is not guaranteed to be better than one sigma for the whole sequence.
-The independent fit is the right choice when the positions at the segment boundaries are known much more narrowly than the fish can move in the neighbouring segments, for example with an acoustic detection or a GPS fix.
-The criterion is that ratio, not the cell size.
-The likelihood then factorises over the segments, the independent optimum equals the joint optimum, and the fit is faster.
-It does not score the one transition across each boundary, so the equality is exact only when that transition does not depend on the sigma.
-Otherwise the independent fit is an approximation that can be worse than one sigma.
 The joint search needs more evaluations: about 130 for two sigmas and 300 or more for three to five.
+The independent fit (`multivariate=False`, or `single_behav` given alone) fits one sigma per behaviour on the sum of the scores of that behaviour's segments (`single_behav=True`), or one sigma per segment (`single_behav=False`).
+Each segment starts from the observed `pdf` at its first step, and is scored up to the first step of the next segment.
+The independent fit is the right choice when the `pdf` of the first step of each later segment is concentrated on one cell, which is a known position at that time step (acoustic detection, GPS).
+The likelihood then factorises over the segments, the independent optimum equals the joint optimum, and it needs fewer evaluations.
+Otherwise it is an approximation, because each segment forgets the track before it, and it can be worse than one sigma.
 In the joint search every sigma starts from the optimum of one sigma fitted on the whole sequence (one extra bounded search).
 The search is controlled by three arguments of `optimize_pdf`:
 `multivariate_maxfev` (default: 200 evaluations per sigma; two sigmas needed about 130 and three to five needed 300 or more on a 36-step track),
