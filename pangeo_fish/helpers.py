@@ -2596,10 +2596,12 @@ def optimize_pdf(
     if several_sigmas:
         logger.info(
             "Fitting several sigmas with the %s.",
-            "joint search over the whole track"
-            if multivariate
-            else "independent fit per "
-            + ("behaviour" if single_behav else "segment"),
+            (
+                "joint search over the whole track"
+                if multivariate
+                else "independent fit per "
+                + ("behaviour" if single_behav else "segment")
+            ),
         )
         _check_predictor_index(
             ds[predictor_index].values,

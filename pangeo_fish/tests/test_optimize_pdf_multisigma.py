@@ -782,9 +782,7 @@ def _moving_regimes_with_known_boundary(cells, two_regimes):
     pinned[np.argmax(pdf[half - 1])] = 1.0
     pdf[half - 1] = pinned
     pdf[half] = pinned
-    return two_regimes.assign(
-        pdf=(("time", "cells"), pdf), initial=("cells", pdf[0])
-    )
+    return two_regimes.assign(pdf=(("time", "cells"), pdf), initial=("cells", pdf[0]))
 
 
 def test_independent_fit_and_joint_search_agree_when_the_boundary_is_known(
