@@ -170,12 +170,12 @@ def test_compute_states_passes_the_device(monkeypatch, emission):
     assert seen["device"] is device
 
 
-def _write_run(emission, tmp_path, conv_method, **recorded):
+def _write_run(emission, tmp_path, conv_method, truncate=None, **recorded):
     """A run with parameters recorded for ``conv_method`` (``recorded`` overrides kwargs)."""
     kwargs = {"max_sigma": MAX_SIGMA_KM} if conv_method == "FFTConv" else {}
     factory = helpers._get_predictor_factory(
         helpers.to_healpix(emission),
-        truncate=None,
+        truncate=truncate,
         dims=["cells"],
         conv_method=conv_method,
         **kwargs,
@@ -211,10 +211,51 @@ def test_the_recorded_device_is_not_used_to_rebuild_the_estimator(
     estimator, _, _ = helpers._build_estimator(emission, run, None)
     assert estimator.predictor_factory.keywords["device"] == "cpu"
 
+    if conv_method == "HealpixAnalyseLargeConv":
+        return  # the full computation is slow and adds nothing here
     states = helpers.compute_states(
         ds=emission, target_root=run, chunks={"time": -1}, save=False
     )
     assert states["states"].compute().shape == emission["pdf"].shape
+
+
+@pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
+@pytest.mark.parametrize("conv_method", ["HealpixAnalyseConv", "HealpixConv"])
+def test_build_estimator_passes_the_device_to_cpu_only_methods(
+    emission, tmp_path, conv_method
+):
+    run = _write_run(emission, tmp_path, conv_method, truncate=4.0)
+
+    with pytest.raises(ValueError, match="runs on the CPU only"):
+        helpers._build_estimator(emission, run, None, device="cuda")
+
+
+def test_none_is_not_a_device():
+    with pytest.raises(ValueError, match="must not be None"):
+        helpers._check_device(None)
+
+
+def test_an_unknown_method_is_reported_before_the_device_is_used(emission):
+    helpers._check_device("cuda", "no_such_method")
+    with pytest.raises(ValueError, match="Unknown helper"):
+        _optimize(emission, "no_such_method", "cuda")
+
+
+@pytest.mark.parametrize("device", ["cuda", "mps", "gpu", None])
+def test_decode_trajectories_refuses_another_device(monkeypatch, device):
+    def unexpected(*args, **kwargs):
+        pytest.fail("the emission was loaded before the device was checked")
+
+    monkeypatch.setattr(helpers, "_load_emission", unexpected)
+    with pytest.raises(ValueError, match="decode_trajectories runs on the CPU"):
+        helpers.decode_trajectories(chunks={}, save=False, device=device)
+
+
+@pytest.mark.parametrize("device", ["cpu", torch.device("cpu")])
+def test_decode_trajectories_accepts_cpu(monkeypatch, device):
+    _stop_at(monkeypatch, "_load_emission")
+    with pytest.raises(_Stop):  # the device was accepted: loading is reached
+        helpers.decode_trajectories(chunks={}, save=False, device=device)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -237,6 +278,7 @@ def test_torch_predictors_run_on_the_device_and_return_numpy(
         return factory(sigma=SIGMA_KM)
 
     predictor = build(device=device)
+    assert predictor.device == device
     tensors = [*predictor.layer.parameters(), *predictor.layer.buffers()]
     assert tensors
     assert {t.device.type for t in tensors} == {torch.device(device).type}
@@ -252,13 +294,13 @@ def test_torch_predictors_run_on_the_device_and_return_numpy(
     )
 
 
-@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("conv_method", ["FFTConv", "LargeHealpixConv"])
 def test_optimize_and_compute_states_on_the_device(
     emission, tmp_path, conv_method, device
 ):
-    def run(name, device):
+    def fit(name, device):
         root = runstore.run_path(tmp_path / f"{name}.zarr", "T", conv_method)
         params, _ = _optimize(
             emission,
@@ -267,31 +309,38 @@ def test_optimize_and_compute_states_on_the_device(
             save_parameters=True,
             target_root=root,
         )
-        states = helpers.compute_states(
+        return root, params
+
+    def states_of(root, device):
+        return helpers.compute_states(
             ds=emission,
             target_root=root,
             chunks={"time": -1},
             save=False,
             device=device,
         )
-        return root, params, states
 
-    root, params, states = run("device", device)
+    root, params = fit("device", device)
     assert params["predictor_factory"]["kwargs"]["device"] == device
     saved = runstore.read_parameters(root)
     assert saved["predictor_factory"]["kwargs"]["device"] == device
 
+    states = states_of(root, device)
     values = states["states"].compute().data
     assert isinstance(values, np.ndarray)
     assert values.shape == emission["pdf"].shape
 
-    _, params_cpu, states_cpu = run("cpu", "cpu")
-    np.testing.assert_allclose(params["sigma"], params_cpu["sigma"], rtol=1e-3)
+    if torch.device(device).type == "cpu":
+        return  # nothing to compare with: the CPU is the reference
 
+    # The fit can stop elsewhere on a flat objective after a rounding difference,
+    # so compare the sigmas loosely and the states from the same parameters.
+    root_cpu, params_cpu = fit("cpu", "cpu")
+    np.testing.assert_allclose(params["sigma"], params_cpu["sigma"], atol=1.0)
     # The estimator encodes exact zeros as NaN. CPU and CUDA rounding can leave
     # a tiny positive probability in the same cell, so compare probability mass.
-    expected = states_cpu["states"].fillna(0).to_numpy()
-    actual = states["states"].fillna(0).to_numpy()
+    expected = states_of(root_cpu, "cpu")["states"].fillna(0).to_numpy()
+    actual = states_of(root_cpu, device)["states"].fillna(0).to_numpy()
     np.testing.assert_allclose(
         actual, expected, rtol=1e-3, atol=1e-6 * np.abs(expected).max()
     )

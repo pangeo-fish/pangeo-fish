@@ -2181,10 +2181,13 @@ def _blocked_cells(ds: xr.Dataset):
 
 # conv_method values whose predictor uses numpy / scipy instead of PyTorch
 _CPU_ONLY_CONV_METHODS = ("HealpixConv", "HealpixAnalyseConv")
+_TORCH_CONV_METHODS = ("FFTConv", "LargeHealpixConv", "HealpixAnalyseLargeConv")
 
 
 def _check_device(device: str | torch.device, conv_method: str | None = None) -> None:
     """Validate the CPU or CUDA device before building the predictor."""
+    if device is None:
+        raise ValueError('device must not be None. Use "cpu" or "cuda".')
     try:
         resolved = torch.device(device)
     except (RuntimeError, TypeError) as err:
@@ -2197,6 +2200,11 @@ def _check_device(device: str | torch.device, conv_method: str | None = None) ->
         raise ValueError(
             f'Unsupported device {device!r}. Use "cpu" or "cuda" (or "cuda:<index>").'
         )
+    if conv_method is not None and conv_method not in (
+        *_CPU_ONLY_CONV_METHODS,
+        *_TORCH_CONV_METHODS,
+    ):
+        return  # the predictor factory reports the unknown method itself
     if conv_method in _CPU_ONLY_CONV_METHODS:
         raise ValueError(
             f'conv_method="{conv_method}" runs on the CPU only (numpy/scipy), so '
@@ -3238,6 +3246,7 @@ def decode_trajectories(
     ellipsoid=None,
     additional_track_quantities=["speed", "distance"],
     save=True,
+    device: str | torch.device = "cpu",
     **kwargs,
 ):
     """Decode the trajectories from the states of the fish.
@@ -3272,6 +3281,9 @@ def decode_trajectories(
         Additional quantities to compute from the decoded tracks.
     save : bool, default: True
         Whether to save the trajectories under ``trajectories.parq``.
+    device : str or torch.device, default: "cpu"
+        Decoding runs on the CPU: only ``"cpu"`` is accepted, any other device
+        raises a ``ValueError``.
 
     Returns
     -------
@@ -3292,6 +3304,15 @@ def decode_trajectories(
 
     from pangeo_fish import tracks
 
+    try:
+        on_cpu = torch.device(device).type == "cpu"
+    except (RuntimeError, TypeError):
+        on_cpu = False
+    if not on_cpu:
+        raise ValueError(
+            f"decode_trajectories runs on the CPU, so device={device!r} cannot be "
+            'used. Use device="cpu" (the default).'
+        )
     emission = _load_emission(ds, target_root, storage_options, chunks)
     estimator, emission, _ = _build_estimator(
         emission, target_root, storage_options, ellipsoid
