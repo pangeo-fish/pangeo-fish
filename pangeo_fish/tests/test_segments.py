@@ -37,7 +37,7 @@ def cells():
 
 EXAMPLE = Path(__file__).parent / "data" / "segments_example.csv"
 
-CSV = """start,end,kind,evidence,max_speed_km_per_day,fixed_sigma_km,reason,source
+CSV = """start,end,kind,evidence,max_speed_km_per_day,fixed_sigma_km_per_day,reason,source
 2022-06-01T00:00:00Z,2022-06-03T00:00:00Z,alive,temperature+bathy,30,,diving,manual
 2022-06-03T00:00:00Z,2022-06-05T00:00:00Z,seabed,temperature + Tide,,1.5,constant depth,rule
 2022-06-05T00:00:00Z,2022-06-06T00:00:00Z,alive,,,,,
@@ -63,7 +63,7 @@ def test_read_normalises(table):
     assert list(table["evidence"]) == ["temperature+bathy", "temperature+tide", ""]
     assert table["start"].dtype == "datetime64[ns]" and table["start"].dt.tz is None
     assert table["max_speed_km_per_day"].tolist()[:2] == [30.0, pytest.approx(np.nan, nan_ok=True)]
-    assert table["fixed_sigma_km"][1] == 1.5
+    assert table["fixed_sigma_km_per_day"][1] == 1.5
     assert table["reason"][2] == ""
 
 
@@ -102,7 +102,7 @@ def test_naive_times_are_utc():
         (lambda d: d.assign(evidence=["none+tide", "", ""]), "cannot be combined"),
         (lambda d: d.assign(max_speed_km_per_day=[30, -1, 30]), "above 0"),
         (lambda d: d.assign(max_speed_km_per_day=[0.0, np.nan, np.nan]), "above 0"),
-        (lambda d: d.assign(fixed_sigma_km=[np.nan, 0.0, np.nan]), "above 0"),
+        (lambda d: d.assign(fixed_sigma_km_per_day=[np.nan, 0.0, np.nan]), "above 0"),
         (lambda d: d.assign(max_speed_km_per_day=["a", 1, 2]), "must be numbers"),
         (
             lambda d: d.assign(max_speed_km_per_day=[30.0, 2.0, np.nan]),
@@ -115,7 +115,7 @@ def test_naive_times_are_utc():
         (
             lambda d: d.assign(
                 max_speed_km_per_day=[30.0, np.nan, np.nan],
-                fixed_sigma_km=[np.nan, 1.5, 2.0],
+                fixed_sigma_km_per_day=[np.nan, 1.5, 2.0],
             ),
             "kind 'alive' has both",
         ),
@@ -136,11 +136,11 @@ def test_touching_is_allowed_and_zero_rows():
     assert len(segments.read_segments(_table().iloc[:0])) == 0
 
 
-def test_none_seabed_depth_and_case():
+def test_none_and_case():
     df = segments.read_segments(
-        _table(evidence=["none", "Temperature+seabed_depth", ""], kind=["a", "A", "a"])
+        _table(evidence=["none", "Temperature+bathy", ""], kind=["a", "A", "a"])
     )
-    assert df["evidence"].tolist() == ["none", "temperature+seabed_depth", ""]
+    assert df["evidence"].tolist() == ["none", "temperature+bathy", ""]
     assert df["kind"].tolist() == ["a", "A", "a"]  # kinds are case-sensitive
 
 
@@ -151,6 +151,30 @@ def test_read_from_dataset_and_datatree(table):
     pd.testing.assert_frame_equal(segments.read_segments(ds), table)
     tree = xr.DataTree.from_dict({"/": xr.Dataset(), "segments": ds})
     pd.testing.assert_frame_equal(segments.read_segments(tree["segments"]), table)
+
+
+def test_mixed_time_precisions():
+    df = segments.read_segments(
+        pd.DataFrame(
+            {
+                "start": ["2022-06-01", "2022-06-03T12:00"],
+                "end": ["2022-06-03T12:00", "2022-06-05"],
+                "kind": ["a", "b"],
+            }
+        )
+    )
+    assert df["start"][1] == pd.Timestamp("2022-06-03 12:00")
+    text = "start,end,kind\n2022-06-01,2022-06-03T12:00,a\n2022-06-03T12:00:00Z,2022-06-05,b\n"
+    pd.testing.assert_frame_equal(segments.read_segments(io.StringIO(text)), df)
+
+
+def test_empty_file_blank_evidence_and_reserved_name():
+    assert len(segments.read_segments(io.StringIO(""))) == 0
+    for text in ["+", "  ", " + "]:
+        with pytest.raises(SegmentsError, match="names no term"):
+            segments.read_segments(_table(evidence=[text, "", ""]))
+    with pytest.raises(SegmentsError, match="seabed_depth.*reserved, not implemented"):
+        segments.read_segments(_table(evidence=["temperature+seabed_depth", "", ""]))
 
 
 # --- time steps are intervals ---------------------------------------------------------
@@ -213,7 +237,7 @@ def test_step_overlapping_two_segments_takes_the_largest_bound():
                 "end": ["2022-06-02", "2022-06-03", "2022-06-04"],
                 "kind": ["slow", "fast", "fixed"],
                 "max_speed_km_per_day": [10.0, 40.0, np.nan],
-                "fixed_sigma_km": [np.nan, np.nan, 100.0],
+                "fixed_sigma_km_per_day": [np.nan, np.nan, 100.0],
             }
         )
     )
@@ -227,13 +251,14 @@ def test_step_overlapping_two_segments_takes_the_largest_bound():
     assert kinds[index.values[0]] == "fast"
     assert kinds[index.values[1]] == "fixed"
     # a step over the fast and the fixed segments, with a smaller fixed sigma
-    small = df.assign(fixed_sigma_km=[np.nan, np.nan, 5.0])
+    small = df.assign(fixed_sigma_km_per_day=[np.nan, np.nan, 5.0])
     index, kinds = segments.predictor_index_from_segments(day, small)
     assert kinds[index.values[1]] == "fast"
 
 
-def test_fixed_sigma_is_compared_per_day():
-    """5 km per 12 h step is 10 km/day: more than 8 km/day."""
+def test_fixed_sigma_is_compared_per_step():
+    """12 h steps: a speed bound of 8 km/day is 4 km per step; a fixed sigma of
+    x km/day is x * sqrt(1/2) km per step."""
     df = segments.read_segments(
         pd.DataFrame(
             {
@@ -241,19 +266,43 @@ def test_fixed_sigma_is_compared_per_day():
                 "end": ["2022-06-01 12:00", "2022-06-02 00:00"],
                 "kind": ["slow", "fixed"],
                 "max_speed_km_per_day": [8.0, np.nan],
-                "fixed_sigma_km": [np.nan, 5.0],
+                "fixed_sigma_km_per_day": [np.nan, 6.0],
             }
         )
     )
     # 12 h steps labelled at their centre: [06:00, 18:00) overlaps both segments
     time = pd.DatetimeIndex(["2022-06-01 12:00", "2022-06-02 00:00"])
-    index, kinds = segments.predictor_index_from_segments(time, df, step_label="center")
-    assert kinds[index.values[0]] == "fixed"
-    # a smaller sigma (3 km per step = 6 km/day) loses against 8 km/day
-    index, kinds = segments.predictor_index_from_segments(
-        time, df.assign(fixed_sigma_km=[np.nan, 3.0]), step_label="center"
+
+    def winner(table, **kwargs):
+        index, kinds = segments.predictor_index_from_segments(
+            time, table, step_label="center", **kwargs
+        )
+        return kinds[index.values[0]]
+
+    assert winner(df) == "fixed"  # 6 * sqrt(0.5) = 4.24 km > 4 km
+    assert winner(df.assign(fixed_sigma_km_per_day=[np.nan, 5.5])) == "slow"  # 3.89 km
+    # the ceiling of a speed bound is multiplied by adjustment_factor (as optimize_pdf)
+    assert winner(df, adjustment_factor=2.0) == "slow"  # 8 km > 4.24 km
+
+
+def test_kind_without_limit_uses_the_default_speed_in_the_ranking():
+    df = segments.read_segments(
+        pd.DataFrame(
+            {
+                "start": ["2022-06-01", "2022-06-02"],
+                "end": ["2022-06-02", "2022-06-03"],
+                "kind": ["free", "bound"],
+                "max_speed_km_per_day": [np.nan, 10.0],
+            }
+        )
     )
-    assert kinds[index.values[0]] == "slow"
+    day = pd.DatetimeIndex(["2022-06-01 12:00", "2022-06-02 12:00"])
+    index, kinds = segments.predictor_index_from_segments(day, df)
+    assert kinds[index.values[0]] == "free"  # unbounded, wins
+    index, kinds = segments.predictor_index_from_segments(day, df, default_max_speed_km_per_day=5)
+    assert kinds[index.values[0]] == "bound"  # the default of 5 km/day is below 10
+    index, kinds = segments.predictor_index_from_segments(day, df, default_max_speed_km_per_day=50)
+    assert kinds[index.values[0]] == "free"
 
 
 def test_tie_goes_to_the_first_segment():
@@ -380,6 +429,44 @@ def test_no_evidence_column_means_all_terms_used(table):
     assert (flags["use_pdf_tide"] == 1).all() and (flags["use_pdf_bathy"] == 1).all()
 
 
+def test_raw_term_names_in_evidence_and_unnamed_terms():
+    time = TIME[:-1]
+    emission = _emission(time)
+    emission["pdf_wave"] = emission["pdf"]
+    emission["pdf_bathy"] = emission["pdf"]
+    named = segments.read_segments(
+        _table(evidence=["temperature+pdf_wave", "temperature+pdf_bathy", "pdf_wave"])
+    )
+    out = segments.apply_segment_evidence(emission, named)
+    assert out["use_pdf_wave"].values.tolist() == [1] * 4 + [0] * 4 + [1, 1]
+    assert out["use_pdf_bathy"].values.tolist() == [0] * 4 + [1] * 4 + [0, 0]  # = bathy
+    # a term without a canonical name that no row names: the table does not say
+    unnamed = segments.read_segments(_table(evidence=["temperature", "temperature", ""]))
+    with pytest.raises(SegmentsError, match=r"\['pdf_wave'\].*no segment names"):
+        segments.apply_segment_evidence(emission, unnamed)
+    out = segments.apply_segment_evidence(emission, unnamed, terms=["temperature"])
+    assert "use_pdf_wave" not in out
+    # every row an empty cell: nothing restricts, nothing to decide
+    segments.apply_segment_evidence(emission, segments.read_segments(_table(evidence="")))
+
+
+def test_acoustic_without_its_flag_honours_the_segments(table):
+    time = TIME[:-1]
+    emission = _emission(time, tide=False)
+    emission["acoustic"] = emission["pdf"] * 0 + np.array([0.05, 0.95])[None, :, None]
+    flagged = segments.apply_segment_evidence(emission, table)  # acoustic: last rows only
+    out = combine_emission_pdf(flagged)["pdf_normalized"].values[..., 0]
+    np.testing.assert_allclose(out[0], [0.75, 0.25])  # not used, neutral (no NaN either)
+    np.testing.assert_allclose(out[8], [0.0375, 0.2375] / np.float64(0.275))
+
+
+def test_keep_ignores_use_variables_and_says_so_once(table):
+    flagged = segments.apply_segment_evidence(_emission(TIME[:-1]), table)
+    with pytest.warns(UserWarning, match="ignored with missing='keep'") as caught:
+        combine_emission_pdf(flagged, missing="keep")
+    assert sum("missing='keep'" in str(w.message) for w in caught) == 1
+
+
 def _emission(time, tide=True):
     """Two cells (latitude); the temperature term prefers cell 0, the tide term cell 1."""
     n = time.size
@@ -481,24 +568,68 @@ def test_predictor_index_is_never_multiplied_in(table):
     assert "predictor_index" in normalized
 
 
+@pytest.mark.parametrize("form", ["variable", "coordinate"])
+def test_time_bnds_is_never_multiplied_and_is_carried(table, form):
+    time = pd.date_range("2022-06-01 12:00", periods=5, freq="1D")
+    bnds = np.stack([time - pd.Timedelta("12h"), time + pd.Timedelta("12h")], axis=1)
+    plain = _emission(time)
+    holder = (("time", "bnds"), bnds)
+    ds = (
+        plain.assign(time_bnds=holder)
+        if form == "variable"
+        else plain.assign_coords(time_bnds=holder)
+    )
+    flagged = segments.apply_segment_evidence(ds, table)  # the intervals are time_bnds
+    assert flagged.attrs["segment_time_bnds"] is True
+    combined = combine_emission_pdf(flagged)
+    np.testing.assert_array_equal(combined["time_bnds"].values, bnds)
+    reference = combine_emission_pdf(
+        segments.apply_segment_evidence(plain, table, step_label="center")
+    )
+    np.testing.assert_allclose(combined["pdf_normalized"], reference["pdf_normalized"])
+    normalized, _ = normalize_pdf(ds=flagged, chunks={"time": 1})
+    np.testing.assert_array_equal(normalized["time_bnds"].values, bnds)
+    stamped = segments.stamp_segments(normalized, table)  # bounds from the dataset
+    by_label = segments.stamp_segments(plain, table, step_label="center")
+    np.testing.assert_array_equal(stamped["predictor_index"], by_label["predictor_index"])
+
+
+def test_stamp_refuses_intervals_that_differ_from_apply(table):
+    time = pd.date_range("2022-06-01 12:00", periods=5, freq="1D")
+    flagged = segments.apply_segment_evidence(_emission(time), table, step_label="center")
+    assert flagged.attrs["segment_step_label"] == "center"
+    with pytest.raises(SegmentsError, match="segment_step_label"):
+        segments.stamp_segments(flagged, table)  # step_label="start"
+    with pytest.raises(SegmentsError, match="segment_outside"):
+        segments.stamp_segments(flagged, table, step_label="center", outside="x")
+    with pytest.raises(SegmentsError, match="segment_time_bnds"):
+        bnds = np.stack([time, time + pd.Timedelta("1D")], axis=1)
+        segments.stamp_segments(flagged, table, step_label="center", time_bnds=bnds)
+    out = segments.stamp_segments(flagged, table, step_label="center")
+    assert out.attrs["segment_step_label"] == "center"
+
+
+def test_other_shapes_of_sigma_bounds_are_left_alone():
+    from pangeo_fish.helpers import _with_plain_limits
+
+    for shape in ([1.0, 2.0], {"a": 1}, {0: (1, 2)}, {"0": "x"}):
+        ds = xr.Dataset(attrs={"sigma_bounds": shape})
+        assert _with_plain_limits(ds).attrs["sigma_bounds"] == shape
+
+
 # --- movement limits ------------------------------------------------------------------
-
-
-def test_km_per_day_to_km_per_step():
-    assert segments.km_per_day_to_km_per_step(24.0, "1h") == pytest.approx(1.0)
-    assert segments.km_per_day_to_km_per_step(30, pd.Timedelta("12h")) == pytest.approx(15)
 
 
 def test_movement_limits(table):
     got = segments.movement_limits_from_segments(table, ["seabed", "alive"])
     assert got == {
-        "0": {"fixed_sigma_km": 1.5},
+        "0": {"fixed_sigma_km_per_day": 1.5},
         "1": {"max_speed_km_per_day": 30.0},
     }
     json.dumps(got)  # plain numbers: stored as they are
-    no_limits = table.drop(columns=["max_speed_km_per_day", "fixed_sigma_km"])
+    no_limits = table.drop(columns=["max_speed_km_per_day", "fixed_sigma_km_per_day"])
     assert segments.movement_limits_from_segments(no_limits, ["alive"]) is None
-    partial = table.assign(fixed_sigma_km=[np.nan] * 3)
+    partial = table.assign(fixed_sigma_km_per_day=[np.nan] * 3)
     with pytest.raises(SegmentsError, match="kind 'seabed' has no"):
         segments.movement_limits_from_segments(partial, ["alive", "seabed"])
     got = segments.movement_limits_from_segments(
@@ -512,7 +643,7 @@ def test_stamp_segments(table):
     assert out.attrs["predictor_kinds"] == ["alive", "seabed"]
     assert out.attrs["sigma_bounds"] == {
         "0": {"max_speed_km_per_day": 30.0},
-        "1": {"fixed_sigma_km": 1.5},
+        "1": {"fixed_sigma_km_per_day": 1.5},
     }
     assert out["predictor_index"].values.tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 0, 0]
     assert "use_pdf_tide" not in out.coords  # applied before combining, not here
@@ -522,7 +653,7 @@ def test_example_file_after_conversion():
     """The shape of a study file (free text columns) after converting its columns."""
     raw = pd.read_csv(EXAMPLE)
     assert list(raw.columns) == ["start", "end", "kind", "sigma", "evidence", "reason", "source"]
-    names = {"temperature": "temperature", "seabed depth": "seabed_depth", "tide": "tide"}
+    names = {"temperature": "temperature", "seabed depth": "bathy", "tide": "tide"}
     converted = raw.drop(columns="sigma").assign(
         evidence=raw["evidence"].map(
             lambda text: "+".join(names[p.strip()] for p in text.split("+"))
@@ -533,7 +664,7 @@ def test_example_file_after_conversion():
     assert df["kind"].tolist() == ["alive", "seabed", "surface_drift"]
     assert df["evidence"].tolist() == [
         "temperature",
-        "temperature+seabed_depth+tide",
+        "temperature+bathy+tide",
         "temperature",
     ]
     with pytest.raises(SegmentsError, match="unknown columns \\['sigma'\\]"):
@@ -557,7 +688,7 @@ def _tag_mapper(segments_csv=CSV):
     return mapper
 
 
-@pytest.mark.parametrize("content", [None, CSV.splitlines()[0] + "\n"])
+@pytest.mark.parametrize("content", [None, "", CSV.splitlines()[0] + "\n"])
 def test_open_tag_without_segments_has_no_group(content):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -653,7 +784,7 @@ def _terms(cells, n):
     )
 
 
-THREE_KINDS = """start,end,kind,evidence,max_speed_km_per_day,fixed_sigma_km
+THREE_KINDS = """start,end,kind,evidence,max_speed_km_per_day,fixed_sigma_km_per_day
 2022-06-01,2022-06-04,alive,temperature+bathy,60,
 2022-06-04,2022-06-07,seabed,temperature+bathy+tide,,1.5
 2022-06-07,2022-06-10,drift,temperature,30,
@@ -676,7 +807,12 @@ pytestmark = pytest.mark.filterwarnings(
 @pytest.fixture
 def combined(cells):
     table = segments.read_segments(io.StringIO(THREE_KINDS))
-    terms = segments.apply_segment_evidence(_terms(cells, 9), table)
+    terms = _terms(cells, 9)
+    # the steps are the days [t, t + 1 d): time_bnds goes through the whole workflow
+    time = terms["time"].values
+    bnds = np.stack([time, time + np.timedelta64(1, "D")], axis=1)
+    terms = terms.assign(time_bnds=(("time", "bnds"), bnds))
+    terms = segments.apply_segment_evidence(terms, table)
     normalized, _ = normalize_pdf(ds=terms, chunks={"time": 1, "cells": -1})
     return segments.stamp_segments(normalized, table), table
 
@@ -694,13 +830,16 @@ def test_a_fixed_sigma_is_not_searched(combined, kwargs):
     assert params["fixed_sigma"] == {"1": 1.5}
     free = [params["sigma"][0], params["sigma"][2]]
     assert all(DEFAULT_SIGMA_MIN_KM <= s <= 5 * 60 for s in free)
-    assert fitted.attrs["sigma_bounds"]["1"] == {"fixed_sigma_km": 1.5}  # plain form
+    assert fitted.attrs["sigma_bounds"]["1"] == {"fixed_sigma_km_per_day": 1.5}  # plain form
 
 
 def test_only_fixed_sigmas_need_no_search(cells):
     ds = _terms(cells, 4).drop_vars(["pdf_bathy", "pdf_tide"])
     ds = ds.assign(predictor_index=("time", np.array([0, 0, 1, 1], dtype="int32")))
-    ds.attrs["sigma_bounds"] = {"0": {"fixed_sigma_km": 2.0}, "1": {"fixed_sigma_km": 4.0}}
+    ds.attrs["sigma_bounds"] = {
+        "0": {"fixed_sigma_km_per_day": 2.0},
+        "1": {"fixed_sigma_km_per_day": 4.0},
+    }
     params, _ = optimize_pdf(ds=ds, tolerance=0.05, **FIT)
     assert params["sigma"] == pytest.approx([2.0, 4.0])
     assert params["optimizer"]["nfev"] == 0
@@ -730,7 +869,9 @@ def test_optimize_accepts_the_stored_and_the_pint_forms(cells):
     assert fitted_a.attrs["sigma_bounds"] == fitted_b.attrs["sigma_bounds"] == stored
     with pytest.raises(ValueError, match="exactly one of"):
         optimize_pdf(
-            ds=ds.assign_attrs(sigma_bounds={"0": {"typo": 1.0}, "1": {"fixed_sigma_km": 1}}),
+            ds=ds.assign_attrs(
+                sigma_bounds={"0": {"typo": 1.0}, "1": {"fixed_sigma_km_per_day": 1}}
+            ),
             tolerance=0.05,
             **FIT,
         )
@@ -772,3 +913,53 @@ def test_end_to_end_through_the_public_helpers(combined, tmp_path):
     # a reopened combined step is fitted again with the stored limits
     again, _ = optimize_pdf(ds=stored, tolerance=0.05, **FIT)
     assert again["sigma"][1] == pytest.approx(1.5)
+
+
+def _six_hourly(cells):
+    ds = _terms(cells, 4).drop_vars(["pdf_bathy", "pdf_tide"])
+    return ds.assign_coords(time=pd.date_range("2022-06-01", periods=4, freq="6h"))
+
+
+def test_fixed_sigma_is_a_diffusion_scale(cells):
+    """x km/day is x * sqrt(step / 1 day) km per step: 4 and 8 km/day are 2 and 4 km
+    per 6 h step."""
+    ds = _six_hourly(cells).assign(predictor_index=("time", np.array([0, 0, 1, 1], dtype="int32")))
+    ds.attrs["sigma_bounds"] = {
+        "0": {"fixed_sigma_km_per_day": 4.0},
+        "1": {"fixed_sigma_km_per_day": 8.0},
+    }
+    params, _ = optimize_pdf(ds=ds, tolerance=0.05, **FIT)
+    assert params["sigma"] == pytest.approx([2.0, 4.0])
+    assert params["sigma_km_per_day"] == pytest.approx([4.0, 8.0])
+    assert params["fixed_sigma"] == {"0": pytest.approx(2.0), "1": pytest.approx(4.0)}
+
+
+def test_fixed_sigma_below_sigma_min_in_the_segment_fit(combined):
+    ds, _ = combined
+    ds = ds.assign_attrs(
+        sigma_bounds={**ds.attrs["sigma_bounds"], "1": {"fixed_sigma_km_per_day": 0.05}}
+    )
+    ds = ds.assign(predictor_index=("time", np.repeat([0, 1, 2], 3).astype("int32")))
+    params, _ = optimize_pdf(ds=ds, tolerance=0.05, single_behav=False, **FIT)
+    assert params["sigma"][1] == pytest.approx(0.05)  # not read as radians
+
+
+def test_fixed_sigma_above_max_step_km_raises_early(cells, monkeypatch):
+    from pangeo_fish import helpers
+
+    monkeypatch.setattr(helpers, "_check_grid_matches_method", lambda *a, **k: None)
+    ds = _terms(cells, 4).drop_vars(["pdf_bathy", "pdf_tide"])
+    ds = ds.assign(predictor_index=("time", np.array([0, 0, 1, 1], dtype="int32")))
+    ds.attrs["sigma_bounds"] = {
+        "0": {"max_speed_km_per_day": 60.0},
+        "1": {"fixed_sigma_km_per_day": 50.0},
+    }
+    ds.attrs["predictor_kinds"] = ["alive", "seabed"]
+    with pytest.raises(ValueError, match="'seabed'.*above max_step_km=10"):
+        optimize_pdf(
+            ds=ds,
+            tolerance=0.05,
+            ellipsoid="WGS84",
+            max_step_km=10,
+            **{**FIT, "conv_method": "HealpixAnalyseMixedConv"},
+        )

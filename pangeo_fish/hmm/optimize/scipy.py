@@ -312,7 +312,9 @@ class EagerBoundsSearch:
         group_name : str, default: "predictor_index"
             Name of the variable holding the predictor index per time step.
         x0 : sequence of float, optional
-            Starting sigmas, one per predictor value (sorted). By default every
+            Starting sigmas, one per *searched* predictor value (sorted): a predictor
+            value in ``fixed_sigma`` takes no starting value (its sigma is fixed);
+            the list is empty when every sigma is fixed. By default every
             sigma starts from the optimum of a single sigma fitted on the whole
             sequence (one extra bounded search), clipped to the bounds of its
             predictor value.
@@ -544,7 +546,7 @@ class EagerBoundsSearch:
                 if int(group_value) in self.fixed_sigma:
                     estimators.append(
                         self.estimator.set_params(
-                            sigma=[self.fixed_sigma[int(group_value)]]
+                            sigma=_trusted([self.fixed_sigma[int(group_value)]])
                         )
                     )
                     continue

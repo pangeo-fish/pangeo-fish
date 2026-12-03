@@ -78,7 +78,6 @@ Behaviour Segments
    apply_segment_evidence
    movement_limits_from_segments
    stamp_segments
-   km_per_day_to_km_per_step
    write_segments
    open_segments
 

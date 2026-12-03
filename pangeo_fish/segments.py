@@ -24,9 +24,12 @@ The table has one row per segment. Columns:
     The upper bound of the movement of the behaviour, a speed in km per day (the
     ``maximum_speed`` of :py:func:`pangeo_fish.helpers.optimize_pdf`, which
     multiplies it by its ``adjustment_factor``).
-``fixed_sigma_km`` (optional)
-    Instead of a bound: the sigma of the behaviour, in km per time step, held
-    fixed (not searched) by ``optimize_pdf``. Not together with
+``fixed_sigma_km_per_day`` (optional)
+    Instead of a bound: the sigma of the behaviour, held fixed (not searched) by
+    ``optimize_pdf``. A diffusion scale with the convention of the
+    ``sigma_km_per_day`` of the run parameters (:py:mod:`pangeo_fish.sigma`): the
+    sigma of a time step is ``fixed_sigma_km_per_day * sqrt(step / 1 day)``, so the
+    table does not depend on the time step of the HMM. Not together with
     ``max_speed_km_per_day`` in the same row.
 ``reason``, ``source`` (optional)
     Free text (why, and who or which detector proposed it).
@@ -53,11 +56,13 @@ TERMS = {
     "seabed_depth": "pdf_seabed_depth",
 }
 
+_VAR_TO_TERM = {var: term for term, var in TERMS.items()}
+
 #: The ``evidence`` value of a segment that uses no term.
 NONE = "none"
 
 REQUIRED_COLUMNS = ("start", "end", "kind")
-_FLOAT_COLUMNS = ("max_speed_km_per_day", "fixed_sigma_km")
+_FLOAT_COLUMNS = ("max_speed_km_per_day", "fixed_sigma_km_per_day")
 _TEXT_COLUMNS = ("evidence", "reason", "source")
 OPTIONAL_COLUMNS = ("evidence", *_FLOAT_COLUMNS, "reason", "source")
 COLUMNS = (*REQUIRED_COLUMNS, *OPTIONAL_COLUMNS)
@@ -73,7 +78,10 @@ class SegmentsError(ValueError):
 def _utc_naive(values, what):
     """UTC timestamps without time zone; times without one are taken as UTC."""
     try:
-        out = pd.to_datetime(pd.Series(values), utc=True)
+        values = pd.Series(values)
+        # mixed precisions ("2022-06-01" and "2022-06-03T12:00") in one column
+        fmt = None if pd.api.types.is_datetime64_any_dtype(values) else "ISO8601"
+        out = pd.to_datetime(values, utc=True, format=fmt)
     except (ValueError, TypeError) as err:
         raise SegmentsError(f"{what}: cannot read the times ({err})") from err
     if out.isna().any():
@@ -86,15 +94,28 @@ def _rows(flag):
 
 
 def _parse_evidence(text):
-    """Names of the evidence, ``()`` for an empty cell (all terms), ``("none",)``."""
-    if pd.isna(text):
+    """Names of the evidence, ``()`` for an empty cell (all terms), ``("none",)``.
+
+    Only an empty cell is empty: ``"+"`` or a blank text is an error.
+    """
+    if pd.isna(text) or str(text) == "":
         return ()
     names = []
     for name in str(text).split("+"):
         name = name.strip().lower()
         if name and name not in names:
             names.append(name)
+    if not names:
+        raise SegmentsError(
+            f"evidence {str(text)!r} names no term: leave the cell empty (every term)"
+            f" or write {NONE!r}"
+        )
     return tuple(names)
+
+
+def _is_term_name(name):
+    """A canonical name, or a raw term variable (``pdf_wave``): see :py:data:`TERMS`."""
+    return name in TERMS or name.startswith("pdf_")
 
 
 def _used(text):
@@ -102,7 +123,7 @@ def _used(text):
     names = _parse_evidence(text)
     if not names:
         return None
-    return set() if names == (NONE,) else set(names)
+    return set() if names == (NONE,) else {_VAR_TO_TERM.get(n, n) for n in names}
 
 
 def _as_frame(source):
@@ -113,7 +134,10 @@ def _as_frame(source):
     if isinstance(source, xr.Dataset):
         df = source.to_dataframe().reset_index(drop=True)
         return df[[c for c in COLUMNS if c in df.columns]]
-    return pd.read_csv(source, dtype=str, keep_default_na=False, na_values=[""])
+    try:
+        return pd.read_csv(source, dtype=str, keep_default_na=False, na_values=[""])
+    except pd.errors.EmptyDataError:  # a 0-byte file: no segments, like a header only
+        return pd.DataFrame(columns=list(REQUIRED_COLUMNS))
 
 
 def read_segments(source):
@@ -172,18 +196,25 @@ def read_segments(source):
         bad = df[_FLOAT_COLUMNS[0]].notna() & df[_FLOAT_COLUMNS[1]].notna()
         if bad.any():
             raise SegmentsError(
-                f"give max_speed_km_per_day or fixed_sigma_km, not both, in rows {_rows(bad)}"
+                f"give max_speed_km_per_day or fixed_sigma_km_per_day, not both, in rows {_rows(bad)}"
             )
     for column in _TEXT_COLUMNS:
         if column in df:
             df[column] = df[column].where(df[column].notna(), "").astype(str)
     if "evidence" in df:
         names = df["evidence"].map(_parse_evidence)
-        unknown = sorted({n for ns in names for n in ns if n not in TERMS and n != NONE})
+        unknown = sorted({n for ns in names for n in ns if not _is_term_name(n) and n != NONE})
         if unknown:
             raise SegmentsError(
                 f"unknown evidence names {unknown}; valid names: {list(TERMS)} "
-                f"or {NONE!r} (no term used); empty means every term"
+                f"{NONE!r} (no term used), or the name of a term variable of the dataset"
+                " (pdf_<name>); an empty cell means every term"
+            )
+        reserved = names.map(lambda ns: "seabed_depth" in ns)
+        if reserved.any():
+            raise SegmentsError(
+                "the evidence name 'seabed_depth' is reserved, not implemented yet"
+                f" (rows {_rows(reserved)}): no term is built for it"
             )
         bad = names.map(lambda ns: NONE in ns and len(ns) > 1)
         if bad.any():
@@ -222,7 +253,7 @@ def segments_from_dataset(ds):
 
 
 def _kind_limits(segments):
-    """``{kind: {"max_speed_km_per_day": x} or {"fixed_sigma_km": x}}`` (kinds with a limit).
+    """``{kind: {"max_speed_km_per_day": x} or {"fixed_sigma_km_per_day": x}}`` (kinds with a limit).
 
     One sigma serves all the segments of a kind: its limits must agree.
     """
@@ -241,7 +272,7 @@ def _kind_limits(segments):
                     found[column] = float(values[0])
         if len(found) > 1:
             raise SegmentsError(
-                f"kind {kind!r} has both max_speed_km_per_day and fixed_sigma_km in"
+                f"kind {kind!r} has both max_speed_km_per_day and fixed_sigma_km_per_day in"
                 " different segments; give one of them"
             )
         if found:
@@ -333,7 +364,7 @@ def _rows_per_step(time, segments, time_bnds, step_label, outside, default_max_s
             "kind": kind,
             "used": used[i],
             "max_speed": lim.get("max_speed_km_per_day"),
-            "fixed": lim.get("fixed_sigma_km"),
+            "fixed": lim.get("fixed_sigma_km_per_day"),
         }
 
     out, empty = [], []
@@ -374,14 +405,19 @@ def predictor_index_from_segments(
     time_bnds=None,
     step_label="start",
     default_max_speed_km_per_day=None,
+    adjustment_factor=1.0,
 ):
     """The ``predictor_index`` of the time steps from the kind of their segments.
 
     A time step is an interval (see :py:func:`step_intervals`) and may overlap
     several segments: its kind is the one of the overlapping segments with the
-    largest upper bound of movement (``max_speed_km_per_day``; a fixed sigma counts
-    as its value per day; a kind without limit counts as unbounded), ties going to
-    the first segment of the table. A step partly outside every segment is decided
+    largest ceiling of sigma *per time step*, ties going to the first segment of the
+    table. The ceiling of a kind with ``max_speed_km_per_day`` is ``max speed * step
+    * adjustment_factor`` (as :py:func:`pangeo_fish.helpers.optimize_pdf` computes
+    its upper bound); the sigma of a kind with ``fixed_sigma_km_per_day`` is
+    ``fixed * sqrt(step / 1 day)``; a kind without limit uses
+    ``default_max_speed_km_per_day`` if given and is otherwise unbounded. Pass the
+    ``adjustment_factor`` of ``optimize_pdf``. A step partly outside every segment is decided
     by the overlapping part; a step wholly outside is an error unless ``outside``
     names a kind.
 
@@ -399,6 +435,10 @@ def predictor_index_from_segments(
         Kind of the steps wholly outside every segment. If the table has the kind,
         its evidence and limits apply; otherwise every term and
         ``default_max_speed_km_per_day``. It is appended to the kinds if needed.
+    adjustment_factor : float, default: 1.0
+        The ``adjustment_factor`` of ``optimize_pdf``: it multiplies the maximum
+        speeds (it matters only for the ranking of kinds in a step that overlaps
+        several segments, between a speed bound and a fixed sigma).
     time_bnds, step_label
         See :py:func:`step_intervals`.
 
@@ -419,9 +459,11 @@ def predictor_index_from_segments(
         best, best_value = None, -np.inf
         for r in rows:
             if r["fixed"] is not None:
-                value = r["fixed"] / step_days
+                value = r["fixed"] * np.sqrt(step_days)
             elif r["max_speed"] is not None:
-                value = r["max_speed"]
+                value = r["max_speed"] * step_days * adjustment_factor
+            elif default_max_speed_km_per_day is not None:
+                value = default_max_speed_km_per_day * step_days * adjustment_factor
             else:
                 value = np.inf
             if value > best_value:  # strict: ties go to the first segment
@@ -446,7 +488,7 @@ def predictor_index_from_segments(
 
 def _use_name(term):
     """Name of the variable that says whether the segments use ``term``."""
-    return "use_" + _flag_name(TERMS[term])[len("has_") :]
+    return "use_" + _flag_name(TERMS.get(term, term))[len("has_") :]
 
 
 def use_flags(time, segments, terms, outside=None, *, time_bnds=None, step_label="start"):
@@ -465,7 +507,8 @@ def use_flags(time, segments, terms, outside=None, *, time_bnds=None, step_label
     time : array-like of datetime
     segments : pandas.DataFrame
     terms : sequence of str
-        Canonical names (keys of :py:data:`TERMS`) to make variables for.
+        Canonical names (keys of :py:data:`TERMS`) or raw term variable names
+        (``pdf_wave``) to make variables for.
     outside : str, optional
         Kind of the steps wholly outside every segment (else an error): its evidence
         from the table if it has the kind, else every term.
@@ -478,9 +521,12 @@ def use_flags(time, segments, terms, outside=None, *, time_bnds=None, step_label
         One ``int8`` variable per term on ``time``.
     """
     segments = read_segments(segments)
-    unknown = [t for t in terms if t not in TERMS]
+    terms = [_VAR_TO_TERM.get(t, t) for t in terms]
+    unknown = [t for t in terms if not _is_term_name(t)]
     if unknown:
-        raise SegmentsError(f"unknown terms {unknown}; valid names: {list(TERMS)}")
+        raise SegmentsError(
+            f"unknown terms {unknown}; valid names: {list(TERMS)} or a variable pdf_<name>"
+        )
     per_step, _ = _rows_per_step(time, segments, time_bnds, step_label, outside, None)
     use = {}
     for term in terms:
@@ -518,42 +564,91 @@ def apply_segment_evidence(
     ----------
     ds : xarray.Dataset
         The emission terms (``pdf``, ``pdf_bathy``, ``pdf_tide``, ``acoustic``,
-        ``pdf_light``) with ``time``. Its ``time_bnds`` variable, if any, gives the
-        step intervals.
+        ``pdf_light``, or any other term variable) with ``time``. Its ``time_bnds``
+        (a variable or a coordinate on ``time`` and ``bnds``), if any, gives the step
+        intervals.
     segments : pandas.DataFrame
     terms : sequence of str, optional
-        Canonical names to handle; default: those present in ``ds``.
+        Canonical names or raw variable names to handle; default: every term of
+        ``ds``. A term without a canonical name must then be named in some row of the
+        ``evidence`` column (the variable name, ``pdf_wave``), else a
+        :py:class:`SegmentsError` is raised: the table does not say where to use it.
     outside, step_label, time_bnds
         See :py:func:`use_flags`, :py:func:`step_intervals`.
 
     Returns
     -------
     xarray.Dataset
-        ``ds`` with ``use_<suffix>`` coordinates (replacing earlier ones). Without an
-        ``evidence`` column, ``ds`` is returned as it is: every term is used.
+        ``ds`` with ``use_<suffix>`` coordinates (replacing earlier ones) and the
+        attributes ``segment_step_label``, ``segment_time_bnds`` and
+        ``segment_outside`` that record how the intervals were made
+        (:py:func:`stamp_segments` refuses other values). Without an ``evidence``
+        column, ``ds`` is returned as it is: every term is used.
     """
     segments = read_segments(segments)
     if "evidence" not in segments:
         return ds
+    bounds = _bounds_of(ds, time_bnds)
     if terms is None:
-        terms = [t for t, var in TERMS.items() if var in ds.data_vars]
+        found = _term_variables(ds)
+        _check_named(found, segments)
+        terms = [_VAR_TO_TERM.get(v, v) for v in found]
     use = use_flags(
         ds["time"],
         segments,
         terms,
         outside,
-        time_bnds=_bounds_of(ds, time_bnds),
+        time_bnds=bounds,
         step_label=step_label,
     )
     out = {name: v.reset_coords(drop=True) for name, v in use.data_vars.items()}
-    return ds.drop_vars([n for n in out if n in ds.variables]).assign_coords(out)
+    ds = ds.drop_vars([n for n in out if n in ds.variables]).assign_coords(out)
+    # what the intervals were made with: ``stamp_segments`` must use the same
+    return ds.assign_attrs(
+        segment_step_label=step_label,
+        segment_time_bnds=bounds is not None,
+        segment_outside=outside or "",
+    )
+
+
+#: Variables of an emission dataset that are not terms.
+_NOT_TERMS = ("initial", "final", "mask", "predictor_index", "time_bnds")
+
+
+def _term_variables(ds):
+    """The terms of ``ds``: data variables on ``time`` that are not flags or bookkeeping."""
+    return [
+        name
+        for name in ds.data_vars
+        if "time" in ds[name].dims
+        and name not in _NOT_TERMS
+        and not str(name).startswith(("has_", "use_"))
+    ]
+
+
+def _check_named(variables, segments):
+    """A term without a canonical name must be named in the table (else it is undecided).
+
+    Otherwise it would be multiplied in everywhere, also in a segment of evidence
+    ``none``, without anyone having decided so.
+    """
+    restricted = any(_used(e) is not None for e in segments["evidence"])
+    named = {n for e in segments["evidence"] for n in (_used(e) or ())}
+    lost = [v for v in variables if v not in _VAR_TO_TERM and v not in named and restricted]
+    if lost:
+        raise SegmentsError(
+            f"the term(s) {lost} of the dataset have no canonical name and no segment"
+            " names them in its evidence, so the table does not say where to use"
+            " them: add the variable name(s) to the evidence column, or pass"
+            " terms=[...] to leave them out"
+        )
 
 
 def movement_limits_from_segments(segments, kinds, default_max_speed_km_per_day=None):
     """The movement limits per kind, in the form ``optimize_pdf`` stores and reads.
 
     ``{"<index of the kind>": {"max_speed_km_per_day": x}}`` or
-    ``{"<index>": {"fixed_sigma_km": x}}``: plain numbers, with their units in the
+    ``{"<index>": {"fixed_sigma_km_per_day": x}}``: plain numbers, with their units in the
     names, so that the dictionary is stored as it is in the run (the attribute
     ``sigma_bounds`` of the combined step). ``optimize_pdf`` turns a maximum speed
     into the upper bound of that sigma in km per time step (``speed * time step *
@@ -575,7 +670,7 @@ def movement_limits_from_segments(segments, kinds, default_max_speed_km_per_day=
             out[str(i)] = {"max_speed_km_per_day": float(default_max_speed_km_per_day)}
         else:
             raise SegmentsError(
-                f"kind {kind!r} has no max_speed_km_per_day or fixed_sigma_km while"
+                f"kind {kind!r} has no max_speed_km_per_day or fixed_sigma_km_per_day while"
                 " other kinds have; give it in the table or pass"
                 " default_max_speed_km_per_day"
             )
@@ -591,6 +686,7 @@ def stamp_segments(
     step_label="start",
     time_bnds=None,
     default_max_speed_km_per_day=None,
+    adjustment_factor=1.0,
 ):
     """Add the behaviour of each time step to the combined emission.
 
@@ -600,32 +696,47 @@ def stamp_segments(
     index value) and ``sigma_bounds`` (:py:func:`movement_limits_from_segments`,
     left out when the table has no limits), which ``optimize_pdf`` and the run store
     read. The step intervals come from ``time_bnds`` (argument or variable of
-    ``combined``) or ``step_label``.
+    ``combined``) or ``step_label``. If ``apply_segment_evidence`` recorded how it
+    made the intervals (the attributes ``segment_*``), the same ``step_label``,
+    ``time_bnds`` and ``outside`` are required: other values would apply the flags
+    and the index to different steps (:py:class:`SegmentsError`). Pass the
+    ``adjustment_factor`` of ``optimize_pdf`` (see
+    :py:func:`predictor_index_from_segments`).
     """
     segments = read_segments(segments)
+    bounds = _bounds_of(combined, time_bnds)
+    recorded = {
+        "segment_step_label": step_label,
+        "segment_time_bnds": bounds is not None,
+        "segment_outside": outside or "",
+    }
+    differs = {
+        k: (combined.attrs[k], v)
+        for k, v in recorded.items()
+        if k in combined.attrs and combined.attrs[k] != v
+    }
+    if differs:
+        raise SegmentsError(
+            "stamp_segments was not called like apply_segment_evidence (recorded"
+            f" value, value now): {differs}; use the same step_label, time_bnds and"
+            " outside"
+        )
     index, kinds = predictor_index_from_segments(
         combined["time"],
         segments,
         kinds,
         outside,
-        time_bnds=_bounds_of(combined, time_bnds),
+        time_bnds=bounds,
         step_label=step_label,
         default_max_speed_km_per_day=default_max_speed_km_per_day,
+        adjustment_factor=adjustment_factor,
     )
     out = combined.assign(predictor_index=index)
-    attrs = {"predictor_kinds": kinds}
+    attrs = {"predictor_kinds": kinds, **recorded}
     limits = movement_limits_from_segments(segments, kinds, default_max_speed_km_per_day)
     if limits is not None:
         attrs["sigma_bounds"] = limits
     return out.assign_attrs(attrs)
-
-
-def km_per_day_to_km_per_step(value, time_step):
-    """Convert a distance per day (km/day) to km per time step.
-
-    ``time_step`` is a ``pandas.Timedelta`` (or anything it accepts, e.g. ``"1h"``).
-    """
-    return value * pd.Timedelta(time_step) / pd.Timedelta("1D")
 
 
 def write_segments(target_root, segments, *, storage_options=None):
