@@ -99,9 +99,12 @@ from pangeo_fish.currents import max_current_speed, drift_bounds
 currents = cm.open_dataset(
     dataset_id="cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m",
     variables=["uo", "vo"],
-    minimum_longitude=-10, maximum_longitude=2,
-    minimum_latitude=44, maximum_latitude=52,
-    start_datetime="2025-06-01", end_datetime="2025-06-30",
+    minimum_longitude=-10,
+    maximum_longitude=2,
+    minimum_latitude=44,
+    maximum_latitude=52,
+    start_datetime="2025-06-01",
+    end_datetime="2025-06-30",
 )
 r = max_current_speed(currents, depth_range=(0, 100), quantile=0.99)
 bounds = drift_bounds(r["quantile_km_per_day"], alive_max_km_per_day=60.0)

@@ -140,9 +140,13 @@ def max_current_speed(
     horiz = [d for d in speed.dims if d not in (time_dim, depth_dim)]
     n_cells = valid.any([d for d in speed.dims if d in (time_dim, depth_dim)]).sum()
     n_times = (
-        valid.any([d for d in speed.dims if d != time_dim]).sum() if time_dim else xr.DataArray(1)
+        valid.any([d for d in speed.dims if d != time_dim]).sum()
+        if time_dim
+        else xr.DataArray(1)
     )
-    depth_used = valid.any([d for d in speed.dims if d != depth_dim]) if depth_dim else None
+    depth_used = (
+        valid.any([d for d in speed.dims if d != depth_dim]) if depth_dim else None
+    )
 
     pending = dict(
         vmax=vmax,
@@ -159,7 +163,9 @@ def max_current_speed(
         if isinstance(speed.data, da.Array):
             (vmax_now,) = dask.compute(vmax)
             top = float(vmax_now) if np.isfinite(vmax_now) else 1.0
-            counts, edges = da.histogram(speed.data, bins=_HISTOGRAM_BINS, range=(0.0, top or 1.0))
+            counts, edges = da.histogram(
+                speed.data, bins=_HISTOGRAM_BINS, range=(0.0, top or 1.0)
+            )
             pending["counts"] = counts
             pending["edges"] = edges
         else:
@@ -199,7 +205,9 @@ def max_current_speed(
         result["depth_range"] = (float(depth_range[0]), float(depth_range[1]))
     elif out["depth_used"] is not None:
         d = speed[depth_dim].values[np.asarray(out["depth_used"])]
-        result["depth_range"] = (float(d.min()), float(d.max())) if d.size else (float("nan"),) * 2
+        result["depth_range"] = (
+            (float(d.min()), float(d.max())) if d.size else (float("nan"),) * 2
+        )
     else:
         result["depth_range"] = None
     result["n_values"] = int(out["n_values"])

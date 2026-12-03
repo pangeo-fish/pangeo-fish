@@ -59,15 +59,21 @@ def test_quantile(chunked):
 def test_region_box_mask_polygon():
     ds = make()
     box = (-5.0, 43.0, -3.0, 43.0)  # land row only on lat 43 -> lon -5, -4 valid
-    assert max_current_speed(ds, region=box)["max_km_per_day"] == pytest.approx(0.1 * 86.4)
+    assert max_current_speed(ds, region=box)["max_km_per_day"] == pytest.approx(
+        0.1 * 86.4
+    )
     box = (-5.0, 40.0, -5.0, 40.0)
-    assert max_current_speed(ds, region=box)["max_km_per_day"] == pytest.approx(5.0 * 86.4)
+    assert max_current_speed(ds, region=box)["max_km_per_day"] == pytest.approx(
+        5.0 * 86.4
+    )
     mask = (ds.latitude == 42.0) & (ds.longitude == -4.0)
     r = max_current_speed(ds, region=mask)
     assert r["max_km_per_day"] == pytest.approx(2.0 * 86.4) and r["n_cells"] == 1
     shapely = pytest.importorskip("shapely")
     poly = shapely.box(-4.5, 41.5, -3.5, 42.5)
-    assert max_current_speed(ds, region=poly)["max_km_per_day"] == pytest.approx(2.0 * 86.4)
+    assert max_current_speed(ds, region=poly)["max_km_per_day"] == pytest.approx(
+        2.0 * 86.4
+    )
 
 
 def test_depth_and_time():
