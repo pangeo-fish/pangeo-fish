@@ -227,7 +227,12 @@ def test_the_table_agrees_with_the_writers():
             [ORDER.index(a) for a in node["after"]], default=-1
         )
         variables, attrs, groups = OWNS[name]
-        shared = SHARED if name in ("emission", "combined") else ()
+        # the steps that write the shared variables own those of a leaf set too
+        shared = (
+            (*SHARED, "wet_fraction", "water_contact_from", "water_contact_to")
+            if name in ("emission", "combined")
+            else ()
+        )
         assert set(node["variables"]) == set(variables) | set(shared), name
         assert set(node["attributes"]) == set(attrs), name
         assert set(node["groups"]) == set(groups) - {"tracks/mean"}, name

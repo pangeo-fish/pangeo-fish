@@ -1,4 +1,5 @@
-from dataclasses import MISSING, asdict, dataclass, field, replace
+from copy import deepcopy
+from dataclasses import MISSING, dataclass, field, replace
 
 import movingpandas as mpd
 import numpy as np
@@ -32,10 +33,16 @@ class EagerEstimator:
     sigma : array of float, optional
         The primary model parameter: the standard deviation of the distance
         per time step traveled by the fish, in km (numbers or pint lengths).
+    spatial_dims : list of str, optional
+        The spatial dimensions of the emission, e.g. ``["cells"]``. Without it they
+        are detected from the longitude and latitude, which a mixed-level grid (a
+        ``zuniq`` coordinate) does not carry. An argument of ``score``,
+        ``predict_proba`` or ``decode`` takes precedence.
     """
 
     predictor_factory: callable
     sigma: list[float] | None = None
+    spatial_dims: list[str] | None = None
 
     predictors: list[Predictor] | None = field(default=None, init=False)
 
@@ -45,9 +52,12 @@ class EagerEstimator:
             self.sigma = lengths_to_km(self.sigma)
 
     def to_dict(self):
-        exclude = {"predictor_factory"}
-
-        return {k: v for k, v in asdict(self).items() if k not in exclude}
+        # Not ``dataclasses.asdict``: it deep-copies the factory and the predictors,
+        # which on a mixed-level grid hold the kernel cache (operators and a lock).
+        predictors = None
+        if self.predictors is not None:
+            predictors = [type(p).__name__ for p in self.predictors]
+        return {"sigma": deepcopy(self.sigma), "predictors": predictors}
 
     def set_params(self, **params):
         """Set the parameters on a new instance
@@ -113,13 +123,13 @@ class EagerEstimator:
             raise ValueError("unset sigma, cannot run the filter")
 
         if spatial_dims is None:
-            spatial_dims = utils._detect_spatial_dims(X)
+            spatial_dims = self.spatial_dims or utils._detect_spatial_dims(X)
         if temporal_dims is None:
             temporal_dims = utils._detect_temporal_dims(X)
 
         dims = temporal_dims + spatial_dims
 
-        X_ = X.transpose(*dims)
+        X_ = X.transpose(*dims, ...)
 
         predictors: list[Predictor]
         if self.predictors is None:
@@ -143,13 +153,13 @@ class EagerEstimator:
             raise ValueError("unset sigma, cannot run the filter")
 
         if spatial_dims is None:
-            spatial_dims = utils._detect_spatial_dims(X)
+            spatial_dims = self.spatial_dims or utils._detect_spatial_dims(X)
         if temporal_dims is None:
             temporal_dims = utils._detect_temporal_dims(X)
 
         dims = temporal_dims + spatial_dims
 
-        X_ = X.transpose(*dims)
+        X_ = X.transpose(*dims, ...)
 
         # ajout : filet de sécurité si predictor_index est absent du dataset
         if "predictor_index" in X_:
@@ -199,12 +209,12 @@ class EagerEstimator:
             raise ValueError("unset sigma, cannot run the filter")
 
         if spatial_dims is None:
-            spatial_dims = utils._detect_spatial_dims(X)
+            spatial_dims = self.spatial_dims or utils._detect_spatial_dims(X)
         if temporal_dims is None:
             temporal_dims = utils._detect_temporal_dims(X)
 
         dims = temporal_dims + spatial_dims
-        X_ = X.transpose(*dims)
+        X_ = X.transpose(*dims, ...)
 
         predictors: list[Predictor]
         if self.predictors is None:

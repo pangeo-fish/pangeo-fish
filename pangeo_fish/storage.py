@@ -247,13 +247,15 @@ def _zuniq_metadata(ds):
         raise ValueError(f"zuniq ids cannot be decoded: {error}") from error
     attrs = dict(ds.zuniq.attrs)
     ds["zuniq"].attrs = {"long_name": "HEALPix zuniq cell id (level encoded in the id)"}
-    if attrs.get("ellipsoid") is not None:
-        ds["zuniq"].attrs["ellipsoid"] = canonical_ellipsoid(attrs["ellipsoid"])
+    # always recorded (WGS84, with a warning, when the dataset gives none): the
+    # leaf centres and the movement kernel depend on it
+    ellipsoid = canonical_ellipsoid(attrs.get("ellipsoid"))  # warns once if missing
+    ds["zuniq"].attrs["ellipsoid"] = ellipsoid
     return {
         "name": "healpix",
         "refinement_level": None,
         "indexing_scheme": "zuniq",
-        "ellipsoid": _numeric_ellipsoid(attrs.get("ellipsoid")),
+        "ellipsoid": _numeric_ellipsoid(ellipsoid),
         "spatial_dimension": ds.zuniq.dims[0],
         "coordinate": "zuniq",
         "compression": "none",
