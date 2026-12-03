@@ -38,7 +38,9 @@ from pangeo_fish.tests.test_tide_pedersen import flags
 STD = 1.0
 
 # a run with one sigma gets a ``predictor_index`` of zeros, with a warning (as on any grid)
-pytestmark = pytest.mark.filterwarnings('ignore:A "predictor_index" entry:RuntimeWarning')
+pytestmark = pytest.mark.filterwarnings(
+    'ignore:A "predictor_index" entry:RuntimeWarning'
+)
 
 
 def depth_field(level):
@@ -128,7 +130,9 @@ def test_temperature_is_the_uniform_normal_and_flags_missing_steps(grid, leaves)
     assert term["has_pdf_temperature"].values.tolist() == [1, 1, 0, 1]
     # a term on other leaves is refused
     with pytest.raises(ValueError, match="same order"):
-        lt.temperature_term(da.isel(cells=slice(None, None, -1)), grid, differences_std=1)
+        lt.temperature_term(
+            da.isel(cells=slice(None, None, -1)), grid, differences_std=1
+        )
 
 
 # --------------------------------------------------------------------------
@@ -223,7 +227,9 @@ def test_bathy_one_level_matches_the_uniform_histogram_term(flat):
     # the uniform term does not know the deepest pixel: compare where the fish is not
     # deeper than every pixel of the leaf
     low = flat["depth_min"].values[keep][None, :]
-    ok = (deepest[:, None] <= flat["depth_max"].values[keep][None, :]) & (deepest[:, None] > low)
+    ok = (deepest[:, None] <= flat["depth_max"].values[keep][None, :]) & (
+        deepest[:, None] > low
+    )
     np.testing.assert_allclose(got[ok], reference[ok], rtol=1e-12, atol=1e-14)
     assert ok.sum() > 15
     # a fish not deeper than the shallowest pixel is possible (1); the uniform term
@@ -269,7 +275,9 @@ def test_tide_one_level_leaf_set_equals_the_uniform_path(
         )["pdf"]
     else:
         kw = {"tide_found": flags(record)}
-        ref = th.pedersen_tide_likelihood(record, uniform_const, wc, ocean_mask=water, **kw)["pdf"]
+        ref = th.pedersen_tide_likelihood(
+            record, uniform_const, wc, ocean_mask=water, **kw
+        )["pdf"]
     term = lt.tide_term(
         record,
         leaf_const.chunk({"cells": 41}),
@@ -300,7 +308,9 @@ def test_tide_missing_water_leaf_gets_mean(
     const = th.harmonic_constants_dataset(
         values, ["M2", "S2", "K1", "O1"], th.make_leaf_ids(leaves.zuniq, "WGS84")
     )
-    record = _synthetic_record(const, source, days=3, depth=float(grid.depth_mean[source]))
+    record = _synthetic_record(
+        const, source, days=3, depth=float(grid.depth_mean[source])
+    )
     mask = ~leaves.blocked
     mask[excluded] = False
     options = {"sigma": 0.3} if method == "still" else {"tide_found": flags(record)}
@@ -322,7 +332,9 @@ def test_tide_missing_water_leaf_gets_mean(
 
 def test_tide_refuses_constants_on_other_leaves(grid, leaves):
     ids = th.make_leaf_ids(leaves.zuniq[::-1].copy(), "WGS84")
-    const = th.harmonic_constants_dataset(random_constants(leaves), ["M2", "S2", "K1", "O1"], ids)
+    const = th.harmonic_constants_dataset(
+        random_constants(leaves), ["M2", "S2", "K1", "O1"], ids
+    )
     with pytest.raises(ValueError, match="not on the leaves"):
         lt.tide_term(pd.Series([1.0]), const, grid)
 
@@ -342,10 +354,16 @@ def reference_mass(leaves, lon, lat, sigma_km, sub=3):
     total = np.zeros(len(leaves))
     for i in np.flatnonzero(~leaves.blocked):
         k = fine_level - int(leaves.levels[i])
-        kids = (np.uint64(leaves.ids[i]) << np.uint64(2 * k)) + np.arange(4**k, dtype="uint64")
-        c_lon, c_lat = healpix_geo.nested.healpix_to_lonlat(kids, fine_level, ellipsoid="WGS84")
+        kids = (np.uint64(leaves.ids[i]) << np.uint64(2 * k)) + np.arange(
+            4**k, dtype="uint64"
+        )
+        c_lon, c_lat = healpix_geo.nested.healpix_to_lonlat(
+            kids, fine_level, ellipsoid="WGS84"
+        )
         at29 = healpix_geo.nested.lonlat_to_healpix(c_lon, c_lat, 29, ellipsoid="WGS84")
-        d = healpix_geo.nested.geodesic_distances(pos, at29[None, :], 29, ellipsoid="WGS84")[0]
+        d = healpix_geo.nested.geodesic_distances(
+            pos, at29[None, :], 29, ellipsoid="WGS84"
+        )[0]
         total[i] = np.exp(-0.5 * (d / (sigma_km * 1000)) ** 2).mean() * 4.0 ** (
             -int(leaves.levels[i])
         )
@@ -453,13 +471,17 @@ def dense_distances(leaves, i, lon, lat, extra=5):
     """Distances (m) from a point to the centres of the descendants of leaf ``i`` taken
     ``extra`` levels down (a sampling much denser than the one of the code)."""
     level = int(leaves.levels[i]) + extra
-    kids = (np.uint64(leaves.ids[i]) << np.uint64(2 * extra)) + np.arange(4**extra, dtype="uint64")
+    kids = (np.uint64(leaves.ids[i]) << np.uint64(2 * extra)) + np.arange(
+        4**extra, dtype="uint64"
+    )
     c_lon, c_lat = healpix_geo.nested.healpix_to_lonlat(kids, level, ellipsoid="WGS84")
     at29 = healpix_geo.nested.lonlat_to_healpix(c_lon, c_lat, 29, ellipsoid="WGS84")
     pos = healpix_geo.nested.lonlat_to_healpix(
         np.array([lon]), np.array([lat]), 29, ellipsoid="WGS84"
     )
-    return healpix_geo.nested.geodesic_distances(pos, at29[None, :], 29, ellipsoid="WGS84")[0]
+    return healpix_geo.nested.geodesic_distances(
+        pos, at29[None, :], 29, ellipsoid="WGS84"
+    )[0]
 
 
 def masks_for(grid, lon, lat, radius_km=3.0):
@@ -515,7 +537,9 @@ def test_a_partly_covered_coarse_leaf_gets_a_share_between_0_and_1(grid, leaves)
     k = int(np.flatnonzero(~leaves.blocked & (leaves.levels == 10))[0])
     lon, lat = leaves.lon[k], leaves.lat[k]
     share = masks_for(grid, lon, lat).sel(deployment_id=7).values
-    area = float(lt._ha().leaf_area(zuniq=leaves.zuniq[k : k + 1], ellipsoid="WGS84")[0])
+    area = float(
+        lt._ha().leaf_area(zuniq=leaves.zuniq[k : k + 1], ellipsoid="WGS84")[0]
+    )
     ref = float((dense_distances(leaves, k, lon, lat) <= 3000.0).mean())
     assert 0.0 < share[k] < 1.0
     assert share[k] == pytest.approx(ref, abs=0.03)
@@ -531,7 +555,9 @@ def test_a_small_disc_on_a_coarse_water_leaf_keeps_detections(grid, leaves):
     assert 0 < share.values[k] < 0.01
     tag = receiver_tag(lon, lat, hours=3)
     g = grid.assign_coords(time=pd.date_range("2023-08-01", periods=3, freq="1D"))
-    term = acoustic.emission_probability(tag, g, ureg.Quantity(radius_km, "km")).acoustic
+    term = acoustic.emission_probability(
+        tag, g, ureg.Quantity(radius_km, "km")
+    ).acoustic
     assert term.has_pdf_acoustic.values[0] == 1
     assert term.values[0, k] == pytest.approx(1.0)
 
@@ -541,7 +567,9 @@ def test_reception_masks_one_level_equal_the_uniform_masks(flat):
     k = int(np.flatnonzero(~leaves.blocked)[10])
     lon, lat = float(leaves.lon[k]), float(leaves.lat[k])
     stations = receiver_tag(lon, lat)["stations"].to_dataset()
-    leaf = acoustic.deployment_reception_masks(stations, flat[["zuniq"]], ureg.Quantity(3.0, "km"))
+    leaf = acoustic.deployment_reception_masks(
+        stations, flat[["zuniq"]], ureg.Quantity(3.0, "km")
+    )
     nested = th.make_cell_ids(leaves.ids, int(leaves.levels[0]), "WGS84")
     uniform = acoustic.buffer_points_cells(
         nested,
@@ -700,7 +728,9 @@ def test_a_fish_shallower_than_depth_min_is_possible_on_every_path(grid, leaves)
     ds["depth_d150"] = ("cells", np.zeros(n))
     water = ~leaves.blocked
     for shares in (None, {50.0: "d50", 150.0: "d150"}):
-        out = lt.bathy_term(fish([10.0, 30.0]), ds, filled_depth_std_m=10, shares=shares)
+        out = lt.bathy_term(
+            fish([10.0, 30.0]), ds, filled_depth_std_m=10, shares=shares
+        )
         assert (out.values[0, water] == 1.0).all(), shares
         assert out.values[1, water] == pytest.approx(1e-14), shares
 
@@ -785,7 +815,9 @@ def test_filled_depth_std_must_be_finite_and_positive_depth_must_exist(grid, lea
     ds["depth_filled"] = ("cells", np.zeros(len(leaves), dtype=bool))
     with pytest.raises(ValueError, match="fill_leaf_depth"):
         lt.bathy_term(fish([30.0]), ds, filled_depth_std_m=10)
-    out = lt.bathy_term(fish([30.0, 400.0]), ds, filled_depth_std_m=10, allow_missing_depth=True)
+    out = lt.bathy_term(
+        fish([30.0, 400.0]), ds, filled_depth_std_m=10, allow_missing_depth=True
+    )
     assert (out.values[:, k] == 1.0).all() and out.attrs["missing_depth_leaves"] == 1
 
 
@@ -800,7 +832,9 @@ def test_final_is_the_within_leaf_mean_not_the_mass(grid, leaves):
     coarse = free[leaves.levels[free] == 10]
     fine = free[leaves.levels[free] == 12]
     assert like.attrs["kind"] == "likelihood" and mass.attrs["kind"] == "mass"
-    assert like.values[coarse].mean() / like.values[fine].mean() == pytest.approx(1.0, rel=0.01)
+    assert like.values[coarse].mean() / like.values[fine].mean() == pytest.approx(
+        1.0, rel=0.01
+    )
     assert mass.values[coarse].mean() / mass.values[fine].mean() > 10
     assert like.values.sum() == pytest.approx(1.0)
     # emission_on_leaves refuses the wrong kind in each slot
@@ -859,8 +893,12 @@ def test_missing_leaves_modes_of_the_temperature_term(grid, leaves):
     assert mean["has_pdf_temperature"].values.tolist() == [1, 1]
     assert np.isnan(mean.values[:, leaves.blocked]).all()
     keep = lt.temperature_term(diff, grid, differences_std=STD, missing_leaves="nan")
-    assert np.isnan(keep.values[0, j]) and keep["has_pdf_temperature"].values.tolist() == [1, 1]
-    drop = lt.temperature_term(diff, grid, differences_std=STD, missing_leaves="drop_step")
+    assert np.isnan(keep.values[0, j]) and keep[
+        "has_pdf_temperature"
+    ].values.tolist() == [1, 1]
+    drop = lt.temperature_term(
+        diff, grid, differences_std=STD, missing_leaves="drop_step"
+    )
     assert drop["has_pdf_temperature"].values.tolist() == [0, 1]
     with pytest.raises(ValueError, match="missing_leaves"):
         lt.temperature_term(diff, grid, differences_std=STD, missing_leaves="x")
@@ -868,9 +906,13 @@ def test_missing_leaves_modes_of_the_temperature_term(grid, leaves):
 
 def test_temperature_extra_dimensions_keep_a_time_only_flag(grid, leaves):
     k = np.flatnonzero(~leaves.blocked)[0]
-    diff = _gap_diff(leaves, k).expand_dims(segment=["valid", "missing"]).copy(deep=True)
+    diff = (
+        _gap_diff(leaves, k).expand_dims(segment=["valid", "missing"]).copy(deep=True)
+    )
     diff.loc[{"segment": "missing", "time": diff.time.values[0]}] = np.nan
-    term = lt.temperature_term(diff.chunk({"time": 1, "cells": 41}), grid, differences_std=STD)
+    term = lt.temperature_term(
+        diff.chunk({"time": 1, "cells": 41}), grid, differences_std=STD
+    )
     assert term.dims == ("segment", "time", "cells")
     assert term.has_pdf_temperature.dims == ("time",)
     np.testing.assert_array_equal(term.has_pdf_temperature, [1, 1])
@@ -882,7 +924,9 @@ def test_temperature_extra_dimensions_keep_a_time_only_flag(grid, leaves):
 
 
 @pytest.mark.parametrize("use_grid_time", [True, False])
-def test_combination_keeps_the_tracking_dates_and_recapture(grid, leaves, use_grid_time):
+def test_combination_keeps_the_tracking_dates_and_recapture(
+    grid, leaves, use_grid_time
+):
     k = int(np.flatnonzero(~leaves.blocked)[0])
     diff = _gap_diff(leaves, k, n=4)
     term = lt.temperature_term(diff, grid, differences_std=STD)
@@ -947,7 +991,9 @@ def test_terms_to_track_end_to_end(
     # temperature: the tag temperature is the one at the release leaf, the model
     # decreases to the east
     rng = np.random.default_rng(1)
-    diff = (leaves.lon - centre[0])[None, :] * 20 + rng.normal(0, 0.1, (n_steps, len(leaves)))
+    diff = (leaves.lon - centre[0])[None, :] * 20 + rng.normal(
+        0, 0.1, (n_steps, len(leaves))
+    )
     diff[:, ~water] = np.nan
     temperature = lt.temperature_term(
         xr.DataArray(
@@ -978,7 +1024,9 @@ def test_terms_to_track_end_to_end(
     )
     pos = {"longitude": centre[0], "latitude": centre[1]}
     initial = normal_at(grid, pos, 8.0)
-    final = lt.gaussian_likelihood_on_leaves(grid, {"longitude": 3.0, "latitude": 51.3}, 8.0)
+    final = lt.gaussian_likelihood_on_leaves(
+        grid, {"longitude": 3.0, "latitude": 51.3}, 8.0
+    )
     # tide of a tag on the seabed over the whole record
     record = _synthetic_record(consts, int(np.flatnonzero(water)[10]), days=n_steps)
     tide = lt.tide_term(record, consts, grid, sigma=0.3)
@@ -1052,5 +1100,7 @@ def test_emission_refuses_terms_whose_time_labels_do_not_match(grid, leaves):
     daily = bathy_on(t[::24]).rename("pdf_tide")
     with pytest.raises(ValueError, match="'pdf_tide'.*HMM time axis"):
         lt.emission_on_leaves(grid, {"pdf": temperature, "pdf_tide": daily})
-    out = lt.emission_on_leaves(grid, {"pdf": temperature, "pdf_bathy": bathy_on(t)}, combine=False)
+    out = lt.emission_on_leaves(
+        grid, {"pdf": temperature, "pdf_bathy": bathy_on(t)}, combine=False
+    )
     assert out["has_pdf_bathy"].values.sum() == n

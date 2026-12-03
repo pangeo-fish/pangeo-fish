@@ -208,7 +208,9 @@ def _depth_survival(
         out = np.where(filled | np.isnan(low), free, trunc)
         if knots is not None:
             (table,) = share_table  # (N, K)
-            idx = np.clip(np.searchsorted(knots, depth, side="right"), 1, len(knots) - 1)
+            idx = np.clip(
+                np.searchsorted(knots, depth, side="right"), 1, len(knots) - 1
+            )
             n = depth.shape[1]
             cols = np.arange(n)[None, :]
             lo, hi = table[cols, idx - 1], table[cols, idx]
@@ -313,9 +315,12 @@ def bathy_term(
     need = ["depth_mean", "depth_std", "depth_min", "depth_max"]
     missing = [n for n in need if n not in ds.variables]
     if missing:
-        raise ValueError(f"the leaf set lacks {missing}: add them with leaf_inputs.depth_on_leaves")
+        raise ValueError(
+            f"the leaf set lacks {missing}: add them with leaf_inputs.depth_on_leaves"
+        )
     leaf_depth = {
-        k: np.asarray(ds[f"depth_{k}"].values, dtype=float) for k in ("mean", "std", "min", "max")
+        k: np.asarray(ds[f"depth_{k}"].values, dtype=float)
+        for k in ("mean", "std", "min", "max")
     }
     # a leaf without pixel: the flag of depth_on_leaves, else no pixel count / no min
     if "depth_filled" in ds.variables:
@@ -338,7 +343,9 @@ def bathy_term(
         knots = np.array([float(k) for k, _ in items])
         if len(knots) < 2 or not np.all(np.diff(knots) > 0):
             raise ValueError("shares needs at least two distinct depths")
-        table = np.stack([np.asarray(ds[f"depth_{n}"].values, float) for _, n in items], 1)
+        table = np.stack(
+            [np.asarray(ds[f"depth_{n}"].values, float) for _, n in items], 1
+        )
         share_table.append(xr.DataArray(table, dims=(CELLS, "depth_threshold")))
 
     time = fish_depth["time"]
@@ -355,16 +362,18 @@ def bathy_term(
             _check_on_leaves(ssh, leaves, "ssh")
         # Strip ancillary coordinates so the spatial dimension stays positional
         # after checking the zuniq IDs.
-        ssh = xr.DataArray(ssh.data, dims=ssh.dims, coords={"time": ssh["time"].values}).chunk(
-            {dim: chunks[dim] for dim in ssh.dims}
-        )
+        ssh = xr.DataArray(
+            ssh.data, dims=ssh.dims, coords={"time": ssh["time"].values}
+        ).chunk({dim: chunks[dim] for dim in ssh.dims})
         ssh = ssh.sortby("time")
         tolerance = pd.Timedelta(ssh_tolerance)
         indexer = ssh.get_index("time").get_indexer(
             time.values, method="nearest", tolerance=tolerance
         )
         if not (indexer >= 0).any():
-            raise ValueError("no SSH time label within ssh_tolerance of the times of fish_depth")
+            raise ValueError(
+                "no SSH time label within ssh_tolerance of the times of fish_depth"
+            )
         aligned = ssh.reindex(time=time.values, method="nearest", tolerance=tolerance)
         aligned = aligned.astype(float)
         aligned = aligned.chunk({dim: chunks[dim] for dim in aligned.dims})
@@ -394,7 +403,11 @@ def bathy_term(
             "floor": floor,
         },
     )
-    like = like.where(observed, 1.0).where(~xr.DataArray(no_depth, dims=CELLS), 1.0).where(water)
+    like = (
+        like.where(observed, 1.0)
+        .where(~xr.DataArray(no_depth, dims=CELLS), 1.0)
+        .where(water)
+    )
     return (
         like.rename("pdf_bathy")
         .assign_coords(
@@ -466,7 +479,9 @@ def tide_term(
             dims=CELLS,
             coords={"zuniq": constants["zuniq"]},
         )
-    mask = xr.DataArray(~leaves.blocked, dims=CELLS, coords={"zuniq": constants["zuniq"]})
+    mask = xr.DataArray(
+        ~leaves.blocked, dims=CELLS, coords={"zuniq": constants["zuniq"]}
+    )
     supplied_mask = kwargs.pop("ocean_mask", None)
     if supplied_mask is not None:
         mask = mask & th._per_cell(supplied_mask, constants, "ocean_mask", bool)
@@ -476,7 +491,9 @@ def tide_term(
         )
         flag = lik["tide_found"]
     elif method == "pedersen":
-        lik = th.pedersen_tide_likelihood(depth, constants, water_column, ocean_mask=mask, **kwargs)
+        lik = th.pedersen_tide_likelihood(
+            depth, constants, water_column, ocean_mask=mask, **kwargs
+        )
         flag = lik["has_likelihood"]
     else:
         raise ValueError(f"method must be 'still' or 'pedersen', got {method!r}")
@@ -528,7 +545,9 @@ def point_distances_m(lon, lat, level, ids, ellipsoid):
     )[0]
 
 
-def _gaussian_leaf_means(leaves, pos, sigma, *, points_per_sigma, max_sub_levels, truncate):
+def _gaussian_leaf_means(
+    leaves, pos, sigma, *, points_per_sigma, max_sub_levels, truncate
+):
     """Within-leaf mean of ``exp(-d**2 / (2 sigma**2))`` and the leaf area (m2).
 
     Zero on land leaves and beyond ``truncate`` sigma.  Warns when the split cap
@@ -536,7 +555,8 @@ def _gaussian_leaf_means(leaves, pos, sigma, *, points_per_sigma, max_sub_levels
     """
     sigma_m = float(length_to_km(sigma, "sigma")) * 1000.0
     lon, lat = (
-        float(np.ravel(getattr(pos[k], "data", pos[k]))[0]) for k in ("longitude", "latitude")
+        float(np.ravel(getattr(pos[k], "data", pos[k]))[0])
+        for k in ("longitude", "latitude")
     )
     ellipsoid = leaves.ellipsoid
     area = _ha().leaf_area(zuniq=leaves.zuniq, ellipsoid=ellipsoid)
@@ -558,7 +578,9 @@ def _gaussian_leaf_means(leaves, pos, sigma, *, points_per_sigma, max_sub_levels
             capped.append(
                 (
                     int(level) + int(sub[sub < need].max()),
-                    float(np.min(sigma_m / (side[sub < need] / 2.0 ** sub[sub < need]))),
+                    float(
+                        np.min(sigma_m / (side[sub < need] / 2.0 ** sub[sub < need]))
+                    ),
                 )
             )
         for k in np.unique(sub):
@@ -725,7 +747,9 @@ def gaussian_likelihood_on_leaves(
 # --------------------------------------------------------------------------
 
 
-def emission_on_leaves(grid, terms, *, initial=None, final=None, combine=True, **combine_kwargs):
+def emission_on_leaves(
+    grid, terms, *, initial=None, final=None, combine=True, **combine_kwargs
+):
     """Put the terms on the leaves in one dataset and combine them.
 
     Parameters
@@ -762,7 +786,11 @@ def emission_on_leaves(grid, terms, *, initial=None, final=None, combine=True, *
     if time is None:
         candidates = [data.get("pdf"), data.get("pdf_bathy"), *data.values()]
         time = next(
-            (term["time"] for term in candidates if term is not None and "time" in term.dims),
+            (
+                term["time"]
+                for term in candidates
+                if term is not None and "time" in term.dims
+            ),
             None,
         )
     if time is not None:
@@ -771,7 +799,10 @@ def emission_on_leaves(grid, terms, *, initial=None, final=None, combine=True, *
                 no_evidence = {
                     key: 0
                     for key, coord in term.coords.items()
-                    if (str(key).startswith("has_") or key in ("filled_leaves", "ssh_missing"))
+                    if (
+                        str(key).startswith("has_")
+                        or key in ("filled_leaves", "ssh_missing")
+                    )
                     and coord.dims == ("time",)
                 }
                 axis = time.to_index()
@@ -780,7 +811,9 @@ def emission_on_leaves(grid, terms, *, initial=None, final=None, combine=True, *
                 # evidence outside), but inside the span they share its labels must
                 # be the steps of the axis
                 if len(labels) and len(axis):
-                    lo, hi = max(labels.min(), axis.min()), min(labels.max(), axis.max())
+                    lo, hi = max(labels.min(), axis.min()), min(
+                        labels.max(), axis.max()
+                    )
                     shared_labels = labels[(labels >= lo) & (labels <= hi)]
                     shared_axis = axis[(axis >= lo) & (axis <= hi)]
                 else:
@@ -819,7 +852,11 @@ def emission_on_leaves(grid, terms, *, initial=None, final=None, combine=True, *
     if time is not None:
         ds = ds.assign_coords(time=time.variable)
     ds = ds.assign_coords(
-        {c: grid[c] for c in grid.coords if c not in ds.coords and set(grid[c].dims) <= {CELLS}}
+        {
+            c: grid[c]
+            for c in grid.coords
+            if c not in ds.coords and set(grid[c].dims) <= {CELLS}
+        }
     )
     # descriptors the combination and the HMM look for (CF latitude / longitude find
     # the spatial dimension); never terms, they are coordinates
