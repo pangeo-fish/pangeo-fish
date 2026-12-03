@@ -2694,7 +2694,9 @@ def _stuck_leaves_by_sigma(kernels, sigmas, *, fixed, kinds, values=None):
     lines = []
     values = list(range(len(sigmas))) if values is None else [int(v) for v in values]
     for k, sigma in zip(values, sigmas):
-        entry = stuck_leaves(kernels, sigma_km=length_to_km(float(sigma), min_bare_km=0))
+        entry = stuck_leaves(
+            kernels, sigma_km=length_to_km(float(sigma), min_bare_km=0)
+        )
         entry["fixed"] = k in fixed
         name = kinds[k] if kinds is not None and 0 <= k < len(kinds) else None
         if name is not None:
