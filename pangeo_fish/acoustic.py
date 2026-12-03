@@ -270,9 +270,13 @@ def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid, *, radius_m, max_sub_leve
         if one_level:
             share[cand] = 1.0
             continue
-        side = float(np.sqrt(_ha().leaf_area(zuniq=zuniq[cand[:1]], ellipsoid=ellipsoid)[0]))
+        side = float(
+            np.sqrt(_ha().leaf_area(zuniq=zuniq[cand[:1]], ellipsoid=ellipsoid)[0])
+        )
         k = int(
-            np.clip(np.ceil(np.log2(max(side / (radius_m / 8.0), 1.0))), 0, max_sub_levels)
+            np.clip(
+                np.ceil(np.log2(max(side / (radius_m / 8.0), 1.0))), 0, max_sub_levels
+            )
         )
         k = min(k, 29 - int(level))
         children = (

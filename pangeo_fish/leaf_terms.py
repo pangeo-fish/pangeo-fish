@@ -503,7 +503,9 @@ def _gaussian_leaf_means(
             capped.append(
                 (
                     int(level) + int(sub[sub < need].max()),
-                    float(np.min(sigma_m / (side[sub < need] / 2.0 ** sub[sub < need]))),
+                    float(
+                        np.min(sigma_m / (side[sub < need] / 2.0 ** sub[sub < need]))
+                    ),
                 )
             )
         for k in np.unique(sub):

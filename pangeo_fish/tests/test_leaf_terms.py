@@ -670,7 +670,7 @@ def test_a_fish_shallower_than_depth_min_is_possible_on_every_path(grid, leaves)
             fish([10.0, 30.0]), ds, filled_depth_std_m=10, shares=shares
         )
         assert (out.values[0, water] == 1.0).all(), shares
-        assert (out.values[1, water] == pytest.approx(1e-14)), shares
+        assert out.values[1, water] == pytest.approx(1e-14), shares
 
 
 def ssh_series(leaves, values, order=1):
@@ -802,7 +802,9 @@ def test_missing_leaves_modes_of_the_temperature_term(grid, leaves):
     assert mean["has_pdf_temperature"].values.tolist() == [1, 1]
     assert np.isnan(mean.values[:, leaves.blocked]).all()
     keep = lt.temperature_term(diff, grid, differences_std=STD, missing_leaves="nan")
-    assert np.isnan(keep.values[0, j]) and keep["has_pdf_temperature"].values.tolist() == [1, 1]
+    assert np.isnan(keep.values[0, j]) and keep[
+        "has_pdf_temperature"
+    ].values.tolist() == [1, 1]
     drop = lt.temperature_term(
         diff, grid, differences_std=STD, missing_leaves="drop_step"
     )
