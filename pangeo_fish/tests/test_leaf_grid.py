@@ -355,14 +355,21 @@ def test_arguments_are_checked(depth, monkeypatch):
 
 def two_ponds():
     """Two adjacent leaves of one level, each holding its own small pond."""
-    ids, _, _ = healpix_geo.nested.zone_coverage((3.1, 51.2, 3.3, 51.3), 10, ellipsoid="WGS84")
+    ids, _, _ = healpix_geo.nested.zone_coverage(
+        (3.1, 51.2, 3.3, 51.3), 10, ellipsoid="WGS84"
+    )
     ids = np.sort(ids.astype("int64"))
     levels = np.full(ids.size, 10)
     first, second, edge = healpix_analyse.leaf_adjacency(levels, ids)
     k = int(np.flatnonzero(edge)[0])
     cells = np.array([ids[first[k]], ids[second[k]]])
-    lon, lat = healpix_geo.nested.healpix_to_lonlat(cells.astype("uint64"), 10, ellipsoid="WGS84")
-    ponds = [shapely.box(x - 0.002, y - 0.002, x + 0.002, y + 0.002) for x, y in zip(lon, lat)]
+    lon, lat = healpix_geo.nested.healpix_to_lonlat(
+        cells.astype("uint64"), 10, ellipsoid="WGS84"
+    )
+    ponds = [
+        shapely.box(x - 0.002, y - 0.002, x + 0.002, y + 0.002)
+        for x, y in zip(lon, lat)
+    ]
     return cells, ponds
 
 
@@ -396,14 +403,24 @@ def test_two_ponds_in_neighbouring_leaves_are_not_joined(tmp_path):
 
 def dense(operator):
     row_offsets, columns, weights, n_columns = operator
-    return csr_matrix((weights, columns, row_offsets), shape=(len(row_offsets) - 1, n_columns)).toarray()
+    return csr_matrix(
+        (weights, columns, row_offsets), shape=(len(row_offsets) - 1, n_columns)
+    ).toarray()
 
 
 def test_grid_descriptors_are_coordinates_not_emission_terms(built, tmp_path):
     """Fails if a descriptor is a data variable, is lost by the store, or merging the
     grid into an emission changes the normalised pdf (NaN with depth_std 0)."""
-    descriptors = {"level", "leaf_area", "depth_mean", "depth_std", "depth_min",
-                   "depth_max", "depth_count", "depth_deeper_50"}
+    descriptors = {
+        "level",
+        "leaf_area",
+        "depth_mean",
+        "depth_std",
+        "depth_min",
+        "depth_max",
+        "depth_count",
+        "depth_deeper_50",
+    }
     assert descriptors <= set(built.coords)
     assert not descriptors & set(built.data_vars)
     store = str(tmp_path / "g.zarr")
@@ -431,15 +448,21 @@ def test_grid_descriptors_are_coordinates_not_emission_terms(built, tmp_path):
     merged = combine_emission_pdf(xr.merge([emission, grid]))
     alone = combine_emission_pdf(emission)
     assert np.isfinite(merged["pdf_normalized"].values).all()
-    np.testing.assert_allclose(merged["pdf_normalized"].values, alone["pdf_normalized"].values)
+    np.testing.assert_allclose(
+        merged["pdf_normalized"].values, alone["pdf_normalized"].values
+    )
     full = combine_emission_pdf(xr.merge([emission, built]))
-    np.testing.assert_allclose(full["pdf_normalized"].values, alone["pdf_normalized"].values)
+    np.testing.assert_allclose(
+        full["pdf_normalized"].values, alone["pdf_normalized"].values
+    )
 
 
 def test_penalty_zero_is_zero_and_invalid_penalties_are_refused():
     """Fails if penalty=0 is replaced by 1 (depth 1,1,2,2 under one parent: 4 leaves)."""
     cell = np.array([0], dtype="uint64")
-    ids, _, _ = healpix_geo.nested.zone_coverage((3.1, 51.2, 3.3, 51.3), 8, ellipsoid="WGS84")
+    ids, _, _ = healpix_geo.nested.zone_coverage(
+        (3.1, 51.2, 3.3, 51.3), 8, ellipsoid="WGS84"
+    )
     parent = int(np.sort(ids)[0])
     children = (parent * 4 + np.arange(4)).astype("int64")
     depth = xr.DataArray(
@@ -447,7 +470,13 @@ def test_penalty_zero_is_zero_and_invalid_penalties_are_refused():
         dims="cells",
         coords={"cell_ids": ("cells", children, {"level": 9})},
     )
-    kwargs = dict(region_cells=np.array([parent]), min_level=8, max_level=9, depth=depth, depth_level=9)
+    kwargs = dict(
+        region_cells=np.array([parent]),
+        min_level=8,
+        max_level=9,
+        depth=depth,
+        depth_level=9,
+    )
     zero = build_leaf_set(penalty=0, **kwargs)
     tiny = build_leaf_set(penalty=1e-6, **kwargs)
     assert zero.sizes["cells"] == 4 and tiny.sizes["cells"] == 4
@@ -474,14 +503,21 @@ def test_polygons_may_be_a_generator():
 def test_water_leaves_without_depth_are_kept():
     """Fails if a water leaf with no valid depth cell is dropped or assumed to have one."""
     cells, ponds = two_ponds()
-    ids, _, _ = healpix_geo.nested.zone_coverage((3.1, 51.2, 3.3, 51.3), 10, ellipsoid="WGS84")
+    ids, _, _ = healpix_geo.nested.zone_coverage(
+        (3.1, 51.2, 3.3, 51.3), 10, ellipsoid="WGS84"
+    )
     depth = xr.DataArray(
         np.full(ids.size, np.nan),
         dims="cells",
         coords={"cell_ids": ("cells", ids.astype("int64"), {"level": 10})},
     )
     ds = build_leaf_set(
-        region_cells=cells, min_level=10, max_level=10, polygons=ponds, depth=depth, penalty=1.0
+        region_cells=cells,
+        min_level=10,
+        max_level=10,
+        polygons=ponds,
+        depth=depth,
+        penalty=1.0,
     )
     assert ds["mask"].values.all()
     assert (ds["depth_count"].values == 0).all()
