@@ -47,9 +47,7 @@ from pangeo_fish.dggs import resolve_ellipsoid
 CONSTITUENT_DIM = "constituent"
 CELL_DIM = "cells"
 GRID_ATTRS = ("grid_name", "level", "indexing_scheme", "ellipsoid")
-PHASE_CONVENTION = (
-    "C = A exp(+iG), G Greenwich phase lag; eta = sum_k f_k A_k cos(V_k + u_k - G_k)"
-)
+PHASE_CONVENTION = "C = A exp(+iG), G Greenwich phase lag; eta = sum_k f_k A_k cos(V_k + u_k - G_k)"
 TMD_EPOCH = pd.Timestamp("1992-01-01T00:00:00")
 
 
@@ -111,9 +109,7 @@ def _grid_info(cell_ids):
             "ellipsoid": ellipsoid,
         }
     if attrs.get("level") is None:
-        raise ValueError(
-            "cell_ids must carry the DGGS attribute 'level': set it explicitly"
-        )
+        raise ValueError("cell_ids must carry the DGGS attribute 'level': set it explicitly")
     ellipsoid = attrs.get("ellipsoid")
     if ellipsoid is None:
         ellipsoid = resolve_ellipsoid(None, stacklevel=3)
@@ -194,8 +190,7 @@ def harmonic_constants_dataset(constants, constituents, cell_ids, attrs=None):
     constants = np.asarray(constants)
     if constants.shape != (len(constituents), cell_ids.size):
         raise ValueError(
-            f"constants have shape {constants.shape}, expected"
-            f" {(len(constituents), cell_ids.size)}"
+            f"constants have shape {constants.shape}, expected {(len(constituents), cell_ids.size)}"
         )
     dims = (CONSTITUENT_DIM, CELL_DIM)
     var_attrs = {"units": "m", "phase_convention": PHASE_CONVENTION}
@@ -242,9 +237,7 @@ def open_harmonic_constants(
     require_all_cells : bool, optional
         Raise if any requested cell ID is absent. Stored NaN values are preserved.
     """
-    ds = xr.open_dataset(
-        store, engine="zarr", chunks={}, storage_options=storage_options
-    )
+    ds = xr.open_dataset(store, engine="zarr", chunks={}, storage_options=storage_options)
     try:
         selected = select_constants(
             ds, cell_ids, constituents, ellipsoid, require_all_cells=require_all_cells
@@ -289,9 +282,7 @@ def select_constants(
             )
         found = xr.DataArray(~missing, dims=CELL_DIM)
         ds = ds.isel({CELL_DIM: np.where(pos >= 0, pos, 0)})
-        ds = ds.assign(
-            {name: ds[name].where(found) for name in ("tide_real", "tide_imag")}
-        )
+        ds = ds.assign({name: ds[name].where(found) for name in ("tide_real", "tide_imag")})
         ds = ds.assign_coords({key: (CELL_DIM, wanted, ds[key].attrs)})
     return ds
 
@@ -393,9 +384,7 @@ def predict_tide(constants, times=None, modulations=None):
             raise ValueError("give times or modulations")
         modulations = nodal_modulations(times, list(constants[CONSTITUENT_DIM].values))
     else:
-        modulations = _select_modulations(
-            modulations, constants[CONSTITUENT_DIM].values
-        )
+        modulations = _select_modulations(modulations, constants[CONSTITUENT_DIM].values)
     return _tide_from_basis(constants, _tidal_basis(modulations))
 
 
@@ -406,9 +395,9 @@ def _select_modulations(modulations, constituents):
     missing = [c for c in wanted if c.lower() not in available]
     if missing:
         raise KeyError(f"constituents missing from the modulations: {missing}")
-    return modulations.sel(
-        {CONSTITUENT_DIM: [available[c.lower()] for c in wanted]}
-    ).assign_coords({CONSTITUENT_DIM: np.asarray(constituents)})
+    return modulations.sel({CONSTITUENT_DIM: [available[c.lower()] for c in wanted]}).assign_coords(
+        {CONSTITUENT_DIM: np.asarray(constituents)}
+    )
 
 
 def _tidal_basis(modulations):
@@ -508,9 +497,7 @@ def _bin_nodal_basis(series, binned, freq, constituents, modulations=None):
     if modulations is None:
         modulations = nodal_modulations(series.index.values, constituents)
     else:
-        modulations = _select_modulations(
-            modulations.sel(time=series.index.values), constituents
-        )
+        modulations = _select_modulations(modulations.sel(time=series.index.values), constituents)
     basis = _tidal_basis(modulations)
     if freq is not None:
         # Use the original timestamps for bin membership, even if pyfes rounded them.
@@ -554,9 +541,7 @@ def _per_cell(values, constants, name, dtype):
 def _stack_tide_windows(rows, starts, allowed, constants):
     """Assemble per-window cell vectors, keeping the constants' spatial chunks."""
     key = _id_name(constants)
-    empty = xr.full_like(allowed, np.nan, dtype=float).assign_coords(
-        {key: constants[key]}
-    )
+    empty = xr.full_like(allowed, np.nan, dtype=float).assign_coords({key: constants[key]})
     chunks = constants["tide_real"].chunksizes
     if chunks:
         empty = empty.chunk({CELL_DIM: chunks[CELL_DIM]})
@@ -621,6 +606,9 @@ def still_tag_tide_likelihood(
     constants : xarray.Dataset
         Harmonic constants on the HMM cells. With Dask-backed constants, likelihood
         fields are lazy, partitioned by output window and by cell chunk.
+        Constants that are not Dask-backed are loaded into memory once. Each window
+        adds about 70 Dask tasks per cell chunk, so hourly steps over a long record
+        build a large graph: use a coarse ``time_step`` or large cell chunks.
     sigma : float
         Model error (m) on one ``freq`` sample.
     water_column : array-like or xarray.DataArray, optional
@@ -683,6 +671,9 @@ def still_tag_tide_likelihood(
         series = series[valid]
     hourly = _bin_average(series, freq)
 
+    if constants["tide_real"].chunks is None:
+        # not Dask-backed (e.g. lazy Zarr): read once, not once per window
+        constants = constants.load()
     allowed = (
         (np.isfinite(constants["tide_real"]) & np.isfinite(constants["tide_imag"]))
         .all(CONSTITUENT_DIM)
@@ -723,9 +714,7 @@ def still_tag_tide_likelihood(
     no_tide_rms = np.full(n_win, np.nan)
     eligible_windows = np.flatnonzero(n_samples >= max(min_samples, 1))
     if eligible_windows.size:
-        basis = _bin_nodal_basis(
-            series, hourly, freq, constants[CONSTITUENT_DIM].values
-        )
+        basis = _bin_nodal_basis(series, hourly, freq, constants[CONSTITUENT_DIM].values)
     for w in eligible_windows:
         in_window = labels == w
         sel = hourly[in_window]
@@ -753,11 +742,7 @@ def still_tag_tide_likelihood(
     no_tide_rms = xr.DataArray(no_tide_rms, dims="time", coords={"time": starts.values})
     used = np.isfinite(best_rms)
     if detection_ratio is not None:
-        used = (
-            used
-            & (best_rms < detection_ratio * no_tide_rms)
-            & (no_tide_rms >= min_tidal_signal)
-        )
+        used = used & (best_rms < detection_ratio * no_tide_rms) & (no_tide_rms >= min_tidal_signal)
     used_pdf = used & (allowed & np.isfinite(loglik)).any(CELL_DIM)
 
     ds = xr.Dataset(
@@ -781,9 +766,7 @@ def still_tag_tide_likelihood(
             "depth_reference": "water_column" if water_column is not None else "mean",
             "freq": freq,
             "time_step": "segment" if time_step is None else time_step,
-            "detection_ratio": (
-                "none" if detection_ratio is None else float(detection_ratio)
-            ),
+            "detection_ratio": ("none" if detection_ratio is None else float(detection_ratio)),
         },
     )
     return ds
@@ -1078,10 +1061,8 @@ def pedersen_tide_likelihood(
     depth : pandas.Series or xarray.DataArray
         Pressure depth of the tag (m, positive down), indexed by UTC time.
     constants : xarray.Dataset
-        Harmonic constants on the HMM cells.
-    constants : xarray.Dataset
-        Harmonic constants. With Dask-backed constants, likelihood fields are lazy
-        by output window and cell chunk. Each covariance factor is shared by the
+        Harmonic constants on the HMM cells. With Dask-backed constants, likelihood
+        fields are lazy by output window and cell chunk. Each covariance factor is shared by the
         spatial chunks of its window.
     water_column : array-like or xarray.DataArray
         Mean water depth ``D_c`` (m, positive), same conventions as in
@@ -1213,9 +1194,7 @@ def pedersen_tide_likelihood(
         if freq is None:
             eta = eta_at(sel.index)
         else:
-            basis = _bin_nodal_basis(
-                sel, used, freq, constituents, modulations=modulations
-            )
+            basis = _bin_nodal_basis(sel, used, freq, constituents, modulations=modulations)
             eta = _tide_from_basis(constants, basis)
         hours = _seconds_since(used.index, used.index[0]) / 3600.0
         eps_w = epsilon if not np.isfinite(row.rmse) else float(row.rmse)
@@ -1321,9 +1300,7 @@ def cell_bathymetry(elevation, cell_ids, *, min_variance=1.0):
 
     info = _grid_info(cell_ids)
     names = {"lat": "latitude", "lon": "longitude"}
-    elevation = elevation.rename(
-        {k: v for k, v in names.items() if k in elevation.dims}
-    ).load()
+    elevation = elevation.rename({k: v for k, v in names.items() if k in elevation.dims}).load()
     lon, lat = np.meshgrid(elevation["longitude"].values, elevation["latitude"].values)
     values = elevation.transpose("latitude", "longitude").values
     sea = np.isfinite(values) & (values < 0)
@@ -1392,9 +1369,7 @@ def harmonic_analysis(depth, constituents=("M2", "S2", "K1", "O1"), freq="1h"):
                     f" with {hours / 24:.1f} days of data (Rayleigh criterion)"
                 )
     basis = _bin_nodal_basis(raw, series, freq, constituents)
-    design = np.column_stack(
-        [np.ones(len(series)), basis["fcos"].values, basis["fsin"].values]
-    )
+    design = np.column_stack([np.ones(len(series)), basis["fcos"].values, basis["fsin"].values])
     coef, *_ = np.linalg.lstsq(design, series.values, rcond=None)
     n = len(constituents)
     c = coef[1 : 1 + n] + 1j * coef[1 + n :]
@@ -1425,17 +1400,11 @@ def constants_misfit(observed, constants):
     (``cells``) and on latitude/longitude constants alike.
     """
     names = {str(c).lower(): str(c) for c in constants[CONSTITUENT_DIM].values}
-    missing = [
-        c for c in observed[CONSTITUENT_DIM].values if str(c).lower() not in names
-    ]
+    missing = [c for c in observed[CONSTITUENT_DIM].values if str(c).lower() not in names]
     if missing:
         raise KeyError(f"constituents not in the model constants: {missing}")
     model = constants.sel(
-        {
-            CONSTITUENT_DIM: [
-                names[str(c).lower()] for c in observed[CONSTITUENT_DIM].values
-            ]
-        }
+        {CONSTITUENT_DIM: [names[str(c).lower()] for c in observed[CONSTITUENT_DIM].values]}
     )
     obs_c = (observed["tide_real"] + 1j * observed["tide_imag"]).values
     mod_c = (model["tide_real"] + 1j * model["tide_imag"]).values
@@ -1470,13 +1439,9 @@ def write_harmonic_constants(
     _grid_info(constants[key])
     order = np.argsort(constants[key].values, kind="stable")
     ds = constants.isel({CELL_DIM: order})
-    ds = ds.assign(
-        {name: ds[name].astype(dtype) for name in ("tide_real", "tide_imag")}
-    )
+    ds = ds.assign({name: ds[name].astype(dtype) for name in ("tide_real", "tide_imag")})
     ds = ds.assign_coords({CONSTITUENT_DIM: _names(ds[CONSTITUENT_DIM].values)})
-    ds = _with_dggs_attrs(ds).chunk(
-        {CONSTITUENT_DIM: chunk_constituents, CELL_DIM: chunk_cells}
-    )
+    ds = _with_dggs_attrs(ds).chunk({CONSTITUENT_DIM: chunk_constituents, CELL_DIM: chunk_cells})
     for var in ds.variables.values():
         for key in (
             "chunks",
@@ -1490,9 +1455,7 @@ def write_harmonic_constants(
     return store
 
 
-def write_tide_pdf_healpix(
-    likelihood, target_root, behav_found, step=200, storage_options=None
-):
+def write_tide_pdf_healpix(likelihood, target_root, behav_found, step=200, storage_options=None):
     """Write the daily tide store ``sources/tide`` of the run, read by ``merge_tide_with_total``.
 
     Parameters
@@ -1541,24 +1504,15 @@ def write_tide_pdf_healpix(
         if behav_found.dims != ("time",):
             raise ValueError("behav_found must have only the time dimension")
         behav_found = behav_found.to_series()
-    if isinstance(behav_found, pd.Series) and isinstance(
-        behav_found.index, pd.DatetimeIndex
-    ):
+    if isinstance(behav_found, pd.Series) and isinstance(behav_found.index, pd.DatetimeIndex):
         flags_by_time = _as_series(behav_found)
         times = ds.time.to_index()
-        if (
-            not flags_by_time.index.is_unique
-            or not times.isin(flags_by_time.index).all()
-        ):
-            raise ValueError(
-                "behav_found must have a unique flag for each likelihood time"
-            )
+        if not flags_by_time.index.is_unique or not times.isin(flags_by_time.index).all():
+            raise ValueError("behav_found must have a unique flag for each likelihood time")
         behav_found = flags_by_time.reindex(times)
     flags = np.asarray(getattr(behav_found, "values", behav_found), dtype=float)
     if flags.shape != (ds.sizes["time"],):
-        raise ValueError(
-            f"behav_found has shape {flags.shape}, expected ({ds.sizes['time']},)"
-        )
+        raise ValueError(f"behav_found has shape {flags.shape}, expected ({ds.sizes['time']},)")
     ds["behav_found"] = ("time", flags)
     ds["tide_found"] = ds["tide_found"].astype(float)
     ds = _with_dggs_attrs(ds)
@@ -1728,9 +1682,7 @@ def constants_to_healpix(latlon, cell_ids, fill_distance_km=None, attrs=None):
     lon = latlon["lon"].values
     i0, wy, in_lat = _bilinear_weights(lat, lat_c)
     j0, wx, in_lon = _bilinear_weights(lon, lon_c)
-    values = (latlon["tide_real"].values + 1j * latlon["tide_imag"].values).astype(
-        complex
-    )
+    values = (latlon["tide_real"].values + 1j * latlon["tide_imag"].values).astype(complex)
     mask = latlon["mask"].values.astype(bool)
     values = np.where(mask[None], values, 0.0)
 
