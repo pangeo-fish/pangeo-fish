@@ -196,9 +196,7 @@ def test_depth_fill_needs_contacts(depth, grid):
         li.depth_on_leaves(depth, grid, fill="mean")
 
 
-def test_gebco_tiles_read_only_needed_cells(
-    tmp_path, depth, grid, leaves, monkeypatch
-):
+def test_gebco_tiles_read_only_needed_cells(tmp_path, depth, grid, leaves, monkeypatch):
     """Local tiles with the layout of the HEALPix GEBCO: 2 of 3 are needed."""
     import healpix_analyse
 
@@ -454,7 +452,9 @@ def test_zuniq_grid_roundtrip(tmp_path, leaves, synthetic_astronomy):  # noqa: F
     np.testing.assert_allclose(th.as_complex(out).values[0], c[1, [7, 3]])
     # the writer follows the zuniq coordinate: unsorted write, sorted read, same values
     perm = np.random.default_rng(2).permutation(len(leaves))
-    th.write_harmonic_constants(ds.isel(cells=perm), tmp_path / "w.zarr", chunk_cells=50)
+    th.write_harmonic_constants(
+        ds.isel(cells=perm), tmp_path / "w.zarr", chunk_cells=50
+    )
     back = th.open_harmonic_constants(tmp_path / "w.zarr", ids).load()
     assert "zuniq" in back.coords
     np.testing.assert_array_equal(back["zuniq"].values, ids.values)
