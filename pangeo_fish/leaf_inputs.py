@@ -412,7 +412,7 @@ def diff_on_leaves(
     Parameters
     ----------
     diff : xarray.DataArray
-        The model temperature minus the tag temperature on HEALPix cells at one
+        The tag temperature minus the model temperature (``diff_z``) on HEALPix cells at one
         level (as from the uniform ``compute_diff`` path), with the dimension
         ``cells``, the coordinate ``cell_ids`` (attribute ``level``, or give
         ``level``) and any other dimension (``time``, ``depth``...).  NaN marks a
