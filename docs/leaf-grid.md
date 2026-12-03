@@ -94,3 +94,25 @@ tide = li.tide_constants_on_leaves(
 - **Tide.** `harmonic_constants_dataset` takes the ids of a leaf set (`make_leaf_ids`, a coordinate `zuniq` instead of `cell_ids`); `predict_tide` and the likelihoods carry it. `method="center"` (default) evaluates the source at the leaf centre, `"mean"` averages the covered cells of level `+ sub_levels`. River leaves beyond the model take the constants along the water (`interpolate_along_water` on the complex values: amplitude and unwrapped phase); `tide_filled` marks them.
 
 The outputs keep descriptors as coordinates of `cells`, so `combine_emission_pdf` never multiplies them.
+
+## Values from stations (rivers)
+
+Rivers are too narrow and too close to land for the models: river water temperature comes from gauges, and the tide in an estuary from tide-gauge constants. `pangeo_fish.leaf_inputs` puts station values on the leaves; fetching them (KiWIS, Rijkswaterstaat...) stays in the study, which hands over plain tables (`lon`, `lat`, optional `name`; values as a `DataFrame` time x station or a `DataArray` with `station`).
+
+```python
+rivers = li.river_leaf_mask(grid, river_polygons, min_fraction=0.05)
+temp = li.station_values_on_leaves(
+    values, stations, grid, max_distance_m=1_000, region=rivers
+)  # (time, cells)
+diff_river = li.station_temperature_diff(temp, tag_log)
+diff_all = li.combine_station_and_model(diff_river, diff_leaves, rivers)
+
+gauges = li.tide_constants_with_gauges(
+    tide, gauge_constants, stations, grid, where=rivers, max_distance_m=1_000
+)  # tide_source: 0 FES, 1 gauges
+```
+
+- **Station to leaf.** `stations_to_leaves` takes the water leaf that contains the station; a station on a land leaf takes the water leaf with the nearest centre (geodesic distance on the WGS84 leaf set, in metres) within `max_distance_m` (required); farther stations are dropped with a warning that names them and their distances.
+- **Interpolation.** `station_values_on_leaves` calls `healpix_analyse.interpolate_along_water` at every step: a harmonic field on the water graph, linear in the length along a river between two stations and constant beyond them. Complex constants use amplitude and unwrapped phase, so a phase near +-180 degrees has no jump. A NaN measurement leaves that station out at that step (the field is solved with the others; no station gives NaN everywhere); `region` sets the result to NaN outside the river leaves. Two stations on one leaf are averaged (finite values only) with a warning.
+- **Temperature.** The station field is a temperature, not a difference. `station_temperature_diff` gives the tag temperature minus the station temperature, as `diff_z` does for the model (tag minus model), over the same time windows (mean of the observations of a step; NaN without). A gauge has one temperature: the tag depth is ignored, which assumes a river mixed over the depth a tag can reach. `combine_station_and_model` takes the station value on the river leaves and the model value elsewhere (`diff_source` 0 model, 1 stations); a NaN stays NaN, with no silent fallback.
+- **Tide.** `tide_constants_with_gauges` is variant B of the Scheldt study: the river leaves (the `where` mask, estuary included) take the gauge constants interpolated along the water, the others keep FES. The constants jump at the edge of the mask (0.23 m at the mouth of the Scheldt study); this is not smoothed. The gauge constants must use the phase convention of the FES constants.
