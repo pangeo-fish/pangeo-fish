@@ -362,7 +362,9 @@ def test_the_geometry_cache_of_healpix_analyse_is_not_used(emission):
 
 
 def test_healpixconv_was_removed(emission):
-    with pytest.raises(ValueError, match="HealpixConv .healpix-convolution. was removed"):
+    with pytest.raises(
+        ValueError, match="HealpixConv .healpix-convolution. was removed"
+    ):
         helpers._get_predictor_factory(
             helpers.to_healpix(emission),
             truncate=4.0,
