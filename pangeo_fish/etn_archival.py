@@ -5,10 +5,11 @@ ETN publishes its data as parquet files (https://www.lifewatch.be/etn/parquet/):
 - ``archival/archival_det/<project>/part-0.parquet``: long table of sensor records
   (``tag_id``, ``timestamp_utc``, ``measurement_type``, ``measurement_value``,
   ``measurement_unit``), with row groups sorted by tag
-- ``archival/animals/part-0.parquet``: animal metadata of the archival projects,
-  including release and recapture information (before December 2026 these rows
-  were in ``acoustic/animals/part-0.parquet``, which still holds the acoustic
-  projects)
+- ``archival/animals/part-0.parquet``: animal metadata of the archival and
+  acoustic-archival tags, including release and recapture information (since
+  late November 2026, checked 2026-12-02, ETN publishes these rows here; before,
+  they were in ``acoustic/animals/part-0.parquet``, which now holds the acoustic
+  and acoustic-archival tags)
 - ``archival/tags/part-0.parquet``: tag model and sensor ranges
 
 :func:`open_etn_archival` converts one tag to the tag :py:class:`xarray.DataTree`
@@ -83,17 +84,26 @@ def _archival_data_url(project, root=ETN_PARQUET_ROOT):
     return f"{root}/archival/archival_det/{project}/part-0.parquet"
 
 
-#: ETN animals tables, archival projects first. ETN moved the archival projects
-#: from ``acoustic/animals`` to ``archival/animals`` in 2026; both are read so that
-#: older local copies of the export keep working.
+#: ETN animals tables, archival first. Since late November 2026 (checked
+#: 2026-12-02), ETN publishes the archival and acoustic-archival tags in
+#: ``archival/animals``; both files are read so that older local copies of the
+#: export keep working.
 _ANIMALS_FILES = ("archival/animals/part-0.parquet", "acoustic/animals/part-0.parquet")
 
 
 def read_etn_animals(root=ETN_PARQUET_ROOT, storage_options=None):
     """Read the ETN animals tables, without their duplicated rows.
 
-    The rows of ``archival/animals`` and ``acoustic/animals`` are concatenated
-    (either file may be missing, e.g. in an older local copy of the export).
+    The rows of ``archival/animals`` (archival and acoustic-archival tags) and
+    ``acoustic/animals`` (acoustic and acoustic-archival tags) are concatenated.
+    For the same ``(animal_id, tag_serial_number)``, the ``archival/animals`` row
+    takes precedence.
+
+    If one of the two files cannot be read (e.g. it is missing in an older local
+    copy of the export), a :py:class:`UserWarning` names it and the other table is
+    returned. fsspec reports network errors (timeout, 5xx, proxy) of HTTP roots as
+    :py:class:`FileNotFoundError` too, so they are warned about, not hidden. If
+    neither can be read, the last error is raised.
 
     Parameters
     ----------
@@ -108,15 +118,19 @@ def read_etn_animals(root=ETN_PARQUET_ROOT, storage_options=None):
         One row per animal and tag.
     """
     tables = []
+    error = None
     for name in _ANIMALS_FILES:
         try:
             tables.append(_read_parquet(f"{root}/{name}", storage_options))
-        except FileNotFoundError:
-            continue
+        except FileNotFoundError as err:
+            error = err
+            warnings.warn(
+                f"cannot read {root}/{name}: {err!r}", UserWarning, stacklevel=2
+            )
     if not tables:
         raise FileNotFoundError(
             f"no ETN animals table under {root} (looked for {', '.join(_ANIMALS_FILES)})"
-        )
+        ) from error
     animals = pd.concat(tables, ignore_index=True)
     return animals.drop_duplicates(["animal_id", "tag_serial_number"]).reset_index(
         drop=True

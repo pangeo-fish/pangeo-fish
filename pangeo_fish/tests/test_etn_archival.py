@@ -76,12 +76,17 @@ def etn_root(tmp_path):
         "release_latitude": np.nan,
         "recapture_date_time": pd.NaT,
     }
-    # the ETN animals table has duplicated rows; archival projects are in
-    # archival/animals (acoustic/animals before 2026, see test_read_etn_animals_layouts)
+    # the ETN animals table has duplicated rows; since late November 2026 (checked
+    # 2026-12-02) the archival tags are in archival/animals, before in
+    # acoustic/animals (see test_read_etn_animals_layouts)
     animals = pd.DataFrame([animal, animal, second])
     path = tmp_path / "archival" / "animals"
     path.mkdir(parents=True)
     animals.to_parquet(path / "part-0.parquet", index=False)
+    # acoustic/animals exists but holds no archival tag
+    path = tmp_path / "acoustic" / "animals"
+    path.mkdir(parents=True)
+    animals.iloc[:0].to_parquet(path / "part-0.parquet", index=False)
 
     tags = pd.DataFrame(
         {
@@ -111,22 +116,57 @@ def test_read_etn_animals_layouts(etn_root, tmp_path):
 
     # current layout: rows of both files, duplicates across the files removed
     path = tmp_path / "acoustic" / "animals"
-    path.mkdir(parents=True)
     pd.concat([acoustic, archival.iloc[[0]]]).to_parquet(
         path / "part-0.parquet", index=False
     )
     animals = read_etn_animals(etn_root)
     assert sorted(animals["animal_id"]) == [1, 2, 5]
 
-    # layout before 2026: everything in acoustic/animals
+    # layout before late November 2026: everything in acoustic/animals
     old = tmp_path / "old"
     (old / "acoustic" / "animals").mkdir(parents=True)
     archival.to_parquet(old / "acoustic" / "animals" / "part-0.parquet", index=False)
-    animals = read_etn_animals(str(old))
+    with pytest.warns(UserWarning, match=r"archival/animals.*FileNotFoundError"):
+        animals = read_etn_animals(str(old))
     assert sorted(animals["animal_id"]) == [1, 2]
 
-    with pytest.raises(FileNotFoundError, match="no ETN animals table"):
+    with (
+        pytest.warns(UserWarning),
+        pytest.raises(FileNotFoundError, match="no ETN animals table"),
+    ):
         read_etn_animals(str(tmp_path / "empty"))
+
+
+def test_read_etn_animals_one_file_missing(etn_root, tmp_path):
+    (tmp_path / "acoustic" / "animals" / "part-0.parquet").unlink()
+    with pytest.warns(UserWarning, match=r"acoustic/animals.*FileNotFoundError"):
+        animals = read_etn_animals(etn_root)
+    assert sorted(animals["animal_id"]) == [1, 2]
+
+
+def test_read_etn_animals_unreadable(tmp_path, monkeypatch):
+    error = FileNotFoundError("HTTP 503")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr("pangeo_fish.etn_archival._read_parquet", fail)
+    with (
+        pytest.warns(UserWarning, match="HTTP 503"),
+        pytest.raises(FileNotFoundError, match="no ETN animals table") as info,
+    ):
+        read_etn_animals(str(tmp_path))
+    assert info.value.__cause__ is error
+
+
+def test_read_etn_animals_precedence(etn_root, tmp_path):
+    archival = pd.read_parquet(f"{etn_root}/archival/animals/part-0.parquet")
+    path = tmp_path / "acoustic" / "animals"
+    archival.iloc[[0]].assign(release_latitude=99.0).to_parquet(
+        path / "part-0.parquet", index=False
+    )
+    animals = read_etn_animals(etn_root).set_index("animal_id")
+    assert animals.loc[1, "release_latitude"] == 51.1
 
 
 @pytest.mark.parametrize(
@@ -291,6 +331,10 @@ def _numeric_root(tmp_path, tag_column):
     path = tmp_path / "acoustic" / "animals"
     path.mkdir(parents=True)
     animals.to_parquet(path / "part-0.parquet", index=False)
+    # archival/animals exists but is empty (the rows are in acoustic/animals)
+    path = tmp_path / "archival" / "animals"
+    path.mkdir(parents=True)
+    animals.iloc[:0].to_parquet(path / "part-0.parquet", index=False)
 
     tags = pd.DataFrame(
         {
