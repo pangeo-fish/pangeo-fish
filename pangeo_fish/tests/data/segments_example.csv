@@ -1,4 +1,4 @@
 start,end,kind,sigma,evidence,reason,source
-2022-05-03 13:32:00+00:00,2022-08-15 00:00:00+00:00,alive,alive sigma (2-30 km/day),temperature,synthetic: end of active diving,synthetic visual check
-2022-08-15 00:00:00+00:00,2022-08-29 00:00:00+00:00,seabed,1e-4 rad (0.64 km/day),temperature + seabed depth + tide,synthetic: constant depth,rule with a 14 day window
-2022-08-29 00:00:00+00:00,2022-09-02 00:00:00+00:00,surface_drift,,temperature,synthetic: drift at the surface,manual
+2030-05-03 13:32:00+00:00,2030-08-15 00:00:00+00:00,alive,alive sigma (2-30 km/day),temperature,synthetic: end of active diving,synthetic visual check
+2030-08-15 00:00:00+00:00,2030-08-29 00:00:00+00:00,seabed,1e-4 rad (0.64 km/day),temperature + seabed depth + tide,synthetic: constant depth,rule with a 14 day window
+2030-08-29 00:00:00+00:00,2030-09-02 00:00:00+00:00,surface_drift,,temperature,synthetic: drift at the surface,manual

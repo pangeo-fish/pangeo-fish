@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import warnings
+from collections.abc import Mapping
 from importlib.metadata import version
 from pathlib import Path
 
@@ -2232,7 +2233,7 @@ def normalize_pdf(
     chunks: dict,
     dims=None,
     plot=False,
-    exclude=("initial", "final", "mask"),
+    exclude=("initial", "final", "mask", "predictor_index"),
     excluded_pdf=None,
     missing="neutral",
     on_contradiction="warn",
@@ -2800,9 +2801,18 @@ def optimize_pdf(
         neighbouring segments. An acoustic detection usually covers several cells,
         so it is not an exact case. Otherwise it is an approximation (each segment
         forgets the track before it) and can be worse than one sigma.
-        In multi-sigma mode, ``ds.attrs["sigma_bounds"]`` (set by
-        :py:func:`stamp_parameter_indices_from_mask`) gives a maximum speed per
-        predictor value; every predictor value in the data needs an entry.
+        In multi-sigma mode, ``ds.attrs["sigma_bounds"]`` gives the movement of
+        each predictor value; every predictor value in the data needs an entry. Two
+        forms are read: the plain one that the run store keeps and
+        :py:func:`pangeo_fish.segments.stamp_segments` sets,
+        ``{"0": {"max_speed_km_per_day": 60.0}, "1": {"fixed_sigma_km": 2.0}}``
+        (keys may be strings), where the maximum speed is multiplied by
+        ``adjustment_factor`` like ``maximum_speed`` and a fixed sigma (km per time
+        step) is not searched (it is recorded in ``params["fixed_sigma"]``); and the
+        one of :py:func:`stamp_parameter_indices_from_mask`, a maximum speed per value
+        as ``pint`` quantities. A bound below ``sigma_min`` is an error naming the
+        behaviour (``ds.attrs["predictor_kinds"]``). The dataset returned has the
+        plain form.
         Without it, every behaviour is searched between ``sigma_min`` and the bound
         derived from ``maximum_speed``.
         The sigmas are numbered by ``predictor_index``, whose values must be
@@ -2932,6 +2942,7 @@ def optimize_pdf(
             )
         max_sigma = min(max_sigma, cap_km)
     sigma_bounds_dict = None
+    fixed_sigma = {}
     if "predictor_index" in ds:
         speed_bounds_dict = ds.attrs.get("sigma_bounds", None)
         if speed_bounds_dict is None:
@@ -2940,16 +2951,34 @@ def optimize_pdf(
             pass
         else:
             sigma_bounds_dict = {}
-            for i in speed_bounds_dict.keys():
-                maximum_speed_i = speed_bounds_dict[i][1]
-                max_sigma_i = _get_max_sigma(ds, adjustment_factor, maximum_speed_i)
+            kinds = ds.attrs.get("predictor_kinds")
+            for i, entry in _read_movement_limits(speed_bounds_dict).items():
+                name = f" {kinds[i]!r}" if kinds is not None and i < len(kinds) else ""
+                if "fixed_sigma_km" in entry:
+                    fixed_sigma[i] = entry["fixed_sigma_km"]
+                    sigma_bounds_dict[i] = (
+                        sigma_min_km,
+                        max(entry["fixed_sigma_km"], sigma_min_km),
+                    )
+                    continue
+                max_sigma_i = _get_max_sigma(ds, adjustment_factor, entry["speed"])
                 if cap_km is not None:
                     max_sigma_i = min(max_sigma_i, cap_km)
+                if max_sigma_i < sigma_min_km:
+                    raise ValueError(
+                        f"The behaviour{name} (predictor value {i}) has an upper bound of "
+                        f"sigma of {max_sigma_i:g} km (its maximum speed, times the time "
+                        f"step and adjustment_factor={adjustment_factor:g}), below the lower "
+                        f"bound sigma_min={float(sigma_min_km):g} km: no sigma can be searched. "
+                        "Raise its maximum speed or lower sigma_min."
+                    )
                 sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
 
     # The largest sigma the optimiser can try bounds the convolution kernel.
     largest_sigma = max(
-        [max_sigma] + [upper for _, upper in (sigma_bounds_dict or {}).values()]
+        [max_sigma]
+        + [upper for _, upper in (sigma_bounds_dict or {}).values()]
+        + list(fixed_sigma.values())
     )
     if kernel_cache_size is None:
         n_sigmas = np.unique(ds[predictor_index].values).size if several_sigmas else 1
@@ -2992,6 +3021,7 @@ def optimize_pdf(
         (sigma_min_km, max_sigma),
         optimizer_kwargs={"disp": 3, "xtol": tolerance_km},
         sigma_bounds=sigma_bounds_dict,
+        **({"fixed_sigma": fixed_sigma} if fixed_sigma else {}),
     )
 
     if final:
@@ -3034,6 +3064,7 @@ def optimize_pdf(
             "n_blocked": int(leaves.blocked.sum()),
         }
 
+    ds = _with_plain_limits(ds)
     ds = ds.assign_attrs(
         ds.attrs
         | {
@@ -3047,10 +3078,74 @@ def optimize_pdf(
     # adds sigma time indices in `params` in case of multi-sigma minimization
     if predictor_index in ds:
         params["sigma_indices"] = sigma_indices
+        if fixed_sigma:
+            # the sigmas that were held fixed (km per time step, by predictor value)
+            params["fixed_sigma"] = {str(i): float(v) for i, v in fixed_sigma.items()}
 
     if save_parameters:
         _save_parameters(params, target_root, storage_options)
     return params, ds
+
+
+def _read_movement_limits(limits):
+    """The movement limits of the behaviours, from ``attrs["sigma_bounds"]``.
+
+    Two forms are read. The plain form, which the run store keeps (keys may be
+    strings after a round trip, values are numbers with their units in the name)::
+
+        {"0": {"max_speed_km_per_day": 60.0}, "1": {"fixed_sigma_km": 2.0}}
+
+    and the form of :py:func:`stamp_parameter_indices_from_mask`,
+    ``{predictor value: (minimum speed, maximum speed)}`` with ``pint`` speeds.
+
+    Returns ``{int predictor value: entry}`` where the entry is either
+    ``{"fixed_sigma_km": float}`` or ``{"speed": pint speed}`` (the maximum speed).
+    """
+    out = {}
+    for key, value in dict(limits).items():
+        i = int(key)
+        if isinstance(value, Mapping):
+            known = {"max_speed_km_per_day", "fixed_sigma_km"}
+            unknown = set(value) - known
+            if unknown or not value or len(value) > 1:
+                raise ValueError(
+                    f"sigma_bounds[{key!r}] must hold exactly one of {sorted(known)},"
+                    f" got {dict(value)}."
+                )
+            if "fixed_sigma_km" in value:
+                fixed = float(value["fixed_sigma_km"])
+                if not fixed > 0:
+                    raise ValueError(f"sigma_bounds[{key!r}]: fixed_sigma_km must be > 0.")
+                out[i] = {"fixed_sigma_km": fixed}
+            else:
+                speed = float(value["max_speed_km_per_day"])
+                if not speed > 0:
+                    raise ValueError(
+                        f"sigma_bounds[{key!r}]: max_speed_km_per_day must be > 0."
+                    )
+                out[i] = {"speed": ureg.Quantity(speed, "km / day")}
+        else:
+            out[i] = {"speed": value[1]}
+    return out
+
+
+def _with_plain_limits(ds):
+    """``ds`` with ``attrs["sigma_bounds"]`` in the plain form the run store keeps.
+
+    ``pint`` speeds in the attributes cannot be stored: a step carrying them
+    could not be written (the states were silently not saved).
+    """
+    limits = ds.attrs.get("sigma_bounds")
+    if limits is None:
+        return ds
+    plain = {}
+    for i, entry in _read_movement_limits(limits).items():
+        if "fixed_sigma_km" in entry:
+            plain[str(i)] = {"fixed_sigma_km": entry["fixed_sigma_km"]}
+        else:
+            speed = entry["speed"].to("km / day").magnitude
+            plain[str(i)] = {"max_speed_km_per_day": float(speed)}
+    return ds.assign_attrs(sigma_bounds=plain)
 
 
 def _check_predictor_index(values, *, n_sigma=None, segments=False):
@@ -3506,6 +3601,7 @@ def compute_states(
     """
     _check_device(device)  # before loading the emission
     emission = _load_emission(ds, target_root, storage_options, chunks)
+    emission = _with_plain_limits(emission)
     estimator, emission, params = _build_estimator(
         emission, target_root, storage_options, ellipsoid, device=device
     )

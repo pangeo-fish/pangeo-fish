@@ -55,8 +55,8 @@ def open_tag(root, name, storage_options=None):
     tag : xarray.DataTree
         The opened tag with involved stations, acoustic tags, tag log and metadata.
         An optional ``segments.csv`` of the tag folder becomes the group ``segments``
-        (validated, see :py:mod:`pangeo_fish.segments`); without the file there is
-        no such group.
+        (validated, see :py:mod:`pangeo_fish.segments`); without the file, or with a
+        file that has a header only, there is no such group (and no warning).
     """
     if isinstance(root, str):
         if storage_options is None:
@@ -99,7 +99,8 @@ def open_tag(root, name, storage_options=None):
     if mapper.dirfs.exists(f"{name}/segments.csv"):
         from pangeo_fish.segments import read_segments, segments_to_dataset
 
-        segments = read_segments(mapper.dirfs.open(f"{name}/segments.csv"))
+        with mapper.dirfs.open(f"{name}/segments.csv") as f:
+            segments = read_segments(f)
         if len(segments) > 0:
             mapping["segments"] = segments_to_dataset(segments)
 

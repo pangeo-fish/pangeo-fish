@@ -88,7 +88,7 @@ def _usable_mask(raw, term, mask_var):
 
 def neutralize_missing_terms(
     raw,
-    exclude=("initial", "final", "mask"),
+    exclude=("initial", "final", "mask", "predictor_index"),
     *,
     mask_var="mask",
     infer=True,
@@ -126,7 +126,7 @@ def neutralize_missing_terms(
     raw : xarray.Dataset
         The emission terms, with a ``time`` dimension.
     exclude : sequence of str
-        Variables that are not terms (``initial``, ``final``, ``mask``).
+        Variables that are not terms (``initial``, ``final``, ``mask``, ``predictor_index``).
     mask_var : str, default: "mask"
         Ocean mask, with the spatial dimensions of the terms. A mask without
         them (placeholder) is ignored: every cell counts as ocean.
@@ -343,7 +343,7 @@ def _check_contradictions(pdf, raw, terms, spatial_dims, mask_var, on_contradict
 
 def combine_emission_pdf(
     raw,
-    exclude=("initial", "final", "mask"),
+    exclude=("initial", "final", "mask", "predictor_index"),
     missing="neutral",
     on_contradiction="warn",
 ):
@@ -354,7 +354,7 @@ def combine_emission_pdf(
     raw : xarray.Dataset
         The emission terms (data variables not in ``exclude``).
     exclude : sequence of str
-        Variables that are not terms.
+        Variables that are not terms (default: ``initial``, ``final``, ``mask``, ``predictor_index``: the index of a behaviour is never multiplied in).
     missing : {"neutral", "keep"}, default: "neutral"
         What to do with a time step without evidence for a term. ``"neutral"``
         gives it a constant factor first, see :func:`neutralize_missing_terms`, and

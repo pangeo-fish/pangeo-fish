@@ -72,12 +72,13 @@ Behaviour Segments
    read_segments
    segments_to_dataset
    segments_from_dataset
+   step_intervals
    predictor_index_from_segments
    evidence_flags
    apply_segment_evidence
-   sigma_bounds_from_segments
-   km_per_day_to_km_per_step
+   movement_limits_from_segments
    stamp_segments
+   km_per_day_to_km_per_step
    write_segments
    open_segments
 

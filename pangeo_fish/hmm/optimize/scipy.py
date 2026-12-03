@@ -168,7 +168,12 @@ class EagerBoundsSearch:
     #         )
 
     def __init__(
-        self, estimator, param_bounds, optimizer_kwargs=None, sigma_bounds=None
+        self,
+        estimator,
+        param_bounds,
+        optimizer_kwargs=None,
+        sigma_bounds=None,
+        fixed_sigma=None,
     ):
         """Initialize the bounds searcher.
 
@@ -185,6 +190,10 @@ class EagerBoundsSearch:
             Dynamic-specific bounds as {predictor_index: (lower, upper)}.
             Example: {0: (3, 6), 1: (9, 20)} for two dynamics.
             If None, param_bounds is used for all dynamics.
+        fixed_sigma : dict, optional
+            Sigmas that are not searched, as {predictor_index: sigma} (km per time
+            step). A predictor value in ``fixed_sigma`` keeps its sigma in every fit
+            (joint and independent); the other values are searched in their bounds.
         """
         self.estimator = estimator
         self.param_bounds = tuple(
@@ -192,12 +201,18 @@ class EagerBoundsSearch:
         )
         self.optimizer_kwargs = optimizer_kwargs or {}
         self.sigma_bounds = sigma_bounds  # {group_value: (lower, upper)}
+        self.fixed_sigma = {
+            int(k): float(v) for k, v in (fixed_sigma or {}).items()
+        }  # {group_value: sigma}
 
     def _check_sigma_bounds_cover(self, predictor_values):
         """Raise if ``sigma_bounds`` lacks a bound for a predictor value present
         in the data. Extra entries (behaviours absent from the data) are allowed."""
         if self.sigma_bounds is None:
             return
+        predictor_values = [
+            v for v in np.asarray(predictor_values).tolist() if v not in self.fixed_sigma
+        ]
         missing = sorted(
             set(np.asarray(predictor_values).tolist()) - set(self.sigma_bounds)
         )
@@ -337,11 +352,17 @@ class EagerBoundsSearch:
 
         unique_values = sorted(set(predictor_indices.tolist()))
         self._check_sigma_bounds_cover(unique_values)
-        bounds = [self._get_bounds_for_group(v) for v in unique_values]
+        free = [v for v in unique_values if v not in self.fixed_sigma]
+        bounds = [self._get_bounds_for_group(v) for v in free]
+        fixed = {
+            position: self.fixed_sigma[v]
+            for position, v in enumerate(unique_values)
+            if v in self.fixed_sigma
+        }
         # the filter selects the sigma by position: number the values 0..K-1
         positions = np.searchsorted(unique_values, predictor_indices)
         X = X.assign({group_name: ("time", positions.astype(np.int32))})
-        if x0 is None:
+        if x0 is None and free:
             # every sigma starts from the single-sigma optimum
             single = self.fit_single_parameter(
                 X.assign(
@@ -357,7 +378,7 @@ class EagerBoundsSearch:
 
         estimator = self.estimator
         if maxfev is None:
-            maxfev = 200 * len(unique_values)
+            maxfev = 200 * len(free)
         if xtol is None:
             xtol = self.optimizer_kwargs["xtol"]
         if method == "Powell":
@@ -371,7 +392,16 @@ class EagerBoundsSearch:
 
         history = []
 
+        def full(free_sigmas):
+            """All the sigmas, by position: the searched ones and the fixed ones."""
+            values = iter(np.atleast_1d(free_sigmas).tolist())
+            return [
+                fixed[i] if i in fixed else next(values)
+                for i in range(len(unique_values))
+            ]
+
         def f(sigmas):
+            sigmas = full(sigmas)
             result = estimator.set_params(sigma=_trusted(sigmas)).score(X)
             value = float(result.compute() if hasattr(result, "compute") else result)
             logger.debug("sigmas = %s    score = %s", sigmas, value)
@@ -379,17 +409,23 @@ class EagerBoundsSearch:
 
             return value
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            result = scipy.optimize.minimize(
-                f,
-                x0=x0,
-                bounds=bounds,
-                method=method,
-                options=options,
+        if not free:
+            # every sigma is fixed: nothing to search
+            f([])
+            result = scipy.optimize.OptimizeResult(
+                success=True, nfev=0, message="all the sigmas are fixed"
             )
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                result = scipy.optimize.minimize(
+                    f,
+                    x0=x0,
+                    bounds=bounds,
+                    method=method,
+                    options=options,
+                )
         best_sigmas, best_score = min(history, key=lambda h: h[1])
-
         if not result.success:
             warnings.warn(
                 f"The joint optimisation of the sigmas stopped after {result.nfev} "
@@ -504,8 +540,15 @@ class EagerBoundsSearch:
 
             # Optimize each segment independently
             for start, end in segments:
-                subset = self._segment_subset(X, start, end)
                 group_value = predictor_indices[start]
+                if int(group_value) in self.fixed_sigma:
+                    estimators.append(
+                        self.estimator.set_params(
+                            sigma=[self.fixed_sigma[int(group_value)]]
+                        )
+                    )
+                    continue
+                subset = self._segment_subset(X, start, end)
                 # Get bounds for this group
                 bounds = self._get_bounds_for_group(group_value)
 
@@ -533,6 +576,12 @@ class EagerBoundsSearch:
                 for start, end in segments
                 if predictor_indices[start] == group_value
             ]
+            if int(group_value) in self.fixed_sigma:
+                sigmas.append(self.fixed_sigma[int(group_value)])
+                group_indices.append(
+                    [i for start, end in group_segments for i in range(start, end)]
+                )
+                continue
             bounds = self._get_bounds_for_group(group_value)
 
             def total_score(sigma, group_segments=group_segments):
