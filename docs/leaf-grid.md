@@ -53,13 +53,17 @@ A dataset on `cells`, with `zuniq` ascending (`ellipsoid="WGS84"`) and:
 | Variable | Content |
 | --- | --- |
 | `longitude`, `latitude` (coordinates) | leaf centres on WGS84 |
-| `level` | HEALPix level of the leaf |
+| `level` (coordinate) | HEALPix level of the leaf |
 | `mask` | `True` for a water leaf; land leaves stay in the set as blocked (`drop_land=True` removes them) |
 | `wet_fraction` | share of the leaf that is water, in `(0, 1]`; 1 on land leaves, as `read_leaf_set` asks |
-| `leaf_area` | area on WGS84, in m² |
-| `water_contact_from`, `water_contact_to` | with `polygons`: pairs of leaves (zuniq ids, dimension `water_contacts`) that water joins, so a river narrower than a leaf links only the leaves it crosses |
-| `depth_mean`, `depth_std`, `depth_min`, `depth_max`, `depth_count`, `depth_<name>` | statistics of the water cells of each leaf, and the share deeper than each threshold |
+| `leaf_area` (coordinate) | area on WGS84, in m² |
+| `water_contact_from`, `water_contact_to` | with `polygons` (always written, possibly of length 0): pairs of leaves (zuniq ids, dimension `water_contacts`) that water joins, so a river narrower than a leaf links only the leaves it crosses. Length 0 means that no water joins two leaves (two ponds in neighbouring leaves stay apart); without `polygons` the variables are absent and the movement uses the geometric adjacency |
+| `depth_mean`, `depth_std`, `depth_min`, `depth_max`, `depth_count`, `depth_<name>` (coordinates) | statistics of the water cells of each leaf, and the share deeper than each threshold |
 
-The attribute `leaf_grid` holds the parameters (JSON), so a run says how its grid was made. Only `mask`, `wet_fraction` and the contacts are read by `read_leaf_set`. `wet_fraction` and the contacts describe the grid: `combine_emission_pdf` never multiplies them into the emission. Keep the depth statistics in the grid dataset, not in the emission.
+The attribute `leaf_grid` holds the parameters (JSON), so a run says how its grid was made. Only `mask`, `wet_fraction` and the contacts are read by `read_leaf_set`. `wet_fraction` and the contacts describe the grid: `combine_emission_pdf` never multiplies them into the emission. The depth statistics, `level` and `leaf_area` are coordinates of `cells`, so `xr.merge([emission, grid])` never turns them into likelihood terms, whatever their names.
+
+The water mask and the depth availability are separate. A water leaf can have `depth_count == 0` (`depth_mean` NaN): a river leaf narrower than a depth pixel is water by the polygons and has no valid depth cell (on the Scheldt with OSM water and GEBCO 2024, 2,173 of 4,043 water leaves). This is expected; the depth of such leaves is filled by a later step, and nothing in `build_leaf_set` needs a depth on every water leaf.
+
+`penalty=0` is valid (the finest tree the cost allows); `penalty` must be finite and >= 0. `polygons` may be a generator: it is read once.
 
 `shapely` is needed for `polygons` only. A sphere grid is not accepted.

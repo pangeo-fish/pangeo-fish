@@ -214,8 +214,9 @@ def build_leaf_set(
     depth_thresholds : mapping name -> value, optional
         Adds the variable ``depth_<name>``: the share of the leaf's water cells deeper
         than the value (``{"deeper_20": 20.0}`` gives ``depth_deeper_20``).
-    penalty : float
-        With ``depth``: the price of one leaf, in the unit of the cost, the sum of
+    penalty : float, finite and >= 0
+        With ``depth`` (``0`` is a valid value: no price for a leaf, the finest
+        tree that the cost allows): the price of one leaf, in the unit of the cost, the sum of
         squared depth errors in m² times source cells (a leaf where the depth varies
         by about ``s`` m over ``n`` source cells costs ``s**2 * n``). A larger
         penalty gives fewer, coarser leaves.
@@ -228,7 +229,7 @@ def build_leaf_set(
     coast_level : int, optional
         Leaves that are partly water (``0 < wet_fraction < 1``) are split down to
         this level (at most ``max_level``).
-    polygons : shapely geometry or iterable, optional
+    polygons : shapely geometry or iterable (a generator is read once), optional
         Water polygons in lon/lat degrees (``shapely`` is imported only here). Give
         the water share (``water_fraction_from_polygons``) and the contacts
         (``water_contacts_from_polygons``): a river narrower than a leaf joins the
@@ -247,25 +248,31 @@ def build_leaf_set(
     -------
     xarray.Dataset
         On the dimension ``cells``, ``zuniq`` ascending (``ellipsoid="WGS84"``) and
-        the coordinates ``longitude`` / ``latitude`` of the leaf centres; variables
-        ``level`` (int8), ``mask`` (bool, True is water), ``wet_fraction`` (float,
-        in ``(0, 1]``), ``leaf_area`` (m², float), with ``depth``: ``depth_mean``,
-        ``depth_std``, ``depth_min``, ``depth_max`` (m, over the water cells of the
-        leaf, NaN without any), ``depth_count`` (int) and ``depth_<name>``; with
-        polygons and at least one contact: ``water_contact_from`` and
-        ``water_contact_to`` (zuniq ids on ``water_contacts``). The attribute
-        ``leaf_grid`` holds the parameters as JSON.
+        the coordinates ``longitude`` / ``latitude`` of the leaf centres. The grid
+        descriptors are coordinates too, so that merging the grid into an emission
+        never makes them likelihood terms: ``level`` (int8), ``leaf_area`` (m², float)
+        and, with ``depth``, ``depth_mean``, ``depth_std``, ``depth_min``,
+        ``depth_max`` (m, over the water cells of the leaf, NaN without any),
+        ``depth_count`` (int) and ``depth_<name>``. Data variables: ``mask`` (bool,
+        True is water), ``wet_fraction`` (float, in ``(0, 1]``) and, with polygons,
+        ``water_contact_from`` and ``water_contact_to`` (zuniq ids on
+        ``water_contacts``). The attribute ``leaf_grid`` holds the parameters as JSON.
 
     Notes
     -----
-    Of these variables only ``mask``, ``wet_fraction`` and the contacts are read by
-    ``read_leaf_set``. ``wet_fraction`` and the contacts are never emission terms
-    (:py:func:`pangeo_fish.pdf.combine_emission_pdf` excludes them); keep the depth
-    statistics in the grid dataset, not in the emission.
+    Of these only ``mask``, ``wet_fraction`` and the contacts are read by
+    ``read_leaf_set``; ``mask``, ``wet_fraction`` and the contacts are excluded from
+    the emission product by :py:func:`pangeo_fish.pdf.combine_emission_pdf`.
 
-    With polygons and no contact found at all, the contact variables are left out
-    (an empty list would be refused by ``read_leaf_set``) and the library uses the
-    geometric contacts.
+    With polygons the contact variables are always written, possibly with length 0:
+    zero contacts is information (every water body is separate, nothing joins two
+    leaves), not a missing one. Without polygons the variables are absent and the
+    library uses the geometric adjacency of the leaves.
+
+    The water mask and the depth are separate. A water leaf can have no valid depth
+    (``depth_count == 0``, ``depth_mean`` NaN): a river leaf narrower than a depth
+    pixel is water by the polygons and has no depth cell. Nothing here needs a depth
+    on a water leaf; a later step fills it.
     """
     import healpix_analyse as ha
     import healpix_geo.zuniq
@@ -283,6 +290,12 @@ def build_leaf_set(
         raise ValueError("penalty= is required with depth= (the price of one leaf)")
     if polygons is not None:
         _shapely()
+        if not hasattr(polygons, "geom_type"):
+            polygons = list(polygons)  # a generator is read once per step below
+    if penalty is not None:
+        penalty = float(penalty)
+        if not np.isfinite(penalty) or penalty < 0:
+            raise ValueError(f"penalty must be finite and >= 0, got {penalty}")
     if coast_level is not None and not min_level <= int(coast_level) <= max_level:
         raise ValueError("coast_level must lie between min_level and max_level")
 
@@ -305,7 +318,7 @@ def build_leaf_set(
         region=start,
         min_level=min_level,
         max_level=max_level,
-        penalty=float(penalty or 1.0),
+        penalty=1.0 if penalty is None else penalty,
         force=force,
         balance=False,
     )
@@ -401,22 +414,26 @@ def build_leaf_set(
             ),
         }
     )
-    ds["level"] = ("cells", kept(levels).astype("int8"), {"long_name": "HEALPix level"})
+    # grid descriptors are coordinates: they describe the cells, so the emission
+    # (combine_emission_pdf multiplies data variables only) never takes them as terms
+    ds = ds.assign_coords(level=("cells", kept(levels).astype("int8"), {"long_name": "HEALPix level"}))
     ds["mask"] = ("cells", kept(water), {"long_name": "water leaf (True) or land"})
     ds["wet_fraction"] = (
         "cells",
         kept(wet_out),
         {"long_name": "share of the leaf area that is water; 1 on land leaves"},
     )
-    ds["leaf_area"] = (
-        "cells",
-        kept(area),
-        {"long_name": "leaf area on the WGS84 ellipsoid", "units": "m2"},
+    ds = ds.assign_coords(
+        leaf_area=(
+            "cells",
+            kept(area),
+            {"long_name": "leaf area on the WGS84 ellipsoid", "units": "m2"},
+        )
     )
     for name, values in columns.items():
         attrs = {"units": "m"} if name.split("_")[1] in ("mean", "std", "min", "max") else {}
-        ds[name] = ("cells", kept(values), attrs)
-    if contacts is not None and contacts[0].size:
+        ds = ds.assign_coords({name: ("cells", kept(values), attrs)})
+    if contacts is not None:  # possibly empty: explicitly no contact between any leaves
         ds["water_contact_from"] = ("water_contacts", zuniq[contacts[0]])
         ds["water_contact_to"] = ("water_contacts", zuniq[contacts[1]])
 

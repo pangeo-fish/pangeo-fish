@@ -21,6 +21,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
 from pangeo_fish import helpers, runstore, storage
+from pangeo_fish.hmm.mixed import MixedWaterKernels
 from pangeo_fish.leaf_grid import LEAF_GRID_ATTR, build_leaf_set
 from pangeo_fish.mixed import read_leaf_set
 from pangeo_fish.pdf import combine_emission_pdf
@@ -345,6 +346,144 @@ def test_arguments_are_checked(depth, monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "shapely", None)
     with pytest.raises(ImportError, match="shapely"):
         build_leaf_set(depth=depth, polygons=[SEA], **OPTIONS)
+
+
+# --- review fixes -------------------------------------------------------------------
+
+
+def two_ponds():
+    """Two adjacent leaves of one level, each holding its own small pond."""
+    ids, _, _ = healpix_geo.nested.zone_coverage((3.1, 51.2, 3.3, 51.3), 10, ellipsoid="WGS84")
+    ids = np.sort(ids.astype("int64"))
+    levels = np.full(ids.size, 10)
+    first, second, edge = healpix_analyse.leaf_adjacency(levels, ids)
+    k = int(np.flatnonzero(edge)[0])
+    cells = np.array([ids[first[k]], ids[second[k]]])
+    lon, lat = healpix_geo.nested.healpix_to_lonlat(cells.astype("uint64"), 10, ellipsoid="WGS84")
+    ponds = [shapely.box(x - 0.002, y - 0.002, x + 0.002, y + 0.002) for x, y in zip(lon, lat)]
+    return cells, ponds
+
+
+def build_two_ponds(**kwargs):
+    cells, ponds = two_ponds()
+    return build_leaf_set(
+        region_cells=cells, min_level=10, max_level=10, polygons=ponds, **kwargs
+    )
+
+
+def test_two_ponds_in_neighbouring_leaves_are_not_joined(tmp_path):
+    """Fails if zero contacts are dropped (the geometric adjacency then joins the
+    ponds), or lost by the store, or read as missing information."""
+    ds = build_two_ponds()
+    assert ds["mask"].values.all()
+    assert ds.sizes["water_contacts"] == 0
+    store = str(tmp_path / "ponds.zarr")
+    storage.write_healpix_zarr(ds, store)
+    back = storage.open_healpix_zarr(store).compute()
+    assert back.sizes["water_contacts"] == 0
+    for source in (ds, back):
+        leaves = read_leaf_set(source)
+        assert leaves.contacts is not None and leaves.contacts[0].size == 0
+        matrix = dense(MixedWaterKernels(leaves).operator(20.0))
+        assert matrix[0, 1] == 0.0 and matrix[1, 0] == 0.0
+    # the same leaves without contact information are joined geometrically
+    plain = ds.drop_vars(["water_contact_from", "water_contact_to"])
+    geometric = dense(MixedWaterKernels(read_leaf_set(plain)).operator(20.0))
+    assert geometric[0, 1] > 0.0
+
+
+def dense(operator):
+    row_offsets, columns, weights, n_columns = operator
+    return csr_matrix((weights, columns, row_offsets), shape=(len(row_offsets) - 1, n_columns)).toarray()
+
+
+def test_grid_descriptors_are_coordinates_not_emission_terms(built, tmp_path):
+    """Fails if a descriptor is a data variable, is lost by the store, or merging the
+    grid into an emission changes the normalised pdf (NaN with depth_std 0)."""
+    descriptors = {"level", "leaf_area", "depth_mean", "depth_std", "depth_min",
+                   "depth_max", "depth_count", "depth_deeper_50"}
+    assert descriptors <= set(built.coords)
+    assert not descriptors & set(built.data_vars)
+    store = str(tmp_path / "g.zarr")
+    storage.write_healpix_zarr(built, store)
+    back = storage.open_healpix_zarr(store).compute()
+    assert descriptors <= set(back.coords)
+    read_leaf_set(back)
+    n = built.sizes["cells"]
+    rng = np.random.default_rng(1)
+    emission = xr.Dataset(
+        {
+            "pdf_a": (("time", "cells"), rng.uniform(0.1, 1, (3, n))),
+            "mask": ("cells", built["mask"].values),
+        },
+        coords={
+            "zuniq": ("cells", built["zuniq"].values),
+            "longitude": ("cells", built["longitude"].values),
+            "latitude": ("cells", built["latitude"].values),
+            "time": np.arange(3),
+        },
+    )
+    # uniform likelihood and depth_std = 0 everywhere: the NaN case of the review
+    emission["pdf_a"][:] = 1.0
+    grid = built.assign_coords(depth_std=("cells", np.zeros(n)))
+    merged = combine_emission_pdf(xr.merge([emission, grid]))
+    alone = combine_emission_pdf(emission)
+    assert np.isfinite(merged["pdf_normalized"].values).all()
+    np.testing.assert_allclose(merged["pdf_normalized"].values, alone["pdf_normalized"].values)
+    full = combine_emission_pdf(xr.merge([emission, built]))
+    np.testing.assert_allclose(full["pdf_normalized"].values, alone["pdf_normalized"].values)
+
+
+def test_penalty_zero_is_zero_and_invalid_penalties_are_refused():
+    """Fails if penalty=0 is replaced by 1 (depth 1,1,2,2 under one parent: 4 leaves)."""
+    cell = np.array([0], dtype="uint64")
+    ids, _, _ = healpix_geo.nested.zone_coverage((3.1, 51.2, 3.3, 51.3), 8, ellipsoid="WGS84")
+    parent = int(np.sort(ids)[0])
+    children = (parent * 4 + np.arange(4)).astype("int64")
+    depth = xr.DataArray(
+        [1.0, 1.0, 2.0, 2.0],
+        dims="cells",
+        coords={"cell_ids": ("cells", children, {"level": 9})},
+    )
+    kwargs = dict(region_cells=np.array([parent]), min_level=8, max_level=9, depth=depth, depth_level=9)
+    zero = build_leaf_set(penalty=0, **kwargs)
+    tiny = build_leaf_set(penalty=1e-6, **kwargs)
+    assert zero.sizes["cells"] == 4 and tiny.sizes["cells"] == 4
+    assert json.loads(zero.attrs[LEAF_GRID_ATTR])["penalty"] == 0.0
+    assert build_leaf_set(penalty=10.0, **kwargs).sizes["cells"] == 1
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="penalty"):
+            build_leaf_set(penalty=bad, **kwargs)
+    del cell
+
+
+def test_polygons_may_be_a_generator():
+    """Fails if a one-shot iterable is consumed by the water-fraction step."""
+    cells, ponds = two_ponds()
+    options = dict(region_cells=cells, min_level=10, max_level=10, coast_level=10)
+    from_list = build_leaf_set(polygons=ponds, **options)
+    from_iter = build_leaf_set(polygons=iter(ponds), **options)
+    xr.testing.assert_identical(
+        from_list.drop_attrs() if hasattr(from_list, "drop_attrs") else from_list,
+        from_iter.drop_attrs() if hasattr(from_iter, "drop_attrs") else from_iter,
+    )
+
+
+def test_water_leaves_without_depth_are_kept():
+    """Fails if a water leaf with no valid depth cell is dropped or assumed to have one."""
+    cells, ponds = two_ponds()
+    ids, _, _ = healpix_geo.nested.zone_coverage((3.1, 51.2, 3.3, 51.3), 10, ellipsoid="WGS84")
+    depth = xr.DataArray(
+        np.full(ids.size, np.nan),
+        dims="cells",
+        coords={"cell_ids": ("cells", ids.astype("int64"), {"level": 10})},
+    )
+    ds = build_leaf_set(
+        region_cells=cells, min_level=10, max_level=10, polygons=ponds, depth=depth, penalty=1.0
+    )
+    assert ds["mask"].values.all()
+    assert (ds["depth_count"].values == 0).all()
+    assert np.isnan(ds["depth_mean"].values).all()
 
 
 # --- the built set in the workflow --------------------------------------------------
