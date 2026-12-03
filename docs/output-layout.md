@@ -147,7 +147,7 @@ comes after the steps it is computed from:
 | `tide`        | `pdf_tide`, `has_pdf_tide` (`tide_has_likelihood` in runs of earlier versions), `tide_found`, `tide_behav_found`, attributes `tide_method`, `tide_model` | `emission`, `tide_source`                        |
 | `combined`    | `pdf_combined`, `predictor_index`, `initial`, `final`, `mask`, attributes `sources`, `sigma_bounds`                                                      | `emission`, `bathy`, `acoustic`, `light`, `tide` |
 | `parameters`  | attribute `parameters`                                                                                                                                   | `combined`                                       |
-| `states`      | `states`, `states_density`                                                                                                                                | `combined`, `parameters`                         |
+| `states`      | `states`, `states_density`                                                                                                                               | `combined`, `parameters`                         |
 | `tracks`      | the group `tracks` and every track                                                                                                                       | `combined`, `parameters`, `states`               |
 
 (`runstore.REDO_DEPENDENCIES` is this table.) Deleting a step deletes the steps
