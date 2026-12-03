@@ -774,6 +774,18 @@ def test_round_trip_csv_tag_run_store(tmp_path, table):
     pd.testing.assert_frame_equal(segments.open_segments(run), table)
 
 
+def test_segments_group_has_no_string_variable(tmp_path, table):
+    """Old xarray decodes stored strings with a deprecated NumPy call (NumPy 2.5)."""
+    ds = segments.segments_to_dataset(table)
+    assert not [v for v in ds.variables.values() if v.dtype.kind in "OUS"]
+    run = str(tmp_path / "project.zarr" / "tag" / "exp")
+    segments.write_segments(run, table)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        back = segments.open_segments(run)
+    pd.testing.assert_frame_equal(back, table)
+
+
 def test_run_store_keeps_limits_and_kinds_and_optimize_reads_them(tmp_path, table):
     time = TIME[:-1]
     combined = _healpix(["pdf", "initial", "final", "mask"], time=time)

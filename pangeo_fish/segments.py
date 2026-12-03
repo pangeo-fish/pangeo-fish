@@ -37,6 +37,8 @@ The table has one row per segment. Columns:
 The table is validated by :py:func:`read_segments`.
 """
 
+import json
+
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -62,6 +64,7 @@ _VAR_TO_TERM = {var: term for term, var in TERMS.items()}
 NONE = "none"
 
 REQUIRED_COLUMNS = ("start", "end", "kind")
+_TEXT_ATTR = "text_columns"
 _FLOAT_COLUMNS = ("max_speed_km_per_day", "fixed_sigma_km_per_day")
 _TEXT_COLUMNS = ("evidence", "reason", "source")
 OPTIONAL_COLUMNS = ("evidence", *_FLOAT_COLUMNS, "reason", "source")
@@ -135,6 +138,8 @@ def _as_frame(source):
         source = source.to_dataset(inherit=False)
     if isinstance(source, xr.Dataset):
         df = source.to_dataframe().reset_index(drop=True)
+        for column, values in json.loads(source.attrs.get(_TEXT_ATTR, "{}")).items():
+            df[column] = values
         return df[[c for c in COLUMNS if c in df.columns]]
     try:
         return pd.read_csv(source, dtype=str, keep_default_na=False, na_values=[""])
@@ -252,9 +257,17 @@ def read_segments(source):
 
 
 def segments_to_dataset(segments):
-    """The segment table as a dataset on the dimension ``segment``."""
+    """The segment table as a dataset on the dimension ``segment``.
+
+    The text columns are kept as JSON in the attribute ``text_columns``, not as
+    string variables: xarray before 2026 decodes stored strings by setting the
+    ``shape`` of a NumPy array, which NumPy 2.5 deprecates.
+    """
     df = read_segments(segments)
-    return xr.Dataset({c: (DIM, df[c].to_numpy()) for c in df.columns})
+    text = [c for c in df.columns if c == "kind" or c in _TEXT_COLUMNS]
+    ds = xr.Dataset({c: (DIM, df[c].to_numpy()) for c in df.columns if c not in text})
+    ds.attrs[_TEXT_ATTR] = json.dumps({c: df[c].tolist() for c in text})
+    return ds
 
 
 def segments_from_dataset(ds):
