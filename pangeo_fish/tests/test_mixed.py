@@ -258,13 +258,16 @@ def test_contact_id_above_the_largest_leaf_is_a_value_error():
         read_leaf_set(ds)
 
 
-def test_empty_contact_list_is_refused():
+def test_empty_contact_list_means_no_contact():
+    """Fails if zero-length contact variables are refused or read as no information."""
     z = make_zuniq()
     ds = make_ds()
     ds["water_contact_from"] = ("water_contacts", z[:0])
     ds["water_contact_to"] = ("water_contacts", z[:0])
-    with pytest.raises(ValueError, match="empty.*Remove water_contact_from"):
-        read_leaf_set(ds)
+    leaves = read_leaf_set(ds)
+    assert leaves.contacts is not None
+    assert leaves.contacts[0].size == 0 and leaves.contacts[1].size == 0
+    assert read_leaf_set(make_ds()).contacts is None
 
 
 def test_contact_from_a_leaf_to_itself_is_refused():

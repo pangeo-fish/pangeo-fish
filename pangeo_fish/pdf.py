@@ -10,6 +10,20 @@ from more_itertools import first
 
 from pangeo_fish.utils import _detect_spatial_dims, normalize
 
+#: Variables that are not emission terms: the masks and bounds of the time steps, and
+#: the leaf-set variables of a mixed-level grid (``wet_fraction`` and the water
+#: contacts describe the grid, they are never multiplied into the product).
+DEFAULT_EXCLUDE = (
+    "initial",
+    "final",
+    "mask",
+    "predictor_index",
+    "time_bnds",
+    "wet_fraction",
+    "water_contact_from",
+    "water_contact_to",
+)
+
 
 # also try: multivariate_normal, gaussian_kde
 def normal(samples, mean, std, *, dims):
@@ -88,7 +102,7 @@ def _usable_mask(raw, term, mask_var):
 
 def neutralize_missing_terms(
     raw,
-    exclude=("initial", "final", "mask", "predictor_index", "time_bnds"),
+    exclude=DEFAULT_EXCLUDE,
     *,
     mask_var="mask",
     infer=True,
@@ -348,7 +362,7 @@ def _check_contradictions(pdf, raw, terms, spatial_dims, mask_var, on_contradict
 
 def combine_emission_pdf(
     raw,
-    exclude=("initial", "final", "mask", "predictor_index", "time_bnds"),
+    exclude=DEFAULT_EXCLUDE,
     missing="neutral",
     on_contradiction="warn",
 ):
@@ -359,7 +373,7 @@ def combine_emission_pdf(
     raw : xarray.Dataset
         The emission terms (data variables not in ``exclude``).
     exclude : sequence of str
-        Variables that are not terms (default: ``initial``, ``final``, ``mask``, ``predictor_index``, ``time_bnds``: the index of a behaviour and the bounds of the time steps are never multiplied in, and are carried through).
+        Variables that are not terms (default :data:`DEFAULT_EXCLUDE`: ``initial``, ``final``, ``mask``, ``predictor_index``, ``time_bnds``, and the leaf-set variables ``wet_fraction``, ``water_contact_from``, ``water_contact_to``: the index of a behaviour, the bounds of the time steps and the description of a mixed-level grid are never multiplied in, and are carried through).
     missing : {"neutral", "keep"}, default: "neutral"
         What to do with a time step without evidence for a term. ``"neutral"``
         gives it a constant factor first, see :func:`neutralize_missing_terms`, and
