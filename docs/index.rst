@@ -13,6 +13,7 @@ Welcome to pangeo-fish's documentation!
     output-layout
     copernicus-models
     choosing-conv-method
+    leaf-grid
     depth-diagnostics
     notebook
     tide

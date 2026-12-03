@@ -63,7 +63,7 @@ from pangeo_fish.io import (
     save_html_hvplot,
 )
 from pangeo_fish.mixed import check_same_leaves, read_leaf_set
-from pangeo_fish.pdf import combine_emission_pdf, normal
+from pangeo_fish.pdf import DEFAULT_EXCLUDE, combine_emission_pdf, normal
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
     SIGMA_UNITS,
@@ -2233,7 +2233,7 @@ def normalize_pdf(
     chunks: dict,
     dims=None,
     plot=False,
-    exclude=("initial", "final", "mask", "predictor_index", "time_bnds"),
+    exclude=DEFAULT_EXCLUDE,
     excluded_pdf=None,
     missing="neutral",
     on_contradiction="warn",
