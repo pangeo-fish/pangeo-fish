@@ -88,7 +88,7 @@ def _usable_mask(raw, term, mask_var):
 
 def neutralize_missing_terms(
     raw,
-    exclude=("initial", "final", "mask"),
+    exclude=("initial", "final", "mask", "predictor_index", "time_bnds"),
     *,
     mask_var="mask",
     infer=True,
@@ -126,7 +126,7 @@ def neutralize_missing_terms(
     raw : xarray.Dataset
         The emission terms, with a ``time`` dimension.
     exclude : sequence of str
-        Variables that are not terms (``initial``, ``final``, ``mask``).
+        Variables that are not terms (``initial``, ``final``, ``mask``, ``predictor_index``, ``time_bnds``).
     mask_var : str, default: "mask"
         Ocean mask, with the spatial dimensions of the terms. A mask without
         them (placeholder) is ignored: every cell counts as ocean.
@@ -206,6 +206,11 @@ def neutralize_missing_terms(
         elif infer and name not in infer_exclude:
             valid = term.notnull() if mask is None else term.where(mask).notnull()
             has = valid.any(dim=spatial).compute()
+            unaligned = None
+        elif _use_name(name) in raw.variables:
+            # a term that is never inferred (acoustic) without a flag still honours the
+            # segments: it has evidence wherever the segments do not switch it off
+            has = xr.ones_like(raw["time"], dtype=bool)
             unaligned = None
         else:
             continue
@@ -343,7 +348,7 @@ def _check_contradictions(pdf, raw, terms, spatial_dims, mask_var, on_contradict
 
 def combine_emission_pdf(
     raw,
-    exclude=("initial", "final", "mask"),
+    exclude=("initial", "final", "mask", "predictor_index", "time_bnds"),
     missing="neutral",
     on_contradiction="warn",
 ):
@@ -354,7 +359,7 @@ def combine_emission_pdf(
     raw : xarray.Dataset
         The emission terms (data variables not in ``exclude``).
     exclude : sequence of str
-        Variables that are not terms.
+        Variables that are not terms (default: ``initial``, ``final``, ``mask``, ``predictor_index``, ``time_bnds``: the index of a behaviour and the bounds of the time steps are never multiplied in, and are carried through).
     missing : {"neutral", "keep"}, default: "neutral"
         What to do with a time step without evidence for a term. ``"neutral"``
         gives it a constant factor first, see :func:`neutralize_missing_terms`, and
@@ -396,6 +401,13 @@ def combine_emission_pdf(
 
     if missing == "neutral":
         raw = neutralize_missing_terms(raw, exclude=exclude)
+    elif any(str(v).startswith("use_") for v in raw.variables):
+        warnings.warn(
+            "combine_emission_pdf: the use_<term> variables (the terms the segments do"
+            " not use) are ignored with missing='keep'; use missing='neutral'.",
+            UserWarning,
+            stacklevel=2,
+        )
     to_combine = [
         name for name in raw.data_vars if name not in exclude and not _is_flag(name)
     ]
@@ -423,4 +435,7 @@ def combine_emission_pdf(
     # would be read as the flags of the product, e.g. a ``has_pdf_temperature`` of the
     # temperature alone would neutralise the whole product in a later combine.
     normalized = normalized.drop_vars([c for c in normalized.coords if _is_flag(c)])
-    return xr.merge([raw[exclude], normalized])
+    merged = xr.merge([raw[exclude], normalized])
+    # selecting variables of ``raw`` brings its coordinates along, the flags of the
+    # terms among them (``has_*``, ``use_*``)
+    return merged.drop_vars([c for c in merged.variables if _is_flag(c)])

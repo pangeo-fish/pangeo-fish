@@ -41,6 +41,7 @@ class _Stopped(BaseException):
 
 ORDER = [
     "model_grid",
+    "segments",
     "diff",
     "emission",
     "bathy",
@@ -58,6 +59,7 @@ ORDER = [
 #: in the run (variables in the store, attributes, child groups relative to the run)
 OWNS = {
     "model_grid": ((), (), ("model_grid",)),
+    "segments": ((), (), ("segments",)),
     "diff": (("diff", "XE", "H0", "ocean_mask"), ("resampling_info",), ()),
     "emission": (("pdf_temperature", "has_pdf_temperature"), (), ()),
     "bathy": (("pdf_bathy", "has_pdf_bathy"), (), ()),
@@ -75,7 +77,11 @@ OWNS = {
         ("tide_method", "tide_model"),
         (),
     ),
-    "combined": (("pdf_combined", "predictor_index"), ("sources", "sigma_bounds"), ()),
+    "combined": (
+        ("pdf_combined", "predictor_index"),
+        ("sources", "sigma_bounds", "predictor_kinds"),
+        (),
+    ),
     "parameters": ((), ("parameters",), ()),
     "states": (("states",), (), ()),
     "tracks": ((), (), ("tracks", "tracks/mean")),  # the group and its one track
@@ -88,9 +94,10 @@ UNOWNED_GROUPS = ("sources/other",)
 
 #: the steps that go with each step (written by hand)
 GOES = {
-    "model_grid": set(ORDER),
-    "diff": set(ORDER) - {"model_grid"},
-    "emission": set(ORDER) - {"model_grid", "diff", "tide_source"},
+    "model_grid": set(ORDER) - {"segments"},
+    "segments": {"segments", "combined", "parameters", "states", "tracks"},
+    "diff": set(ORDER) - {"model_grid", "segments"},
+    "emission": set(ORDER) - {"model_grid", "segments", "diff", "tide_source"},
     "bathy": {"bathy", "combined", "parameters", "states", "tracks"},
     "acoustic": {"acoustic", "combined", "parameters", "states", "tracks"},
     "light": {"light", "combined", "parameters", "states", "tracks"},
@@ -141,6 +148,19 @@ def _write(run, node):
         name = {"bathy": "pdf_bathy", "acoustic": "acoustic", "light": "pdf_light"}
         ds = _healpix([name[node]]).assign_coords(_flag(f"has_pdf_{node}"))
         runstore.write_step(ds, run, node)
+    elif node == "segments":
+        from pangeo_fish import segments
+
+        segments.write_segments(
+            run,
+            pd.DataFrame(
+                {
+                    "start": pd.to_datetime(["2024-01-01"]),
+                    "end": pd.to_datetime(["2024-01-03"]),
+                    "kind": ["alive"],
+                }
+            ),
+        )
     elif node == "tide_source":
         other = pd.date_range("2024-01-01", periods=2, freq="1D")
         runstore.write_source(
@@ -155,6 +175,7 @@ def _write(run, node):
         ds = _healpix(["pdf", "initial", "final", "mask", "predictor_index"])
         ds.attrs["sources"] = ["pdf", "pdf_bathy"]
         ds.attrs["sigma_bounds"] = [1.0, 2.0]
+        ds.attrs["predictor_kinds"] = ["alive"]
         runstore.write_step(ds, run, "combined")
     elif node == "parameters":
         runstore.write_parameters(run, {"sigma": [0.1]})

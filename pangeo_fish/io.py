@@ -53,7 +53,10 @@ def open_tag(root, name, storage_options=None):
     Returns
     -------
     tag : xarray.DataTree
-        The opened tag with involved stations, acoustic tags, tag log and metadata
+        The opened tag with involved stations, acoustic tags, tag log and metadata.
+        An optional ``segments.csv`` of the tag folder becomes the group ``segments``
+        (validated, see :py:mod:`pangeo_fish.segments`); without the file, or with a
+        file that has a header only, there is no such group (and no warning).
     """
     if isinstance(root, str):
         if storage_options is None:
@@ -93,6 +96,14 @@ def open_tag(root, name, storage_options=None):
         if len(acoustic) > 0:
             mapping["acoustic"] = acoustic.to_xarray()
 
+    if mapper.dirfs.exists(f"{name}/segments.csv"):
+        from pangeo_fish.segments import read_segments, segments_to_dataset
+
+        with mapper.dirfs.open(f"{name}/segments.csv") as f:
+            segments = read_segments(f)
+        if len(segments) > 0:
+            mapping["segments"] = segments_to_dataset(segments)
+
     return xr.DataTree.from_dict(mapping)
 
 
@@ -126,7 +137,8 @@ def write_tag(tag, root, name, storage_options=None):
 
     Writes ``{name}/dst.csv``, ``{name}/tagging_events.csv`` and
     ``{name}/metadata.json`` (the attributes of the root node) under ``root``,
-    ``{name}/acoustic.csv`` if the tag has an ``acoustic`` node and
+    ``{name}/acoustic.csv`` if the tag has an ``acoustic`` node,
+    ``{name}/segments.csv`` if it has a ``segments`` node and
     ``stations.csv`` if it has a ``stations`` node (see ``docs/format.md``).
     Times are written as UTC.
 
@@ -172,6 +184,16 @@ def write_tag(tag, root, name, storage_options=None):
     if "stations" in tag.children:
         stations = tag["stations"].to_dataset().to_dataframe()
         _write_tag_csv(fs, "stations.csv", stations)
+
+    if "segments" in tag.children:
+        from pangeo_fish.segments import segments_from_dataset
+
+        segments = segments_from_dataset(tag["segments"].to_dataset())
+        segments = segments.assign(
+            start=_as_utc(segments["start"]), end=_as_utc(segments["end"])
+        )
+        with fs.open(f"{name}/segments.csv", "w") as f:
+            segments.to_csv(f, index=False, date_format=_TAG_TIME_FORMAT)
 
     with fs.open(f"{name}/metadata.json", "w") as f:
         json.dump(dict(tag.attrs), f, indent=2, default=str)

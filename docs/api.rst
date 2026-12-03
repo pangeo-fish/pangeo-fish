@@ -62,6 +62,26 @@ I/O
    tz_convert
 
 
+Behaviour Segments
+------------------
+
+.. currentmodule:: pangeo_fish.segments
+.. autosummary::
+   :toctree: generated
+
+   read_segments
+   segments_to_dataset
+   segments_from_dataset
+   step_intervals
+   predictor_index_from_segments
+   use_flags
+   apply_segment_evidence
+   movement_limits_from_segments
+   stamp_segments
+   write_segments
+   open_segments
+
+
 ETN Archival Data
 -----------------
 
