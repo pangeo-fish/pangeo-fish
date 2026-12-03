@@ -294,9 +294,16 @@ def test_tide_gauges_align_the_fes_array_by_zuniq(grid, leaves, river):
         coords={"station": ["s0", "s1"], "constituent": ["M2"]},
     )
     none = np.zeros(n, bool)
-    ref = li.tide_constants_with_gauges(base, g, st, grid, where=none, max_distance_m=1.0)
+    ref = li.tide_constants_with_gauges(
+        base, g, st, grid, where=none, max_distance_m=1.0
+    )
     rev = li.tide_constants_with_gauges(
-        base.isel(cells=slice(None, None, -1)), g, st, grid, where=none, max_distance_m=1.0
+        base.isel(cells=slice(None, None, -1)),
+        g,
+        st,
+        grid,
+        where=none,
+        max_distance_m=1.0,
     )
     np.testing.assert_array_equal(rev["zuniq"].values, leaves.zuniq)
     np.testing.assert_array_equal(th.as_complex(rev).values, th.as_complex(ref).values)
@@ -329,7 +336,9 @@ def test_all_stations_dropped_gives_nan_not_an_error(grid, leaves, river):
     base = th.harmonic_constants_dataset(np.ones((1, len(leaves))) + 0j, ["M2"], ids)
     where = river_leaves(leaves)
     with pytest.warns(RuntimeWarning):
-        tide = li.tide_constants_with_gauges(base, g, far, grid, where=where, max_distance_m=100.0)
+        tide = li.tide_constants_with_gauges(
+            base, g, far, grid, where=where, max_distance_m=100.0
+        )
     assert np.isnan(th.as_complex(tide).values[0][where & ~leaves.blocked]).all()
 
 
