@@ -137,7 +137,9 @@ def test_the_cache_holds_the_csr_objects_built_once(leaves, monkeypatch):
 
 
 def test_gather_returns_the_operator_tuple_and_none_picks_scipy(leaves):
-    assert isinstance(MixedWaterKernels(leaves, csr_backend="gather").matrix(SIGMA_KM), tuple)
+    assert isinstance(
+        MixedWaterKernels(leaves, csr_backend="gather").matrix(SIGMA_KM), tuple
+    )
     default = MixedWaterKernels(leaves)
     assert default.resolved_csr_backend == "scipy"
     assert default.matrix(SIGMA_KM).backend == "scipy"
@@ -165,4 +167,6 @@ def test_the_backend_is_recorded_in_the_run_parameters():
     )
     assert params["predictor_factory"]["kwargs"]["csr_backend"] == "gather"
     assert helpers._mixed_settings({"csr_backend": "None"}, 1)["csr_backend"] is None
-    assert helpers._mixed_settings({"csr_backend": "scipy"}, 1)["csr_backend"] == "scipy"
+    assert (
+        helpers._mixed_settings({"csr_backend": "scipy"}, 1)["csr_backend"] == "scipy"
+    )
