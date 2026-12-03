@@ -3169,11 +3169,20 @@ def _with_plain_limits(ds):
         plain = {}
         for i, entry in _read_movement_limits(limits).items():
             if "fixed_sigma_km_per_day" in entry:
-                plain[str(i)] = {"fixed_sigma_km_per_day": entry["fixed_sigma_km_per_day"]}
+                plain[str(i)] = {
+                    "fixed_sigma_km_per_day": entry["fixed_sigma_km_per_day"]
+                }
             else:
                 speed = entry["speed"].to("km / day").magnitude
                 plain[str(i)] = {"max_speed_km_per_day": float(speed)}
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError, pint.PintError):
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        pint.PintError,
+    ):
         return ds
     return ds.assign_attrs(sigma_bounds=plain)
 

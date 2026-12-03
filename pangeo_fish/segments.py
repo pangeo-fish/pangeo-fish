@@ -85,7 +85,9 @@ def _utc_naive(values, what):
     except (ValueError, TypeError) as err:
         raise SegmentsError(f"{what}: cannot read the times ({err})") from err
     if out.isna().any():
-        raise SegmentsError(f"{what}: missing or unreadable time in rows {_rows(out.isna())}")
+        raise SegmentsError(
+            f"{what}: missing or unreadable time in rows {_rows(out.isna())}"
+        )
     return out.dt.tz_convert(None).astype("datetime64[ns]")
 
 
@@ -169,7 +171,9 @@ def read_segments(source):
     df = _as_frame(source)
     unknown = [c for c in df.columns if c not in COLUMNS]
     if unknown:
-        raise SegmentsError(f"unknown columns {unknown}; known columns: {list(COLUMNS)}")
+        raise SegmentsError(
+            f"unknown columns {unknown}; known columns: {list(COLUMNS)}"
+        )
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         raise SegmentsError(f"missing required columns {missing}")
@@ -191,7 +195,9 @@ def read_segments(source):
             values = df[column]
             bad = values.notna() & ~(np.isfinite(values) & (values > 0))
             if bad.any():
-                raise SegmentsError(f"{column} must be a finite number above 0, rows {_rows(bad)}")
+                raise SegmentsError(
+                    f"{column} must be a finite number above 0, rows {_rows(bad)}"
+                )
     if set(_FLOAT_COLUMNS) <= set(df.columns):
         bad = df[_FLOAT_COLUMNS[0]].notna() & df[_FLOAT_COLUMNS[1]].notna()
         if bad.any():
@@ -203,7 +209,9 @@ def read_segments(source):
             df[column] = df[column].where(df[column].notna(), "").astype(str)
     if "evidence" in df:
         names = df["evidence"].map(_parse_evidence)
-        unknown = sorted({n for ns in names for n in ns if not _is_term_name(n) and n != NONE})
+        unknown = sorted(
+            {n for ns in names for n in ns if not _is_term_name(n) and n != NONE}
+        )
         if unknown:
             raise SegmentsError(
                 f"unknown evidence names {unknown}; valid names: {list(TERMS)} "
@@ -218,7 +226,9 @@ def read_segments(source):
             )
         bad = names.map(lambda ns: NONE in ns and len(ns) > 1)
         if bad.any():
-            raise SegmentsError(f"{NONE!r} cannot be combined with other names, rows {_rows(bad)}")
+            raise SegmentsError(
+                f"{NONE!r} cannot be combined with other names, rows {_rows(bad)}"
+            )
         df["evidence"] = names.map("+".join)
 
     bad = df["start"] >= df["end"]
@@ -314,16 +324,22 @@ def step_intervals(time, time_bnds=None, step_label="start"):
     if time_bnds is not None:
         bnds = np.asarray(time_bnds)
         if bnds.shape != (t.size, 2):
-            raise SegmentsError(f"time_bnds must have shape ({t.size}, 2), got {bnds.shape}")
+            raise SegmentsError(
+                f"time_bnds must have shape ({t.size}, 2), got {bnds.shape}"
+            )
         a, b = _naive(bnds[:, 0]), _naive(bnds[:, 1])
         if (a >= b).any():
             raise SegmentsError("time_bnds: each step must start before it ends")
         return a, b
     if t.size < 2:
-        raise SegmentsError("the time step cannot be inferred from a single time: give time_bnds")
+        raise SegmentsError(
+            "the time step cannot be inferred from a single time: give time_bnds"
+        )
     steps = np.diff(t)
     if (steps != steps[0]).any() or steps[0] <= np.timedelta64(0, "ns"):
-        raise SegmentsError("the time axis is not regular and increasing: give time_bnds")
+        raise SegmentsError(
+            "the time axis is not regular and increasing: give time_bnds"
+        )
     dt = steps[0]
     if step_label == "start":
         return t, t + dt
@@ -478,7 +494,9 @@ def predictor_index_from_segments(
             raise SegmentsError(f"kinds has duplicates: {kinds}")
         absent = [k for k in present if k not in kinds]
         if absent:
-            raise SegmentsError(f"kinds {absent} are used by the segments but not in kinds {kinds}")
+            raise SegmentsError(
+                f"kinds {absent} are used by the segments but not in kinds {kinds}"
+            )
     index = np.array([kinds.index(k) for k in labels], dtype=np.int32)
     out = xr.DataArray(
         index, dims="time", coords={"time": np.asarray(time)}, name="predictor_index"
@@ -491,7 +509,9 @@ def _use_name(term):
     return "use_" + _flag_name(TERMS.get(term, term))[len("has_") :]
 
 
-def use_flags(time, segments, terms, outside=None, *, time_bnds=None, step_label="start"):
+def use_flags(
+    time, segments, terms, outside=None, *, time_bnds=None, step_label="start"
+):
     """Whether the segments use each term, as ``use_<suffix>`` variables on ``time``.
 
     ``use_<suffix>`` pairs with the producer's ``has_<suffix>``
@@ -530,7 +550,10 @@ def use_flags(time, segments, terms, outside=None, *, time_bnds=None, step_label
     per_step, _ = _rows_per_step(time, segments, time_bnds, step_label, outside, None)
     use = {}
     for term in terms:
-        value = [all(r["used"] is None or term in r["used"] for r in rows) for rows in per_step]
+        value = [
+            all(r["used"] is None or term in r["used"] for r in rows)
+            for rows in per_step
+        ]
         use[_use_name(term)] = ("time", np.array(value, dtype=np.int8))
     return xr.Dataset(use, coords={"time": np.asarray(time)})
 
@@ -634,7 +657,9 @@ def _check_named(variables, segments):
     """
     restricted = any(_used(e) is not None for e in segments["evidence"])
     named = {n for e in segments["evidence"] for n in (_used(e) or ())}
-    lost = [v for v in variables if v not in _VAR_TO_TERM and v not in named and restricted]
+    lost = [
+        v for v in variables if v not in _VAR_TO_TERM and v not in named and restricted
+    ]
     if lost:
         raise SegmentsError(
             f"the term(s) {lost} of the dataset have no canonical name and no segment"
@@ -733,7 +758,9 @@ def stamp_segments(
     )
     out = combined.assign(predictor_index=index)
     attrs = {"predictor_kinds": kinds, **recorded}
-    limits = movement_limits_from_segments(segments, kinds, default_max_speed_km_per_day)
+    limits = movement_limits_from_segments(
+        segments, kinds, default_max_speed_km_per_day
+    )
     if limits is not None:
         attrs["sigma_bounds"] = limits
     return out.assign_attrs(attrs)

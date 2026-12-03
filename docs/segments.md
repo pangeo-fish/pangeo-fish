@@ -1,6 +1,6 @@
 # Behaviour segments
 
-A *segment* is a stretch of time of one tag with one behaviour (`alive`, `seabed`, `surface_drift`, `out_of_water`, ...).
+A _segment_ is a stretch of time of one tag with one behaviour (`alive`, `seabed`, `surface_drift`, `out_of_water`, ...).
 Segments are facts about the tag, like the tagging events: they are written in `segments.csv` in the tag folder, `open_tag` reads them into the group `segments` of the tag, and a run stores a copy of the table it used (`write_segments`), so that the run keeps what it used even if the tag file changes later.
 Detectors that suggest segments are separate from this table: it only holds the decision.
 
@@ -8,14 +8,14 @@ Detectors that suggest segments are separate from this table: it only holds the 
 
 One row per segment.
 
-| column | required | content |
-| --- | --- | --- |
-| `start`, `end` | yes | UTC timestamps. A segment covers `[start, end)`. Times without a time zone are read as UTC. |
-| `kind` | yes | The behaviour, a non-empty string. Kinds are case-sensitive (`Alive` and `alive` are two kinds). All the segments of a kind share one `predictor_index` value, hence one sigma (the index is per kind, as with `single_behav=True` of `optimize_pdf`). |
-| `evidence` | no | The emission terms that carry information in the segment, canonical names joined by `+`: `temperature`, `bathy`, `tide`, `acoustic`, `light`; or the name of any term variable of the dataset (`pdf_wave`). `none`: no term is used. An empty cell (and only an empty cell): every term is used. `seabed_depth` is reserved for a future term (the tag lies on the seabed, so the depth of the seafloor is the depth of the tag): naming it is an error ("reserved, not implemented yet"). |
-| `max_speed_km_per_day` | no | The upper bound of the movement of the behaviour, a speed in km per day. It is the `maximum_speed` of `optimize_pdf`: the upper bound of sigma of the behaviour is this speed times the time step times `adjustment_factor`. It must be above 0, and the resulting bound must not be below `sigma_min` (the error names the kind). |
-| `fixed_sigma_km_per_day` | no | Instead of a bound: the sigma of the behaviour, held fixed. A *diffusion scale* with the convention of `sigma_km_per_day` of the run parameters: the sigma of a time step is `fixed_sigma_km_per_day * sqrt(step / 1 day)`, so the tag file does not depend on the time step of the HMM (0.64 km per daily step is `0.64`). `optimize_pdf` does not search it (joint and independent fits) and records the sigma per step in `params["fixed_sigma"]`; on mixed grids it must not exceed `max_step_km`. Not together with `max_speed_km_per_day` in the same row. |
-| `reason`, `source` | no | Free text: why, and who or which detector (with its parameters) proposed it. |
+| column                   | required | content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `start`, `end`           | yes      | UTC timestamps. A segment covers `[start, end)`. Times without a time zone are read as UTC.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `kind`                   | yes      | The behaviour, a non-empty string. Kinds are case-sensitive (`Alive` and `alive` are two kinds). All the segments of a kind share one `predictor_index` value, hence one sigma (the index is per kind, as with `single_behav=True` of `optimize_pdf`).                                                                                                                                                                                                                                                                                                           |
+| `evidence`               | no       | The emission terms that carry information in the segment, canonical names joined by `+`: `temperature`, `bathy`, `tide`, `acoustic`, `light`; or the name of any term variable of the dataset (`pdf_wave`). `none`: no term is used. An empty cell (and only an empty cell): every term is used. `seabed_depth` is reserved for a future term (the tag lies on the seabed, so the depth of the seafloor is the depth of the tag): naming it is an error ("reserved, not implemented yet").                                                                       |
+| `max_speed_km_per_day`   | no       | The upper bound of the movement of the behaviour, a speed in km per day. It is the `maximum_speed` of `optimize_pdf`: the upper bound of sigma of the behaviour is this speed times the time step times `adjustment_factor`. It must be above 0, and the resulting bound must not be below `sigma_min` (the error names the kind).                                                                                                                                                                                                                               |
+| `fixed_sigma_km_per_day` | no       | Instead of a bound: the sigma of the behaviour, held fixed. A _diffusion scale_ with the convention of `sigma_km_per_day` of the run parameters: the sigma of a time step is `fixed_sigma_km_per_day * sqrt(step / 1 day)`, so the tag file does not depend on the time step of the HMM (0.64 km per daily step is `0.64`). `optimize_pdf` does not search it (joint and independent fits) and records the sigma per step in `params["fixed_sigma"]`; on mixed grids it must not exceed `max_step_km`. Not together with `max_speed_km_per_day` in the same row. |
+| `reason`, `source`       | no       | Free text: why, and who or which detector (with its parameters) proposed it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 Times may mix precisions in one column (`2022-06-01` and `2022-06-03T12:00`). `read_segments` accepts a path, a file, a `DataFrame`, a `Dataset` or a node of a tag (`read_segments(tag["segments"])`), and refuses a table that is not valid: unknown columns, empty kinds, `start >= end`, rows not sorted by `start`, overlapping segments (a segment may start exactly where the previous one ends), unknown evidence names (the error lists the valid ones), `none` together with other names, a speed or sigma that is not above 0, and different limits for segments of the same kind.
 A `segments.csv` with a header only, or an empty file, gives no `segments` group.
@@ -24,15 +24,15 @@ A `segments.csv` with a header only, or an empty file, gives no `segments` group
 
 A step of the HMM is an interval, not an instant. The steps are the intervals `time_bnds` when the dataset has them; otherwise they are inferred from a regular time axis with `step_label`:
 
-* `"start"` (default): the label is the start of the step, `[t, t + dt)`;
-* `"center"`: `[t - dt/2, t + dt/2)`: daily means labelled 12:00 are `"center"`, so that the step labelled 2022-06-02 12:00 is the whole day of the 2nd;
-* `"end"`: `[t - dt, t)`.
+- `"start"` (default): the label is the start of the step, `[t, t + dt)`;
+- `"center"`: `[t - dt/2, t + dt/2)`: daily means labelled 12:00 are `"center"`, so that the step labelled 2022-06-02 12:00 is the whole day of the 2nd;
+- `"end"`: `[t - dt, t)`.
 
 A step may overlap several segments. Then
 
-* a term is used in the step only if every overlapping segment uses it;
-* the `predictor_index` of the step is the kind of the overlapping segment with the largest ceiling of sigma *per time step*: `max_speed_km_per_day * step * adjustment_factor` (as `optimize_pdf` computes its upper bound; pass the same `adjustment_factor` to `stamp_segments`) against the per-step fixed sigma `fixed_sigma_km_per_day * sqrt(step / 1 day)`; a kind without limit uses `default_max_speed_km_per_day` if given and is otherwise unbounded; ties go to the first segment of the table;
-* a step partly outside every segment is decided by the part that overlaps; a step wholly outside is an error, unless `outside="<kind>"` is given: the evidence and limits of that kind of the table are used if it appears there, otherwise every term and `default_max_speed_km_per_day`.
+- a term is used in the step only if every overlapping segment uses it;
+- the `predictor_index` of the step is the kind of the overlapping segment with the largest ceiling of sigma _per time step_: `max_speed_km_per_day * step * adjustment_factor` (as `optimize_pdf` computes its upper bound; pass the same `adjustment_factor` to `stamp_segments`) against the per-step fixed sigma `fixed_sigma_km_per_day * sqrt(step / 1 day)`; a kind without limit uses `default_max_speed_km_per_day` if given and is otherwise unbounded; ties go to the first segment of the table;
+- a step partly outside every segment is decided by the part that overlaps; a step wholly outside is an error, unless `outside="<kind>"` is given: the evidence and limits of that kind of the table are used if it appears there, otherwise every term and `default_max_speed_km_per_day`.
 
 ## The order of the operations
 
@@ -40,7 +40,12 @@ The flags come **before** the terms are multiplied; `predictor_index`, the kinds
 
 ```python
 from pangeo_fish import segments
-from pangeo_fish.helpers import normalize_pdf, optimize_pdf, compute_states, decode_trajectories
+from pangeo_fish.helpers import (
+    normalize_pdf,
+    optimize_pdf,
+    compute_states,
+    decode_trajectories,
+)
 from pangeo_fish import runstore
 
 table = segments.read_segments(tag["segments"])
@@ -63,9 +68,9 @@ states = compute_states(target_root=run, chunks=chunks)
 tracks = decode_trajectories(target_root=run, chunks=chunks)
 ```
 
-* `apply_segment_evidence(ds, segments)`: adds one variable `use_<suffix>` on `time` for each term whose producer flag is `has_<suffix>` (`use_pdf_temperature`, `use_pdf_bathy`, `use_pdf_tide`, `use_pdf_acoustic`, ...): 1 where every segment overlapping the step lists the term in `evidence`, 0 where not. The producers' `has_*` flags are not touched: they stay pure data flags (they still show a misaligned time axis, and a stored flag never carries a segment decision). The combination uses a term where `has * use` is 1: a step with data outside the segment's evidence is neutral; a step inside the evidence without data is neutral; both: the term is used. `use_*` variables are never terms, are not carried on in the combined product, and `max_missing_fraction` counts only the steps where `use` is 1, so a tide used in a short seabed segment is not refused. Without an `evidence` column the dataset is returned unchanged (every term is used). `use_flags` makes the same variables from a time axis alone. A term without a canonical name (`pdf_wave`) must be named in some row of the `evidence` column when the table restricts terms, else `apply_segment_evidence` raises (the table does not say where to use it; or pass `terms=[...]` to leave it out): it is never multiplied in silently, in a `none` segment for example. The step intervals used are recorded in the attributes `segment_step_label`, `segment_time_bnds` and `segment_outside`, and `stamp_segments` refuses other values. With `missing="keep"` the `use_*` variables are ignored, with a warning. An acoustic term without its `has_pdf_acoustic` still honours `use_pdf_acoustic`.
-* `time_bnds` (a variable or a coordinate on `time` and `bnds`) is never multiplied in and is carried through `combine_emission_pdf` and `normalize_pdf`; `optimize_pdf`, `compute_states` and `decode_trajectories` set it aside for the HMM.
-* `stamp_segments(combined, segments)`: adds the variable `predictor_index` and the attributes `predictor_kinds` (the kind of each index value, order of first appearance unless `kinds=` is given) and `sigma_bounds` (`movement_limits_from_segments`).
+- `apply_segment_evidence(ds, segments)`: adds one variable `use_<suffix>` on `time` for each term whose producer flag is `has_<suffix>` (`use_pdf_temperature`, `use_pdf_bathy`, `use_pdf_tide`, `use_pdf_acoustic`, ...): 1 where every segment overlapping the step lists the term in `evidence`, 0 where not. The producers' `has_*` flags are not touched: they stay pure data flags (they still show a misaligned time axis, and a stored flag never carries a segment decision). The combination uses a term where `has * use` is 1: a step with data outside the segment's evidence is neutral; a step inside the evidence without data is neutral; both: the term is used. `use_*` variables are never terms, are not carried on in the combined product, and `max_missing_fraction` counts only the steps where `use` is 1, so a tide used in a short seabed segment is not refused. Without an `evidence` column the dataset is returned unchanged (every term is used). `use_flags` makes the same variables from a time axis alone. A term without a canonical name (`pdf_wave`) must be named in some row of the `evidence` column when the table restricts terms, else `apply_segment_evidence` raises (the table does not say where to use it; or pass `terms=[...]` to leave it out): it is never multiplied in silently, in a `none` segment for example. The step intervals used are recorded in the attributes `segment_step_label`, `segment_time_bnds` and `segment_outside`, and `stamp_segments` refuses other values. With `missing="keep"` the `use_*` variables are ignored, with a warning. An acoustic term without its `has_pdf_acoustic` still honours `use_pdf_acoustic`.
+- `time_bnds` (a variable or a coordinate on `time` and `bnds`) is never multiplied in and is carried through `combine_emission_pdf` and `normalize_pdf`; `optimize_pdf`, `compute_states` and `decode_trajectories` set it aside for the HMM.
+- `stamp_segments(combined, segments)`: adds the variable `predictor_index` and the attributes `predictor_kinds` (the kind of each index value, order of first appearance unless `kinds=` is given) and `sigma_bounds` (`movement_limits_from_segments`).
 
 ## In a run
 

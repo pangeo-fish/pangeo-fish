@@ -211,7 +211,9 @@ class EagerBoundsSearch:
         if self.sigma_bounds is None:
             return
         predictor_values = [
-            v for v in np.asarray(predictor_values).tolist() if v not in self.fixed_sigma
+            v
+            for v in np.asarray(predictor_values).tolist()
+            if v not in self.fixed_sigma
         ]
         missing = sorted(
             set(np.asarray(predictor_values).tolist()) - set(self.sigma_bounds)
