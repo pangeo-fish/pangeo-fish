@@ -56,7 +56,9 @@ class LeafSet:
     wet_fraction : numpy.ndarray of float64 or None
         The share of each leaf that is water, in ``(0, 1]``.
     contacts : tuple of numpy.ndarray or None
-        Pairs of leaf positions joined by water, as ``(first, second)``.
+        Pairs of leaf positions joined by water, as ``(first, second)``. ``None``
+        means no contact information (the library uses the geometric adjacency);
+        two empty arrays mean explicitly no contact (no water joins any two leaves).
     ellipsoid : str
         ``"WGS84"`` or ``"sphere"``.
     lon, lat : numpy.ndarray of float64
@@ -162,19 +164,20 @@ def _read_contacts(ds, zuniq):
             f"{_CONTACT_NAMES[0]} and {_CONTACT_NAMES[1]} go together: only"
             f" {_CONTACT_NAMES[present.index(True)]} is present"
         )
+    if ds[_CONTACT_NAMES[0]].size != ds[_CONTACT_NAMES[1]].size:
+        raise ValueError(
+            f"{_CONTACT_NAMES[0]} and {_CONTACT_NAMES[1]} must have the same length"
+        )
     positions = []
     for name in _CONTACT_NAMES:
-        if ds[name].size == 0:
-            raise ValueError(
-                f"{name} is empty: an empty contact list would remove every edge"
-                " of the graph. Remove water_contact_from and water_contact_to to"
-                " let the library use the geometric contacts."
-            )
         var = ds[name]
         if var.dims != ("water_contacts",):
             raise ValueError(
                 f"{name} must be on the dimension 'water_contacts', got {var.dims}"
             )
+        if var.size == 0:  # explicitly no contact: no edge at all
+            positions.append(np.empty(0, dtype="int64"))
+            continue
         ids = _as_uint64(var.values, name)
         pos = np.searchsorted(zuniq, ids)
         known = pos < zuniq.size
@@ -225,8 +228,8 @@ def read_leaf_set(ds: xr.Dataset, *, ellipsoid: str | None = None) -> LeafSet:
         ``cells``, has ids that cannot be decoded, is not strictly ascending
         (the message names the first violation), if ``cell_ids`` or ``cell_level``
         are present (a fixed-level grid), or if ``mask``, ``wet_fraction`` or the
-        contacts are not as described above (an empty contact list, or a contact
-        from a leaf to itself, is refused).
+        contacts are not as described above (a contact from a leaf to itself is
+        refused; two zero-length contact variables are valid and mean no contact).
 
     Notes
     -----

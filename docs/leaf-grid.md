@@ -1,0 +1,69 @@
+# Building a mixed-level grid for a study
+
+A mixed-level grid covers the region with HEALPix cells ("leaves") of different levels: coarse in the open sea, fine along the coast and in rivers. `pangeo_fish.leaf_grid.build_leaf_set` builds it, so a study does not have to.
+
+It holds no grid algorithm. The optimal tree, the rules, the 2:1 balance, the aggregation of depth, the water shares, the water contacts and the water component are `healpix-analyse` functions (branch `FISH`); the cells of a box and the centres come from `healpix-geo`. The ellipsoid is always `"WGS84"` and is passed to every call. The movement on the grid is chosen with `conv_method="HealpixAnalyseMixedConv"` (see {doc}`choosing-conv-method`).
+
+## Example
+
+```python
+import numpy as np
+import shapely
+import xarray as xr
+
+from pangeo_fish import storage
+from pangeo_fish.leaf_grid import build_leaf_set
+from pangeo_fish.mixed import read_leaf_set
+
+# depth in metres, positive down, on HEALPix level 13 (cell_ids carry the level)
+depth = xr.DataArray(
+    values, dims="cells", coords={"cell_ids": ("cells", ids, {"level": 13})}
+)
+# water polygons in lon/lat degrees: the estuary and the river
+water = [estuary, river]  # shapely geometries
+
+grid = build_leaf_set(
+    region=(3.0, 51.1, 3.4, 51.4),  # lon_min, lat_min, lon_max, lat_max
+    min_level=10,
+    max_level=13,
+    depth=depth,
+    penalty=1e3,  # price of one leaf, see below
+    coast_level=13,  # leaves that are partly water go down to level 13
+    polygons=water,
+    keep_component_at=(3.1, 51.25),  # keep the water connected to the release point
+    depth_thresholds={"deeper_50": 50.0},
+)
+storage.write_healpix_zarr(grid, "grid.zarr")
+leaves = read_leaf_set(storage.open_healpix_zarr("grid.zarr"))
+```
+
+`depth` can also be a latitude/longitude raster (2-d, with 1-d `longitude` and `latitude`). Without `polygons`, the water of a leaf is the share of cells with a depth above `land_depth`.
+
+## How the leaves are chosen
+
+1. The cells of `region` at `min_level` are the start (or give `region_cells`, NESTED ids).
+2. With `depth`, the optimal tree minimises `sum(cost) + penalty * n_leaves`, where the cost of a cell is the squared error of the depth in it (variance times the number of source cells, so that it adds up over area). `penalty` is in that unit: a leaf where the depth varies by about `s` m over `n` source cells costs `s**2 * n`. A larger `penalty` gives fewer, coarser leaves.
+3. `force=(cells, cell_level, level)`, `split=rule` and `coast_level` refine further (for example along a river).
+4. The set is balanced 2:1, so that it is valid for the movement operator.
+
+## The result
+
+A dataset on `cells`, with `zuniq` ascending (`ellipsoid="WGS84"`) and:
+
+| Variable                                                                                         | Content                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `longitude`, `latitude` (coordinates)                                                            | leaf centres on WGS84                                                                                                                                                                                                                                                                                                                                                                      |
+| `level` (coordinate)                                                                             | HEALPix level of the leaf                                                                                                                                                                                                                                                                                                                                                                  |
+| `mask`                                                                                           | `True` for a water leaf; land leaves stay in the set as blocked (`drop_land=True` removes them)                                                                                                                                                                                                                                                                                            |
+| `wet_fraction`                                                                                   | share of the leaf that is water, in `(0, 1]`; 1 on land leaves, as `read_leaf_set` asks                                                                                                                                                                                                                                                                                                    |
+| `leaf_area` (coordinate)                                                                         | area on WGS84, in m²                                                                                                                                                                                                                                                                                                                                                                       |
+| `water_contact_from`, `water_contact_to`                                                         | with `polygons` (always written, possibly of length 0): pairs of leaves (zuniq ids, dimension `water_contacts`) that water joins, so a river narrower than a leaf links only the leaves it crosses. Length 0 means that no water joins two leaves (two ponds in neighbouring leaves stay apart); without `polygons` the variables are absent and the movement uses the geometric adjacency |
+| `depth_mean`, `depth_std`, `depth_min`, `depth_max`, `depth_count`, `depth_<name>` (coordinates) | statistics of the water cells of each leaf, and the share deeper than each threshold                                                                                                                                                                                                                                                                                                       |
+
+The attribute `leaf_grid` holds the parameters (JSON), so a run says how its grid was made. Only `mask`, `wet_fraction` and the contacts are read by `read_leaf_set`. `wet_fraction` and the contacts describe the grid: `combine_emission_pdf` never multiplies them into the emission. The depth statistics, `level` and `leaf_area` are coordinates of `cells`, so `xr.merge([emission, grid])` never turns them into likelihood terms, whatever their names.
+
+The water mask and the depth availability are separate. A water leaf can have `depth_count == 0` (`depth_mean` NaN): a river leaf narrower than a depth pixel is water by the polygons and has no valid depth cell (on the Scheldt with OSM water and GEBCO 2024, 2,173 of 4,043 water leaves). This is expected; the depth of such leaves is filled by a later step, and nothing in `build_leaf_set` needs a depth on every water leaf.
+
+`penalty=0` is valid (the finest tree the cost allows); `penalty` must be finite and >= 0. `polygons` may be a generator: it is read once.
+
+`shapely` is needed for `polygons` only. A sphere grid is not accepted.

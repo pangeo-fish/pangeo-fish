@@ -387,3 +387,18 @@ HEALPix Zarr stores
    grid_attrs
    with_grid_attrs
    with_cf_attrs
+
+Mixed-level grid
+----------------
+.. currentmodule:: pangeo_fish.leaf_grid
+.. autosummary::
+   :toctree: generated
+
+   build_leaf_set
+
+.. currentmodule:: pangeo_fish.mixed
+.. autosummary::
+   :toctree: generated
+
+   read_leaf_set
+   check_same_leaves

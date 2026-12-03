@@ -69,7 +69,7 @@ from pangeo_fish.mixed import (
     read_leaf_set,
     stuck_leaves,
 )
-from pangeo_fish.pdf import combine_emission_pdf, normal
+from pangeo_fish.pdf import DEFAULT_EXCLUDE, combine_emission_pdf, normal
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
     SIGMA_UNITS,
@@ -2239,7 +2239,7 @@ def normalize_pdf(
     chunks: dict,
     dims=None,
     plot=False,
-    exclude=("initial", "final", "mask", "predictor_index", "time_bnds"),
+    exclude=DEFAULT_EXCLUDE,
     excluded_pdf=None,
     missing="neutral",
     on_contradiction="warn",
