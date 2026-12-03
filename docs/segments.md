@@ -103,9 +103,9 @@ currents = cm.open_dataset(
     minimum_latitude=44, maximum_latitude=52,
     start_datetime="2025-06-01", end_datetime="2025-06-30",
 )
-r = max_current_speed(currents, depth_range=(0, 100), quantile=0.99)
-bounds = drift_bounds(r["quantile_km_per_day"], alive_max_km_per_day=60.0)
+r = max_current_speed(currents, depth_range=(0, 100))
+bounds = drift_bounds(r["max_km_per_day"], alive_max_km_per_day=60.0)
 # {"drift": v, "carcass_drift": v, "weakened": v + 20.0}
 ```
 
-The result also gives where and when the maximum occurs (`where`), the depth range used, and the numbers of values, cells and times. The surface layers carry the fastest currents, so `depth_range` matters; use a high `quantile` (0.99) to avoid single-cell spikes (at a river mouth or a strait, for example) and keep the maximum for the record. `region` is a box, a shapely polygon or a boolean mask. The reduction is lazy and dask friendly.
+The result also gives where and when the maximum occurs (`where`), the depth range used, and the numbers of values, cells and times. The surface layers carry the fastest currents, so `depth_range` matters; the bound is the maximum (`r["max_km_per_day"]`): a bound below the true maximum would make the fastest currents infeasible. `quantile=0.99` is only an optional diagnostic (it shows whether the maximum is a single-cell spike, at a river mouth or a strait for example), not the bound. `depth_range` is positive down and a negative (elevation) depth coordinate is refused; a box that crosses the antimeridian has `lon_min > lon_max`. `region` is a box, a shapely polygon or a boolean mask. The reduction is dask friendly: the maximum is computed first as a number, then compared chunk by chunk, so the speeds are never held whole in memory.
