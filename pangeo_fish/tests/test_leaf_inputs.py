@@ -16,6 +16,7 @@ import xarray as xr
 
 from pangeo_fish import leaf_inputs as li
 from pangeo_fish import tide_healpix as th
+from pangeo_fish.dggs import MissingEllipsoidWarning
 from pangeo_fish.leaf_grid import build_leaf_set
 from pangeo_fish.mixed import read_leaf_set
 from pangeo_fish.tests.test_leaf_grid import (
@@ -44,7 +45,7 @@ def field_on(level, values_of, name="cells", bbox=BBOX):
     return xr.DataArray(
         values_of(lon, lat),
         dims=name,
-        coords={"cell_ids": (name, ids, {"level": level})},
+        coords={"cell_ids": (name, ids, {"level": level, "ellipsoid": "WGS84"})},
     )
 
 
@@ -236,7 +237,7 @@ def test_gebco_tiles_read_only_needed_cells(tmp_path, depth, grid, leaves, monke
         xr.DataArray(
             np.nan_to_num(dv),
             dims="cells",
-            coords={"cell_ids": ("cells", ids, {"level": SOURCE_LEVEL})},
+            coords={"cell_ids": ("cells", ids, {"level": SOURCE_LEVEL, "ellipsoid": "WGS84"})},
         ),
         grid,
         fill=None,
@@ -281,7 +282,7 @@ def model():
         dims=("time", "cells"),
         coords={
             "time": pd.date_range("2020-01-01", periods=3),
-            "cell_ids": ("cells", ids, {"level": MODEL_LEVEL}),
+            "cell_ids": ("cells", ids, {"level": MODEL_LEVEL, "ellipsoid": "WGS84"}),
         },
         attrs={"units": "K", "long_name": "diff"},
         name="diff",
@@ -368,31 +369,34 @@ def test_diff_valid_transposed_all_missing_and_time_blocks(model, grid):
     ct = li.diff_on_leaves(model.transpose("cells", "time"), grid, max_distance_m=30e3, valid=ok.T)
     ref_valid = li.diff_on_leaves(model, grid, max_distance_m=30e3, valid=ok)
     np.testing.assert_array_equal(ct.values, ref_valid.values)
-    # (b) an all-missing step (nearest or parent): NaN and the documented warning
+    # (b) a step without any observation (all NaN): NaN, and not counted as a leaf
+    #     without value (no warning from it)
     empty = model.copy(deep=True)
     empty[1] = np.nan
+    n_evidence = li.diff_on_leaves(
+        model.isel(time=[0, 2]), grid, max_distance_m=30e3, rule="nearest"
+    )
     for rule in ("nearest", "parent"):
-        with pytest.warns(RuntimeWarning, match="no model value"):
-            out = li.diff_on_leaves(empty, grid, max_distance_m=30e3, rule=rule)
+        out = li.diff_on_leaves(empty, grid, max_distance_m=30e3, rule=rule)
         assert np.isnan(out.values[1]).all() and np.isfinite(out.values[0]).any()
-        assert out.attrs["n_water_leaves_without_value"] > 0
+        assert out.attrs["n_water_leaves_without_value"] == (
+            n_evidence.attrs["n_water_leaves_without_value"] if rule == "nearest" else 0
+        )
     all_nan = model * np.nan
-    with pytest.warns(RuntimeWarning, match="no model value"):
-        out = li.diff_on_leaves(all_nan, grid, max_distance_m=30e3, rule="nearest")
-    assert np.isnan(out.values).all()
+    out = li.diff_on_leaves(all_nan, grid, max_distance_m=30e3, rule="nearest")
+    assert np.isnan(out.values).all() and out.attrs["n_water_leaves_without_value"] == 0
     # (c) blocks along time, lazy input: same result, same count, with distance
     lazy = model.chunk({"time": 1})
-    with pytest.warns(RuntimeWarning):
-        one, d1 = li.diff_on_leaves(
-            empty.chunk({"time": 1}),
-            grid,
-            max_distance_m=30e3,
-            time_chunk=1,
-            return_distance=True,
-        )
-        full, d3 = li.diff_on_leaves(
-            empty, grid, max_distance_m=30e3, time_chunk=None, return_distance=True
-        )
+    one, d1 = li.diff_on_leaves(
+        empty.chunk({"time": 1}),
+        grid,
+        max_distance_m=30e3,
+        time_chunk=1,
+        return_distance=True,
+    )
+    full, d3 = li.diff_on_leaves(
+        empty, grid, max_distance_m=30e3, time_chunk=None, return_distance=True
+    )
     np.testing.assert_array_equal(one.values, full.values)
     np.testing.assert_array_equal(d1.values, d3.values)
     assert one.attrs == full.attrs
@@ -650,7 +654,9 @@ def test_gebco_tile_without_cell_ids_is_an_error_not_a_warning(tmp_path, depth, 
 def _as_ring(da, level):
     ids = da["cell_ids"].values.astype("uint64")
     ring = healpix_geo.nested.to_ring(ids, level).astype("int64")
-    out = da.assign_coords(cell_ids=("cells", ring, {"level": level, "indexing_scheme": "ring"}))
+    out = da.assign_coords(
+        cell_ids=("cells", ring, {"level": level, "indexing_scheme": "ring", "ellipsoid": "WGS84"})
+    )
     return out
 
 
@@ -665,7 +671,11 @@ def test_ring_ids_give_the_same_leaf_outputs_as_nested(depth, model, grid):
     out_r = li.diff_on_leaves(ring_model, grid, max_distance_m=30e3)
     np.testing.assert_array_equal(out_n.values, out_r.values)
     bad = depth.assign_coords(
-        cell_ids=("cells", depth["cell_ids"].values, {"level": 13, "indexing_scheme": "zuniq"})
+        cell_ids=(
+            "cells",
+            depth["cell_ids"].values,
+            {"level": 13, "indexing_scheme": "zuniq", "ellipsoid": "WGS84"},
+        )
     )
     with pytest.raises(ValueError, match="NESTED or RING"):
         li.depth_on_leaves(bad, grid)
@@ -713,3 +723,112 @@ def test_fill_is_linear_along_a_narrow_river_across_a_level_change():
     seg = np.hypot(np.diff(lo) * np.cos(np.radians(la[:-1])), np.diff(la))
     x = np.r_[0.0, np.cumsum(seg)] / seg.sum()
     np.testing.assert_allclose(out, x, atol=0.04)
+
+
+# ----------------------------------------------------------------------------
+# review findings: ellipsoid of the inputs, alignment by id
+# ----------------------------------------------------------------------------
+
+
+def _relabel(da, **attrs):
+    out = da.copy()
+    out["cell_ids"].attrs = {**out["cell_ids"].attrs, **attrs}
+    return out
+
+
+def test_depth_and_diff_on_another_ellipsoid_raise(depth, model, grid):
+    with pytest.raises(ValueError, match="ellipsoid"):
+        li.depth_on_leaves(_relabel(depth, ellipsoid="sphere"), grid)
+    with pytest.raises(ValueError, match="ellipsoid"):
+        li.diff_on_leaves(_relabel(model, ellipsoid="sphere"), grid, max_distance_m=30e3)
+    # the same ellipsoid, given as a dict, is fine
+    li.depth_on_leaves(_relabel(depth, ellipsoid={"name": "WGS84"}), grid)
+    # not recorded: read as WGS84 with the package warning
+    bare = depth.copy()
+    bare["cell_ids"].attrs = {"level": SOURCE_LEVEL}
+    with pytest.warns(MissingEllipsoidWarning, match="not recorded"):
+        got = li.depth_on_leaves(bare, grid)
+    np.testing.assert_array_equal(
+        got["depth_mean"].values, li.depth_on_leaves(depth, grid)["depth_mean"].values
+    )
+
+
+def test_depth_without_cell_ids_is_an_error(depth, grid):
+    with pytest.raises(ValueError, match="cell_ids"):
+        li.depth_on_leaves(depth.drop_vars("cell_ids"), grid, depth_level=SOURCE_LEVEL)
+
+
+def _write_tiles(tmp_path, depth, dggs):
+    ids, dv = depth["cell_ids"].values, depth.values
+    tile_of = ids >> (2 * (SOURCE_LEVEL - 3))
+    for tile in np.unique(tile_of):
+        sel = tile_of == tile
+        ds = xr.Dataset(
+            {"sea_depth": ("cells", np.nan_to_num(dv[sel]))},
+            coords={"cell_ids": ("cells", ids[sel], {"dggs": dggs})},
+        )
+        ds.to_zarr(
+            tmp_path / f"gebco-2024_L3_C{tile}.zarr",
+            group=f"gebco/{SOURCE_LEVEL}",
+            zarr_format=3,
+            consolidated=True,
+        )
+
+
+def test_gebco_tiles_record_and_check_the_ellipsoid(tmp_path, depth, grid):
+    (tmp_path / "wgs").mkdir()
+    _write_tiles(tmp_path / "wgs", depth, {"ellipsoid": {"name": "WGS84"}})
+    got = li.open_gebco_depth(
+        grid, source_level=SOURCE_LEVEL, base_url=str(tmp_path / "wgs"), missing="raise"
+    )
+    attrs = got["cell_ids"].attrs
+    assert attrs["ellipsoid"] == "WGS84" and attrs["indexing_scheme"] == "nested"
+    assert attrs["level"] == SOURCE_LEVEL and got.attrs["positive"] == "down"
+    li.depth_on_leaves(got, grid)
+    (tmp_path / "sph").mkdir()
+    _write_tiles(tmp_path / "sph", depth, {"ellipsoid": {"name": "sphere"}})
+    with pytest.raises(ValueError, match="ellipsoid"):
+        li.open_gebco_depth(
+            grid, source_level=SOURCE_LEVEL, base_url=str(tmp_path / "sph"), missing="raise"
+        )
+
+
+def test_callable_tide_source_is_aligned_by_cell_id_and_dims(leaves, grid):
+    base = source_of(lambda lon, lat: lon < 3.25)
+
+    def reversed_cells(cell_ids):
+        return base(cell_ids).isel(cells=slice(None, None, -1))
+
+    def transposed(cell_ids):
+        ds = base(cell_ids)
+        return ds.assign(
+            tide_real=ds["tide_real"].transpose("cells", "constituent"),
+            tide_imag=ds["tide_imag"].transpose("cells", "constituent"),
+        )
+
+    ref = li.tide_constants_on_leaves(base, grid)
+    for source in (reversed_cells, transposed):
+        got = li.tide_constants_on_leaves(source, grid)
+        np.testing.assert_array_equal(got["tide_real"].values, ref["tide_real"].values)
+        np.testing.assert_array_equal(got["tide_imag"].values, ref["tide_imag"].values)
+
+    def short(cell_ids):
+        return base(cell_ids).isel(cells=slice(0, -1))
+
+    with pytest.raises(ValueError, match="no constants|returned"):
+        li.tide_constants_on_leaves(short, grid)
+
+
+def test_valid_dataarray_is_aligned_by_cell_id(model, grid):
+    ok = np.isfinite(model.values[0]) & (np.arange(model.sizes["cells"]) % 3 != 0)
+    ref = li.diff_on_leaves(model, grid, max_distance_m=30e3, valid=ok)
+    by_id = xr.DataArray(
+        ok[::-1],
+        dims="cells",
+        coords={"cell_ids": ("cells", model["cell_ids"].values[::-1])},
+    )
+    got = li.diff_on_leaves(model, grid, max_distance_m=30e3, valid=by_id)
+    np.testing.assert_array_equal(got.values, ref.values)
+    short = by_id.isel(cells=slice(0, -2))
+    with pytest.raises(ValueError, match="valid has no value"):
+        li.diff_on_leaves(model, grid, max_distance_m=30e3, valid=short)
