@@ -21,8 +21,17 @@ import numpy as np
 import xarray as xr
 
 from pangeo_fish.dggs import zuniq_ellipsoid
+from pangeo_fish.lengths import length_to_km
 
-__all__ = ["LeafSet", "read_leaf_set", "check_same_leaves"]
+__all__ = [
+    "LeafSet",
+    "read_leaf_set",
+    "check_same_leaves",
+    "leaf_area_km2",
+    "STUCK_LEAVING_MASS",
+    "leaving_mass",
+    "stuck_leaves",
+]
 
 #: Ellipsoids accepted for a leaf set ("sphere" is for regression tests only).
 ELLIPSOIDS = ("WGS84", "sphere")
@@ -366,3 +375,126 @@ def check_same_leaves(a, b, *more, names: tuple[Hashable, ...] | None = None) ->
             f"{label} differs from {labels[0]} at position {k}: zuniq"
             f" {int(other[k])} against {int(ref[k])}; {hint}"
         )
+
+
+def leaf_area_km2(leaves: LeafSet) -> np.ndarray:
+    """Area of each leaf in km2, on the ellipsoid of the leaf set.
+
+    The area comes from ``healpix_analyse.leaf_area`` (square metres).
+    """
+    import healpix_analyse
+
+    return (
+        np.asarray(
+            healpix_analyse.leaf_area(leaves.levels, ellipsoid=leaves.ellipsoid),
+            dtype="float64",
+        )
+        / 1.0e6
+    )
+
+
+#: A water leaf is "stuck" when the mass that leaves it in one time step is below
+#: this share of its mass (1 %): after ten steps the fish has still left it with
+#: less than a tenth of its mass at best.
+STUCK_LEAVING_MASS = 1.0e-2
+
+
+def leaving_mass(operator) -> np.ndarray:
+    """Share of the mass of each leaf that leaves it in one time step.
+
+    ``operator`` is a ``healpix_analyse.FilterOperator`` (the forward operator
+    of the HMM: row ``i``, column ``j`` is the weight of moving from leaf ``j`` to
+    leaf ``i``, a column sums to one). The mass that stays is the diagonal, so the
+    share that leaves leaf ``j`` is ``1 - A[j, j]``, divided by the column sum (one
+    for an operator with ``normalization="source"``; a leaf without any weight
+    leaves nothing, share 0). It is one pass over the stored weights.
+    """
+    offsets = np.asarray(operator.row_offsets)
+    columns = np.asarray(operator.column_indices)
+    weights = np.asarray(operator.weights, dtype="float64")
+    n = offsets.size - 1
+    rows = np.repeat(np.arange(n), np.diff(offsets))
+    diagonal = np.zeros(n)
+    on_diagonal = rows == columns
+    diagonal[rows[on_diagonal]] = weights[on_diagonal]
+    total = np.bincount(columns, weights=weights, minlength=n)[:n]
+    kept = np.divide(diagonal, total, out=np.ones(n), where=total > 0)
+    return 1.0 - kept
+
+
+def stuck_leaves(
+    operator, leaves: LeafSet | None = None, *, sigma_km=None, threshold=None
+) -> dict:
+    """The water leaves that the movement operator leaves (almost) in place.
+
+    A leaf is stuck when less than ``threshold`` of its mass leaves it in one
+    time step (see :py:func:`leaving_mass`; default ``STUCK_LEAVING_MASS``, 1 %).
+    This reads the operator that the HMM uses, so it counts the distances through
+    water, the lattice correction and the weights as they are, not a nominal
+    spacing. Only water (non-blocked) leaves are counted.
+
+    Parameters
+    ----------
+    operator : healpix_analyse.FilterOperator or MixedWaterKernels
+        The forward operator, or the kernels, with ``sigma_km`` (the operator of
+        that sigma is taken from the cache of the kernels, or built once).
+    leaves : pangeo_fish.mixed.LeafSet, optional
+        Default: the leaf set of the kernels (needed with an operator).
+    sigma_km : float or pint.Quantity, optional
+        With kernels: the sigma, in km per time step. Recorded in the result.
+    threshold : float, optional
+        Share of the mass below which a leaf is stuck.
+
+    Returns
+    -------
+    dict
+        Plain numbers and strings (JSON): ``sigma_km``, ``threshold``,
+        ``n_water`` and ``n_stuck`` (leaves), ``stuck_by_level`` and
+        ``water_by_level`` (leaf count by level, keys are the levels as strings,
+        only levels with a water leaf, resp. a stuck one), ``water_area_km2`` and
+        ``stuck_area_km2``, ``stuck_area_share`` (water area = leaf area from
+        ``healpix_analyse.leaf_area`` times ``wet_fraction`` (1 if absent); the
+        share of the water area that is stuck), ``max_stuck_level`` (the
+        largest level with a stuck leaf, ``None`` if none).
+    """
+    threshold = STUCK_LEAVING_MASS if threshold is None else float(threshold)
+    if hasattr(operator, "operator"):
+        if sigma_km is None:
+            raise ValueError("sigma_km is required when the kernels are given")
+        leaves = operator.leaf_set if leaves is None else leaves
+        operator = operator.operator(sigma_km)
+    if leaves is None:
+        raise ValueError("leaves is required when an operator is given")
+    left = leaving_mass(operator)
+    if left.size != len(leaves):
+        raise ValueError(
+            f"the operator has {left.size} rows and the leaf set {len(leaves)} leaves"
+        )
+    water = ~leaves.blocked
+    stuck = water & (left < threshold)
+    area = leaf_area_km2(leaves)
+    levels = np.asarray(leaves.levels)
+
+    def by_level(selection):
+        values, counts = np.unique(levels[selection], return_counts=True)
+        return {str(int(v)): int(c) for v, c in zip(values, counts)}
+
+    # the water area of a leaf is its area times the share that is water
+    if leaves.wet_fraction is not None:
+        area = area * np.asarray(leaves.wet_fraction, dtype=float)
+    water_area = float(area[water].sum())
+    stuck_area = float(area[stuck].sum())
+    return {
+        "sigma_km": (
+            None if sigma_km is None else float(length_to_km(sigma_km, "sigma"))
+        ),
+        "threshold": threshold,
+        "n_water": int(water.sum()),
+        "n_stuck": int(stuck.sum()),
+        "stuck_by_level": by_level(stuck),
+        "water_by_level": by_level(water),
+        "water_area_km2": water_area,
+        "stuck_area_km2": stuck_area,
+        "stuck_area_share": stuck_area / water_area if water_area > 0 else 0.0,
+        "max_stuck_level": int(levels[stuck].max()) if stuck.any() else None,
+    }
