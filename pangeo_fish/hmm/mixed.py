@@ -51,13 +51,7 @@ def _positive(value, name):
     return value
 
 
-def _default_csr_backend():
-    """``"torch"`` when importable (threaded product), else ``"scipy"``."""
-    try:
-        import torch  # noqa: F401
-    except ImportError:
-        return "scipy"
-    return "torch"
+DEFAULT_CSR_BACKEND = "scipy"
 
 
 def _library_error(error):
@@ -112,15 +106,19 @@ class MixedWaterKernels:
         operator (and once per transpose) and kept with it in the cache, applied
         by a sparse matrix-vector product (``"torch"`` is threaded). ``"gather"``:
         the previous path, ``apply_filter_operator`` at every step, kept for
-        comparison. ``None``: ``"torch"`` if importable, else ``"scipy"``. The
-        results are the same to rounding.
+        comparison. ``None``: ``"scipy"`` (one thread, safe everywhere). ``"torch"``
+        is faster but only when chosen: with a numpy from conda-forge imported
+        before a pip torch (two OpenMP runtimes) it can crash with several
+        threads, see ``docs/choosing-conv-method.md``. The results are the same
+        to rounding. Float32 inputs are computed in float64 and cast back, so
+        the CSR keeps one copy of its weights.
 
     Notes
     -----
     What is kept: for each of the last ``maxsize`` sigmas, the operator, and its
-    transpose once the backward pass asked for it (about twice the memory of the
-    operator); with a CSR backend, also the CSR matrix of each (the same memory
-    again). With ``max_step_km`` the distances (one pair per leaf pair within
+    transpose tuple once :py:meth:`transpose` or the ``"gather"`` backward pass
+    asked for it; with a CSR backend, also the CSR matrix of each direction
+    (built from the operator, the backward one without a transpose tuple). With ``max_step_km`` the distances (one pair per leaf pair within
     the radius) are kept as long as the object lives; they are not counted in
     ``maxsize``. Nothing else is cached. The cache is guarded by a lock.
     """
@@ -181,7 +179,7 @@ class MixedWaterKernels:
         self.land_handling = land_handling
         self.shortest_path = shortest_path
         self.maxsize = int(maxsize)
-        self.csr_backend = csr_backend
+        self.csr_backend = csr_backend or DEFAULT_CSR_BACKEND  # the resolved value
         self.truncate = _positive(truncate, "truncate")
         self.max_step_km = (
             None
@@ -289,8 +287,8 @@ class MixedWaterKernels:
 
     @property
     def resolved_csr_backend(self) -> str:
-        """The backend in use: ``csr_backend``, or the default when ``None``."""
-        return self.csr_backend or _default_csr_backend()
+        """The backend in use (the default, ``"scipy"``, when none was given)."""
+        return self.csr_backend
 
     def matrix(self, sigma_km, *, transpose: bool = False):
         """What the predictor applies for ``sigma_km``.
@@ -299,19 +297,22 @@ class MixedWaterKernels:
         for the ``"torch"`` and ``"scipy"`` backends; the plain operator tuple for
         ``"gather"``.
         """
-        backend = self.resolved_csr_backend
+        backend = self.csr_backend
         with self._lock:
             entry = self._entry(sigma_km)
-            if transpose and entry.transpose is None:
-                entry.transpose = healpix_analyse.transpose_filter_operator(
-                    entry.operator
-                )
-            operator = entry.transpose if transpose else entry.operator
             if backend == "gather":
-                return operator
+                if transpose and entry.transpose is None:
+                    entry.transpose = healpix_analyse.transpose_filter_operator(
+                        entry.operator
+                    )
+                return entry.transpose if transpose else entry.operator
             attr = "csr_transpose" if transpose else "csr"
             matrix = getattr(entry, attr)
             if matrix is None:
-                matrix = healpix_analyse.filter_operator_csr(operator, backend=backend)
+                # the transposed matrix is built straight from the operator: no
+                # transpose tuple is made and kept
+                matrix = healpix_analyse.filter_operator_csr(
+                    entry.operator, backend=backend, transpose=transpose
+                )
                 setattr(entry, attr, matrix)
             return matrix

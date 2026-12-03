@@ -263,8 +263,11 @@ class GaussianMixedHealpixAnalyse(Predictor):
         X = np.asarray(X)
         if isinstance(operator, tuple):  # "gather"
             filtered = apply_filter_operator(X, *operator)
-        else:  # a FilterOperatorCSR, built once per operator
-            filtered = np.asarray(operator.apply(X))
+        else:
+            # a FilterOperatorCSR, built once per operator, float64 weights: a
+            # float32 input would add a float32 copy of the matrix to its cache,
+            # so it is computed in float64 and cast back (as the gather does)
+            filtered = np.asarray(operator.apply(np.asarray(X, dtype=np.float64)))
         if np.issubdtype(X.dtype, np.floating):
             filtered = filtered.astype(X.dtype, copy=False)
         if mask is None:

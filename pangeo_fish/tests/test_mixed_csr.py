@@ -52,17 +52,59 @@ def test_forward_backward_and_loglikelihood_equal_the_gather(results, backend):
     assert np.isfinite(np.asarray(ref[3])).all()
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_viterbi_is_unchanged(leaves, backend):
+def test_viterbi_on_every_backend_equals_the_gather_and_is_not_the_csr(leaves):
+    """Viterbi reads the operator tuple, not the CSR: it must not build one."""
     pdf, initial = random_inputs(leaves, 5, seed=1)
     emission = emission_for(leaves, pdf, initial)
-    got = viterbi_mixed_healpix(
-        emission, MixedWaterKernels(leaves, csr_backend=backend), [SIGMA_KM]
-    )
     ref = viterbi_mixed_healpix(
         emission, MixedWaterKernels(leaves, csr_backend="gather"), [SIGMA_KM]
     )
-    xr.testing.assert_identical(got, ref)
+    for backend in ("torch", "scipy"):
+        kernels = MixedWaterKernels(leaves, csr_backend=backend)
+        got = viterbi_mixed_healpix(emission, kernels, [SIGMA_KM])
+        xr.testing.assert_identical(got, ref)
+        entry = kernels._entry(SIGMA_KM)
+        assert entry.csr is None and entry.csr_transpose is None
+
+
+@pytest.mark.parametrize("backend", ["torch", "scipy"])
+def test_the_csr_object_uses_the_requested_backend(leaves, backend):
+    kernels = MixedWaterKernels(leaves, csr_backend=backend)
+    for transpose in (False, True):
+        matrix = kernels.matrix(SIGMA_KM, transpose=transpose)
+        assert matrix.backend == backend
+    # the transpose CSR is built without keeping a transpose tuple
+    assert kernels._entry(SIGMA_KM).transpose is None
+
+
+def test_float32_input_adds_no_second_matrix(leaves):
+    kernels = MixedWaterKernels(leaves, csr_backend="scipy")
+    predictor = GaussianMixedHealpixAnalyse(kernels, SIGMA_KM)
+    x = random_inputs(leaves, 2, seed=2, zeros=False)[0][0]
+    before = kernels.matrix(SIGMA_KM).nbytes
+    out = predictor.predict(x.astype("float32"))
+    assert out.dtype == np.float32
+    assert kernels.matrix(SIGMA_KM).nbytes == before
+
+
+def test_optimize_pdf_passes_csr_backend_to_the_kernels(monkeypatch):
+    from pangeo_fish.tests.test_mixed_helpers import fit, make_emission
+
+    made = []
+
+    class Spy(MixedWaterKernels):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(helpers, "MixedWaterKernels", Spy)
+    emission, _ = make_emission()
+    fit(emission, csr_backend="gather")
+    assert made and all(k.csr_backend == "gather" for k in made)
+    made.clear()
+    params, _ = fit(emission)
+    assert made and all(k.settings["csr_backend"] == "scipy" for k in made)
+    assert params["predictor_factory"]["kwargs"]["csr_backend"] == "scipy"
 
 
 def test_the_cache_holds_the_csr_objects_built_once(leaves, monkeypatch):
@@ -94,10 +136,11 @@ def test_the_cache_holds_the_csr_objects_built_once(leaves, monkeypatch):
     assert small.matrix(SIGMA_KM) is not first
 
 
-def test_gather_returns_the_operator_tuple_and_none_picks_a_csr(leaves):
+def test_gather_returns_the_operator_tuple_and_none_picks_scipy(leaves):
     assert isinstance(MixedWaterKernels(leaves, csr_backend="gather").matrix(SIGMA_KM), tuple)
     default = MixedWaterKernels(leaves)
-    assert default.resolved_csr_backend in ("torch", "scipy")
+    assert default.resolved_csr_backend == "scipy"
+    assert default.matrix(SIGMA_KM).backend == "scipy"
     assert isinstance(default.matrix(SIGMA_KM), healpix_analyse.FilterOperatorCSR)
     with pytest.raises(ValueError, match="csr_backend"):
         MixedWaterKernels(leaves, csr_backend="cuda")

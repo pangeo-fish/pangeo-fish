@@ -2818,7 +2818,8 @@ def optimize_pdf(
     csr_backend : {None, "torch", "scipy", "gather"}, optional
         Only for conv_method="HealpixAnalyseMixedConv": how the movement operators
         are applied (CSR matrix built once per operator, or the old gather).
-        Default: torch if importable, else scipy.
+        Default: scipy (one thread, safe everywhere); torch is faster but see
+        docs/choosing-conv-method.md for the OpenMP caveat.
      device : str or torch.device, default "cpu"
          Device that runs the convolution, e.g. ``"cuda"`` for a GPU (this needs
          the CUDA build of PyTorch). Only the PyTorch methods can use a GPU:
@@ -4705,7 +4706,8 @@ def create_parameters(
         are kept (at least 1). Default: the number of sigmas, at least 3.
     csr_backend : {None, "torch", "scipy", "gather"}, optional
         Only for ``GaussianMixedHealpixAnalyse``: how the operators are applied;
-        default (None): torch if importable, else scipy.
+        default (None): scipy; "torch" is faster, with an OpenMP caveat (see
+        docs/choosing-conv-method.md).
     truncate : float, default: 4.0
         Only for ``GaussianMixedHealpixAnalyse`` without ``max_step_km``: the kernel
         radius in units of sigma (ignored, and not recorded, with ``max_step_km``).
@@ -4794,7 +4796,7 @@ def create_parameters(
                     else kernel_cache_size
                 ),
                 "ellipsoid": ellipsoid,
-                "csr_backend": csr_backend,
+                "csr_backend": csr_backend or "scipy",  # the resolved value
                 "normalization": "source",
             },
         }
