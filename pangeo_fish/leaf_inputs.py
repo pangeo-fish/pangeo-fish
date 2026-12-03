@@ -30,7 +30,9 @@ import xarray as xr
 from pangeo_fish.mixed import LeafSet, read_leaf_set
 
 CELLS = "cells"
-GEBCO_URL = "https://data.grid4earth.eu/trials/p2026-12-01-rc1/converted/gebco-2024/p2026-12-01"
+GEBCO_URL = (
+    "https://data.grid4earth.eu/trials/p2026-12-01-rc1/converted/gebco-2024/p2026-12-01"
+)
 _DEPTH_STATS = ("count", "mean", "std", "min", "max")
 
 
@@ -128,9 +130,13 @@ def fill_leaf_depth(grid, *, fill="nearest"):
         ``depth_filled`` False.  Use ``grid.assign_coords(result.coords)``.
     """
     if not isinstance(grid, xr.Dataset):
-        raise TypeError("fill_leaf_depth needs the leaf-set dataset (depth_mean, depth_count)")
+        raise TypeError(
+            "fill_leaf_depth needs the leaf-set dataset (depth_mean, depth_count)"
+        )
     leaves = _as_leaves(grid)
-    mean, filled = _fill_mean(leaves, grid["depth_mean"].values, grid["depth_count"].values, fill)
+    mean, filled = _fill_mean(
+        leaves, grid["depth_mean"].values, grid["depth_count"].values, fill
+    )
     return xr.Dataset(
         coords={
             "zuniq": _zuniq_coord(leaves, grid),
@@ -164,16 +170,20 @@ def _nested_ids(ids, level, *attr_sources, name="field"):
     if scheme == "ring":
         import healpix_geo.ring
 
-        return healpix_geo.ring.to_nested(np.asarray(ids).astype("uint64"), int(level)).astype(
-            "int64"
-        )
-    raise ValueError(f"{name} cells must be NESTED or RING indexed, got indexing_scheme={scheme!r}")
+        return healpix_geo.ring.to_nested(
+            np.asarray(ids).astype("uint64"), int(level)
+        ).astype("int64")
+    raise ValueError(
+        f"{name} cells must be NESTED or RING indexed, got indexing_scheme={scheme!r}"
+    )
 
 
 def _healpix_field(field, level, name):
     """Values, NESTED ids and level of a one-dimensional HEALPix field."""
     if field.ndim != 1:
-        raise ValueError(f"{name} must be one-dimensional on HEALPix cells, got {field.dims}")
+        raise ValueError(
+            f"{name} must be one-dimensional on HEALPix cells, got {field.dims}"
+        )
     key = "cell_ids" if "cell_ids" in field.coords else field.dims[0]
     if level is None:
         level = field.coords[key].attrs.get("level") if key in field.coords else None
@@ -181,7 +191,11 @@ def _healpix_field(field, level, name):
         raise ValueError(f"{name} needs level= (or a 'level' attribute on cell_ids)")
     ids = np.asarray(field[key].values).astype("int64")
     ids = _nested_ids(
-        ids, level, field[key].attrs if key in field.coords else {}, field.attrs, name=name
+        ids,
+        level,
+        field[key].attrs if key in field.coords else {},
+        field.attrs,
+        name=name,
     )
     return np.asarray(field.values), ids, int(level)
 
@@ -342,7 +356,9 @@ def open_gebco_depth(
         ``level``), ready for :func:`depth_on_leaves`.
     """
     pieces = []
-    for tile, ids in gebco_tiles(grid, source_level=source_level, tile_level=tile_level).items():
+    for tile, ids in gebco_tiles(
+        grid, source_level=source_level, tile_level=tile_level
+    ).items():
         url = f"{base_url}/gebco-2024_L{tile_level}_C{tile}.zarr"
         try:
             ds = _open_group(url, f"gebco/{source_level}", storage_options)
@@ -386,14 +402,18 @@ def _arrange_valid(valid, diff, arranged):
     if isinstance(valid, xr.DataArray):
         if valid.ndim > 1:
             if set(valid.dims) != set(arranged.dims):
-                raise ValueError("valid must be (cells,) or have the dimensions of diff")
+                raise ValueError(
+                    "valid must be (cells,) or have the dimensions of diff"
+                )
             valid = valid.transpose(*arranged.dims)
         valid = np.asarray(valid.values, dtype=bool)
     else:
         valid = np.asarray(valid, dtype=bool)
         if valid.ndim > 1:
             if valid.ndim != diff.ndim:
-                raise ValueError("valid must be (cells,) or have the dimensions of diff")
+                raise ValueError(
+                    "valid must be (cells,) or have the dimensions of diff"
+                )
             valid = valid.transpose([diff.dims.index(d) for d in arranged.dims])
     if valid.ndim <= 1:
         if valid.shape != (arranged.shape[-1],):
@@ -472,7 +492,9 @@ def diff_on_leaves(
         or not isinstance(time_chunk, (int, np.integer))
         or time_chunk < 0
     ):
-        raise ValueError(f"time_chunk must be None, 0 or a positive integer, got {time_chunk!r}")
+        raise ValueError(
+            f"time_chunk must be None, 0 or a positive integer, got {time_chunk!r}"
+        )
     if CELLS not in diff.dims:
         raise ValueError(f"diff needs the dimension {CELLS!r}, got {diff.dims}")
     lead = [d for d in diff.dims if d != CELLS]
@@ -543,7 +565,11 @@ def diff_on_leaves(
             dist[index] = out_d.reshape(values[index].shape)
     attrs = dict(diff.attrs)
     attrs.update(
-        leaf_rule=(rule if rule == "nearest" else f"parent+{fallback}" if fallback else "parent"),
+        leaf_rule=(
+            rule
+            if rule == "nearest"
+            else f"parent+{fallback}" if fallback else "parent"
+        ),
         max_distance_m=float(max_distance_m),
         n_water_leaves_without_value=int(missing.sum()),
     )
@@ -556,7 +582,9 @@ def diff_on_leaves(
         )
     coords = {k: v for k, v in arranged.coords.items() if CELLS not in v.dims}
     coords["zuniq"] = _zuniq_coord(leaves, grid)
-    out = xr.DataArray(values, dims=(*lead, CELLS), coords=coords, attrs=attrs, name=diff.name)
+    out = xr.DataArray(
+        values, dims=(*lead, CELLS), coords=coords, attrs=attrs, name=diff.name
+    )
     if return_distance:
         return out, xr.DataArray(dist, dims=out.dims, coords=coords, name="distance_m")
     return out
@@ -577,7 +605,9 @@ def _evaluate(source, cell_ids, constituents):
         ds = th.constants_to_healpix(source, cell_ids)
     else:
         ds = th.fes2022b_constants_to_healpix(source, cell_ids, constituents)
-    return np.asarray(th.as_complex(ds).values), [str(c) for c in ds["constituent"].values]
+    return np.asarray(th.as_complex(ds).values), [
+        str(c) for c in ds["constituent"].values
+    ]
 
 
 def tide_constants_on_leaves(
@@ -640,7 +670,9 @@ def tide_constants_on_leaves(
         sel = np.flatnonzero(levels == lev)
         k = int(sub_levels) if method == "mean" else 0
         nested = leaves.ids[sel].astype("uint64")
-        fine = (nested[:, None] << np.uint64(2 * k)) + np.arange(4**k, dtype="uint64")[None]
+        fine = (nested[:, None] << np.uint64(2 * k)) + np.arange(
+            4**k, dtype="uint64"
+        )[None]
         da = th.make_cell_ids(fine.ravel(), int(lev) + k, leaves.ellipsoid)
         values, names = _evaluate(source, da, constituents)
         values = values.reshape(values.shape[0], sel.size, 4**k)
@@ -648,7 +680,9 @@ def tide_constants_on_leaves(
         count = finite.sum(-1)
         total = np.where(finite, values, 0.0).sum(-1)
         with np.errstate(invalid="ignore", divide="ignore"):
-            mean = np.where(count > 0, total / np.maximum(count, 1), np.nan + 1j * np.nan)
+            mean = np.where(
+                count > 0, total / np.maximum(count, 1), np.nan + 1j * np.nan
+            )
         parts[lev] = (sel, mean)
     constants = np.full((len(names), len(leaves)), np.nan + 1j * np.nan)
     for sel, mean in parts.values():
@@ -658,7 +692,10 @@ def tide_constants_on_leaves(
     filled = np.zeros(len(leaves), dtype=bool)
     if fill == "nearest" and (~leaves.blocked & ~have).any():
         spread = np.stack(
-            [_spread(leaves, np.where(have, row, 0.0), have & ~leaves.blocked) for row in constants]
+            [
+                _spread(leaves, np.where(have, row, 0.0), have & ~leaves.blocked)
+                for row in constants
+            ]
         )
         ok = np.isfinite(spread.real).all(0) & np.isfinite(spread.imag).all(0)
         filled = ~leaves.blocked & ~have & ok
