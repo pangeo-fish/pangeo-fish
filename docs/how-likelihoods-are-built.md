@@ -305,7 +305,6 @@ Which library receives the width, by `conv_method`:
 | `HealpixAnalyseLargeConv`   | `LargeGaussianHealpixAnalyse` | metres: `LargeConv.from_gaussian(sigma_m=...)`                        |
 | `FFTConv` (default)         | `FFTGaussian1DHealpix`        | legacy conversion to radians, then pixels                             |
 | `LargeHealpixConv`          | `UpDownGaussian1DHealpix`     | legacy conversion to radians                                          |
-| `HealpixConv`               | `Gaussian1DHealpix`           | legacy conversion to radians                                          |
 | Viterbi (`viterbi_healpix`) | `build_transitions`           | metres: `healpix_geo.nested.geodesic_distances` on the grid ellipsoid |
 
 The legacy conversion (`pangeo_fish.hmm.legacy_radians`) divides by the radius of the sphere that has the area of the grid ellipsoid (6371.007 km for WGS84): exact on a sphere, an approximation on WGS84.

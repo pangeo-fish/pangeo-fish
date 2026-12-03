@@ -100,7 +100,7 @@ def _stop_at(monkeypatch, name):
 @pytest.mark.parametrize("device", ["cpu", torch.device("cpu")])
 @pytest.mark.parametrize(
     "conv_method",
-    ["HealpixConv", "HealpixAnalyseConv", *TORCH_CONV_METHODS, None],
+    ["HealpixAnalyseConv", *TORCH_CONV_METHODS, None],
 )
 def test_cpu_is_accepted_for_every_method(conv_method, device):
     helpers._check_device(device, conv_method)
@@ -111,7 +111,7 @@ def test_unknown_device_is_refused():
         helpers._check_device("gpu")
 
 
-@pytest.mark.parametrize("conv_method", ["HealpixConv", "HealpixAnalyseConv"])
+@pytest.mark.parametrize("conv_method", ["HealpixAnalyseConv"])
 def test_cpu_only_methods_refuse_another_device(emission, conv_method):
     # refused before the emission is loaded or any CUDA check
     with pytest.raises(ValueError, match="runs on the CPU only"):
@@ -223,7 +223,7 @@ def test_the_recorded_device_is_not_used_to_rebuild_the_estimator(
 
 
 @pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
-@pytest.mark.parametrize("conv_method", ["HealpixAnalyseConv", "HealpixConv"])
+@pytest.mark.parametrize("conv_method", ["HealpixAnalyseConv"])
 def test_build_estimator_passes_the_device_to_cpu_only_methods(
     emission, tmp_path, conv_method
 ):
@@ -359,3 +359,13 @@ def test_the_geometry_cache_of_healpix_analyse_is_not_used(emission):
         conv_method="LargeHealpixConv",
     )(sigma=SIGMA_KM)
     assert not root.exists()
+
+
+def test_healpixconv_was_removed(emission):
+    with pytest.raises(ValueError, match="HealpixConv .healpix-convolution. was removed"):
+        helpers._get_predictor_factory(
+            helpers.to_healpix(emission),
+            truncate=4.0,
+            dims=["cells"],
+            conv_method="HealpixConv",
+        )

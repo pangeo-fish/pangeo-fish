@@ -20,7 +20,11 @@ One cell is `sqrt(pi/3) / 2**level` radians wide (the convention used in the che
 
 So at level 10, sigma = 4 cells is about 25 km per step.
 
-What the library receives: `HealpixAnalyseConv` and `HealpixAnalyseLargeConv` get the width in metres (`sigma_m`). `FFTConv` (the default), `LargeHealpixConv` and `HealpixConv` convert it to radians with the legacy conversion of `pangeo_fish.hmm.legacy_radians` (exact on a sphere, an approximation on WGS84); these three are to be replaced by `healpix-analyse` (issues #258, #259 and #270). See {doc}`how-likelihoods-are-built`.
+What the library receives: `HealpixAnalyseConv` and `HealpixAnalyseLargeConv` get the width in metres (`sigma_m`). `FFTConv` (the default) and `LargeHealpixConv` convert it to radians with the legacy conversion of `pangeo_fish.hmm.legacy_radians` (exact on a sphere, an approximation on WGS84); these two are to be replaced by `healpix-analyse` (issues #258, #259 and #270). See {doc}`how-likelihoods-are-built`.
+
+## `HealpixConv` has been removed
+
+`conv_method="HealpixConv"` (class `Gaussian1DHealpix`, package `healpix-convolution`) was removed (issues #258 and #270; `healpix_convolution` also fails to import with xarray 2026.12.0). It raises a `ValueError`: use `conv_method="HealpixAnalyseConv"` (healpix-analyse). Parameters files that name `Gaussian1DHealpix` are refused the same way. The kernels are not identical for the same sigma, so refit sigma.
 
 ## Quick choice
 
@@ -48,11 +52,9 @@ Limit: the domain must fit in a radius of 10 degrees (one tangent plane). A larg
 
 ### The backward pass uses the transpose of the movement operator
 
-The operators of `FFTConv`, `LargeHealpixConv` and `HealpixAnalyseLargeConv` are not symmetric (relative asymmetry max |A - A^T| / max A of 0.5 to 1 on a coastal level 10 patch), and neither is `HealpixAnalyseConv(normalization="source")` (0.1 to 0.3). The smoother applies the transpose of the movement operator in its backward pass for every method (`predict_backward` of each predictor). `HealpixConv` and `HealpixAnalyseConv` with the default `full_disc` normalisation are symmetric to about 1e-4 relative, so the transpose changes their results at the 1e-5 level.
+The operators of `FFTConv`, `LargeHealpixConv` and `HealpixAnalyseLargeConv` are not symmetric (relative asymmetry max |A - A^T| / max A of 0.5 to 1 on a coastal level 10 patch), and neither is `HealpixAnalyseConv(normalization="source")` (0.1 to 0.3). The smoother applies the transpose of the movement operator in its backward pass for every method (`predict_backward` of each predictor). `HealpixAnalyseConv` with the default `full_disc` normalisation are symmetric to about 1e-4 relative, so the transpose changes their results at the 1e-5 level.
 
 Smoothed states computed with earlier versions, which applied the forward operator again in the backward pass, are different. Likelihood and fitted sigma are not (the forward pass is unchanged). Measured on tag A19845 (level 11, 36 time steps): with the fitted sigma (a fraction of a cell) the total variation distance per time step is below 1.3e-6 for `FFTConv` and below 1.1e-3 for `LargeHealpixConv`, and the mean track moves by less than 10 m. With a sigma of about 2 cells it is 0.017 to 0.028 per step, the mean track moves by up to 0.15 km and the mode track by up to 8 km at a few time steps. Larger sigma gives larger changes (up to 0.3 for the Down/Up methods on a synthetic coastal patch).
-
-Remaining limitation: `Gaussian1DHealpix` (`HealpixConv`) has an exact transpose only for zero padding, the one the helpers use.
 
 ### Fish that move little per step
 
@@ -148,7 +150,6 @@ Limits:
 | `HealpixAnalyseLargeConv` | yes                         |
 | `HealpixAnalyseConv`      | no: CPU only (numpy, scipy) |
 | `HealpixAnalyseMixedConv` | no: CPU only (numpy, scipy) |
-| `HealpixConv`             | no: CPU only (numpy)        |
 
 - A CPU-only method with a CUDA device raises a `ValueError`.
 - `device="cuda"` without a CUDA device raises a `RuntimeError` before the data are loaded.
