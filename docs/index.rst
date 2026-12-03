@@ -7,6 +7,7 @@ Welcome to pangeo-fish's documentation!
     installation
     pangeo-notebook
     format
+    segments
     how-likelihoods-are-built
     ellipsoid
     output-layout

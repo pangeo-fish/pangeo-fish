@@ -1816,6 +1816,11 @@ def _consolidated_entries(loc, group, storage_options):
 #: * ``after``: the nodes it is computed from. Deleting a node deletes every node
 #:   that comes after it, directly or not; nothing upstream is touched.
 #:
+#: The node ``segments`` is the copy of the tag's segment table the run used
+#: (:py:func:`pangeo_fish.segments.write_segments`); ``predictor_kinds`` (the kind
+#: of each ``predictor_index`` value) is an attribute of the combined step, next to
+#: ``sigma_bounds``, so the two stay together.
+#:
 #: The nodes ``model_grid``, ``tide_source`` and ``parameters`` are not in
 #: :py:data:`STEPS`: they are written by their own functions (``tracks`` too).
 #: ``initial``, ``final`` and ``mask`` (:py:data:`SHARED`) are listed by
@@ -1862,6 +1867,12 @@ REDO_DEPENDENCIES = {
         "attributes": (),
         "groups": (),
     },
+    "segments": {
+        "after": (),
+        "variables": (),
+        "attributes": (),
+        "groups": ("segments",),
+    },
     "tide_source": {
         "after": ("diff",),
         "variables": (),
@@ -1881,9 +1892,9 @@ REDO_DEPENDENCIES = {
         "groups": (),
     },
     "combined": {
-        "after": ("emission", "bathy", "acoustic", "light", "tide"),
+        "after": ("emission", "bathy", "acoustic", "light", "tide", "segments"),
         "variables": ("pdf_combined", "predictor_index") + SHARED,
-        "attributes": ("sources", "sigma_bounds"),
+        "attributes": ("sources", "sigma_bounds", "predictor_kinds"),
         "groups": (),
     },
     "parameters": {
