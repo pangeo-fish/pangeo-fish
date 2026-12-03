@@ -4,7 +4,6 @@ Same synthetic leaf set as ``test_leaf_inputs`` (a sea, a 220 m wide river to th
 Nothing needs the network.
 """
 
-
 import numpy as np
 import pandas as pd
 import pyproj
@@ -62,7 +61,8 @@ def test_river_is_linear_in_length_between_two_stations(grid, leaves, river):
     v = out.values
     path = river[a : b + 1]
     x = along(leaves, path)
-    np.testing.assert_allclose(v[path], 4.0 + 6.0 * x / x[-1], atol=1e-6)
+    # linear in length up to the sampled wet width of the leaves (about 1 % of the range)
+    np.testing.assert_allclose(v[path], 4.0 + 6.0 * x / x[-1], atol=0.06)
     # beyond the stations: the value of the nearest station
     np.testing.assert_allclose(v[river[:a]], 4.0, atol=1e-6)
     np.testing.assert_allclose(v[river[b + 1 :]], 10.0, atol=1e-6)
@@ -117,7 +117,8 @@ def test_nan_station_value_at_one_step_is_left_out(grid, leaves, river):
     # without s1 the river between s0 and s2 is one linear ramp 1 -> 3
     path = river[1 : len(river) - 1]
     x = along(leaves, path)
-    np.testing.assert_allclose(two[path], 1.0 + 2.0 * x / x[-1], atol=1e-6)
+    # (linear up to the sampled wet width of the leaves, about 1 % of the range)
+    np.testing.assert_allclose(two[path], 1.0 + 2.0 * x / x[-1], atol=0.02)
     assert np.isfinite(full[river]).all() and not np.allclose(full[path], two[path])
     assert np.isnan(out.values[2]).all()  # no station at that step: NaN, no error
 
@@ -241,3 +242,77 @@ def test_tide_gauges_on_river_fes_at_sea(grid, leaves, river):
         li.tide_constants_with_gauges(
             base, g.assign_coords(constituent=["S2"]), st, grid, where=where, max_distance_m=1.0
         )
+
+
+def _with_zuniq(values, leaves):
+    return xr.DataArray(
+        values,
+        dims=("time", "cells"),
+        coords={"zuniq": ("cells", leaves.zuniq)},
+    )
+
+
+def test_combine_aligns_by_zuniq_and_refuses_another_cell_set(leaves):
+    n = len(leaves)
+    where = river_leaves(leaves)
+    idx = np.arange(n, dtype=float)
+    st = _with_zuniq(np.tile(idx, (2, 1)), leaves)
+    mo = _with_zuniq(np.tile(-idx, (2, 1)), leaves)
+    ref = li.combine_station_and_model(st, mo, where)
+    rev = li.combine_station_and_model(st.isel(cells=slice(None, None, -1)), mo, where)
+    np.testing.assert_array_equal(rev.values, ref.values)
+    assert (ref.values[:, where] == idx[where]).all()
+    other = st.assign_coords(zuniq=("cells", leaves.zuniq + np.uint64(2**62 // 2**40)))
+    with pytest.raises(ValueError, match="different leaf set"):
+        li.combine_station_and_model(other, mo, where)
+
+
+def test_tide_gauges_align_the_fes_array_by_zuniq(grid, leaves, river):
+    n = len(leaves)
+    fes = (np.arange(n) + 1.0)[None] * np.exp(1j * 0.2)
+    ids = th.make_leaf_ids(leaves.zuniq, "WGS84")
+    base = th.harmonic_constants_dataset(fes, ["M2"], ids)
+    st = stations_at(river, leaves, [2, len(river) - 3])
+    g = xr.DataArray(
+        np.array([[1.0 + 0j], [2.0 + 0j]]),
+        dims=("station", "constituent"),
+        coords={"station": ["s0", "s1"], "constituent": ["M2"]},
+    )
+    none = np.zeros(n, bool)
+    ref = li.tide_constants_with_gauges(base, g, st, grid, where=none, max_distance_m=1.0)
+    rev = li.tide_constants_with_gauges(
+        base.isel(cells=slice(None, None, -1)), g, st, grid, where=none, max_distance_m=1.0
+    )
+    np.testing.assert_array_equal(rev["zuniq"].values, leaves.zuniq)
+    np.testing.assert_array_equal(th.as_complex(rev).values, th.as_complex(ref).values)
+    np.testing.assert_allclose(
+        th.as_complex(rev).values[0][~leaves.blocked], fes[0][~leaves.blocked]
+    )
+    bad = base.assign_coords(zuniq=("cells", leaves.zuniq[::-1] + np.uint64(2**40)))
+    with pytest.raises(ValueError, match="different leaf set"):
+        li.tide_constants_with_gauges(bad, g, st, grid, where=none, max_distance_m=1.0)
+
+
+def test_all_stations_dropped_gives_nan_not_an_error(grid, leaves, river):
+    far = pd.DataFrame([("far", 3.30, 51.31)], columns=["name", "lon", "lat"])
+    t = pd.date_range("2024-01-01", periods=3, freq="h")
+    with pytest.warns(RuntimeWarning, match="far"):
+        out = li.station_values_on_leaves(
+            pd.DataFrame(np.ones((3, 1)), index=t, columns=["far"]),
+            far,
+            grid,
+            max_distance_m=100.0,
+        )
+    assert out.shape == (3, len(leaves)) and np.isnan(out.values).all()
+    assert list(out["n_stations"].values) == [0, 0, 0]
+    g = xr.DataArray(
+        np.array([[1.0 + 0j]]),
+        dims=("station", "constituent"),
+        coords={"station": ["far"], "constituent": ["M2"]},
+    )
+    ids = th.make_leaf_ids(leaves.zuniq, "WGS84")
+    base = th.harmonic_constants_dataset(np.ones((1, len(leaves))) + 0j, ["M2"], ids)
+    where = river_leaves(leaves)
+    with pytest.warns(RuntimeWarning):
+        tide = li.tide_constants_with_gauges(base, g, far, grid, where=where, max_distance_m=100.0)
+    assert np.isnan(th.as_complex(tide).values[0][where & ~leaves.blocked]).all()

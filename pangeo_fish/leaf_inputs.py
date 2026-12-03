@@ -678,6 +678,7 @@ def tide_constants_on_leaves(
     )
     return ds.assign_coords(tide_filled=(CELLS, filled))
 
+
 # ----------------------------------------------------------------------------
 # values measured at stations
 # ----------------------------------------------------------------------------
@@ -816,6 +817,7 @@ def _spread_known(leaves, slots, values):
         water_contacts=leaves.contacts,
         known_leaves=slots,
         known_values=values,
+        wet_fraction=leaves.wet_fraction,
         blocked=leaves.blocked,
         ellipsoid=leaves.ellipsoid,
     )
@@ -880,7 +882,8 @@ def station_values_on_leaves(values, stations, grid, *, max_distance_m, region=N
         )
     rest = [d for d in arr.dims if d != "station"]
     data = arr.isel(station=np.flatnonzero(keep)).transpose("station", *rest).values
-    flat = data.reshape(data.shape[0], -1)  # (kept stations, rows)
+    n_rows = int(np.prod([arr.sizes[d] for d in rest], dtype=int))
+    flat = data.reshape(data.shape[0], n_rows)  # (kept stations, rows)
     out = np.full((flat.shape[1], len(leaves)), np.nan, dtype=complex if complex_ else float)
     used = np.zeros(flat.shape[1], dtype=int)
     cache = {}
@@ -1001,6 +1004,32 @@ def station_temperature_diff(station_field, tag):
     )
 
 
+def _positions_in(zuniq, other, name):
+    """Positions in ``other`` of the leaves ``zuniq``; ``ValueError`` if the sets differ."""
+    zuniq = np.asarray(zuniq, dtype="uint64")
+    other = np.asarray(other, dtype="uint64")
+    order = np.argsort(other)
+    pos = np.searchsorted(other[order], zuniq)
+    pos[pos == other.size] = 0
+    found = order[pos]
+    if other.size != zuniq.size or not (other[found] == zuniq).all():
+        raise ValueError(f"{name} is on a different leaf set (zuniq ids differ)")
+    return found
+
+
+def _align_cells(reference, field, name):
+    """``field`` with its cells in the order of the ``zuniq`` ids ``reference``.
+
+    Without a ``zuniq`` coordinate only the number of cells can be checked.
+    """
+    if "zuniq" not in field.coords:
+        if field.sizes[CELLS] != len(reference):
+            raise ValueError(f"{name} is on a different leaf set")
+        return field
+    pos = _positions_in(reference, field["zuniq"].values, name)
+    return field.isel({CELLS: pos})
+
+
 def combine_station_and_model(station_field, model_diff_field, where):
     """Station-based values where ``where`` is True, model values elsewhere.
 
@@ -1022,10 +1051,17 @@ def combine_station_and_model(station_field, model_diff_field, where):
         raise ValueError("where must be a boolean array over the leaves")
     if station_field.sizes[CELLS] != model_diff_field.sizes[CELLS]:
         raise ValueError("the two fields are on different leaf sets")
+    if "zuniq" in model_diff_field.coords:
+        # the two fields (and ``where``) are in the order of the model field
+        station_field = _align_cells(
+            model_diff_field["zuniq"].values, station_field, "station_field"
+        )
     w = xr.DataArray(where, dims=CELLS)
     model = model_diff_field.drop_vars("n_stations", errors="ignore")
     station = station_field.drop_vars("n_stations", errors="ignore")
     station = station.assign_coords({CELLS: model[CELLS]}) if CELLS in model.coords else station
+    if "zuniq" in station.coords and "zuniq" in model.coords:
+        station = station.drop_vars("zuniq")
     out = xr.where(w, station.transpose(*model.dims), model, keep_attrs=True)
     out = out.transpose(*model.dims)
     return out.assign_coords(diff_source=(CELLS, where.astype("int8")))
@@ -1067,6 +1103,12 @@ def tide_constants_with_gauges(
     where = np.asarray(where)
     if where.dtype != bool or where.shape != (len(leaves),):
         raise ValueError("where must be a boolean array over the leaves")
+    key = "zuniq" if "zuniq" in constants.coords else None
+    if key is not None:
+        pos = _positions_in(leaves.zuniq, constants[key].values, "constants")
+        constants = constants.isel({CELLS: pos})
+    elif constants.sizes[CELLS] != len(leaves):
+        raise ValueError("constants are on a different leaf set")
     names = [str(c) for c in constants["constituent"].values]
     have = [str(c) for c in gauge_constants["constituent"].values]
     if not set(names) <= set(have):
