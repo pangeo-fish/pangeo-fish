@@ -85,3 +85,27 @@ The limits are plain JSON numbers with their units in the names, so the combined
 The `use_*` variables are not stored in the run: they are a function of the table, the time axis and `step_label`, so they are recomputed from the copy of the table (`apply_segment_evidence(terms, open_segments(run), ...)`); storing them next to the terms would leave a stale decision behind when the table or the terms change.
 
 `write_segments(run, table)` stores the table as the child group `segments` of the run (a plain table on the dimension `segments_segment`, written with `write_source`) and `open_segments(run)` reads it back as the same table. As with every part of a run, it is never overwritten. Deleting from the node `segments` also deletes the steps computed from it. Call `write_segments` once per run, next to the write of the combined step.
+
+## Bounds of the passive segments from the ocean-model currents
+
+A passive behaviour (`drift`, `carcass_drift`: carried by the water) cannot move faster than the water. `pangeo_fish.currents.max_current_speed` gives the maximum current speed of the study area in km per day (1 m/s is 86.4 km per day), and `drift_bounds` turns it into the values of `max_speed_km_per_day`. Decided by the maintainer on 2026-12-03: `drift` and `carcass_drift` get the maximum current speed; `weakened` gets this plus one third of the bound of `alive`.
+
+The currents are the `uo` and `vo` of the same Copernicus Marine datasets as `load_model` (which only keeps `thetao`, `zos` and the bathymetry, so open `uo` and `vo` yourself, lazily). The source is chosen by the caller: the IBI hourly 3D analysis/forecast `cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m` contains the tides, but the Copernicus hourly 3D products are deleted on a rolling window of about two years, so an older period needs the reanalysis (multi-year) product of the region instead (hourly where it exists; a daily mean lacks the tidal currents and gives a lower bound).
+
+```python
+import copernicusmarine as cm
+from pangeo_fish.currents import max_current_speed, drift_bounds
+
+currents = cm.open_dataset(
+    dataset_id="cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m",
+    variables=["uo", "vo"],
+    minimum_longitude=-10, maximum_longitude=2,
+    minimum_latitude=44, maximum_latitude=52,
+    start_datetime="2025-06-01", end_datetime="2025-06-30",
+)
+r = max_current_speed(currents, depth_range=(0, 100), quantile=0.99)
+bounds = drift_bounds(r["quantile_km_per_day"], alive_max_km_per_day=60.0)
+# {"drift": v, "carcass_drift": v, "weakened": v + 20.0}
+```
+
+The result also gives where and when the maximum occurs (`where`), the depth range used, and the numbers of values, cells and times. The surface layers carry the fastest currents, so `depth_range` matters; use a high `quantile` (0.99) to avoid single-cell spikes (at a river mouth or a strait, for example) and keep the maximum for the record. `region` is a box, a shapely polygon or a boolean mask. The reduction is lazy and dask friendly.
