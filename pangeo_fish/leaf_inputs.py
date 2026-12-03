@@ -529,9 +529,7 @@ def diff_on_leaves(
         leaf_rule=(
             rule
             if rule == "nearest"
-            else f"parent+{fallback}"
-            if fallback
-            else "parent"
+            else f"parent+{fallback}" if fallback else "parent"
         ),
         max_distance_m=float(max_distance_m),
         n_water_leaves_without_value=int(missing.sum()),
@@ -633,9 +631,9 @@ def tide_constants_on_leaves(
         sel = np.flatnonzero(levels == lev)
         k = int(sub_levels) if method == "mean" else 0
         nested = leaves.ids[sel].astype("uint64")
-        fine = (nested[:, None] << np.uint64(2 * k)) + np.arange(4**k, dtype="uint64")[
-            None
-        ]
+        fine = (nested[:, None] << np.uint64(2 * k)) + np.arange(
+            4**k, dtype="uint64"
+        )[None]
         da = th.make_cell_ids(fine.ravel(), int(lev) + k, leaves.ellipsoid)
         values, names = _evaluate(source, da, constituents)
         values = values.reshape(values.shape[0], sel.size, 4**k)
