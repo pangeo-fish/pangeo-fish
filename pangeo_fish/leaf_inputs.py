@@ -21,12 +21,14 @@ so that merging them with an emission never makes them likelihood terms.
 
 from __future__ import annotations
 
+import collections
 import warnings
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
+from pangeo_fish.dggs import canonical_ellipsoid
 from pangeo_fish.mixed import LeafSet, read_leaf_set
 
 CELLS = "cells"
@@ -71,6 +73,7 @@ def _spread(leaves, values, known):
         water_contacts=leaves.contacts,
         known_leaves=np.flatnonzero(known),
         known_values=values[known],
+        wet_fraction=leaves.wet_fraction,
         blocked=leaves.blocked,
         ellipsoid=leaves.ellipsoid,
     )
@@ -149,22 +152,81 @@ def fill_leaf_depth(grid, *, fill="nearest"):
     )
 
 
-def _healpix_field(field, level, name):
+def _nested_ids(ids, level, *attr_sources, name="field"):
+    """NESTED ids of cells given in the indexing scheme the attributes declare.
+
+    ``indexing_scheme`` (or ``nest``) is read from the first of ``attr_sources`` that
+    has it; none means NESTED.  RING ids are converted (the scheme does not depend
+    on the ellipsoid); any other scheme raises ``ValueError``.
+    """
+    scheme = None
+    for attrs in attr_sources:
+        if attrs.get("indexing_scheme") is not None:
+            scheme = str(attrs["indexing_scheme"]).lower()
+            break
+        if attrs.get("nest") is not None:
+            scheme = "nested" if bool(attrs["nest"]) else "ring"
+            break
+    if scheme in (None, "nested", "nest"):
+        return ids
+    if scheme == "ring":
+        import healpix_geo.ring
+
+        return healpix_geo.ring.to_nested(
+            np.asarray(ids).astype("uint64"), int(level)
+        ).astype("int64")
+    raise ValueError(
+        f"{name} cells must be NESTED or RING indexed, got indexing_scheme={scheme!r}"
+    )
+
+
+def _recorded_ellipsoid(*attr_sources):
+    """The ellipsoid the first attribute mapping records (``ellipsoid`` or
+    ``dggs.ellipsoid``, as in the GEBCO tiles), or ``None``."""
+    for attrs in attr_sources:
+        if attrs.get("ellipsoid") is not None:
+            return attrs["ellipsoid"]
+        dggs = attrs.get("dggs")
+        if hasattr(dggs, "get") and dggs.get("ellipsoid") is not None:
+            return dggs["ellipsoid"]
+    return None
+
+
+def _check_ellipsoid(leaves, name, *attr_sources, stacklevel=4):
+    """Raise ``ValueError`` when the input is on another ellipsoid than the leaf set.
+
+    An input that records no ellipsoid is read as WGS84 (the package rule, with
+    :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`).
+    """
+    from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
+
+    got = resolve_ellipsoid(_recorded_ellipsoid(*attr_sources), stacklevel=stacklevel)
+    expected = canonical_ellipsoid(leaves.ellipsoid)
+    if got != expected:
+        raise ValueError(
+            f"{name} is on the ellipsoid {got!r} but the leaf set is on {expected!r}: the"
+            " same cell id is a different place (about 14 km apart in latitude);"
+            " regrid the input on the leaf set ellipsoid"
+        )
+
+
+def _healpix_field(field, level, name, leaves):
     """Values, NESTED ids and level of a one-dimensional HEALPix field."""
     if field.ndim != 1:
         raise ValueError(
             f"{name} must be one-dimensional on HEALPix cells, got {field.dims}"
         )
-    key = "cell_ids" if "cell_ids" in field.coords else field.dims[0]
+    if "cell_ids" not in field.coords:
+        raise ValueError(f"{name} needs the coordinate 'cell_ids' (HEALPix cell ids)")
+    key = "cell_ids"
     if level is None:
-        level = field.coords[key].attrs.get("level") if key in field.coords else None
+        level = field.coords[key].attrs.get("level")
     if level is None:
         raise ValueError(f"{name} needs level= (or a 'level' attribute on cell_ids)")
-    return (
-        np.asarray(field.values),
-        np.asarray(field[key].values).astype("int64"),
-        int(level),
-    )
+    _check_ellipsoid(leaves, name, field[key].attrs, field.attrs)
+    ids = np.asarray(field[key].values).astype("int64")
+    ids = _nested_ids(ids, level, field[key].attrs, field.attrs, name=name)
+    return np.asarray(field.values), ids, int(level)
 
 
 def depth_on_leaves(
@@ -211,7 +273,7 @@ def depth_on_leaves(
         ``depth_<name>`` and ``depth_filled``.  Use ``grid.assign_coords(result.coords)``.
     """
     leaves = _as_leaves(grid)
-    values, ids, level = _healpix_field(depth, depth_level, "depth")
+    values, ids, level = _healpix_field(depth, depth_level, "depth", leaves)
     values = values.astype("float64")
     valid = np.isfinite(values) & (values > land_depth)
     stats = _ha().aggregate_to_leaves(
@@ -319,9 +381,13 @@ def open_gebco_depth(
     Returns
     -------
     xarray.DataArray
-        ``variable`` on ``cells`` with the coordinate ``cell_ids`` (attribute
-        ``level``), ready for :func:`depth_on_leaves`.
+        ``variable`` on ``cells`` with the coordinate ``cell_ids`` (attributes
+        ``level``, ``indexing_scheme`` and ``ellipsoid``), ready for
+        :func:`depth_on_leaves`.  The tiles record their ellipsoid (``dggs.ellipsoid``,
+        WGS84 for the real ones); one that differs from the leaf set's raises
+        ``ValueError``.
     """
+    leaves = _as_leaves(grid)
     pieces = []
     for tile, ids in gebco_tiles(
         grid, source_level=source_level, tile_level=tile_level
@@ -339,6 +405,13 @@ def open_gebco_depth(
                 stacklevel=2,
             )
             continue
+        _check_ellipsoid(
+            leaves,
+            f"GEBCO tile {tile}",
+            ds["cell_ids"].attrs,
+            ds[variable].attrs,
+            ds.attrs,
+        )
         cell_ids = np.asarray(ds["cell_ids"].values).astype("int64")
         pos = pd.Index(cell_ids).get_indexer(ids)
         pos = pos[pos >= 0]
@@ -348,12 +421,17 @@ def open_gebco_depth(
             dims=CELLS,
             coords={"cell_ids": (CELLS, cell_ids[pos], {"level": source_level})},
             name=variable,
+            attrs={"positive": "down", "units": "m"} if variable == "sea_depth" else {},
         )
         pieces.append(piece)
     if not pieces:
         raise ValueError("no GEBCO tile opened for these leaves")
     out = xr.concat(pieces, dim=CELLS)
-    out["cell_ids"].attrs["level"] = source_level
+    out["cell_ids"].attrs.update(
+        level=source_level,
+        indexing_scheme="nested",
+        ellipsoid=canonical_ellipsoid(leaves.ellipsoid),
+    )
     return out
 
 
@@ -367,6 +445,19 @@ def _arrange_valid(valid, diff, arranged):
     if valid is None:
         return None
     if isinstance(valid, xr.DataArray):
+        if (
+            CELLS in valid.dims
+            and "cell_ids" in valid.coords
+            and "cell_ids" in arranged.coords
+        ):
+            pos = pd.Index(
+                np.asarray(valid["cell_ids"].values).astype("int64")
+            ).get_indexer(np.asarray(arranged["cell_ids"].values).astype("int64"))
+            if (pos < 0).any():
+                raise ValueError(
+                    f"valid has no value for {int((pos < 0).sum())} cells of diff (by cell_ids)"
+                )
+            valid = valid.isel({CELLS: pos})
         if valid.ndim > 1:
             if set(valid.dims) != set(arranged.dims):
                 raise ValueError(
@@ -412,7 +503,7 @@ def diff_on_leaves(
     Parameters
     ----------
     diff : xarray.DataArray
-        The model temperature minus the tag temperature on HEALPix cells at one
+        The tag temperature minus the model temperature (``diff_z``) on HEALPix cells at one
         level (as from the uniform ``compute_diff`` path), with the dimension
         ``cells``, the coordinate ``cell_ids`` (attribute ``level``, or give
         ``level``) and any other dimension (``time``, ``depth``...).  NaN marks a
@@ -432,7 +523,9 @@ def diff_on_leaves(
         With ``rule="parent"``: a leaf with no usable cell at an index takes the
         nearest usable cell centre at that index, within ``max_distance_m``.
     valid : array of bool, optional
-        Usable cells, ``(cells,)`` or the shape of ``diff``.
+        Usable cells, ``(cells,)`` or the shape of ``diff``.  A DataArray with a
+        ``cell_ids`` coordinate is aligned to ``diff`` by cell id (a cell of ``diff``
+        it lacks is an error); otherwise it goes by position.
     return_distance : bool
         Also return the distance in metres of the cell each value came from (0 for
         the leaf's own cells), same shape as the result.
@@ -451,7 +544,10 @@ def diff_on_leaves(
         attributes kept (plus ``leaf_rule`` and ``max_distance_m``).  Land (blocked)
         leaves are NaN.  Water leaves that are NaN at some index are counted in the
         attribute ``n_water_leaves_without_value`` and reported with a
-        ``RuntimeWarning``; they are never filled silently.
+        ``RuntimeWarning``; they are never filled silently.  Steps where ``diff`` is
+        NaN everywhere (no observation) are not counted.  The result is allocated
+        eagerly, ``time x leaves`` float64 (plus the same for ``return_distance``):
+        ``time_chunk`` bounds the working memory, not the size of the result.
     """
     leaves = _as_leaves(grid)
     if time_chunk is not None and (
@@ -475,7 +571,14 @@ def diff_on_leaves(
     if rule not in ("parent", "nearest"):
         raise ValueError(f"rule must be 'parent' or 'nearest', got {rule!r}")
     nearest_used = rule == "nearest" or fallback == "nearest"
-    ids = np.asarray(diff[key].values).astype("int64")
+    ids = _nested_ids(
+        np.asarray(diff[key].values).astype("int64"),
+        level,
+        diff[key].attrs,
+        diff.attrs,
+        name="diff",
+    )
+    _check_ellipsoid(leaves, "diff", diff[key].attrs, diff.attrs)
     valid = _arrange_valid(valid, diff, arranged)
     axis = lead.index("time") if "time" in lead else None
     n_axis = arranged.shape[axis] if axis is not None else 1
@@ -520,7 +623,8 @@ def diff_on_leaves(
             out_d[has] = np.asarray(res.distance_m, dtype="float64")
         out_v[:, leaves.blocked] = np.nan
         out_d[:, leaves.blocked] = np.nan
-        missing |= ~leaves.blocked & np.isnan(out_v).any(axis=0)
+        if has.any():  # only the steps the tag has evidence for
+            missing |= ~leaves.blocked & np.isnan(out_v[has]).any(axis=0)
         values[index] = out_v.reshape(*block.shape[:-1], len(leaves))
         if dist is not None:
             dist[index] = out_d.reshape(values[index].shape)
@@ -556,6 +660,29 @@ def diff_on_leaves(
 # ----------------------------------------------------------------------------
 
 
+def _align_constants(da, cell_ids):
+    """``da`` as (constituent, cells) in the order of ``cell_ids``, aligned by id."""
+    if set(da.dims) != {"constituent", CELLS}:
+        raise ValueError(
+            f"a tide source must return (constituent, cells) constants, got {da.dims}"
+        )
+    da = da.transpose("constituent", CELLS)
+    key = next((k for k in ("cell_ids", "zuniq") if k in da.coords), None)
+    if key is None:
+        if da.sizes[CELLS] != len(cell_ids):
+            raise ValueError(
+                f"a tide source returned {da.sizes[CELLS]} cells for {len(cell_ids)} asked"
+            )
+        return da
+    got = np.asarray(da[key].values).astype("uint64")
+    pos = pd.Index(got).get_indexer(np.asarray(cell_ids.values).astype("uint64"))
+    if (pos < 0).any():
+        raise ValueError(
+            f"a tide source returned no constants for {int((pos < 0).sum())} cells"
+        )
+    return da.isel({CELLS: pos})
+
+
 def _evaluate(source, cell_ids, constituents):
     """Complex constants (constituent, cells) of ``source`` at nested ``cell_ids``."""
     from pangeo_fish import tide_healpix as th
@@ -566,9 +693,10 @@ def _evaluate(source, cell_ids, constituents):
         ds = th.constants_to_healpix(source, cell_ids)
     else:
         ds = th.fes2022b_constants_to_healpix(source, cell_ids, constituents)
-    return np.asarray(th.as_complex(ds).values), [
-        str(c) for c in ds["constituent"].values
-    ]
+    da = th.as_complex(ds)
+    if callable(source):
+        da = _align_constants(da, cell_ids)
+    return np.asarray(da.values), [str(c) for c in da["constituent"].values]
 
 
 def tide_constants_on_leaves(
@@ -675,3 +803,519 @@ def tide_constants_on_leaves(
         },
     )
     return ds.assign_coords(tide_filled=(CELLS, filled))
+
+
+# ----------------------------------------------------------------------------
+# values measured at stations
+# ----------------------------------------------------------------------------
+
+_STATION_DEPTH = (
+    29  # HEALPix level of a point (about a centimetre): station-to-leaf distances
+)
+
+
+def _station_table(stations):
+    """``(names, lon, lat)`` of a table with ``lon``, ``lat`` and optionally ``name``."""
+    if not isinstance(stations, pd.DataFrame):
+        stations = pd.DataFrame(stations)
+    for key in ("lon", "lat"):
+        if key not in stations:
+            raise ValueError(f"stations needs the column {key!r}")
+    names = (stations["name"] if "name" in stations else stations.index).astype(str)
+    if names.duplicated().any():
+        raise ValueError("station names must be unique")
+    lon = stations["lon"].to_numpy(dtype="float64")
+    lat = stations["lat"].to_numpy(dtype="float64")
+    if not (np.isfinite(lon).all() and np.isfinite(lat).all()):
+        raise ValueError("station lon and lat must be finite")
+    return names.to_numpy(), lon, lat
+
+
+def _point_distances(leaves, lon, lat, targets):
+    """Geodesic distance (m, ellipsoid of the leaf set) from each point to ``targets`` leaves."""
+    import healpix_geo.nested as nested
+
+    ell = leaves.ellipsoid
+    from_ = nested.lonlat_to_healpix(lon, lat, _STATION_DEPTH, ellipsoid=ell)
+    to_ = nested.lonlat_to_healpix(
+        leaves.lon[targets], leaves.lat[targets], _STATION_DEPTH, ellipsoid=ell
+    )
+    return nested.geodesic_distances(
+        from_,
+        np.broadcast_to(to_, (from_.size, to_.size)),
+        _STATION_DEPTH,
+        ellipsoid=ell,
+    )
+
+
+def stations_to_leaves(stations, grid, *, max_distance_m):
+    """The water leaf of each station.
+
+    A station inside a water leaf takes that leaf (distance 0).  A station on a land
+    leaf, or outside the leaf set, takes the water leaf whose centre is nearest,
+    by geodesic distance on the ellipsoid of the leaf set, if it is within
+    ``max_distance_m``; beyond that the station is dropped (``leaf = -1``) with a
+    ``RuntimeWarning`` that lists the names and distances.  Several stations may share
+    a leaf (see :func:`station_values_on_leaves`).
+
+    Parameters
+    ----------
+    stations : pandas.DataFrame
+        Columns ``lon`` and ``lat`` (degrees) and optionally ``name`` (else the index
+        names the stations).  Data fetching is the study's business: this is a plain table.
+    grid : xarray.Dataset or LeafSet
+        The leaf set.
+    max_distance_m : float
+        Largest distance (metres) a station may be moved.  Required.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Indexed by station name: ``leaf`` (position in the leaf set, ``-1`` if dropped)
+        and ``distance_m`` (to the leaf used, or to the nearest water leaf if dropped).
+    """
+    if not np.isfinite(max_distance_m) or max_distance_m < 0:
+        raise ValueError("max_distance_m must be a non-negative number")
+    leaves = _as_leaves(grid)
+    names, lon, lat = _station_table(stations)
+    water = np.flatnonzero(~leaves.blocked)
+    if water.size == 0:
+        raise ValueError("the leaf set has no water leaf")
+    leaf = np.full(names.size, -1, dtype=np.int64)
+    dist = np.zeros(names.size)
+    if names.size:
+        inside = _ha().leaves_containing(
+            lon, lat, zuniq=leaves.zuniq, ellipsoid=leaves.ellipsoid
+        )
+        wet = (inside >= 0) & ~leaves.blocked[np.maximum(inside, 0)]
+        leaf[wet] = inside[wet]
+        if (~wet).any():
+            d = _point_distances(leaves, lon[~wet], lat[~wet], water)
+            pick = d.argmin(axis=1)
+            leaf[~wet] = water[pick]
+            dist[~wet] = d[np.arange(pick.size), pick]
+    far = dist > max_distance_m
+    if far.any():
+        warnings.warn(
+            f"{int(far.sum())} stations are farther than {max_distance_m} m from a water"
+            " leaf and are dropped: "
+            + ", ".join(f"{n} ({x:.0f} m)" for n, x in zip(names[far], dist[far])),
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        leaf[far] = -1
+    return pd.DataFrame(
+        {"leaf": leaf, "distance_m": dist}, index=pd.Index(names, name="station")
+    )
+
+
+def _station_array(values, names):
+    """``values`` as a DataArray with ``station`` first, in the order of ``names``."""
+    if isinstance(values, pd.DataFrame):
+        values = xr.DataArray(
+            values.to_numpy(),
+            dims=("time", "station"),
+            coords={
+                "time": values.index.to_numpy(),
+                "station": values.columns.astype(str).to_numpy(),
+            },
+        )
+    if not isinstance(values, xr.DataArray) or "station" not in values.dims:
+        raise ValueError(
+            "values must be a DataFrame (time x station) or a DataArray with 'station'"
+        )
+    have = (
+        [str(s) for s in values["station"].values]
+        if "station" in values.coords
+        else None
+    )
+    if have is None:
+        if values.sizes["station"] != len(names):
+            raise ValueError("values has a different number of stations than the table")
+        have = list(names)
+    missing = [n for n in names if n not in have]
+    if missing:
+        raise ValueError(f"values has no column for the stations {missing}")
+    order = [have.index(n) for n in names]
+    return values.isel(station=order).assign_coords(station=list(names))
+
+
+def _weights(leaves, slots, ellipsoid):
+    """Interpolation weights (leaves, slots) for real values: one library call per slot.
+
+    The field is linear in the known values, so the unit vectors give its matrix.
+    """
+    out = np.empty((len(leaves), slots.size))
+    for j in range(slots.size):
+        e = np.zeros(slots.size)
+        e[j] = 1.0
+        out[:, j] = _spread_known(leaves, slots, e)
+    return out
+
+
+def _spread_known(leaves, slots, values):
+    return _ha().interpolate_along_water(
+        zuniq=leaves.zuniq,
+        water_contacts=leaves.contacts,
+        known_leaves=slots,
+        known_values=values,
+        wet_fraction=leaves.wet_fraction,
+        blocked=leaves.blocked,
+        ellipsoid=leaves.ellipsoid,
+    )
+
+
+_WEIGHT_CACHE = 32  # station patterns whose weight matrix is kept (LRU)
+
+
+def station_values_on_leaves(values, stations, grid, *, max_distance_m, region=None):
+    """Values measured at stations, interpolated along the water onto the leaves.
+
+    Each station is put on a water leaf (:func:`stations_to_leaves`), and at every step
+    ``healpix_analyse.interpolate_along_water`` spreads the station values over the
+    water graph of the leaf set (harmonic field, conductance 1 / length: linear in
+    the length along a river between two stations, the last value beyond them).
+    Complex values (tidal constants) go through amplitude and unwrapped phase.
+
+    Parameters
+    ----------
+    values : pandas.DataFrame or xarray.DataArray
+        ``DataFrame`` (time x station), or a ``DataArray`` with the dimension
+        ``station`` (named as in ``stations``) and optionally ``time`` and, for complex
+        constants, ``constituent``; real or complex.  A NaN value is a missing
+        measurement: that station is left out at that step (not an error).  A step
+        with no station gives NaN everywhere.
+    stations : pandas.DataFrame
+        As in :func:`stations_to_leaves`.
+    grid : xarray.Dataset or LeafSet
+        The leaf set, with water contacts (built with polygons).
+    max_distance_m : float
+        As in :func:`stations_to_leaves`.
+    region : array of bool over the leaves, optional
+        Leaves where the result is kept (for instance the river leaves); NaN outside.
+        The stations still shape the field before it is cut.
+
+    Several stations on one leaf: the leaf takes the mean of their finite values at
+    that step, and a ``RuntimeWarning`` names them.
+
+    Returns
+    -------
+    xarray.DataArray
+        The dimensions of ``values`` without ``station``, with ``cells`` last and the
+        coordinate ``zuniq``.  Land leaves and leaves no station reaches are NaN.  The
+        coordinate ``n_stations`` (along ``time`` if any) counts the stations used per
+        step, and the attributes list them and the dropped ones.
+    """
+    leaves = _as_leaves(grid)
+    if leaves.contacts is None:
+        raise ValueError(
+            "interpolation along water needs the water contacts of the leaf set"
+        )
+    names, _, _ = _station_table(stations)
+    where = stations_to_leaves(stations, leaves, max_distance_m=max_distance_m)
+    arr = _station_array(values, names)
+    complex_ = np.iscomplexobj(arr.values)
+    keep = where["leaf"].to_numpy() >= 0
+    slots_leaf, slot_of = np.unique(where["leaf"].to_numpy()[keep], return_inverse=True)
+    shared = [
+        list(names[keep][slot_of == s])
+        for s in range(slots_leaf.size)
+        if (slot_of == s).sum() > 1
+    ]
+    if shared:
+        warnings.warn(
+            "several stations on one leaf, their mean is used: "
+            + "; ".join(", ".join(g) for g in shared),
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    rest = [d for d in arr.dims if d != "station"]
+    data = arr.isel(station=np.flatnonzero(keep)).transpose("station", *rest).values
+    n_rows = int(np.prod([arr.sizes[d] for d in rest], dtype=int))
+    flat = data.reshape(data.shape[0], n_rows)  # (kept stations, rows)
+    out = np.full(
+        (flat.shape[1], len(leaves)), np.nan, dtype=complex if complex_ else float
+    )
+    used = np.zeros(flat.shape[1], dtype=int)
+    cache = collections.OrderedDict()  # station patterns -> weights, bounded
+    for r in range(flat.shape[1]):
+        col = flat[:, r]
+        ok = (
+            np.isfinite(col.real) & np.isfinite(col.imag)
+            if complex_
+            else np.isfinite(col)
+        )
+        if not ok.any():
+            continue
+        used[r] = int(ok.sum())
+        # mean over the finite stations of each leaf
+        sums = np.zeros(slots_leaf.size, dtype=col.dtype)
+        cnt = np.zeros(slots_leaf.size)
+        np.add.at(sums, slot_of[ok], col[ok])
+        np.add.at(cnt, slot_of[ok], 1.0)
+        has = cnt > 0
+        known, vals = slots_leaf[has], sums[has] / cnt[has]
+        if complex_:
+            out[r] = _spread_known(leaves, known, vals)
+        else:
+            key = known.tobytes()
+            if key in cache:
+                cache.move_to_end(key)
+            else:
+                cache[key] = _weights(leaves, known, leaves.ellipsoid)
+                if len(cache) > _WEIGHT_CACHE:
+                    cache.popitem(last=False)
+            with np.errstate(invalid="ignore"):
+                # leaves that no station reaches are NaN in every column of the
+                # matrix, hence NaN here
+                out[r] = cache[key] @ vals
+    out[:, leaves.blocked] = np.nan
+    if region is not None:
+        region = np.asarray(region)
+        if region.shape != (len(leaves),) or region.dtype != bool:
+            raise ValueError("region must be a boolean array over the leaves")
+        out[:, ~region] = np.nan
+    shape = tuple(arr.sizes[d] for d in rest)
+    coords = {d: arr.coords[d] for d in rest if d in arr.coords}
+    coords["zuniq"] = _zuniq_coord(leaves, grid)
+    attrs = {
+        "stations_used": [str(n) for n in names[keep]],
+        "stations_dropped": [str(n) for n in names[~keep]],
+        "max_distance_m": float(max_distance_m),
+    }
+    if rest == ["time"]:
+        coords["n_stations"] = ("time", used)
+    else:
+        attrs["n_stations_min"] = int(used.min(initial=0)) if used.size else 0
+    res = xr.DataArray(
+        out.reshape(*shape, len(leaves)),
+        dims=(*rest, CELLS),
+        coords=coords,
+        attrs=attrs,
+        name=arr.name,
+    )
+    return res
+
+
+def river_leaf_mask(grid, polygons, *, min_fraction=0.5, refine=4):
+    """Boolean mask of the water leaves that lie mostly inside ``polygons``.
+
+    ``healpix_analyse.water_fraction_from_polygons`` (area share of each leaf on the
+    ellipsoid of the leaf set) at least ``min_fraction``.  Pass the river polygons
+    (not the sea ones) as ``polygons``; the result is the ``region`` / ``where`` of the
+    functions below.  A river narrower than a leaf has a small share: lower
+    ``min_fraction`` accordingly.
+    """
+    leaves = _as_leaves(grid)
+    share = _ha().water_fraction_from_polygons(
+        zuniq=leaves.zuniq, polygons=polygons, refine=refine, ellipsoid=leaves.ellipsoid
+    )
+    return ~leaves.blocked & (np.asarray(share) >= min_fraction)
+
+
+def station_temperature_diff(station_field, tag):
+    """Tag temperature minus the station-based temperature, as the model difference.
+
+    ``compute_diff`` / ``diff_z`` give, per time step, the mean over the tag
+    observations of that step of ``tag temperature - model temperature`` at the model
+    level nearest the tag depth.  This does the same with the station field of
+    :func:`station_values_on_leaves` (a temperature on leaves, with ``time``): the
+    observations are grouped as ``compute_diff`` does (windows halfway between the
+    steps, right-closed: ``(edge_i, edge_i+1]``), and a step without observation is NaN.  A river gauge measures one
+    temperature (near the surface): **the tag depth is ignored**, i.e. the river is
+    assumed mixed over the depth a tag can reach there.  The sign is the one of
+    ``diff_z`` (tag minus model), so the result can replace the model diff on river leaves.
+
+    Parameters
+    ----------
+    station_field : xarray.DataArray
+        Dimensions ``time`` and ``cells``.
+    tag : xarray.Dataset
+        The DST log: ``temperature`` on a ``time`` dimension (degrees, as the field).
+
+    Returns
+    -------
+    xarray.DataArray
+        ``diff`` with the dimensions and coordinates of ``station_field``.
+    """
+    if "time" not in station_field.dims:
+        raise ValueError("station_field needs a time dimension")
+    step = station_field["time"].values
+    if step.size < 2:
+        raise ValueError("station_field needs at least two time steps")
+    from pangeo_fish.cf import bounds_to_bins
+    from pangeo_fish.tags import reshape_by_bins
+
+    # the windows and the grouping of compute_diff: cf bounds halfway between the
+    # steps, intervals (edge_i, edge_i+1], the first one including its lower edge
+    bins = (
+        xr.Dataset(coords={"time": step})
+        .cf.add_bounds(["time"], output_dim="bounds")
+        .pipe(bounds_to_bins, bounds_dim="bounds")
+        .get("time_bins")
+    )
+    temp = tag["temperature"].astype("float64")
+    log = xr.Dataset({"temperature": temp.where(np.isfinite(temp))})
+    reshaped = reshape_by_bins(log, dim="time", bins=bins, other_dim="obs")
+    tag_mean = reshaped["temperature"].mean("obs", skipna=True)
+    tag_mean = xr.DataArray(tag_mean.values, dims="time", coords={"time": step})
+    out = (tag_mean - station_field.drop_vars("n_stations", errors="ignore")).rename(
+        "diff"
+    )
+    return out.transpose(*station_field.dims).assign_attrs(
+        station_field.attrs | {"diff_convention": "tag minus station (as diff_z)"}
+    )
+
+
+def _positions_in(zuniq, other, name):
+    """Positions in ``other`` of the leaves ``zuniq``; ``ValueError`` if the sets differ."""
+    zuniq = np.asarray(zuniq, dtype="uint64")
+    other = np.asarray(other, dtype="uint64")
+    order = np.argsort(other)
+    pos = np.searchsorted(other[order], zuniq)
+    pos[pos == other.size] = 0
+    found = order[pos]
+    if other.size != zuniq.size or not (other[found] == zuniq).all():
+        raise ValueError(f"{name} is on a different leaf set (zuniq ids differ)")
+    return found
+
+
+def _align_cells(reference, field, name):
+    """``field`` with its cells in the order of the ``zuniq`` ids ``reference``.
+
+    Without a ``zuniq`` coordinate only the number of cells can be checked.
+    """
+    if "zuniq" not in field.coords:
+        if field.sizes[CELLS] != len(reference):
+            raise ValueError(f"{name} is on a different leaf set")
+        return field
+    pos = _positions_in(reference, field["zuniq"].values, name)
+    return field.isel({CELLS: pos})
+
+
+def combine_station_and_model(station_field, model_diff_field, where):
+    """Station-based values where ``where`` is True, model values elsewhere.
+
+    Both fields are on the leaves (``cells``), typically the output of
+    :func:`station_temperature_diff` and of :func:`diff_on_leaves` (a temperature
+    *difference* each, same sign and time axis; never mix a raw station temperature with a
+    model difference).  ``where`` is a boolean over the leaves (:func:`river_leaf_mask`).
+    No fallback: a NaN of the chosen source stays NaN (a river leaf no station reaches, a
+    step without observation), so that a missing input is seen, not hidden.
+
+    Returns
+    -------
+    xarray.DataArray
+        The combined field, with the coordinate ``diff_source`` on ``cells``
+        (0 model, 1 stations).
+    """
+    where = np.asarray(where)
+    if where.dtype != bool or where.shape != (station_field.sizes[CELLS],):
+        raise ValueError("where must be a boolean array over the leaves")
+    if station_field.sizes[CELLS] != model_diff_field.sizes[CELLS]:
+        raise ValueError("the two fields are on different leaf sets")
+    if "zuniq" in model_diff_field.coords:
+        # the two fields (and ``where``) are in the order of the model field
+        station_field = _align_cells(
+            model_diff_field["zuniq"].values, station_field, "station_field"
+        )
+    w = xr.DataArray(where, dims=CELLS)
+    model = model_diff_field.drop_vars("n_stations", errors="ignore")
+    station = station_field.drop_vars("n_stations", errors="ignore")
+    station = (
+        station.assign_coords({CELLS: model[CELLS]})
+        if CELLS in model.coords
+        else station
+    )
+    if "zuniq" in station.coords and "zuniq" in model.coords:
+        station = station.drop_vars("zuniq")
+    out = xr.where(w, station.transpose(*model.dims), model, keep_attrs=False)
+    out = out.transpose(*model.dims).assign_attrs(
+        dict(model_diff_field.attrs)
+        | {
+            "diff_convention": "tag minus expected temperature (model or station, see diff_source)"
+        }
+    )
+    return out.assign_coords(diff_source=(CELLS, where.astype("int8")))
+
+
+def tide_constants_with_gauges(
+    constants, gauge_constants, stations, grid, *, where, max_distance_m
+):
+    """Tidal constants of tide gauges on the river leaves, the model's elsewhere.
+
+    Variant B of the Scheldt study: the leaves of ``where`` (the river leaves,
+    including a tidal estuary) take the gauge constants interpolated along the water
+    (``interpolate_along_water`` on the complex constants: amplitude and unwrapped phase),
+    the other leaves keep ``constants`` (FES, from :func:`tide_constants_on_leaves`).
+    There is a jump of the constants at the border of ``where``; it is not smoothed.
+
+    Parameters
+    ----------
+    constants : xarray.Dataset
+        As returned by :func:`tide_constants_on_leaves`, on the same leaf set.
+    gauge_constants : xarray.DataArray
+        Complex ``A exp(iG)`` with dimensions ``station`` and ``constituent``, in the
+        convention of ``constants`` (the caller converts amplitude and phase); it needs
+        every constituent of ``constants``.
+    stations, grid, max_distance_m
+        As in :func:`station_values_on_leaves`.
+    where : array of bool over the leaves
+        Leaves that take the gauges.
+
+    Returns
+    -------
+    xarray.Dataset
+        As ``constants`` plus the coordinate ``tide_source`` on ``cells`` (0 FES, 1 gauges).
+        A ``where`` leaf the gauges do not reach is NaN (with a ``RuntimeWarning``).
+    """
+    from pangeo_fish import tide_healpix as th
+
+    leaves = _as_leaves(grid)
+    where = np.asarray(where)
+    if where.dtype != bool or where.shape != (len(leaves),):
+        raise ValueError("where must be a boolean array over the leaves")
+    key = "zuniq" if "zuniq" in constants.coords else None
+    if key is not None:
+        pos = _positions_in(leaves.zuniq, constants[key].values, "constants")
+        constants = constants.isel({CELLS: pos})
+    elif constants.sizes[CELLS] != len(leaves):
+        raise ValueError("constants are on a different leaf set")
+    names = [str(c) for c in constants["constituent"].values]
+    have = [str(c) for c in gauge_constants["constituent"].values]
+    if not set(names) <= set(have):
+        raise ValueError(
+            f"gauges lack the constituents {sorted(set(names) - set(have))}"
+        )
+    gauges = station_values_on_leaves(
+        gauge_constants.sel(constituent=names),
+        stations,
+        leaves,
+        max_distance_m=max_distance_m,
+    )
+    g = gauges.transpose("constituent", CELLS).values
+    c = th.as_complex(constants).transpose("constituent", ...).values.copy()
+    missing = (
+        where & ~leaves.blocked & ~(np.isfinite(g.real) & np.isfinite(g.imag)).all(0)
+    )
+    if missing.any():
+        warnings.warn(
+            f"{int(missing.sum())} gauge-tide leaves are not reached by any gauge (NaN)",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    c[:, where] = g[:, where]
+    ds = th.harmonic_constants_dataset(
+        c,
+        names,
+        th.make_leaf_ids(leaves.zuniq, leaves.ellipsoid),
+        attrs=dict(constants.attrs),
+    )
+    keep = {
+        k: v
+        for k, v in constants.coords.items()
+        if CELLS in v.dims and k not in ds.coords
+    }
+    return ds.assign_coords(keep).assign_coords(
+        tide_source=(CELLS, where.astype("int8"))
+    )

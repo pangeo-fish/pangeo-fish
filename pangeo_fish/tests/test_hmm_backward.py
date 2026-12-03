@@ -51,15 +51,6 @@ def _hmm_predictor(name, cells, land):
     float32 = name.endswith("-float32")
     name = name.removesuffix("-float32")
     dtype = {} if float32 else {"dtype": torch.float64}
-    if name == "HealpixConv":
-        return prediction.Gaussian1DHealpix(
-            cell_ids=cells,
-            grid_info=_grid_info(),
-            sigma=1.5 * CELL_KM,
-            truncate=4.0,
-            weights_threshold=1e-8,
-            ellipsoid="WGS84",
-        )
     if name == "LargeHealpixConv":
         return prediction.UpDownGaussian1DHealpix(
             cell_ids=cells,
@@ -108,7 +99,6 @@ def _hmm_predictor(name, cells, land):
 
 
 PREDICTORS = [
-    "HealpixConv",
     "LargeHealpixConv",
     "FFTConv",
     "FFTConv-average",
@@ -263,10 +253,10 @@ def test_a_predictor_without_predict_backward_is_symmetric_by_default():
     np.testing.assert_allclose(result, expected, atol=1e-12)
 
 
-def test_healpixconv_backward_keeps_leading_dimensions_and_dask(coast):
+def test_healpix_analyse_backward_keeps_leading_dimensions_and_dask(coast):
     da = pytest.importorskip("dask.array")
     cells, land = coast
-    predictor = _hmm_predictor("HealpixConv", cells, land)
+    predictor = _hmm_predictor("HealpixAnalyseConv", cells, land)
     X = np.random.default_rng(3).random((2, 3, cells.size))
     A_T = _dense(predictor.predict, cells.size).T
     result = predictor.predict_backward(X)

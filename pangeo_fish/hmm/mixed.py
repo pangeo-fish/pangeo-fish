@@ -80,7 +80,9 @@ class MixedWaterKernels:
         ``max_step_km`` raises a ``ValueError``: the width may not exceed the cap.
         Between the two, when ``4 * sigma`` (the usual cut) exceeds ``max_step_km``,
         the kernel is the Gaussian cut at ``max_step_km``. A cap, or a sigma, below
-        the spacing of the leaves gives the identity operator without any warning.
+        the distance to the nearest leaf gives (nearly) the identity operator; the
+        weights are ``exp(-0.5 (d / sigma)^2)``, so a small sigma leaves a leaf stuck
+        whatever the cap (see :py:func:`pangeo_fish.mixed.stuck_leaves`).
     truncate : float, default: 4.0
         Kernel radius in units of sigma, used when ``max_step_km`` is not given.
     ellipsoid : {"WGS84", "sphere"}, optional

@@ -8,7 +8,7 @@ from tlz.functoolz import curry
 from pangeo_fish.hmm.estimator import EagerEstimator
 from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km as sigma_rad_to_km
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
-from pangeo_fish.hmm.prediction import Gaussian1DHealpix
+from pangeo_fish.hmm.prediction import GaussianHealpixAnalyse
 
 # sigma is in km: the radians of the former tests, on the WGS84 radius
 KM = float(sigma_rad_to_km(1.0, "WGS84"))
@@ -57,17 +57,13 @@ def sample_dataset():
 @pytest.fixture
 def predictor_factory(sample_dataset):
     """
-    Return a configured Gaussian1DHealpix predictor factory using sample dataset parameters.
+    Return a configured GaussianHealpixAnalyse predictor factory using sample dataset parameters.
     """
     return curry(
-        Gaussian1DHealpix,
+        GaussianHealpixAnalyse,
         cell_ids=sample_dataset["cell_ids"].data,
         grid_info=sample_dataset.dggs.grid_info,
         truncate=4.0,
-        weights_threshold=1e-8,
-        pad_kwargs={"mode": "constant", "constant_value": 0},
-        optimize_convolution=True,
-        ellipsoid="WGS84",
     )
 
 
