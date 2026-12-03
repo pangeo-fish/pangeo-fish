@@ -49,7 +49,6 @@ from pangeo_fish.hmm.optimize import EagerBoundsSearch
 from pangeo_fish.hmm.optimize.scipy import detect_segments, group_sigma_indices
 from pangeo_fish.hmm.prediction import (
     FFTGaussian1DHealpix,
-    Gaussian1DHealpix,
     GaussianHealpixAnalyse,
     GaussianMixedHealpixAnalyse,
     LargeGaussianHealpixAnalyse,
@@ -188,7 +187,6 @@ def _get_package_versions():
     packages = []
     for package in [
         "pangeo-fish",
-        "healpix-convolution",
         "healpix-analyse",
         "healpix-geo",
         "xdggs",
@@ -1794,8 +1792,8 @@ def estimate_refinement_costs(
 
     ``relative_cost`` is not a run time. For ``"LargeHealpixConv"`` the cost
     of one prediction is roughly proportional to the number of cells; with
-    ``"HealpixConv"`` the kernel also grows with the level (about 4× per level
-    for a fixed maximum speed). Data download, the number of optimiser
+    ``"HealpixAnalyseConv"`` the kernel also grows with the level (about 4× per
+    level for a fixed maximum speed). Data download, the number of optimiser
     iterations, plotting and hardware are not modelled.
     """
     n_steps = int(n_steps)
@@ -2339,6 +2337,12 @@ def normalize_pdf(
     return normalized, figure
 
 
+_HEALPIX_CONV_REMOVED = (
+    "HealpixConv (healpix-convolution) was removed; "
+    "use conv_method='HealpixAnalyseConv' (healpix-analyse)"
+)
+
+
 def _blocked_cells(ds: xr.Dataset):
     """Ids of the non-ocean cells (``mask`` is True over the ocean)."""
     if "mask" not in ds:
@@ -2349,7 +2353,6 @@ def _blocked_cells(ds: xr.Dataset):
 
 # conv_method values whose predictor uses numpy / scipy instead of PyTorch
 _CPU_ONLY_CONV_METHODS = (
-    "HealpixConv",
     "HealpixAnalyseConv",
     "HealpixAnalyseMixedConv",
 )
@@ -2432,20 +2435,7 @@ def _get_predictor_factory(
         if ellipsoid is None and "cell_ids" in ds.variables:
             ellipsoid = ds["cell_ids"].attrs.get("ellipsoid")
         if conv_method == "HealpixConv":
-            if truncate is None:
-                raise ValueError(
-                    "truncate must not be None when using HealpixConv on 'cells'"
-                )
-            predictor = curry(
-                Gaussian1DHealpix,
-                cell_ids=ds["cell_ids"].data,
-                grid_info=ds.dggs.grid_info,
-                truncate=truncate,
-                weights_threshold=1e-8,
-                pad_kwargs={"mode": "constant", "constant_value": 0},
-                optimize_convolution=True,
-                ellipsoid=ellipsoid,
-            )
+            raise ValueError(_HEALPIX_CONV_REMOVED)
         elif conv_method == "LargeHealpixConv":
             predictor = curry(
                 UpDownGaussian1DHealpix,
@@ -2519,7 +2509,7 @@ def _get_predictor_factory(
                 else ""
             )
             raise ValueError(
-                f'Unknown helper "{conv_method}". Expected "HealpixConv", "LargeHealpixConv", "FFTConv", "HealpixAnalyseConv", "HealpixAnalyseLargeConv" or "HealpixAnalyseMixedConv".'
+                f'Unknown helper "{conv_method}". Expected "LargeHealpixConv", "FFTConv", "HealpixAnalyseConv", "HealpixAnalyseLargeConv" or "HealpixAnalyseMixedConv".'
                 + hint
             )
     else:
@@ -2795,7 +2785,6 @@ def optimize_pdf(
     conv_method : str, default "FFTConv"
         Define the convolution used by the predictor. It can be:
          -"LargeHealpixConv"=>"UpDownGaussian1DHealpix": convolution method based on working on upper cell size (Up) before going back to lower (Down); legacy conversion of sigma to radians,
-         -"HealpixConv"=>"Gaussian1DHealpix": Simple convolution, slow; legacy conversion of sigma to radians,\\
          -"FFTConv"=>"FFTGaussian1DHealpix": Default, very fast, multiplies in fft space then comes back to real space; legacy conversion of sigma to radians,
          -"HealpixAnalyseConv"=>"GaussianHealpixAnalyse": sparse operator from healpix-analyse (WGS84 only); sigma goes to the library in metres,
          -"HealpixAnalyseLargeConv"=>"LargeGaussianHealpixAnalyse": large sigma, LargeConv.from_gaussian (WGS84 only); sigma goes to the library in metres,
@@ -2825,8 +2814,8 @@ def optimize_pdf(
          Device that runs the convolution, e.g. ``"cuda"`` for a GPU (this needs
          the CUDA build of PyTorch). Only the PyTorch methods can use a GPU:
          ``"FFTConv"``, ``"LargeHealpixConv"`` and ``"HealpixAnalyseLargeConv"``.
-         ``"HealpixConv"`` and ``"HealpixAnalyseConv"`` run on the CPU only and
-         raise a ValueError for another device. The predictions are returned as
+         ``"HealpixAnalyseConv"`` runs on the CPU only and
+         raises a ValueError for another device. The predictions are returned as
          numpy arrays on the CPU whatever the device.
      final : bool, default: False
          If True, optimize sigma by matching the predicted final state to the
@@ -3645,14 +3634,7 @@ def _build_estimator(
             projection=projection,
         )
     elif "Gaussian1DHealpix" in cls_name:
-        predictor_factory = _get_predictor_factory(
-            emission,
-            truncate=truncate,
-            conv_method="HealpixConv",
-            dims=["cells"],
-            ellipsoid=ellipsoid,
-            device=device,
-        )
+        raise ValueError(_HEALPIX_CONV_REMOVED)
     else:
         raise RuntimeError("Could not infer predictor's class from the `.json` file.")
 
@@ -4673,7 +4655,6 @@ def create_parameters(
     class_name : str, default "FFTGaussian1DHealpix"
         Define the convolution used by the predictor. It can be:
         "UpDownGaussian1DHealpix",
-        "Gaussian1DHealpix",
         "FFTGaussian1DHealpix",
         "GaussianHealpixAnalyse",
         "LargeGaussianHealpixAnalyse",
@@ -4728,6 +4709,8 @@ def create_parameters(
         Parameters dictionary.
     """
     sigma = lengths_to_km(sigma, "sigma")
+    if class_name == "Gaussian1DHealpix":
+        raise ValueError(_HEALPIX_CONV_REMOVED)
     if class_name == "Foscat1DHealpix":
         raise ValueError(
             'class_name "Foscat1DHealpix" has been removed together with the foscat '
@@ -4741,7 +4724,6 @@ def create_parameters(
         )
     if class_name not in [
         "UpDownGaussian1DHealpix",
-        "Gaussian1DHealpix",
         "FFTGaussian1DHealpix",
         "GaussianHealpixAnalyse",
         "LargeGaussianHealpixAnalyse",
@@ -4807,7 +4789,7 @@ def create_parameters(
             "kwargs": {
                 "grid_info": "HealpixInfo(level=11, ellipsoid=None, indexing_scheme='nested')",
                 "sigma": None,
-                "truncate": 4.0 if class_name == "Gaussian1DHealpix" else None,
+                "truncate": None,
                 "kernel_size": None,
                 **(
                     {"projection": "conservative"}

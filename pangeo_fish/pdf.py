@@ -430,7 +430,7 @@ def combine_emission_pdf(
     else:
         pdf = (
             raw[to_combine]
-            .to_array(dim="pdf")
+            .to_dataarray(dim="pdf")
             .prod(dim="pdf", skipna=False)
             .rename("pdf")
         )

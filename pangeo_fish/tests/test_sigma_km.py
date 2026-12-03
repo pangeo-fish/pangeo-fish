@@ -58,15 +58,6 @@ def cells():
 
 def _predictor(name, cells, sigma_km):
     info = HealpixInfo(level=LEVEL, indexing_scheme="nested", ellipsoid="WGS84")
-    if name == "HealpixConv":
-        return prediction.Gaussian1DHealpix(
-            cell_ids=cells,
-            grid_info=info,
-            sigma=sigma_km(1.55 * CELL),
-            truncate=4.0,
-            weights_threshold=1e-8,
-            ellipsoid="WGS84",
-        )
     if name == "LargeHealpixConv":
         return prediction.UpDownGaussian1DHealpix(
             cell_ids=cells,
@@ -113,7 +104,6 @@ def _predictor(name, cells, sigma_km):
 # 2026.11.1 (sums 0.904692, 0.934451 and 0.907170 there).  The other three do not
 # use these layers and are unchanged.
 GOLDEN = {
-    "HealpixConv": [1.0000059446440805, 0.040641357492275446, 0.0740549482708988, 840],
     "LargeHealpixConv": [
         0.9215000222140681,
         0.0029945412976852747,
@@ -302,12 +292,6 @@ def _every_entry(emission_cells):
     info = HealpixInfo(level=LEVEL, indexing_scheme="nested", ellipsoid="WGS84")
     ids = emission_cells
     yield (
-        "Gaussian1DHealpix",
-        lambda s: prediction.Gaussian1DHealpix(
-            cell_ids=ids, grid_info=info, sigma=s, ellipsoid="WGS84"
-        ),
-    )
-    yield (
         "GaussianHealpixAnalyse",
         lambda s: prediction.GaussianHealpixAnalyse(
             cell_ids=ids, grid_info=info, sigma=s
@@ -350,7 +334,7 @@ def _every_entry(emission_cells):
     )
 
 
-@pytest.mark.parametrize("which", range(8))
+@pytest.mark.parametrize("which", range(7))
 def test_every_entry_of_sigma_refuses_a_radians_sized_number(cells, which):
     name, build = list(_every_entry(cells))[which]
     with pytest.raises(ValueError, match="radians"):
