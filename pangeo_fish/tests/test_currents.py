@@ -133,13 +133,20 @@ def test_ties_where_is_a_real_first_maximum():
     ds["vo"][2, 1, 0, 2] = 0.8 * 9.0
     for d in (ds, ds.chunk({"time": 1, "latitude": 2})):
         w = max_current_speed(d)["where"]
-        assert (w["time"], w["depth"], w["latitude"], w["longitude"]) == (1, 0.0, 42.0, -4.0)
+        assert (w["time"], w["depth"], w["latitude"], w["longitude"]) == (
+            1,
+            0.0,
+            42.0,
+            -4.0,
+        )
 
 
 def test_datetime64_ns_where_and_single_time():
     ds = make()
     ds = ds.assign_coords(
-        time=np.array(["2025-01-01", "2025-01-02", "2025-01-03"], dtype="datetime64[ns]")
+        time=np.array(
+            ["2025-01-01", "2025-01-02", "2025-01-03"], dtype="datetime64[ns]"
+        )
     )
     r = max_current_speed(ds, depth_range=(0, 10))
     assert r["where"]["time"] == np.datetime64("2025-01-02", "ns")
@@ -164,7 +171,9 @@ def test_antimeridian_box_and_conventions():
     ds360 = ds.assign_coords(longitude=lon % 360).sortby("longitude")
     r = max_current_speed(ds360, region=(172.0, 0.0, -172.0, 20.0))
     assert r["max_km_per_day"] == pytest.approx(3.0 * 86.4) and r["n_cells"] == 2
-    r = max_current_speed(ds360, region=(-10.0, 0.0, 10.0, 20.0))  # 0..360 grid, box around 0
+    r = max_current_speed(
+        ds360, region=(-10.0, 0.0, 10.0, 20.0)
+    )  # 0..360 grid, box around 0
     assert r["max_km_per_day"] == pytest.approx(9.0 * 86.4)
 
 

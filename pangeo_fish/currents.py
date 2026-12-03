@@ -109,7 +109,9 @@ def _region_mask(ds, region):
     inside = np.zeros(x.shape, dtype=bool)
     for shift in (0.0, -360.0, 360.0):
         inside |= shapely.contains_xy(region, x + shift, y)
-    return xr.DataArray(inside.reshape(lon_b.shape), dims=lon_b.dims, coords=lon_b.coords)
+    return xr.DataArray(
+        inside.reshape(lon_b.shape), dims=lon_b.dims, coords=lon_b.coords
+    )
 
 
 def _check_depth(depth):
@@ -183,7 +185,9 @@ def max_current_speed(
         time_dim = _find(ds, _TIME_NAMES, "time")
         if isinstance(time, (tuple, list)):
             if len(time) != 2:
-                raise ValueError("time is a slice, a (start, stop) pair or a single value.")
+                raise ValueError(
+                    "time is a slice, a (start, stop) pair or a single value."
+                )
             time = slice(*time)
         ds = ds.sel({time_dim: time})
         if time_dim not in ds.dims:
@@ -219,12 +223,19 @@ def max_current_speed(
                     ds = _preselect(ds, lon_name, lo, hi)
         elif not isinstance(region, (xr.DataArray, np.ndarray)):
             ds = _preselect(
-                ds, _find(ds, _LAT_NAMES, "latitude"), region.bounds[1], region.bounds[3]
+                ds,
+                _find(ds, _LAT_NAMES, "latitude"),
+                region.bounds[1],
+                region.bounds[3],
             )
         mask = _region_mask(ds, region)
         empty = mask.size == 0 or not bool(mask.any())
         if empty:
-            warnings.warn("the region contains no cell of the currents.", UserWarning, stacklevel=2)
+            warnings.warn(
+                "the region contains no cell of the currents.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     if empty or any(n == 0 for n in ds["uo"].shape):
         nan = float("nan")
@@ -233,9 +244,11 @@ def max_current_speed(
             result.update(quantile=quantile, quantile_km_per_day=nan)
         result.update(
             where={},
-            depth_range=None
-            if depth_range is None
-            else (float(depth_range[0]), float(depth_range[1])),
+            depth_range=(
+                None
+                if depth_range is None
+                else (float(depth_range[0]), float(depth_range[1]))
+            ),
             n_values=0,
             n_cells=0,
             n_times=0,
@@ -257,16 +270,24 @@ def max_current_speed(
     n_values = valid.sum()
     n_cells = valid.any([d for d in speed.dims if d in (time_dim, depth_dim)]).sum()
     n_times = (
-        valid.any([d for d in speed.dims if d != time_dim]).sum() if time_dim else xr.DataArray(1)
+        valid.any([d for d in speed.dims if d != time_dim]).sum()
+        if time_dim
+        else xr.DataArray(1)
     )
-    depth_used = valid.any([d for d in speed.dims if d != depth_dim]) if depth_dim else None
+    depth_used = (
+        valid.any([d for d in speed.dims if d != depth_dim]) if depth_dim else None
+    )
 
     if quantile is not None and not 0 < quantile < 1:
         raise ValueError("quantile must be in (0, 1).")
     is_dask = isinstance(speed.data, da.Array)
     # pass 1: the maximum as a number, and the counts
     pending = dict(
-        vmax=vmax, n_values=n_values, n_cells=n_cells, n_times=n_times, depth_used=depth_used
+        vmax=vmax,
+        n_values=n_values,
+        n_cells=n_cells,
+        n_times=n_times,
+        depth_used=depth_used,
     )
     if quantile is not None and not is_dask:
         pending["quantile"] = speed.quantile(quantile, skipna=True)
@@ -278,7 +299,9 @@ def max_current_speed(
     pending2 = {}
     first_dim = speed.dims[0] if speed.ndim else None
     if finite and first_dim is not None:
-        pending2["has"] = (speed == vmax_now).any([d for d in speed.dims if d != first_dim])
+        pending2["has"] = (speed == vmax_now).any(
+            [d for d in speed.dims if d != first_dim]
+        )
     if quantile is not None and is_dask:
         counts, edges = da.histogram(
             speed.data,
@@ -314,8 +337,13 @@ def max_current_speed(
             # that holds one, then the first hit inside it
             i0 = int(np.argmax(np.asarray(out2["has"])))
             slab = speed.isel({first_dim: i0}).compute()
-            rest = np.unravel_index(int(np.argmax((slab.values == vmax_now).ravel())), slab.shape)
-            idx = {first_dim: i0, **dict(zip(slab.dims, (int(i) for i in rest), strict=True))}
+            rest = np.unravel_index(
+                int(np.argmax((slab.values == vmax_now).ravel())), slab.shape
+            )
+            idx = {
+                first_dim: i0,
+                **dict(zip(slab.dims, (int(i) for i in rest), strict=True)),
+            }
         for d, i in idx.items():
             where[d] = _scalar(speed[d].isel({d: i}).values) if d in speed.coords else i
         point = speed.isel(idx)
@@ -327,7 +355,9 @@ def max_current_speed(
         result["depth_range"] = (float(depth_range[0]), float(depth_range[1]))
     elif out["depth_used"] is not None:
         d = speed[depth_dim].values[np.asarray(out["depth_used"])]
-        result["depth_range"] = (float(d.min()), float(d.max())) if d.size else (float("nan"),) * 2
+        result["depth_range"] = (
+            (float(d.min()), float(d.max())) if d.size else (float("nan"),) * 2
+        )
     else:
         result["depth_range"] = None
     result["n_values"] = int(out["n_values"])
