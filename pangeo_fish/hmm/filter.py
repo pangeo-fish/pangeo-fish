@@ -16,9 +16,9 @@ def score(emission, predictors, predictor_indices, initial_probability, mask=Non
     predictor: Predictor
         Algorithm for predicting the next time step.
     initial_probability : array-like
-        The probability of the first hidden state
-    final_probability : array-like, optional
-        The probability of the last hidden state
+        The probability of the first hidden state. It is the filtered state at
+        step 0 as given: the first emission is multiplied in the score only (the
+        normalization of step 0), not in the state that is propagated.
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
 
@@ -156,6 +156,11 @@ def forward(emission, predictors, predictor_indices, initial_probability, mask=N
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
 
+    Notes
+    -----
+    ``initial_probability`` is state 0 as given; it is not multiplied by
+    ``emission[0]``.
+
     Returns
     -------
     forward_predictions : array-like
@@ -247,11 +252,21 @@ def forward_backward(
     predictor: Predictor
         Algorithm for predicting the next time step.
     initial_probability : array-like
-        The probability of the first hidden state
-    final_probability : array-like, optional
-        The probability of the last hidden state
+        The probability of the first hidden state. It is the state at step 0 as
+        given: the filter does NOT multiply it by ``emission[0]`` (the release
+        position is known). The posterior is the same when ``emission[0]`` is
+        non-zero at the release cells, and not when it is zero there.
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
+
+    Notes
+    -----
+    There is no end-constraint argument. A known final position enters through
+    the emission: ``pangeo_fish.pdf.combine_emission_pdf`` multiplies the
+    variable ``final`` into the last time step of the combined ``pdf``, so the
+    forward filter, the backward pass and the Viterbi decoder all see it, and
+    the last smoothed state is proportional to the last forward state times
+    ``final``.
 
     Returns
     -------

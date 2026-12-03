@@ -22,7 +22,13 @@ import xarray as xr
 
 from pangeo_fish.dggs import zuniq_ellipsoid
 
-__all__ = ["LeafSet", "read_leaf_set", "check_same_leaves"]
+__all__ = [
+    "LeafSet",
+    "read_leaf_set",
+    "check_same_leaves",
+    "leaf_area_km2",
+    "wet_leaf_spacing_km",
+]
 
 #: Ellipsoids accepted for a leaf set ("sphere" is for regression tests only).
 ELLIPSOIDS = ("WGS84", "sphere")
@@ -363,3 +369,36 @@ def check_same_leaves(a, b, *more, names: tuple[Hashable, ...] | None = None) ->
             f"{label} differs from {labels[0]} at position {k}: zuniq"
             f" {int(other[k])} against {int(ref[k])}; {hint}"
         )
+
+
+def leaf_area_km2(leaves: LeafSet) -> np.ndarray:
+    """Area of each leaf in km2, on the ellipsoid of the leaf set.
+
+    The area comes from ``healpix_analyse.leaf_area`` (square metres).
+    """
+    import healpix_analyse
+
+    return (
+        np.asarray(
+            healpix_analyse.leaf_area(leaves.levels, ellipsoid=leaves.ellipsoid),
+            dtype="float64",
+        )
+        / 1.0e6
+    )
+
+
+def wet_leaf_spacing_km(leaves: LeafSet) -> float:
+    """Smallest distance (km) from a water leaf to its nearest adjacent leaf.
+
+    Blocked leaves are left out of the minimum: a refined land leaf does not
+    limit the movement of the fish. The spacing of a leaf is
+    ``healpix_analyse.leaf_spacing`` (geodesic, between leaf centres, on the
+    ellipsoid of the leaf set). ``inf`` if no water leaf has a neighbour.
+    """
+    import healpix_analyse
+
+    spacing = healpix_analyse.leaf_spacing(
+        zuniq=leaves.zuniq, ellipsoid=leaves.ellipsoid
+    )
+    wet = spacing[~leaves.blocked]
+    return float(wet.min()) / 1000.0 if wet.size else float("inf")

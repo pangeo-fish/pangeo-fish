@@ -422,6 +422,9 @@ def combine_emission_pdf(
         )
 
     if "final" in raw:
+        # a copy: with a single term ``pdf`` is a view of the input, which the
+        # assignment below must not change
+        pdf = pdf.copy(deep=True)
         pdf[{"time": -1}] = pdf[{"time": -1}] * raw["final"]
 
     spatial_dims = _detect_spatial_dims(raw)
@@ -435,7 +438,9 @@ def combine_emission_pdf(
     # would be read as the flags of the product, e.g. a ``has_pdf_temperature`` of the
     # temperature alone would neutralise the whole product in a later combine.
     normalized = normalized.drop_vars([c for c in normalized.coords if _is_flag(c)])
-    merged = xr.merge([raw[exclude], normalized])
+    # ``compat`` explicit: the current behaviour (overlapping coordinates must agree),
+    # without the FutureWarning of xarray about its future default
+    merged = xr.merge([raw[exclude], normalized], compat="no_conflicts")
     # selecting variables of ``raw`` brings its coordinates along, the flags of the
     # terms among them (``has_*``, ``use_*``)
     return merged.drop_vars([c for c in merged.variables if _is_flag(c)])

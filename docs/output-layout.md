@@ -20,7 +20,7 @@ groups of the same store, which opens as one {py:class}`xarray.DataTree`.
         ├── pdf_tide, has_pdf_tide, tide_found, tide_behav_found
         ├── pdf_combined                        normalised product of the terms used
         ├── initial, final, mask                release, end event, ocean mask (cells)
-        ├── states                              state probabilities (time, cells)
+        ├── states, states_density              state probabilities (time, cells); the density in km-2 (mixed grids)
         ├── tracks/<track mode>/                longitude, latitude (time)
         ├── model_grid/                         diff, XE, H0, ocean_mask on the model grid
         └── sources/tide/                       daily tide store on its own cells and days
@@ -147,7 +147,7 @@ comes after the steps it is computed from:
 | `tide`        | `pdf_tide`, `has_pdf_tide` (`tide_has_likelihood` in runs of earlier versions), `tide_found`, `tide_behav_found`, attributes `tide_method`, `tide_model` | `emission`, `tide_source`                        |
 | `combined`    | `pdf_combined`, `predictor_index`, `initial`, `final`, `mask`, attributes `sources`, `sigma_bounds`                                                      | `emission`, `bathy`, `acoustic`, `light`, `tide` |
 | `parameters`  | attribute `parameters`                                                                                                                                   | `combined`                                       |
-| `states`      | `states`                                                                                                                                                 | `combined`, `parameters`                         |
+| `states`      | `states`, `states_density`                                                                                                                                | `combined`, `parameters`                         |
 | `tracks`      | the group `tracks` and every track                                                                                                                       | `combined`, `parameters`, `states`               |
 
 (`runstore.REDO_DEPENDENCIES` is this table.) Deleting a step deletes the steps
@@ -230,7 +230,7 @@ runstore.write_step(combined, target_root, "combined")
 | `"light"`    | `pdf_light`                                                                                                                                             |
 | `"tide"`     | `pdf_tide`, `tide_found`, `tide_behav_found` (and the flag `has_pdf_tide`; runs of earlier versions have `tide_has_likelihood`, read as `has_pdf_tide`) |
 | `"combined"` | `pdf_combined`, `initial`, `final`, `mask`, `predictor_index`                                                                                           |
-| `"states"`   | `states`                                                                                                                                                |
+| `"states"`   | `states`, `states_density` (mixed grids: the mass divided by the leaf area, km-2)                                                                       |
 
 The variables of a step must be on the run's `time`, cells and grid (level,
 indexing scheme and ellipsoid: a step on another ellipsoid is refused); a dataset

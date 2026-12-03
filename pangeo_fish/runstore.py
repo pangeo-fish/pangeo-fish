@@ -95,7 +95,7 @@ STEPS = {
         "predictor_index": "predictor_index",
         **_LEAF_SET_VARIABLES,
     },
-    "states": {"states": "states"},
+    "states": {"states": "states", "states_density": "states_density"},
 }
 
 #: Store of each step in the layout of earlier versions (one store per step).
@@ -1905,7 +1905,7 @@ REDO_DEPENDENCIES = {
     },
     "states": {
         "after": ("combined", "parameters"),
-        "variables": ("states",),
+        "variables": ("states", "states_density"),
         "attributes": (),
         "groups": (),
     },

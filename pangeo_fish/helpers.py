@@ -62,7 +62,12 @@ from pangeo_fish.io import (
     read_stations,
     save_html_hvplot,
 )
-from pangeo_fish.mixed import check_same_leaves, read_leaf_set
+from pangeo_fish.mixed import (
+    check_same_leaves,
+    leaf_area_km2,
+    read_leaf_set,
+    wet_leaf_spacing_km,
+)
 from pangeo_fish.pdf import combine_emission_pdf, normal
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
@@ -2672,6 +2677,90 @@ def _check_emission_mass(ds: xr.Dataset, variable: str = "pdf") -> None:
 _FINAL_MAX_SIGMA_KM = 63.71
 
 
+#: A fitted sigma within this share of the sigma floor counts as "at the floor".
+SIGMA_FLOOR_MARGIN = 0.05
+
+
+def _mixed_sigma_floor(
+    ds,
+    *,
+    ellipsoid,
+    truncate,
+    max_step_km,
+    sigma_min_km,
+    sigma_min_explicit,
+    enabled,
+):
+    """The smallest sigma that lets a water leaf reach its nearest neighbour.
+
+    The kernel radius is ``truncate * sigma`` (or ``max_step_km`` when it is
+    given); below the distance to the nearest adjacent leaf the rows of a leaf
+    are the identity and it cannot move. Returns ``None`` off a mixed grid (or
+    when the leaf set cannot be read: the kernels then report it), else the
+    dict recorded in ``params["sigma_floor"]``: ``spacing_min_km`` (over water
+    leaves), ``truncate``, ``sigma_min_km`` (the floor, ``spacing / truncate``),
+    ``applied`` (whether it is the lower bound of the search).
+    """
+    if not enabled:
+        return None
+    try:
+        leaves = read_leaf_set(ds, ellipsoid=ellipsoid)
+        spacing = wet_leaf_spacing_km(leaves)
+    except ValueError:
+        return None
+    radius_truncate = 4.0 if truncate is None else float(truncate)
+    floor = {
+        "spacing_min_km": spacing,
+        "truncate": radius_truncate,
+        "max_step_km": max_step_km,
+        "sigma_min_km": spacing / radius_truncate,
+        "applied": False,
+    }
+    if max_step_km is not None:
+        # the cap fixes the kernel radius whatever sigma is: no floor on sigma
+        if max_step_km < spacing:
+            warnings.warn(
+                f"max_step_km={max_step_km:g} km is below the smallest distance"
+                f" between a water leaf and its neighbour ({spacing:g} km): no leaf"
+                " can move. Raise max_step_km or refine less.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return floor
+    if np.isfinite(spacing) and floor["sigma_min_km"] > float(sigma_min_km):
+        if sigma_min_explicit:
+            warnings.warn(
+                f"sigma_min={float(sigma_min_km):g} km is below the leaf-spacing"
+                f" floor ({floor['sigma_min_km']:g} km = {spacing:g} km / truncate"
+                f" {radius_truncate:g}): the finest water leaves cannot move at the"
+                " bottom of the search.",
+                UserWarning,
+                stacklevel=3,
+            )
+        else:
+            floor["applied"] = True
+    return floor
+
+
+def _warn_below_floor(sigma_km, floor, what):
+    """Warn when a sigma that is held fixed is below the leaf-spacing floor."""
+    if (
+        floor is None
+        or floor.get("max_step_km") is not None
+        or not np.isfinite(floor["sigma_min_km"])
+        or sigma_km >= floor["sigma_min_km"]
+    ):
+        return
+    warnings.warn(
+        f"{what} is {sigma_km:g} km per time step, below the leaf-spacing floor"
+        f" ({floor['sigma_min_km']:g} km = {floor['spacing_min_km']:g} km /"
+        f" truncate {floor['truncate']:g}): the finest water leaves cannot move."
+        " Raise the fixed sigma or refine the leaf set less.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
 def optimize_pdf(
     *,
     ds: xr.Dataset,
@@ -2680,7 +2769,7 @@ def optimize_pdf(
     maximum_speed: pint.Quantity,
     tolerance: float,
     earth_radius: pint.Quantity | None = None,
-    sigma_min: float | pint.Quantity = DEFAULT_SIGMA_MIN_KM,
+    sigma_min: float | pint.Quantity | None = None,
     dims: list[str] = ["cells"],
     conv_method: str = "FFTConv",
     ellipsoid: str = None,
@@ -2722,11 +2811,21 @@ def optimize_pdf(
      earth_radius : pint.Quantity, optional
          Ignored (a ``FutureWarning`` is emitted): sigma is a distance in km and
          the search needs no radius.
-     sigma_min : float or pint.Quantity, default: 0.6371
+     sigma_min : float or pint.Quantity, optional
          Lower bound of the search for sigma, in km (a ``pint`` length is
-         accepted). The default is ``1e-4`` rad, the lower bound of the versions
-         that searched sigma in radians, on the authalic sphere of WGS84. Below it
-         no movement can be resolved at the grid levels used for tags.
+         accepted). The default (``None``) is 0.6371 km (``DEFAULT_SIGMA_MIN_KM``):
+         ``1e-4`` rad, the lower bound of the versions that searched sigma in
+         radians, on the authalic sphere of WGS84. Below it no movement can be
+         resolved at the grid levels used for tags. On a mixed-level grid
+         (``conv_method="HealpixAnalyseMixedConv"``) the default is raised to
+         the sigma floor ``spacing / truncate`` when that is larger, where
+         ``spacing`` is the smallest distance from a water leaf to its nearest
+         adjacent leaf (``healpix_analyse.leaf_spacing``): below it the kernel
+         radius (``truncate * sigma``) does not reach the next leaf and the leaf
+         cannot move. The floor is recorded in ``params["sigma_floor"]``. A
+         ``sigma_min`` given explicitly is used as given (a warning if it is
+         below the floor), and so is ``max_step_km`` (it fixes the kernel radius,
+         so there is no sigma floor, but a warning if it is below the spacing).
      dims : list of str, default: ["cells"]
          The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``
     conv_method : str, default "FFTConv"
@@ -2881,7 +2980,10 @@ def optimize_pdf(
             stacklevel=2,
         )
     tolerance_km = length_to_km(tolerance, "tolerance", min_bare_km=0)
-    sigma_min_km = length_to_km(sigma_min, "sigma_min")
+    sigma_min_explicit = sigma_min is not None
+    sigma_min_km = length_to_km(
+        DEFAULT_SIGMA_MIN_KM if sigma_min is None else sigma_min, "sigma_min"
+    )
 
     if final and predictor_index in ds:
         raise NotImplementedError(
@@ -2948,6 +3050,29 @@ def optimize_pdf(
                 f"{cap_km:g} km: there is no sigma to search. Raise max_step_km."
             )
         max_sigma = min(max_sigma, cap_km)
+    floor = _mixed_sigma_floor(
+        ds,
+        ellipsoid=ellipsoid,
+        truncate=truncate,
+        max_step_km=cap_km,
+        sigma_min_km=sigma_min_km,
+        sigma_min_explicit=sigma_min_explicit,
+        enabled=mixed,
+    )
+    search_min_km = floor["sigma_min_km"] if floor and floor["applied"] else None
+    if search_min_km is not None and search_min_km >= max_sigma:
+        warnings.warn(
+            f"The upper bound of sigma ({max_sigma:g} km) is not above the sigma floor"
+            f" of the leaf set ({search_min_km:g} km = {floor['spacing_min_km']:g} km"
+            f" / truncate {floor['truncate']:g}): the floor is not used, and the"
+            " fish cannot move from the finest water leaves. Raise the maximum"
+            " speed or refine less.",
+            UserWarning,
+            stacklevel=2,
+        )
+        floor["applied"] = False
+        search_min_km = None
+    lower_km = sigma_min_km if search_min_km is None else search_min_km
     sigma_bounds_dict = None
     fixed_sigma = {}
     if "predictor_index" in ds:
@@ -2974,6 +3099,7 @@ def optimize_pdf(
                             " Raise max_step_km or lower the fixed sigma."
                         )
                     fixed_sigma[i] = per_step
+                    _warn_below_floor(per_step, floor, f"The fixed sigma{name}")
                     sigma_bounds_dict[i] = (sigma_min_km, max(per_step, sigma_min_km))
                     continue
                 max_sigma_i = _get_max_sigma(ds, adjustment_factor, entry["speed"])
@@ -2987,7 +3113,11 @@ def optimize_pdf(
                         f"bound sigma_min={float(sigma_min_km):g} km: no sigma can be searched. "
                         "Raise its maximum speed or lower sigma_min."
                     )
-                sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
+                sigma_bounds_dict[i] = (
+                    (lower_km, max_sigma_i)
+                    if lower_km < max_sigma_i
+                    else (sigma_min_km, max_sigma_i)
+                )
 
     # The largest sigma the optimiser can try bounds the convolution kernel.
     largest_sigma = max(
@@ -3033,7 +3163,7 @@ def optimize_pdf(
 
     optimizer = EagerBoundsSearch(
         estimator,
-        (sigma_min_km, max_sigma),
+        (lower_km, max_sigma),
         optimizer_kwargs={"disp": 3, "xtol": tolerance_km},
         sigma_bounds=sigma_bounds_dict,
         **({"fixed_sigma": fixed_sigma} if fixed_sigma else {}),
@@ -3078,6 +3208,26 @@ def optimize_pdf(
             "n_leaves": len(leaves),
             "n_blocked": int(leaves.blocked.sum()),
         }
+        if floor is not None:
+            params["sigma_floor"] = floor
+            fitted = [
+                float(v)
+                for k, v in enumerate(params["sigma"])
+                if str(k) not in {str(i) for i in fixed_sigma}
+            ]
+            for value in fitted:
+                if floor["applied"] and value <= floor["sigma_min_km"] * (
+                    1.0 + SIGMA_FLOOR_MARGIN
+                ):
+                    warnings.warn(
+                        f"The fitted sigma ({value:g} km) sits at the leaf-spacing"
+                        f" floor ({floor['sigma_min_km']:g} km): the grid may be too"
+                        " coarse for the movement. A finer leaf set near the water,"
+                        " or a larger sigma, would resolve it.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    break
 
     ds = _with_plain_limits(ds)
     ds = ds.assign_attrs(
@@ -3578,6 +3728,31 @@ def _build_estimator(
     return estimator, emission, params
 
 
+def _add_states_density(states, emission, estimator, ellipsoid):
+    """Add ``states_density`` (km-2): ``states`` over the area of its cell or leaf."""
+    if _is_mixed_grid(emission):
+        area_km2 = leaf_area_km2(_factory_kernels(estimator.predictor_factory).leaf_set)
+    else:
+        import healpix_analyse
+
+        info = emission.dggs.grid_info
+        name = ellipsoid or getattr(info, "ellipsoid", None)
+        area_km2 = (
+            healpix_analyse.leaf_area(
+                np.array([info.level]), ellipsoid=resolve_ellipsoid(name)
+            )[0]
+            / 1.0e6
+        )
+    density = states["states"] / xr.DataArray(
+        np.asarray(area_km2), dims="cells" if np.ndim(area_km2) else ()
+    )
+    density.attrs = {
+        "units": "km-2",
+        "long_name": "probability per km2 (states divided by the cell or leaf area)",
+    }
+    return states.assign(states_density=density)
+
+
 def compute_states(
     *,
     ds=None,
@@ -3587,6 +3762,7 @@ def compute_states(
     ellipsoid=None,
     save=True,
     device: str | torch.device = "cpu",
+    density: bool | None = None,
     **kwargs,
 ):
     """Compute the positional temporal probabilities (states) of the fish.
@@ -3623,11 +3799,23 @@ def compute_states(
         `optimize_pdf`. It does not have to be the device used by
         `optimize_pdf`: a ``device`` recorded in the parameters of the run is not
         used. The states are returned on the CPU.
+    density : bool, optional
+        Whether to add ``states_density``, the probability per km2:
+        ``states`` divided by the area of its leaf (``healpix_analyse.leaf_area``
+        on the ellipsoid of the grid), with ``units: "km-2"``. The default
+        (``None``) adds it on a mixed-level grid only: there ``states`` is the
+        probability MASS of each leaf, and leaves of different sizes cannot be
+        compared on a map by their mass (a coarse leaf holds more mass than a
+        fine one for the same density). On a uniform grid the cells have equal
+        areas, mass and density differ by a constant, and the default output is
+        unchanged; ``density=True`` adds the variable there too.
 
     Returns
     -------
     states : xarray.Dataset
-        The positional temporal probabilities. In case of multi-sigma
+        The positional temporal probabilities (``states``, mass per cell or
+        leaf, summing to 1 at each time; ``states_density`` where asked, see
+        ``density``). In case of multi-sigma
         optimization, it also adds the variable "sigma" (km per time step,
         with the attribute ``units: "km"``; a ``sigma`` variable without
         ``units``, in a store written by an earlier version, is in radians, see
@@ -3671,6 +3859,14 @@ def compute_states(
                 {"units": SIGMA_UNITS, "long_name": "movement scale per time step"},
             )
         )
+
+    mixed = _is_mixed_grid(emission)
+    if density is None:
+        density = mixed
+    if mixed:
+        states["states"].attrs["long_name"] = "probability mass per leaf"
+    if density:
+        states = _add_states_density(states, emission, estimator, ellipsoid)
 
     states = _with_dggs_attrs(states)
 

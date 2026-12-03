@@ -132,8 +132,18 @@ Limits:
 
 - CPU only (numpy, scipy). The code accepts no GPU: `device="cuda"` raises a `ValueError`.
 - `decode_trajectories` offers `track_modes=["viterbi_healpix"]` only (the decoder runs on the same operators); `"mean"`, `"mode"` and the sigma-free `"viterbi"` are refused.
-- A sigma below the spacing of the leaves gives an operator that leaves a leaf almost alone, with no warning.
+- A sigma below the spacing of the leaves gives an operator that leaves a leaf almost alone: see "The sigma floor" below.
 - A sigma above `max_step_km` raises an error.
+
+### Outputs on a mixed grid: mass, density, the sigma floor, the end constraint
+
+**Mass and density.** On a mixed grid `states` is the probability MASS of each leaf (it sums to 1 at each time step). A coarse leaf holds more mass than a fine one for the same probability per area, so the mass cannot be compared between leaves of different sizes on a map. `compute_states` therefore also gives `states_density` = `states` / area of the leaf, in km-2 (`units: "km-2"`), with the area from `healpix_analyse.leaf_area` on the ellipsoid of the leaf set; density times area gives the mass back. It has the same dimensions as `states` and is stored with it in the `states` step of the run. Map the density, not the mass. On a uniform grid all cells have the same area, so the default output is unchanged (no `states_density`); `compute_states(..., density=True)` adds it there too.
+
+**The sigma floor.** The kernel radius is `truncate * sigma` (`max_step_km` when it is given). When it is below the distance from a water leaf to its nearest adjacent leaf (`healpix_analyse.leaf_spacing`, in metres between leaf centres), that leaf cannot move: its rows of the operator are the identity. On a mixed grid `optimize_pdf` computes the smallest such distance over the water leaves (blocked leaves are left out) and, unless `sigma_min` is given, raises the lower bound of the search to `spacing / truncate` when that is above the default 0.6371 km. The numbers are in `params["sigma_floor"]`. A fit within 5 % of the floor warns ("the fit sits at the leaf-spacing floor: the grid may be too coarse for the movement": refine the leaf set near the water less aggressively on the coarse side, or accept that the fish moves less than one leaf per step). A `sigma_min`, a fixed sigma (`fixed_sigma_km_per_day`) or a `max_step_km` below the floor is used as given, with a warning.
+
+**The end constraint.** A known final position (`final`, a probability mass per leaf from the recapture position and its uncertainty) is multiplied into the LAST time step of `pdf` by `combine_emission_pdf`. The forward filter, the backward pass and the Viterbi decoder all read the combined `pdf`, so the decoded track ends in the support of `final`, and the last `states` is proportional to the last forward state times `final`. Nothing else is needed in `compute_states` or `decode_trajectories`.
+
+**The initial step.** `initial` (the release) is state 0 as given: the filter does not multiply it by the first emission. The posterior is the same when the first emission is non-zero at the release leaves; it is not when that emission is zero there (the release leaf would be kept even though the first observation excludes it).
 
 `"lattice"` (the default) is the setting to use. On a one-level leaf set it agrees with the uniform `HealpixAnalyseConv(normalization="source")` to about 0.3 % of the largest weight. `"none"` uses uncorrected graph distances: it differs from the uniform operator by about 10 % of the largest weight and fits a sigma 2 to 4 % higher, so its sigmas are not comparable with those of uniform-grid runs. These numbers were measured on a 49-leaf level-7 test set only. `"none"` is also about 6 times faster in the cost measurement above. `HealpixAnalyseConv` with `land_barrier=True` (section "Islands, headlands, narrow channels") is the single-level counterpart and is unchanged.
 
