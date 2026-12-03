@@ -253,6 +253,22 @@ def gebco_tiles(grid, *, source_level=13, tile_level=3):
     return {int(t): ids[tiles == t] for t in np.unique(tiles)}
 
 
+def _open_group(url, group, storage_options):
+    """Open a Zarr group with its consolidated metadata, else without.
+
+    The public HEALPix GEBCO (Zarr v3) is only readable through its consolidated
+    metadata: without it the group opens empty.
+    """
+    kwargs = dict(group=group, chunks={}, storage_options=storage_options)
+    try:
+        ds = xr.open_zarr(url, consolidated=True, **kwargs)
+    except (KeyError, ValueError, OSError):
+        ds = None
+    if ds is None or "cell_ids" not in ds.variables:
+        ds = xr.open_zarr(url, consolidated=False, **kwargs)
+    return ds
+
+
 def open_gebco_depth(
     grid,
     *,
@@ -294,13 +310,7 @@ def open_gebco_depth(
     ).items():
         url = f"{base_url}/gebco-2024_L{tile_level}_C{tile}.zarr"
         try:
-            ds = xr.open_zarr(
-                url,
-                group=f"gebco/{source_level}",
-                chunks={},
-                consolidated=False,
-                storage_options=storage_options,
-            )
+            ds = _open_group(url, f"gebco/{source_level}", storage_options)
         except (FileNotFoundError, KeyError, OSError) as err:
             if missing == "raise":
                 raise
@@ -332,6 +342,22 @@ def open_gebco_depth(
 # ----------------------------------------------------------------------------
 
 
+def _arrange_valid(valid, diff, arranged):
+    """``valid`` as a bool array in the axis order of ``arranged`` (or ``(cells,)``)."""
+    if valid is None:
+        return None
+    if isinstance(valid, xr.DataArray):
+        if valid.ndim > 1:
+            valid = valid.transpose(*arranged.dims)
+        return np.asarray(valid.values, dtype=bool)
+    valid = np.asarray(valid, dtype=bool)
+    if valid.ndim > 1:
+        if valid.ndim != diff.ndim:
+            raise ValueError("valid must be (cells,) or have the dimensions of diff")
+        valid = valid.transpose([diff.dims.index(d) for d in arranged.dims])
+    return valid
+
+
 def diff_on_leaves(
     diff,
     grid,
@@ -342,6 +368,7 @@ def diff_on_leaves(
     level=None,
     valid=None,
     return_distance=False,
+    time_chunk=240,
 ):
     """Put a single-level HEALPix temperature difference onto the leaves.
 
@@ -372,6 +399,11 @@ def diff_on_leaves(
     return_distance : bool
         Also return the distance in metres of the cell each value came from (0 for
         the leaf's own cells), same shape as the result.
+    time_chunk : int, optional
+        Steps of ``time`` processed at once (default 240), so that a long lazy
+        (dask) difference is loaded and converted block by block.  The result does
+        not depend on it.  ``None`` or 0: all steps at once.  An index with no
+        usable cell at all is NaN (and counted), not an error.
 
     Returns
     -------
@@ -397,20 +429,55 @@ def diff_on_leaves(
     if rule not in ("parent", "nearest"):
         raise ValueError(f"rule must be 'parent' or 'nearest', got {rule!r}")
     nearest_used = rule == "nearest" or fallback == "nearest"
-    res = _ha().field_to_leaves(
-        np.asarray(arranged.values, dtype="float64"),
-        int(level),
-        np.asarray(diff[key].values).astype("int64"),
-        zuniq=leaves.zuniq,
-        rule=rule,
-        fallback=fallback if rule == "parent" else None,
-        valid=valid,
-        ellipsoid=leaves.ellipsoid,
-        max_distance_m=float(max_distance_m) if nearest_used else None,
-    )
-    values = np.array(res.values, dtype="float64")
-    values[..., leaves.blocked] = np.nan
-    missing = ~leaves.blocked & np.isnan(values).reshape(-1, len(leaves)).any(axis=0)
+    ids = np.asarray(diff[key].values).astype("int64")
+    valid = _arrange_valid(valid, diff, arranged)
+    axis = lead.index("time") if "time" in lead else None
+    n_axis = arranged.shape[axis] if axis is not None else 1
+    step = n_axis if axis is None or not time_chunk else int(time_chunk)
+    shape = (*arranged.shape[:-1], len(leaves))
+    values = np.empty(shape, dtype="float64")
+    dist = np.empty(shape, dtype="float64") if return_distance else None
+    missing = np.zeros(len(leaves), dtype=bool)
+    for start in range(0, n_axis, step):
+        index = [slice(None)] * arranged.ndim
+        if axis is not None:
+            index[axis] = slice(start, start + step)
+        index = tuple(index)
+        part = arranged if axis is None else arranged.isel({"time": index[axis]})
+        block = np.asarray(part.values, dtype="float64")
+        vblock = None
+        if valid is not None:
+            vblock = valid if valid.ndim == 1 else valid[index]
+            vblock = np.broadcast_to(vblock, block.shape)
+        rows = block.reshape(-1, block.shape[-1])
+        usable = np.isfinite(rows)
+        if vblock is not None:
+            usable &= vblock.reshape(rows.shape)
+        has = usable.any(axis=1)
+        out_v = np.full((rows.shape[0], len(leaves)), np.nan)
+        out_d = np.full(out_v.shape, np.nan)
+        # a row without any usable cell has no value anywhere (healpix-analyse
+        # raises on it): leave it NaN, it is reported below
+        if has.any():
+            res = _ha().field_to_leaves(
+                rows[has],
+                int(level),
+                ids,
+                zuniq=leaves.zuniq,
+                rule=rule,
+                fallback=fallback if rule == "parent" else None,
+                valid=None if vblock is None else vblock.reshape(rows.shape)[has],
+                ellipsoid=leaves.ellipsoid,
+                max_distance_m=float(max_distance_m) if nearest_used else None,
+            )
+            out_v[has] = np.asarray(res.values, dtype="float64")
+            out_d[has] = np.asarray(res.distance_m, dtype="float64")
+        out_v[:, leaves.blocked] = np.nan
+        out_d[:, leaves.blocked] = np.nan
+        missing |= ~leaves.blocked & np.isnan(out_v).any(axis=0)
+        values[index] = out_v.reshape(*block.shape[:-1], len(leaves))
+        if dist is not None:
+            dist[index] = out_d.reshape(values[index].shape)
     attrs = dict(diff.attrs)
     attrs.update(
         leaf_rule=rule
@@ -434,8 +501,6 @@ def diff_on_leaves(
         values, dims=(*lead, CELLS), coords=coords, attrs=attrs, name=diff.name
     )
     if return_distance:
-        dist = np.array(res.distance_m, dtype="float64")
-        dist[..., leaves.blocked] = np.nan
         return out, xr.DataArray(dist, dims=out.dims, coords=coords, name="distance_m")
     return out
 

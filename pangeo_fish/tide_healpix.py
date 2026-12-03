@@ -523,7 +523,15 @@ def _per_cell(values, constants, name, dtype):
     """Per-cell values in the order of ``constants``: aligned on ``cell_ids`` when given."""
     key = _id_name(constants)
     cell_ids = constants[key].values
-    if isinstance(values, xr.DataArray) and key in values.coords:
+    other = None
+    if isinstance(values, xr.DataArray):
+        other = next((k for k in ("zuniq", "cell_ids") if k in values.coords), None)
+    if other is not None and other != key:
+        raise ValueError(
+            f"{name} is on {other!r} but the constants are on {key!r}: the cell"
+            " schemes (leaf ZUNIQ ids and nested ids) do not mix"
+        )
+    if other is not None:
         if values.dims != (CELL_DIM,):
             raise ValueError(f"{name} must have the single dimension {CELL_DIM!r}")
         if "level" in values[key].attrs or key == "zuniq":
@@ -1411,7 +1419,8 @@ def write_harmonic_constants(
     Parameters
     ----------
     constants : xarray.Dataset
-        Output of :func:`harmonic_constants_dataset` or :func:`constants_to_healpix`.
+        Output of :func:`harmonic_constants_dataset` or :func:`constants_to_healpix`
+        (on ``cell_ids``, or on ``zuniq`` for a leaf set).
     store : str or path
     chunk_cells : int
         Cells per chunk (contiguous nested ranges when the cells are sorted).
@@ -1422,8 +1431,9 @@ def write_harmonic_constants(
     """
     from pangeo_fish.storage import _with_dggs_attrs
 
-    _grid_info(constants["cell_ids"])
-    order = np.argsort(constants["cell_ids"].values, kind="stable")
+    key = _id_name(constants)  # "zuniq" for the constants of a leaf set
+    _grid_info(constants[key])
+    order = np.argsort(constants[key].values, kind="stable")
     ds = constants.isel({CELL_DIM: order})
     ds = ds.assign(
         {name: ds[name].astype(dtype) for name in ("tide_real", "tide_imag")}

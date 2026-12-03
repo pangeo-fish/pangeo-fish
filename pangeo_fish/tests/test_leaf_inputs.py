@@ -196,7 +196,9 @@ def test_depth_fill_needs_contacts(depth, grid):
         li.depth_on_leaves(depth, grid, fill="mean")
 
 
-def test_gebco_tiles_read_only_needed_cells(tmp_path, depth, grid, leaves):
+def test_gebco_tiles_read_only_needed_cells(
+    tmp_path, depth, grid, leaves, monkeypatch
+):
     """Local tiles with the layout of the HEALPix GEBCO: 2 of 3 are needed."""
     import healpix_analyse
 
@@ -214,9 +216,18 @@ def test_gebco_tiles_read_only_needed_cells(tmp_path, depth, grid, leaves):
         ds.to_zarr(
             tmp_path / f"gebco-2024_L3_C{tile}.zarr",
             group=f"gebco/{SOURCE_LEVEL}",
-            zarr_format=2,
-            consolidated=False,
+            zarr_format=3,
+            consolidated=True,
         )
+    # like the public store: the group is only readable through its consolidated
+    # metadata (without it the real store opens empty)
+    real_open = xr.open_zarr
+
+    def consolidated_only(*args, **kwargs):
+        ds = real_open(*args, **kwargs)
+        return ds if kwargs.get("consolidated") else ds.drop_vars("cell_ids")
+
+    monkeypatch.setattr(xr, "open_zarr", consolidated_only)
     got = li.open_gebco_depth(
         grid, source_level=SOURCE_LEVEL, base_url=str(tmp_path), missing="raise"
     )
@@ -235,6 +246,16 @@ def test_gebco_tiles_read_only_needed_cells(tmp_path, depth, grid, leaves):
     np.testing.assert_array_equal(
         fromtiles["depth_mean"].values, direct["depth_mean"].values
     )
+    monkeypatch.setattr(xr, "open_zarr", real_open)
+    # a store without consolidated metadata is still read
+    plain = tmp_path / "plain"
+    ds0 = xr.Dataset(
+        {"sea_depth": ("cells", np.arange(4.0))},
+        coords={"cell_ids": ("cells", np.arange(4))},
+    )
+    ds0.to_zarr(plain / "t.zarr", group="g", zarr_format=3, consolidated=False)
+    back = li._open_group(str(plain / "t.zarr"), "g", None)
+    np.testing.assert_array_equal(back["cell_ids"].values, np.arange(4))
     with pytest.raises(ValueError, match="no GEBCO tile"):
         with pytest.warns(UserWarning, match="not opened"):
             li.open_gebco_depth(
@@ -346,6 +367,47 @@ def test_diff_keeps_axis_order_and_extra_dims(model, grid):
     np.testing.assert_array_equal(out.values[1], ref.values)
 
 
+def test_diff_valid_transposed_all_missing_and_time_blocks(model, grid):
+    ref = li.diff_on_leaves(model, grid, max_distance_m=30e3)
+    # (a) diff as (cells, time) with a valid of the same shape
+    ok = np.isfinite(model.values)
+    ct = li.diff_on_leaves(
+        model.transpose("cells", "time"), grid, max_distance_m=30e3, valid=ok.T
+    )
+    ref_valid = li.diff_on_leaves(model, grid, max_distance_m=30e3, valid=ok)
+    np.testing.assert_array_equal(ct.values, ref_valid.values)
+    # (b) an all-missing step (nearest or parent): NaN and the documented warning
+    empty = model.copy(deep=True)
+    empty[1] = np.nan
+    for rule in ("nearest", "parent"):
+        with pytest.warns(RuntimeWarning, match="no model value"):
+            out = li.diff_on_leaves(empty, grid, max_distance_m=30e3, rule=rule)
+        assert np.isnan(out.values[1]).all() and np.isfinite(out.values[0]).any()
+        assert out.attrs["n_water_leaves_without_value"] > 0
+    all_nan = model * np.nan
+    with pytest.warns(RuntimeWarning, match="no model value"):
+        out = li.diff_on_leaves(all_nan, grid, max_distance_m=30e3, rule="nearest")
+    assert np.isnan(out.values).all()
+    # (c) blocks along time, lazy input: same result, same count, with distance
+    lazy = model.chunk({"time": 1})
+    with pytest.warns(RuntimeWarning):
+        one, d1 = li.diff_on_leaves(
+            empty.chunk({"time": 1}),
+            grid,
+            max_distance_m=30e3,
+            time_chunk=1,
+            return_distance=True,
+        )
+        full, d3 = li.diff_on_leaves(
+            empty, grid, max_distance_m=30e3, time_chunk=None, return_distance=True
+        )
+    np.testing.assert_array_equal(one.values, full.values)
+    np.testing.assert_array_equal(d1.values, d3.values)
+    assert one.attrs == full.attrs
+    blocks = li.diff_on_leaves(lazy, grid, max_distance_m=30e3, time_chunk=2)
+    np.testing.assert_array_equal(blocks.values, ref.values)
+
+
 # ----------------------------------------------------------------------------
 # tide
 # ----------------------------------------------------------------------------
@@ -390,6 +452,15 @@ def test_zuniq_grid_roundtrip(tmp_path, leaves, synthetic_astronomy):  # noqa: F
     out = th.open_harmonic_constants(tmp_path / "c.zarr", wanted, ["k1"]).load()
     np.testing.assert_array_equal(out["zuniq"].values, wanted.values)
     np.testing.assert_allclose(th.as_complex(out).values[0], c[1, [7, 3]])
+    # the writer follows the zuniq coordinate: unsorted write, sorted read, same values
+    perm = np.random.default_rng(2).permutation(len(leaves))
+    th.write_harmonic_constants(ds.isel(cells=perm), tmp_path / "w.zarr", chunk_cells=50)
+    back = th.open_harmonic_constants(tmp_path / "w.zarr", ids).load()
+    assert "zuniq" in back.coords
+    np.testing.assert_array_equal(back["zuniq"].values, ids.values)
+    np.testing.assert_allclose(
+        back["tide_real"].values, ds["tide_real"].values, rtol=1e-6
+    )
     # leaf constants and nested constants never mix
     nested = th.make_cell_ids(np.array([1, 2]), 10, "WGS84")
     with pytest.raises(ValueError, match="mismatch"):
@@ -412,6 +483,29 @@ def test_zuniq_grid_roundtrip(tmp_path, leaves, synthetic_astronomy):  # noqa: F
         )[5]
         == 5
     )
+
+
+def test_per_cell_aligns_by_id_and_refuses_another_scheme(leaves):
+    ids = th.make_leaf_ids(leaves.zuniq, "WGS84")
+    c = np.ones((1, len(leaves))) * (1 + 0j)
+    ds = th.harmonic_constants_dataset(c, ["M2"], ids)
+    reverse = xr.DataArray(
+        np.arange(len(leaves))[::-1].astype(float),
+        dims="cells",
+        coords={"zuniq": ("cells", leaves.zuniq[::-1], ids.attrs)},
+    )
+    got = th._per_cell(reverse, ds, "depth", float)
+    np.testing.assert_array_equal(got, np.arange(len(leaves)))
+    nested = xr.DataArray(
+        np.arange(len(leaves), dtype=float),
+        dims="cells",
+        coords={"cell_ids": ("cells", leaves.ids, {"level": 13})},
+    )
+    with pytest.raises(ValueError, match="do not mix"):
+        th._per_cell(nested, ds, "depth", float)
+    # a plain array still goes by position
+    plain = th._per_cell(np.arange(len(leaves)), ds, "depth", float)
+    assert plain[3] == 3
 
 
 def test_tide_center_is_the_field_at_the_leaf_centre(grid, leaves):
