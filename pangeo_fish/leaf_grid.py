@@ -45,7 +45,9 @@ def _shapely():
     try:
         import shapely  # noqa: F401
     except ImportError as error:
-        raise ImportError("water polygons (polygons=) need shapely: pip install shapely") from error
+        raise ImportError(
+            "water polygons (polygons=) need shapely: pip install shapely"
+        ) from error
 
 
 def _zuniq(levels, ids):
@@ -69,11 +71,17 @@ def _region_cells(region, region_cells, min_level, ellipsoid):
     try:
         lon_min, lat_min, lon_max, lat_max = (float(v) for v in region)
     except (TypeError, ValueError):
-        raise ValueError("region must be (lon_min, lat_min, lon_max, lat_max) in degrees") from None
+        raise ValueError(
+            "region must be (lon_min, lat_min, lon_max, lat_max) in degrees"
+        ) from None
     if not (lon_min < lon_max and lat_min < lat_max):
         raise ValueError(f"region is empty or inverted: {tuple(region)}")
-    if not (-180.0 <= lon_min and lon_max <= 180.0 and -90.0 <= lat_min and lat_max <= 90.0):
-        raise ValueError("region must lie within longitude [-180, 180], latitude [-90, 90]")
+    if not (
+        -180.0 <= lon_min and lon_max <= 180.0 and -90.0 <= lat_min and lat_max <= 90.0
+    ):
+        raise ValueError(
+            "region must lie within longitude [-180, 180], latitude [-90, 90]"
+        )
     ids, _, _ = healpix_geo.nested.zone_coverage(
         (lon_min, lat_min, lon_max, lat_max), min_level, ellipsoid=ellipsoid
     )
@@ -117,7 +125,10 @@ class _Depth:
             lon_name = _find(depth, _LON, "longitude")
             lat_name = _find(depth, _LAT, "latitude")
             if depth.coords[lon_name].ndim == 1:
-                lat_dim, lon_dim = depth.coords[lat_name].dims[0], depth.coords[lon_name].dims[0]
+                lat_dim, lon_dim = (
+                    depth.coords[lat_name].dims[0],
+                    depth.coords[lon_name].dims[0],
+                )
                 values = depth.transpose(lat_dim, lon_dim)
                 self.valid = np.isfinite(values.values) & (values.values > land_depth)
                 self.filled = np.where(self.valid, values.values, 0.0)
@@ -125,11 +136,15 @@ class _Depth:
             self.lon = np.asarray(depth.coords[lon_name].values, dtype="float64")
             self.lat = np.asarray(depth.coords[lat_name].values, dtype="float64")
         else:
-            raise ValueError("depth must be 1-d (HEALPix cells) or 2-d (lat/lon raster)")
+            raise ValueError(
+                "depth must be 1-d (HEALPix cells) or 2-d (lat/lon raster)"
+            )
 
     def _call(self, values, levels, ids, **kwargs):
         if self.kind == "healpix":
-            return self.ha.aggregate_to_leaves(values, self.level, self.ids, levels, ids, **kwargs)
+            return self.ha.aggregate_to_leaves(
+                values, self.level, self.ids, levels, ids, **kwargs
+            )
         return self.ha.raster_to_leaves(
             values,
             self.lon,
@@ -278,7 +293,9 @@ def build_leaf_set(
     if not 0 <= min_level <= max_level <= 29:
         raise ValueError("need 0 <= min_level <= max_level <= 29")
     if depth is None and polygons is None:
-        raise ValueError("give depth= and/or polygons=: the water must come from somewhere")
+        raise ValueError(
+            "give depth= and/or polygons=: the water must come from somewhere"
+        )
     if depth is not None and penalty is None:
         raise ValueError("penalty= is required with depth= (the price of one leaf)")
     if polygons is not None:
@@ -287,7 +304,9 @@ def build_leaf_set(
         raise ValueError("coast_level must lie between min_level and max_level")
 
     start = _region_cells(region, region_cells, min_level, ellipsoid)
-    source = None if depth is None else _Depth(depth, depth_level, land_depth, ellipsoid)
+    source = (
+        None if depth is None else _Depth(depth, depth_level, land_depth, ellipsoid)
+    )
 
     # 1. leaves: optimal tree, rules, balance
     if source is not None:
@@ -318,7 +337,9 @@ def build_leaf_set(
         return source.wet(lv, ci)
 
     if split is not None:
-        levels, ids = ha.refine_leaves(levels, ids, split=split, max_level=max_level, balance=False)
+        levels, ids = ha.refine_leaves(
+            levels, ids, split=split, max_level=max_level, balance=False
+        )
     if coast_level is not None:
 
         def coast(lv, ci):
@@ -414,7 +435,11 @@ def build_leaf_set(
         {"long_name": "leaf area on the WGS84 ellipsoid", "units": "m2"},
     )
     for name, values in columns.items():
-        attrs = {"units": "m"} if name.split("_")[1] in ("mean", "std", "min", "max") else {}
+        attrs = (
+            {"units": "m"}
+            if name.split("_")[1] in ("mean", "std", "min", "max")
+            else {}
+        )
         ds[name] = ("cells", kept(values), attrs)
     if contacts is not None and contacts[0].size:
         ds["water_contact_from"] = ("water_contacts", zuniq[contacts[0]])
@@ -427,29 +452,35 @@ def build_leaf_set(
         "max_level": max_level,
         "region": None if region is None else [float(v) for v in region],
         "n_region_cells": int(start.size),
-        "depth": None
-        if source is None
-        else {
-            "kind": source.kind,
-            "level": getattr(source, "level", None),
-            "land_depth": float(land_depth),
-            "thresholds": {k: float(v) for k, v in (depth_thresholds or {}).items()},
-        },
+        "depth": (
+            None
+            if source is None
+            else {
+                "kind": source.kind,
+                "level": getattr(source, "level", None),
+                "land_depth": float(land_depth),
+                "thresholds": {
+                    k: float(v) for k, v in (depth_thresholds or {}).items()
+                },
+            }
+        ),
         "penalty": None if penalty is None else float(penalty),
         "split_rule": split is not None,
-        "force": None
-        if force is None
-        else {
-            "n_cells": int(np.size(force[0])),
-            "cell_level": int(force[1]),
-            "level": int(force[2]),
-        },
+        "force": (
+            None
+            if force is None
+            else {
+                "n_cells": int(np.size(force[0])),
+                "cell_level": int(force[1]),
+                "level": int(force[2]),
+            }
+        ),
         "coast_level": None if coast_level is None else int(coast_level),
         "water": "polygons" if polygons is not None else "depth",
         "water_refine": int(water_refine) if polygons is not None else None,
-        "keep_component_at": None
-        if keep_component_at is None
-        else [float(v) for v in keep_component_at],
+        "keep_component_at": (
+            None if keep_component_at is None else [float(v) for v in keep_component_at]
+        ),
         "drop_land": bool(drop_land),
         "n_leaves": int(keep_leaf.sum()),
         "n_water_leaves": int(water.sum()),

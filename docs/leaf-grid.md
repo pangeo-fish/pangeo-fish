@@ -50,15 +50,15 @@ leaves = read_leaf_set(storage.open_healpix_zarr("grid.zarr"))
 
 A dataset on `cells`, with `zuniq` ascending (`ellipsoid="WGS84"`) and:
 
-| Variable | Content |
-| --- | --- |
-| `longitude`, `latitude` (coordinates) | leaf centres on WGS84 |
-| `level` | HEALPix level of the leaf |
-| `mask` | `True` for a water leaf; land leaves stay in the set as blocked (`drop_land=True` removes them) |
-| `wet_fraction` | share of the leaf that is water, in `(0, 1]`; 1 on land leaves, as `read_leaf_set` asks |
-| `leaf_area` | area on WGS84, in m² |
-| `water_contact_from`, `water_contact_to` | with `polygons`: pairs of leaves (zuniq ids, dimension `water_contacts`) that water joins, so a river narrower than a leaf links only the leaves it crosses |
-| `depth_mean`, `depth_std`, `depth_min`, `depth_max`, `depth_count`, `depth_<name>` | statistics of the water cells of each leaf, and the share deeper than each threshold |
+| Variable                                                                           | Content                                                                                                                                                     |
+| ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `longitude`, `latitude` (coordinates)                                              | leaf centres on WGS84                                                                                                                                       |
+| `level`                                                                            | HEALPix level of the leaf                                                                                                                                   |
+| `mask`                                                                             | `True` for a water leaf; land leaves stay in the set as blocked (`drop_land=True` removes them)                                                             |
+| `wet_fraction`                                                                     | share of the leaf that is water, in `(0, 1]`; 1 on land leaves, as `read_leaf_set` asks                                                                     |
+| `leaf_area`                                                                        | area on WGS84, in m²                                                                                                                                        |
+| `water_contact_from`, `water_contact_to`                                           | with `polygons`: pairs of leaves (zuniq ids, dimension `water_contacts`) that water joins, so a river narrower than a leaf links only the leaves it crosses |
+| `depth_mean`, `depth_std`, `depth_min`, `depth_max`, `depth_count`, `depth_<name>` | statistics of the water cells of each leaf, and the share deeper than each threshold                                                                        |
 
 The attribute `leaf_grid` holds the parameters (JSON), so a run says how its grid was made. Only `mask`, `wet_fraction` and the contacts are read by `read_leaf_set`. `wet_fraction` and the contacts describe the grid: `combine_emission_pdf` never multiplies them into the emission. Keep the depth statistics in the grid dataset, not in the emission.
 

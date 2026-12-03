@@ -27,7 +27,9 @@ from pangeo_fish.pdf import combine_emission_pdf
 from pangeo_fish.tests.test_decode_mixed import emission_for, random_inputs
 
 # a run with one sigma gets a ``predictor_index`` of zeros, with a warning (as on any grid)
-pytestmark = pytest.mark.filterwarnings('ignore:A "predictor_index" entry:RuntimeWarning')
+pytestmark = pytest.mark.filterwarnings(
+    'ignore:A "predictor_index" entry:RuntimeWarning'
+)
 
 BBOX = (3.0, 51.1, 3.4, 51.4)
 MIN_LEVEL, MAX_LEVEL, DEPTH_LEVEL = 10, 13, 13
