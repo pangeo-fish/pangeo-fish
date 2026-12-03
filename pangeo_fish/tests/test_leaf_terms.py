@@ -842,7 +842,9 @@ def test_a_nan_leaf_does_not_remove_the_only_leaf_the_receiver_reaches(grid, lea
 # --------------------------------------------------------------------------
 
 
-def test_terms_to_track_end_to_end(grid, leaves, tmp_path, synthetic_astronomy):  # noqa: F811
+def test_terms_to_track_end_to_end(
+    grid, leaves, tmp_path, synthetic_astronomy
+):  # noqa: F811
     n_steps = 4
     water = ~leaves.blocked
     t = times(n_steps)
