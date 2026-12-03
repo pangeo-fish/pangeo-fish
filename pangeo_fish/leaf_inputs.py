@@ -253,6 +253,13 @@ def gebco_tiles(grid, *, source_level=13, tile_level=3):
     return {int(t): ids[tiles == t] for t in np.unique(tiles)}
 
 
+try:
+    from zarr.errors import GroupNotFoundError as _GroupNotFound
+except ImportError:  # pragma: no cover
+    _GroupNotFound = KeyError
+_MISSING_TILE = (FileNotFoundError, KeyError, _GroupNotFound)
+
+
 def _open_group(url, group, storage_options):
     """Open a Zarr group with its consolidated metadata, else without.
 
@@ -318,7 +325,9 @@ def open_gebco_depth(
         url = f"{base_url}/gebco-2024_L{tile_level}_C{tile}.zarr"
         try:
             ds = _open_group(url, f"gebco/{source_level}", storage_options)
-        except (FileNotFoundError, KeyError, OSError) as err:
+        except _MISSING_TILE as err:
+            # only a tile that does not exist; timeouts and other connection
+            # errors propagate
             if missing == "raise":
                 raise
             warnings.warn(
@@ -362,6 +371,17 @@ def _arrange_valid(valid, diff, arranged):
         if valid.ndim != diff.ndim:
             raise ValueError("valid must be (cells,) or have the dimensions of diff")
         valid = valid.transpose([diff.dims.index(d) for d in arranged.dims])
+    if valid.ndim <= 1:
+        if valid.shape != (arranged.shape[-1],):
+            raise ValueError(
+                f"valid must be (cells,) = ({arranged.shape[-1]},) or the shape of"
+                f" diff {arranged.shape}, got {valid.shape}"
+            )
+    elif valid.shape != arranged.shape:
+        raise ValueError(
+            f"valid must be (cells,) or the shape of diff {arranged.shape}, got"
+            f" {valid.shape}"
+        )
     return valid
 
 
@@ -409,7 +429,8 @@ def diff_on_leaves(
     time_chunk : int, optional
         Steps of ``time`` processed at once (default 240), so that a long lazy
         (dask) difference is loaded and converted block by block.  The result does
-        not depend on it.  ``None`` or 0: all steps at once.  An index with no
+        not depend on it.  ``None`` or 0: all steps at once; anything else than a positive
+        integer raises ``ValueError``.  An index with no
         usable cell at all is NaN (and counted), not an error.
 
     Returns
@@ -423,6 +444,14 @@ def diff_on_leaves(
         ``RuntimeWarning``; they are never filled silently.
     """
     leaves = _as_leaves(grid)
+    if time_chunk is not None and (
+        isinstance(time_chunk, bool)
+        or not isinstance(time_chunk, (int, np.integer))
+        or time_chunk < 0
+    ):
+        raise ValueError(
+            f"time_chunk must be None, 0 or a positive integer, got {time_chunk!r}"
+        )
     if CELLS not in diff.dims:
         raise ValueError(f"diff needs the dimension {CELLS!r}, got {diff.dims}")
     lead = [d for d in diff.dims if d != CELLS]
@@ -440,7 +469,7 @@ def diff_on_leaves(
     valid = _arrange_valid(valid, diff, arranged)
     axis = lead.index("time") if "time" in lead else None
     n_axis = arranged.shape[axis] if axis is not None else 1
-    step = n_axis if axis is None or not time_chunk else int(time_chunk)
+    step = max(n_axis, 1) if axis is None or not time_chunk else int(time_chunk)
     shape = (*arranged.shape[:-1], len(leaves))
     values = np.empty(shape, dtype="float64")
     dist = np.empty(shape, dtype="float64") if return_distance else None

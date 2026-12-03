@@ -596,3 +596,39 @@ def test_tide_fill_does_not_cross_land(grid, leaves):
         li.tide_constants_on_leaves(
             source_of(lambda lon, lat: lon < 3.2), grid, method="x"
         )
+
+
+def test_diff_time_chunk_and_valid_validation(model, grid):
+    with pytest.raises(ValueError, match="time_chunk"):
+        li.diff_on_leaves(model, grid, max_distance_m=30e3, time_chunk=-1)
+    for tc in (None, 0, 240):
+        out = li.diff_on_leaves(
+            model.isel(time=slice(0, 0)), grid, max_distance_m=30e3, time_chunk=tc
+        )
+        assert out.sizes["time"] == 0 and out.dims == ("time", "cells")
+    small = model.isel(time=slice(0, 2))
+    with pytest.raises(ValueError, match="valid must be"):
+        li.diff_on_leaves(
+            small,
+            grid,
+            max_distance_m=30e3,
+            valid=np.ones((1, small.sizes["cells"]), bool),
+            time_chunk=2,
+        )
+
+
+def test_gebco_network_error_propagates(grid, monkeypatch):
+    def timeout(*args, **kwargs):
+        raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(li, "_open_group", timeout)
+    with pytest.raises(TimeoutError):
+        li.open_gebco_depth(grid, source_level=SOURCE_LEVEL, base_url="http://x")
+
+    def absent(*args, **kwargs):
+        raise FileNotFoundError("404")
+
+    monkeypatch.setattr(li, "_open_group", absent)
+    with pytest.raises(ValueError, match="no GEBCO tile"):
+        with pytest.warns(UserWarning, match="not opened"):
+            li.open_gebco_depth(grid, source_level=SOURCE_LEVEL, base_url="http://x")
