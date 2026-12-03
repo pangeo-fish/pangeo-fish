@@ -478,7 +478,9 @@ def stuck_leaves(
     water_area = float(area[water].sum())
     stuck_area = float(area[stuck].sum())
     return {
-        "sigma_km": None if sigma_km is None else float(length_to_km(sigma_km, "sigma")),
+        "sigma_km": (
+            None if sigma_km is None else float(length_to_km(sigma_km, "sigma"))
+        ),
         "threshold": threshold,
         "n_water": int(water.sum()),
         "n_stuck": int(stuck.sum()),

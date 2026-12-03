@@ -49,7 +49,10 @@ def area_km2(levels):
     """Leaf areas from the per-level cell area of the library (one level at a time)."""
     return (
         np.array(
-            [healpix_analyse.healpix_cell_area(int(level), ellipsoid="WGS84") for level in levels]
+            [
+                healpix_analyse.healpix_cell_area(int(level), ellipsoid="WGS84")
+                for level in levels
+            ]
         )
         / 1e6
     )
@@ -85,7 +88,9 @@ def test_density_times_area_is_the_mass(mixed_run):
     np.testing.assert_allclose(mass.sum("cells").values, 1.0)
     area = area_km2(leaves.levels)
     assert area.min() < area.max()
-    np.testing.assert_allclose(density.fillna(0).values * area, mass.fillna(0).values, rtol=1e-12)
+    np.testing.assert_allclose(
+        density.fillna(0).values * area, mass.fillna(0).values, rtol=1e-12
+    )
     assert density.attrs["units"] == "km-2"
     assert "per km2" in density.attrs["long_name"]
     assert density.dims == mass.dims
@@ -130,7 +135,9 @@ def test_deleting_the_states_step_deletes_the_density_too(tmp_path):
 def test_density_can_be_switched_off_on_a_mixed_grid(tmp_path):
     emission, _ = make_emission()
     root, _ = run_with_states(tmp_path, emission)
-    states = helpers.compute_states(target_root=root, chunks=CHUNKS, density=False, save=False)
+    states = helpers.compute_states(
+        target_root=root, chunks=CHUNKS, density=False, save=False
+    )
     assert "states_density" not in states
 
 
@@ -141,7 +148,9 @@ def uniform_run(tmp_path):
         np.array([-5.0]), np.array([48.0]), LEVEL, ellipsoid="WGS84"
     )
     ring = np.asarray(
-        healpix_geo.nested.kth_neighbourhood(np.asarray(centre, dtype=np.uint64), LEVEL, 12)
+        healpix_geo.nested.kth_neighbourhood(
+            np.asarray(centre, dtype=np.uint64), LEVEL, 12
+        )
     )[0]
     cells = np.unique(ring[ring >= 0].astype(np.uint64))
     lon, lat = healpix_geo.nested.healpix_to_lonlat(cells, LEVEL, ellipsoid="WGS84")
@@ -195,7 +204,9 @@ def uniform_run(tmp_path):
 def test_uniform_grid_output_is_unchanged_by_default(tmp_path):
     """Fails if the uniform output gains a variable or the floor logic touches it."""
     root, level, n = uniform_run(tmp_path)
-    states = helpers.compute_states(target_root=root, chunks={"time": 1, "cells": -1}, save=False)
+    states = helpers.compute_states(
+        target_root=root, chunks={"time": 1, "cells": -1}, save=False
+    )
     assert list(states.data_vars) == ["states"]
     params = runstore.read_parameters(root)
     assert "sigma_floor" not in params
@@ -321,7 +332,9 @@ def test_leaving_mass_is_one_minus_the_diagonal(coarse_water_fine_land):
         operator = kernels.operator(sigma)
         water = ~leaves.blocked  # a blocked leaf has an empty column (0 / 0 here)
         np.testing.assert_allclose(
-            mixed.leaving_mass(operator)[water], dense_leaving(operator)[water], atol=1e-14
+            mixed.leaving_mass(operator)[water],
+            dense_leaving(operator)[water],
+            atol=1e-14,
         )
 
 
@@ -411,12 +424,20 @@ def test_only_the_coarse_sea_leaves_are_stuck(land_handling):
     assert result["water_by_level"] == {"7": n7, "8": n8}
     assert result["n_stuck"] == int(expected.sum()) < result["n_water"] == n7 + n8
     area = area_km2(levels)
-    assert result["stuck_area_share"] == pytest.approx(area[expected].sum() / area[water].sum())
+    assert result["stuck_area_share"] == pytest.approx(
+        area[expected].sum() / area[water].sum()
+    )
     assert result["stuck_area_km2"] == pytest.approx(area[expected].sum())
     assert result["max_stuck_level"] == 7
     # a larger threshold counts more leaves, a smaller one fewer
-    assert mixed.stuck_leaves(kernels, sigma_km=sigma, threshold=0.5)["n_stuck"] >= result["n_stuck"]
-    assert mixed.stuck_leaves(kernels, sigma_km=sigma, threshold=1e-12)["n_stuck"] <= result["n_stuck"]
+    assert (
+        mixed.stuck_leaves(kernels, sigma_km=sigma, threshold=0.5)["n_stuck"]
+        >= result["n_stuck"]
+    )
+    assert (
+        mixed.stuck_leaves(kernels, sigma_km=sigma, threshold=1e-12)["n_stuck"]
+        <= result["n_stuck"]
+    )
 
 
 def test_the_largest_level_with_stuck_leaves():
@@ -453,7 +474,9 @@ def test_stuck_leaves_takes_an_operator_or_kernels(coarse_water_fine_land):
 def stamped(emission, index, bounds, kinds, hourly=False):
     ds = emission.assign(predictor_index=("time", np.asarray(index, dtype=np.int32)))
     if hourly:
-        ds = ds.assign_coords(time=pd.date_range("2025-01-01", periods=len(index), freq="1h"))
+        ds = ds.assign_coords(
+            time=pd.date_range("2025-01-01", periods=len(index), freq="1h")
+        )
     return ds.assign_attrs(sigma_bounds=bounds, predictor_kinds=kinds)
 
 
@@ -467,7 +490,10 @@ def test_a_fixed_sigma_is_checked_at_its_per_step_value(coarse_water_fine_land):
     ds = stamped(
         emission,
         [0, 0, 1, 1, 1],
-        {"0": {"max_speed_km_per_day": 4000.0}, "1": {"fixed_sigma_km_per_day": per_day}},
+        {
+            "0": {"max_speed_km_per_day": 4000.0},
+            "1": {"fixed_sigma_km_per_day": per_day},
+        },
         ["alive", "carcass"],
         hourly=True,
     )
@@ -605,7 +631,9 @@ def end_run(tmp_path_factory):
     )
     root = str(tmp / "end.zarr")
     runstore.write_step(combined, root, "combined")
-    params, _ = fit(combined, land_handling="none", save_parameters=True, target_root=root)
+    params, _ = fit(
+        combined, land_handling="none", save_parameters=True, target_root=root
+    )
     return root, emission, combined, leaves, final, params
 
 
@@ -678,7 +706,9 @@ def test_first_emission_does_not_change_the_posterior_when_non_zero_at_the_relea
             target_root=root,
         )
         outs.append(
-            helpers.compute_states(target_root=root, chunks=CHUNKS, save=False)["states"]
+            helpers.compute_states(target_root=root, chunks=CHUNKS, save=False)[
+                "states"
+            ]
             .transpose("time", "cells")
             .fillna(0)
             .values
@@ -742,7 +772,9 @@ def test_first_emission_is_not_multiplied_into_a_spread_initial(tmp_path):
     flat = pdf.copy()
     flat[0] = 1.0
     got = states_of(tmp_path, "skewed", base, skewed, initial)
-    np.testing.assert_allclose(got, states_of(tmp_path, "flat", base, flat, initial), atol=1e-12)
+    np.testing.assert_allclose(
+        got, states_of(tmp_path, "flat", base, flat, initial), atol=1e-12
+    )
     np.testing.assert_allclose(got[0, [first, second]].sum(), 1.0, atol=1e-12)
     # the other convention: release = normalised initial * emission[0]
     product = np.zeros(n)
