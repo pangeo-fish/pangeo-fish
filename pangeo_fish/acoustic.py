@@ -381,16 +381,14 @@ def emission_probability(
         .get("weights")
     )
 
-    maps = (
-        deployment_reception_masks(
-            tag["stations"].to_dataset(),
-            grid[[key, "longitude", "latitude"]],
-            buffer_size,
-            method=cell_ids,
-            dims=dims,
-            ellipsoid=ellipsoid,
-        ).chunk()
-    )  # chunks the map (to prevent autochunk which caused division by zero error)
+    maps = deployment_reception_masks(
+        tag["stations"].to_dataset(),
+        grid[[key, "longitude", "latitude"]],
+        buffer_size,
+        method=cell_ids,
+        dims=dims,
+        ellipsoid=ellipsoid,
+    ).chunk()  # chunks the map (to prevent autochunk which caused division by zero error)
 
     maps_index = maps.indexes["deployment_id"]
     weights_index = weights.indexes["deployment_id"]

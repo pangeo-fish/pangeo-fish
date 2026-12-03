@@ -576,7 +576,9 @@ def test_combination_neutralises_the_steps_without_evidence(grid, leaves):
 # --------------------------------------------------------------------------
 
 
-def test_terms_to_track_end_to_end(grid, leaves, tmp_path, synthetic_astronomy):  # noqa: F811
+def test_terms_to_track_end_to_end(
+    grid, leaves, tmp_path, synthetic_astronomy
+):  # noqa: F811
     n_steps = 4
     water = ~leaves.blocked
     t = times(n_steps)
