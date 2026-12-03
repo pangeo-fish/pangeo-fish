@@ -20,7 +20,11 @@ One cell is `sqrt(pi/3) / 2**level` radians wide (the convention used in the che
 
 So at level 10, sigma = 4 cells is about 25 km per step.
 
-What the library receives: `HealpixAnalyseConv` and `HealpixAnalyseLargeConv` get the width in metres (`sigma_m`). `FFTConv` (the default), `LargeHealpixConv` and `HealpixConv` convert it to radians with the legacy conversion of `pangeo_fish.hmm.legacy_radians` (exact on a sphere, an approximation on WGS84); these three are to be replaced by `healpix-analyse` (issues #258, #259 and #270). See {doc}`how-likelihoods-are-built`.
+What the library receives: `HealpixAnalyseConv` and `HealpixAnalyseLargeConv` get the width in metres (`sigma_m`). `FFTConv` (the default) and `LargeHealpixConv` convert it to radians with the legacy conversion of `pangeo_fish.hmm.legacy_radians` (exact on a sphere, an approximation on WGS84); these two are to be replaced by `healpix-analyse` (issues #258, #259 and #270). See {doc}`how-likelihoods-are-built`.
+
+## `HealpixConv` has been removed
+
+`conv_method="HealpixConv"` (class `Gaussian1DHealpix`, package `healpix-convolution`) was removed (issues #258 and #270; `healpix_convolution` also fails to import with xarray 2026.12.0). It raises a `ValueError`: use `conv_method="HealpixAnalyseConv"` (healpix-analyse). Parameters files that name `Gaussian1DHealpix` are refused the same way. The kernels are not identical for the same sigma, so refit sigma.
 
 ## Quick choice
 
@@ -48,11 +52,9 @@ Limit: the domain must fit in a radius of 10 degrees (one tangent plane). A larg
 
 ### The backward pass uses the transpose of the movement operator
 
-The operators of `FFTConv`, `LargeHealpixConv` and `HealpixAnalyseLargeConv` are not symmetric (relative asymmetry max |A - A^T| / max A of 0.5 to 1 on a coastal level 10 patch), and neither is `HealpixAnalyseConv(normalization="source")` (0.1 to 0.3). The smoother applies the transpose of the movement operator in its backward pass for every method (`predict_backward` of each predictor). `HealpixConv` and `HealpixAnalyseConv` with the default `full_disc` normalisation are symmetric to about 1e-4 relative, so the transpose changes their results at the 1e-5 level.
+The operators of `FFTConv`, `LargeHealpixConv` and `HealpixAnalyseLargeConv` are not symmetric (relative asymmetry max |A - A^T| / max A of 0.5 to 1 on a coastal level 10 patch), and neither is `HealpixAnalyseConv(normalization="source")` (0.1 to 0.3). The smoother applies the transpose of the movement operator in its backward pass for every method (`predict_backward` of each predictor). `HealpixAnalyseConv` with the default `full_disc` normalisation are symmetric to about 1e-4 relative, so the transpose changes their results at the 1e-5 level.
 
 Smoothed states computed with earlier versions, which applied the forward operator again in the backward pass, are different. Likelihood and fitted sigma are not (the forward pass is unchanged). Measured on tag A19845 (level 11, 36 time steps): with the fitted sigma (a fraction of a cell) the total variation distance per time step is below 1.3e-6 for `FFTConv` and below 1.1e-3 for `LargeHealpixConv`, and the mean track moves by less than 10 m. With a sigma of about 2 cells it is 0.017 to 0.028 per step, the mean track moves by up to 0.15 km and the mode track by up to 8 km at a few time steps. Larger sigma gives larger changes (up to 0.3 for the Down/Up methods on a synthetic coastal patch).
-
-Remaining limitation: `Gaussian1DHealpix` (`HealpixConv`) has an exact transpose only for zero padding, the one the helpers use.
 
 ### Fish that move little per step
 
@@ -132,8 +134,24 @@ Limits:
 
 - CPU only (numpy, scipy). The code accepts no GPU: `device="cuda"` raises a `ValueError`.
 - `decode_trajectories` offers `track_modes=["viterbi_healpix"]` only (the decoder runs on the same operators); `"mean"`, `"mode"` and the sigma-free `"viterbi"` are refused.
-- A sigma below the spacing of the leaves gives an operator that leaves a leaf almost alone, with no warning.
+- A sigma that is small compared to the water leaves gives an operator that leaves a leaf almost alone: `optimize_pdf` reports these stuck leaves, see "Stuck leaves" below.
 - A sigma above `max_step_km` raises an error.
+
+### Outputs on a mixed grid: mass, density, stuck leaves, the end constraint
+
+**Mass and density.** On a mixed grid `states` is the probability MASS of each leaf (it sums to 1 at each time step). A coarse leaf holds more mass than a fine one for the same probability per area, so the mass cannot be compared between leaves of different sizes on a map. `compute_states` therefore also gives `states_density` = `states` / area of the leaf, in km-2 (`units: "km-2"`), with the area from `healpix_analyse.leaf_area` on the ellipsoid of the leaf set; density times area gives the mass back. It has the same dimensions as `states` and is stored with it in the `states` step of the run. Map the density, not the mass. On a uniform grid all cells have the same area, so the default output is unchanged (no `states_density`); `compute_states(..., density=True)` adds it there too.
+
+**Stuck leaves.** On a mixed grid a sigma that is small compared to the coarse water leaves leaves them stuck: the weight to the neighbouring leaves is `exp(-0.5 (d / sigma)^2)` times an area factor, so when the distance `d` through water to the nearest leaf is a few sigmas or more, almost nothing leaves the leaf in one step, and, because the weights fall off like a Gaussian, hardly more in several steps. The kernel radius `truncate * sigma` is only the cut: a leaf is effectively stuck well before the radius falls below `d`. The distance `d` is the one the kernel uses (through water, lattice corrected), not the distance between leaf centres (`healpix_analyse.leaf_spacing`), which counts land leaves as neighbours and so can be much shorter.
+
+`pangeo_fish.mixed.stuck_leaves(kernels, sigma_km=...)` (or `stuck_leaves(operator, leaves)`) measures it on the operator that the HMM uses: for each water (non-blocked) leaf, the mass that leaves it in one step is 1 minus the diagonal (self) weight of its column of the forward operator `A` (`leaving_mass`); a leaf is stuck when that is below `STUCK_LEAVING_MASS` (1 %). The result has the counts per level (`stuck_by_level`), the share of the water area (`healpix_analyse.leaf_area` times `wet_fraction`, the water area of the stuck leaves over that of all water leaves) that is stuck (`stuck_area_share`) and `max_stuck_level`. It is one pass over the weights of an operator that exists already, so a user can check a sigma before fitting at the cost of one operator build.
+
+`optimize_pdf` does not change the search range (`sigma_min` stays 0.6371 km, see `how-likelihoods-are-built.md`). After the fit it runs the diagnostic for every sigma used, fitted and fixed (`fixed_sigma_km_per_day` is converted to km per time step first: `x * sqrt(step / 1 day)`), reusing the kernel cache, and records it in `params["stuck_leaves"]`, one entry per predictor value (a string key; with `sigma_bounds`, one per behaviour; `fixed` says whether the sigma was held fixed). One `UserWarning` per call lists the sigma, the stuck leaves per level and the share of the water area of each sigma that has some.
+
+What to do: the leaf set must be fine where the fish moves (a coarse water leaf is stuck at a sigma well below its width), or the sigma bound must be larger. `max_step_km` does not prevent it: it fixes the radius, but the weights stay `exp(-0.5 (d / sigma)^2)`, which is negligible for a sigma much smaller than `d`.
+
+**The end constraint.** A known final position (`final`, a probability mass per leaf from the recapture position and its uncertainty) is multiplied into the LAST time step of `pdf` by `combine_emission_pdf`. The forward filter, the backward pass and the Viterbi decoder all read the combined `pdf`, so the decoded track ends in the support of `final`, and the last `states` is the forward state before `final` is applied, times `final`, normalised (`final` is applied once, in `pdf`; the last smoothed state equals the last forward state computed from that `pdf`). Nothing else is needed in `compute_states` or `decode_trajectories`.
+
+**The initial step.** `initial` (the release) is state 0 as given: the filter does not multiply it by the first emission (`emission[0]`), which enters only the normalisation of step 0 in the score. With a fixed sigma the smoothed states do not depend on `emission[0]` at all, not even for a spread `initial` (for example the usual normal around the release position): `emission[0]` enters only the normalisation of step 0 in the score. With two leaves at 0.5 / 0.5 and `emission[0]` = 0.9 / 0.1 there, the posterior at step 0 stays proportional to 0.5 / 0.5 times the backward information, not to 0.9 / 0.1, and a leaf in the support of `initial` that `emission[0]` excludes is kept. The result could differ only if `emission[0]` were multiplied into `initial` (and renormalised) before the smoothing. To use the first observation, multiply it into `initial` and renormalise before the run.
 
 `"lattice"` (the default) is the setting to use. On a one-level leaf set it agrees with the uniform `HealpixAnalyseConv(normalization="source")` to about 0.3 % of the largest weight. `"none"` uses uncorrected graph distances: it differs from the uniform operator by about 10 % of the largest weight and fits a sigma 2 to 4 % higher, so its sigmas are not comparable with those of uniform-grid runs. These numbers were measured on a 49-leaf level-7 test set only. `"none"` is also about 6 times faster in the cost measurement above. `HealpixAnalyseConv` with `land_barrier=True` (section "Islands, headlands, narrow channels") is the single-level counterpart and is unchanged.
 
@@ -148,7 +166,6 @@ Limits:
 | `HealpixAnalyseLargeConv` | yes                         |
 | `HealpixAnalyseConv`      | no: CPU only (numpy, scipy) |
 | `HealpixAnalyseMixedConv` | no: CPU only (numpy, scipy) |
-| `HealpixConv`             | no: CPU only (numpy)        |
 
 - A CPU-only method with a CUDA device raises a `ValueError`.
 - `device="cuda"` without a CUDA device raises a `RuntimeError` before the data are loaded.

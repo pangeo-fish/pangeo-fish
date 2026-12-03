@@ -83,7 +83,7 @@ OWNS = {
         (),
     ),
     "parameters": ((), ("parameters",), ()),
-    "states": (("states",), (), ()),
+    "states": (("states", "states_density"), (), ()),
     "tracks": ((), (), ("tracks", "tracks/mean")),  # the group and its one track
 }
 SHARED = ("initial", "final", "mask")
@@ -180,7 +180,7 @@ def _write(run, node):
     elif node == "parameters":
         runstore.write_parameters(run, {"sigma": [0.1]})
     elif node == "states":
-        runstore.write_step(_healpix(["states"]), run, "states")
+        runstore.write_step(_healpix(["states", "states_density"]), run, "states")
     elif node == "tracks":
         runstore.write_tracks(_track(pd.date_range("2024-01-01", periods=3)), run)
 

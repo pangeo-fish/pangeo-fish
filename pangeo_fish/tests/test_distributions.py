@@ -2,9 +2,14 @@ import numpy as np
 import pytest
 import xarray as xr
 import xdggs  # noqa: F401
-from healpix_convolution.tests.test_kernels import fit_polynomial
 
 from pangeo_fish import distributions
+
+
+def fit_polynomial(x, y, deg):
+    """Polynomial fit of ``log(y)`` over the points where ``y > 0``."""
+    mask = y > 0
+    return np.polynomial.Polynomial.fit(x[mask], np.log(y[mask]), deg=deg).convert()
 
 
 class TestHealpix:
@@ -95,6 +100,28 @@ class TestHealpixEllipsoid:
         wgs84 = distributions.healpix._geodesic_distances(self._grid("WGS84"), self.POS)
         assert not np.array_equal(sphere.data, wgs84.data)
 
+    def test_distances_match_pyproj_wgs84(self):
+        """Pin the distance itself against an independent geodesic solver."""
+        pyproj = pytest.importorskip("pyproj")
+        grid = self._grid("WGS84")
+        distances = distributions.healpix._geodesic_distances(grid, self.POS)
+        centers = grid.dggs.cell_centers()
+        lon = np.asarray(centers["longitude"])
+        lat = np.asarray(centers["latitude"])
+        # the distances start from the centre of the cell containing POS
+        info = distributions.healpix._grid_info(grid)
+        containing = int(info.geographic2cell_ids(lon=40.0, lat=50.0).ravel()[0])
+        olon, olat = info.cell_ids2geographic(np.array([containing]))
+        idx = np.linspace(0, lon.size - 1, 20).astype(int)
+        _, _, expected = pyproj.Geod(ellps="WGS84").inv(
+            np.full(idx.size, float(olon[0])),
+            np.full(idx.size, float(olat[0])),
+            lon[idx],
+            lat[idx],
+        )
+        actual = np.squeeze(distances.data)[idx]
+        np.testing.assert_allclose(actual, expected, atol=0.05)
+
     def test_normal_at_warns_once(self):
         import warnings
 
@@ -130,30 +157,31 @@ class TestPositionWidthInKm:
         return grid.dggs.decode(grid_info=info)
 
     @staticmethod
-    def _old(grid, pos, sigma_rad):
-        """The former computation: angle between cell vectors, Gaussian in radians."""
-        from healpix_convolution.distances import _distances
-        from healpix_convolution.kernels.gaussian import gaussian_function
+    def _reference(grid, pos, sigma_km, ellipsoid):
+        """Normalised Gaussian of the geodesic distances in metres (healpix-geo)."""
+        import healpix_geo.nested as hgn
 
         info = grid.dggs.grid_info
         center = info.geographic2cell_ids(
             lon=pos["longitude"].data, lat=pos["latitude"].data
         )
-        distances = _distances(
-            np.reshape(center, (1, 1)).astype(np.int64),
-            np.reshape(grid["cell_ids"].data, (1, -1)).astype(np.int64),
-            axis=-1,
-            grid_info=info,
+        distances = hgn.geodesic_distances(
+            np.reshape(center, (1,)).astype(np.uint64),
+            np.reshape(grid["cell_ids"].data, (1, -1)).astype(np.uint64),
+            info.level,
+            ellipsoid=ellipsoid,
         )
-        return np.reshape(gaussian_function(distances, sigma_rad), (-1,))
+        scaled = np.reshape(distances, (-1,)) / (sigma_km * 1000.0)
+        weights = np.exp(-0.5 * scaled**2)
+        return weights / weights.sum()
 
     @pytest.mark.parametrize("sigma_rad", [1e-3, 1e-2])
-    def test_equal_to_the_former_angles_on_a_sphere(self, sigma_rad):
+    def test_gaussian_of_geodesic_distances_on_a_sphere(self, sigma_rad):
         from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km
 
         grid = self._grid("sphere")
-        old = self._old(grid, self.POS, sigma_rad)
         sigma_km = float(legacy_radians_to_km(sigma_rad, "sphere"))
+        old = self._reference(grid, self.POS, sigma_km, "sphere")
 
         new = distributions.healpix.normal_at(grid, self.POS, sigma_km).data
 
@@ -162,20 +190,17 @@ class TestPositionWidthInKm:
         np.testing.assert_allclose(new, old, atol=1e-10)
 
     @pytest.mark.parametrize("sigma_rad", [1e-3, 1e-2])
-    def test_close_to_the_former_angles_on_wgs84(self, sigma_rad):
-        # geodesic metres instead of the geocentric angle times a radius: measured
-        # 0.4 % of the peak (2026-12-02); the tolerance documents it
+    def test_gaussian_of_geodesic_distances_on_wgs84(self, sigma_rad):
         from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km
 
         grid = self._grid("WGS84")
-        old = self._old(grid, self.POS, sigma_rad)
         sigma_km = float(legacy_radians_to_km(sigma_rad, "WGS84"))
+        old = self._reference(grid, self.POS, sigma_km, "WGS84")
 
         new = distributions.healpix.normal_at(grid, self.POS, sigma_km).data
 
         assert new.sum() == pytest.approx(1.0)
-        assert np.abs(new - old).max() < 0.01 * old.max()
-        assert np.abs(new - old).max() > 0  # not the same computation
+        np.testing.assert_allclose(new, old, atol=1e-10)
 
     def test_input_rules(self):
         import pint_xarray

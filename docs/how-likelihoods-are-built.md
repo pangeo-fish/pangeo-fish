@@ -272,6 +272,8 @@ Earlier versions divided it by the semi-major axis of the ellipsoid and converte
 The default `sigma_min` is the `1e-4` rad lower bound of the versions that searched sigma in radians (1e-4 x 6371 km), so that the lower bound, and the fits that end on it, do not change; the former `tolerance` of `1e-6` rad is about 0.006371 km.
 The `earth_radius` argument is ignored (a `FutureWarning` says so).
 In multi-sigma mode with `sigma_bounds`, each behaviour has its own upper bound, and the lower bound stays `sigma_min`.
+On a mixed-level grid the search range is the same.
+A sigma that is small compared to the coarse water leaves leaves those leaves stuck (the fish cannot leave them in one step); `optimize_pdf` reports the stuck leaves of every sigma, fitted or fixed, per behaviour (`params["stuck_leaves"]` and a warning): see "Outputs on a mixed grid" in `choosing-conv-method.md`.
 
 ### Sigma is a length in km
 
@@ -305,7 +307,6 @@ Which library receives the width, by `conv_method`:
 | `HealpixAnalyseLargeConv`   | `LargeGaussianHealpixAnalyse` | metres: `LargeConv.from_gaussian(sigma_m=...)`                        |
 | `FFTConv` (default)         | `FFTGaussian1DHealpix`        | legacy conversion to radians, then pixels                             |
 | `LargeHealpixConv`          | `UpDownGaussian1DHealpix`     | legacy conversion to radians                                          |
-| `HealpixConv`               | `Gaussian1DHealpix`           | legacy conversion to radians                                          |
 | Viterbi (`viterbi_healpix`) | `build_transitions`           | metres: `healpix_geo.nested.geodesic_distances` on the grid ellipsoid |
 
 The legacy conversion (`pangeo_fish.hmm.legacy_radians`) divides by the radius of the sphere that has the area of the grid ellipsoid (6371.007 km for WGS84): exact on a sphere, an approximation on WGS84.
