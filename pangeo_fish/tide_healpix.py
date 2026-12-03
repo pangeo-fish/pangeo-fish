@@ -39,6 +39,8 @@ Contents
 import numpy as np
 import pandas as pd
 import xarray as xr
+from dask import delayed
+from dask.array import from_delayed
 
 from pangeo_fish.dggs import resolve_ellipsoid
 
@@ -192,8 +194,7 @@ def harmonic_constants_dataset(constants, constituents, cell_ids, attrs=None):
     constants = np.asarray(constants)
     if constants.shape != (len(constituents), cell_ids.size):
         raise ValueError(
-            f"constants have shape {constants.shape}, expected"
-            f" {(len(constituents), cell_ids.size)}"
+            f"constants have shape {constants.shape}, expected {(len(constituents), cell_ids.size)}"
         )
     dims = (CONSTITUENT_DIM, CELL_DIM)
     var_attrs = {"units": "m", "phase_convention": PHASE_CONVENTION}
@@ -549,6 +550,31 @@ def _per_cell(values, constants, name, dtype):
     return out
 
 
+def _stack_tide_windows(rows, starts, allowed, constants):
+    """Assemble per-window cell vectors, keeping the constants' spatial chunks."""
+    key = _id_name(constants)
+    empty = xr.full_like(allowed, np.nan, dtype=float).assign_coords(
+        {key: constants[key]}
+    )
+    chunks = constants["tide_real"].chunksizes
+    if chunks:
+        empty = empty.chunk({CELL_DIM: chunks[CELL_DIM]})
+    return xr.concat(
+        [rows.get(w, empty) for w in range(len(starts))],
+        dim=xr.IndexVariable("time", starts.values),
+    )
+
+
+def _normalize_tide_windows(loglik, allowed, used):
+    """Normalize once over all cells, including when the cell axis is chunked."""
+    finite = loglik.where(allowed & np.isfinite(loglik))
+    peak = finite.max(CELL_DIM)
+    weights = np.exp(finite - peak).fillna(0.0)
+    total = weights.sum(CELL_DIM)
+    uniform = allowed / allowed.sum()
+    return (weights / total.where(total > 0)).where(used, uniform)
+
+
 def still_tag_tide_likelihood(
     depth,
     constants,
@@ -592,7 +618,11 @@ def still_tag_tide_likelihood(
     depth : pandas.Series or xarray.DataArray
         Pressure depth of the tag (m, positive down) indexed by time (UTC).
     constants : xarray.Dataset
-        Harmonic constants on the HMM cells.
+        Harmonic constants on the HMM cells. With Dask-backed constants, likelihood
+        fields are lazy, partitioned by output window and by cell chunk.
+        Constants that are not Dask-backed are loaded into memory once. Each window
+        adds about 70 Dask tasks per cell chunk, so hourly steps over a long record
+        build a large graph: use a coarse ``time_step`` or large cell chunks.
     sigma : float
         Model error (m) on one ``freq`` sample.
     water_column : array-like or xarray.DataArray, optional
@@ -650,14 +680,14 @@ def still_tag_tide_likelihood(
     if series.empty:
         raise ValueError("the depth record has no samples")
     record_start, record_end = series.index.min(), series.index.max()
-    # read the constants once (a Zarr-backed dataset would be read for every window)
-    constants = constants.compute()
     if valid is not None:
         valid = _as_series(valid).reindex(series.index).fillna(0).astype(bool)
         series = series[valid]
     hourly = _bin_average(series, freq)
 
-    n_cells = constants.sizes[CELL_DIM]
+    if constants["tide_real"].chunks is None:
+        # not Dask-backed (e.g. lazy Zarr): read once, not once per window
+        constants = constants.load()
     allowed = (
         (np.isfinite(constants["tide_real"]) & np.isfinite(constants["tide_imag"]))
         .all(CONSTITUENT_DIM)
@@ -690,11 +720,12 @@ def still_tag_tide_likelihood(
         full_window = None
 
     n_win = len(starts)
-    loglik = np.full((n_win, n_cells), np.nan)
-    rms = np.full((n_win, n_cells), np.nan)
+    allowed = xr.DataArray(allowed, dims=CELL_DIM)
+    if water_column is not None:
+        wc = xr.DataArray(wc, dims=CELL_DIM)
+    loglik_rows, rms_rows, shape_rows = {}, {}, {}
     n_samples = np.bincount(labels[labels >= 0], minlength=n_win)
     no_tide_rms = np.full(n_win, np.nan)
-    shape_rms = np.full((n_win, n_cells), np.nan)
     eligible_windows = np.flatnonzero(n_samples >= max(min_samples, 1))
     if eligible_windows.size:
         basis = _bin_nodal_basis(
@@ -704,54 +735,46 @@ def still_tag_tide_likelihood(
         in_window = labels == w
         sel = hourly[in_window]
         no_tide_rms[w] = float(np.sqrt(((sel - sel.mean()) ** 2).mean()))
-        eta = _tide_from_basis(constants, basis.isel(time=in_window)).values
-        r = sel.values[:, None] - eta
-        demeaned = r - r.mean(axis=0, keepdims=True)
-        shape_rms[w] = np.sqrt((demeaned**2).mean(axis=0))
-        r = demeaned if water_column is None else r - wc[None, :]
-        ms = (r**2).mean(axis=0)
+        eta = _tide_from_basis(constants, basis.isel(time=in_window))
+        depth_values = xr.DataArray(sel.values, dims="time", coords={"time": eta.time})
+        r = depth_values - eta
+        demeaned = r - r.mean("time", skipna=False)
+        shape_rows[w] = np.sqrt((demeaned**2).mean("time", skipna=False))
+        r = demeaned if water_column is None else r - wc
+        ms = (r**2).mean("time", skipna=False)
         if n_eff is None:
             n = len(sel)
         elif full_window is None:
             n = n_eff
         else:
             n = n_eff * min(1.0, len(sel) / full_window)
-        loglik[w] = -0.5 * n * ms / sigma**2
-        rms[w] = np.sqrt(ms)
+        loglik_rows[w] = -0.5 * n * ms / sigma**2
+        rms_rows[w] = np.sqrt(ms)
 
-    best_rms = np.full(n_win, np.nan)
-    for w in range(n_win):
-        r = np.where(allowed, shape_rms[w], np.nan)
-        if np.isfinite(r).any():
-            best_rms[w] = np.nanmin(r)
+    loglik = _stack_tide_windows(loglik_rows, starts, allowed, constants)
+    rms = _stack_tide_windows(rms_rows, starts, allowed, constants)
+    shape_rms = _stack_tide_windows(shape_rows, starts, allowed, constants)
+    best_rms = shape_rms.where(allowed & np.isfinite(shape_rms)).min(CELL_DIM)
+    no_tide_rms = xr.DataArray(no_tide_rms, dims="time", coords={"time": starts.values})
     used = np.isfinite(best_rms)
     if detection_ratio is not None:
-        used &= (best_rms < detection_ratio * no_tide_rms) & (
-            no_tide_rms >= min_tidal_signal
+        used = (
+            used
+            & (best_rms < detection_ratio * no_tide_rms)
+            & (no_tide_rms >= min_tidal_signal)
         )
+    used_pdf = used & (allowed & np.isfinite(loglik)).any(CELL_DIM)
 
-    pdf = np.zeros((n_win, n_cells))
-    uniform = allowed / allowed.sum()
-    for w in range(n_win):
-        ll = np.where(allowed, loglik[w], np.nan)
-        if not used[w] or not np.isfinite(ll).any():
-            pdf[w] = uniform
-            continue
-        p = np.where(np.isfinite(ll), np.exp(ll - np.nanmax(ll)), 0.0)
-        pdf[w] = p / p.sum()
-
-    tide_found = used.astype(int)
-    dims = ("time", CELL_DIM)
     ds = xr.Dataset(
         {
-            "pdf": (dims, pdf),
-            "log_likelihood": (dims, loglik),
-            "rms": (dims, rms, {"units": "m"}),
+            "pdf": _normalize_tide_windows(loglik, allowed, used_pdf),
+            "log_likelihood": loglik,
+            "rms": rms.assign_attrs(units="m"),
             "n_samples": ("time", n_samples),
-            "no_tide_rms": ("time", no_tide_rms, {"units": "m"}),
-            "best_rms": ("time", best_rms, {"units": "m"}),
-            "tide_found": ("time", tide_found),
-            "ocean_mask": (CELL_DIM, allowed),
+            "no_tide_rms": no_tide_rms,
+            "best_rms": best_rms,
+            "tide_found": used.astype(int),
+            "ocean_mask": allowed,
         },
         coords={
             "time": starts.values,
@@ -928,13 +951,18 @@ def pedersen_covariance(
     return cov
 
 
-def _log_gaussian_columns(resid, cov):
-    """log N(resid[:, c]; 0, cov) for every column, with one Cholesky factor."""
-    from scipy.linalg import cho_factor, solve_triangular
+def _pedersen_cholesky(hours, **kwargs):
+    from scipy.linalg import cholesky
 
-    chol, lower = cho_factor(cov, lower=True)
-    z = solve_triangular(chol, resid, lower=True)
-    n = cov.shape[0]
+    return cholesky(pedersen_covariance(hours, **kwargs), lower=True)
+
+
+def _log_gaussian_columns(resid, chol):
+    """Evaluate cell columns with a common Cholesky factor (sample axis last)."""
+    from scipy.linalg import solve_triangular
+
+    z = solve_triangular(chol, resid.T, lower=True)
+    n = chol.shape[0]
     logdet = 2.0 * np.log(np.diag(chol)).sum()
     return -0.5 * ((z**2).sum(axis=0) + logdet + n * np.log(2 * np.pi))
 
@@ -1055,7 +1083,9 @@ def pedersen_tide_likelihood(
     depth : pandas.Series or xarray.DataArray
         Pressure depth of the tag (m, positive down), indexed by UTC time.
     constants : xarray.Dataset
-        Harmonic constants on the HMM cells.
+        Harmonic constants on the HMM cells. With Dask-backed constants, likelihood
+        fields are lazy by output window and cell chunk. Each covariance factor is shared by the
+        spatial chunks of its window.
     water_column : array-like or xarray.DataArray
         Mean water depth ``D_c`` (m, positive), same conventions as in
         :func:`still_tag_tide_likelihood` (aligned on ``cell_ids`` when a DataArray;
@@ -1108,7 +1138,6 @@ def pedersen_tide_likelihood(
     series = _as_series(depth).dropna()
     if series.empty:
         raise ValueError("the depth record has no samples")
-    constants = constants.compute()
     constituents = constants[CONSTITUENT_DIM].values
     n_cells = constants.sizes[CELL_DIM]
 
@@ -1133,7 +1162,10 @@ def pedersen_tide_likelihood(
     )
     if (bathy_var[allowed] <= 0).any():
         raise ValueError("bathy_variance must be positive")
-    bathy_sd = np.sqrt(bathy_var)
+    bathy_sd = xr.DataArray(np.sqrt(bathy_var), dims=CELL_DIM)
+    wc = xr.DataArray(wc, dims=CELL_DIM)
+    allowed = xr.DataArray(allowed, dims=CELL_DIM)
+    chunks = constants["tide_real"].chunksizes
 
     def eta_at(index):
         """Tide (n, cells) at the exact times of ``index`` (no averaging)."""
@@ -1141,7 +1173,7 @@ def pedersen_tide_likelihood(
             mod = modulations.sel(time=pd.DatetimeIndex(index).values)
         else:
             mod = None
-        return predict_tide(constants, times=index.values, modulations=mod).values
+        return predict_tide(constants, times=index.values, modulations=mod)
 
     # ---- labels -------------------------------------------------------------
     first = _window_labels(series.index.min(), time_step)
@@ -1168,11 +1200,9 @@ def pedersen_tide_likelihood(
         max_overlap_hours=max_overlap_hours,
     )
 
-    loglik = np.full((n_win, n_cells), np.nan)
+    loglik_rows = {}
     n_windows = np.zeros(n_win, dtype=int)
     n_samples = np.bincount(sample_labels[sample_labels >= 0], minlength=n_win)
-    wc_row = wc[None, :]
-    allowed_idx = np.flatnonzero(allowed)
 
     for row in windows.itertuples(index=False):
         w = starts.get_loc(row.label)
@@ -1189,11 +1219,10 @@ def pedersen_tide_likelihood(
             basis = _bin_nodal_basis(
                 sel, used, freq, constituents, modulations=modulations
             )
-            eta = _tide_from_basis(constants, basis).values
+            eta = _tide_from_basis(constants, basis)
         hours = _seconds_since(used.index, used.index[0]) / 3600.0
         eps_w = epsilon if not np.isfinite(row.rmse) else float(row.rmse)
-        cov = pedersen_covariance(
-            hours,
+        covariance_kwargs = dict(
             white_noise_sd=white_noise_sd,
             epsilon=eps_w,
             ar_decay_hours=ar_decay_hours,
@@ -1201,11 +1230,24 @@ def pedersen_tide_likelihood(
             tidal_roughness_sd=tidal_roughness_sd,
             depth_offset_sd=depth_offset_sd,
         )
-        resid = used.values[:, None] - (eta[:, allowed_idx] + wc_row[:, allowed_idx])
-        ll = _log_gaussian_columns(resid, cov)
-        if np.isnan(loglik[w, allowed_idx[0]]):
-            loglik[w, allowed_idx] = 0.0
-        loglik[w, allowed_idx] += ll
+        if chunks:
+            # One factor per window, shared by every cell block on demand.
+            factor = delayed(_pedersen_cholesky)(hours, **covariance_kwargs)
+            chol = from_delayed(factor, shape=(len(hours), len(hours)), dtype=float)
+            eta = eta.chunk({"time": -1})
+        else:
+            chol = _pedersen_cholesky(hours, **covariance_kwargs)
+        depth_values = xr.DataArray(used.values, dims="time", coords={"time": eta.time})
+        resid = (depth_values - (eta + wc)).where(allowed, 0.0)
+        ll = xr.apply_ufunc(
+            _log_gaussian_columns,
+            resid,
+            xr.DataArray(chol, dims=("cov_row", "cov_col")),
+            input_core_dims=[["time"], ["cov_row", "cov_col"]],
+            dask="parallelized",
+            output_dtypes=[float],
+        ).where(allowed)
+        loglik_rows[w] = loglik_rows.get(w, 0.0) + ll
         n_windows[w] += 1
 
     tidal = n_windows > 0
@@ -1213,40 +1255,30 @@ def pedersen_tide_likelihood(
         for w in np.flatnonzero(~tidal & (n_samples > 0)):
             sel = series[sample_labels == w]
             t_deep = sel.idxmax()
-            eta = eta_at(pd.DatetimeIndex([t_deep]))[0]
-            ll = _bathymetry_only_loglik(
+            eta = eta_at(pd.DatetimeIndex([t_deep])).isel(time=0, drop=True)
+            loglik_rows[w] = xr.apply_ufunc(
+                _bathymetry_only_loglik,
                 float(sel.max()),
-                eta[allowed_idx],
-                wc[allowed_idx],
-                bathy_sd[allowed_idx],
+                eta,
+                wc,
+                bathy_sd,
                 z_off_bottom,
-            )
-            loglik[w, allowed_idx] = ll
+                dask="parallelized",
+                output_dtypes=[float],
+            ).where(allowed)
 
-    pdf = np.zeros((n_win, n_cells))
-    uniform = allowed / allowed.sum()
-    for w in range(n_win):
-        ll = loglik[w]
-        ok = allowed & np.isfinite(ll)
-        if not ok.any() or not np.isfinite(ll[ok]).any():
-            pdf[w] = uniform
-            loglik[w] = np.nan
-            continue
-        p = np.where(ok, np.exp(ll - np.nanmax(ll[ok])), 0.0)
-        pdf[w] = p / p.sum()
-
-    dims = ("time", CELL_DIM)
+    loglik = _stack_tide_windows(loglik_rows, starts, allowed, constants)
+    has_likelihood = (allowed & np.isfinite(loglik)).any(CELL_DIM)
     return xr.Dataset(
         {
-            "pdf": (dims, pdf),
-            "log_likelihood": (dims, loglik),
+            "pdf": _normalize_tide_windows(loglik, allowed, has_likelihood),
+            "log_likelihood": loglik.where(has_likelihood),
             "tide_found": ("time", tidal.astype(int)),
-            # the day carries evidence: a tidal window or, with
-            # non_tidal="bathymetry", the bathymetry-only likelihood
-            "has_likelihood": ("time", np.isfinite(loglik).any(axis=1).astype(int)),
+            # Tidal windows and bathymetry-only days can both carry evidence.
+            "has_likelihood": has_likelihood.astype(int),
             "n_windows": ("time", n_windows),
             "n_samples": ("time", n_samples),
-            "ocean_mask": (CELL_DIM, allowed),
+            "ocean_mask": allowed,
         },
         coords={
             "time": starts.values,

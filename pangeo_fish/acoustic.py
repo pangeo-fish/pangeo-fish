@@ -11,7 +11,7 @@ from xhealpixify.conversions import geographic_to_cartesian
 
 from pangeo_fish import utils
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.dggs import resolve_ellipsoid
+from pangeo_fish.dggs import resolve_ellipsoid, zuniq_ellipsoid
 
 
 def _unit_vector_to_lonlat(vector, ellipsoid=None):
@@ -111,6 +111,19 @@ def count_detections(detections, by):
     return result.drop_vars(["time"]).assign_coords({"time": by["time"].variable})
 
 
+def _cells_key(grid):
+    """``"zuniq"`` for a mixed-level leaf set, ``"cell_ids"`` for a one-level grid."""
+    return "zuniq" if "zuniq" in grid.coords else "cell_ids"
+
+
+def _grid_ellipsoid(grid):
+    """The ellipsoid recorded on the cells of ``grid`` (``None``: not recorded)."""
+    if _cells_key(grid) == "zuniq":
+        return zuniq_ellipsoid(grid)
+    info = getattr(grid.dggs, "grid_info", None)
+    return getattr(info, "ellipsoid", None) or grid["cell_ids"].attrs.get("ellipsoid")
+
+
 def deployment_reception_masks(
     stations,
     grid,
@@ -119,14 +132,12 @@ def deployment_reception_masks(
     dims=["cells"],
     ellipsoid=None,
 ):
+    key = _cells_key(grid)
     if ellipsoid is None:
-        info = getattr(grid.dggs, "grid_info", None)
-        ellipsoid = getattr(info, "ellipsoid", None) or grid["cell_ids"].attrs.get(
-            "ellipsoid"
-        )
+        ellipsoid = _grid_ellipsoid(grid)
     rot = {
-        "lat": grid["cell_ids"].attrs.get("lat", 0),
-        "lon": grid["cell_ids"].attrs.get("lon", 0),
+        "lat": grid[key].attrs.get("lat", 0),
+        "lon": grid[key].attrs.get("lon", 0),
     }
     if method != "keep":
         raise ValueError(
@@ -135,7 +146,7 @@ def deployment_reception_masks(
             "with the HEALPix cells grids"
         )
 
-    cell_ids = grid["cell_ids"]
+    cell_ids = grid[key]
 
     positions = geographic_to_cartesian(
         lon=stations["deploy_longitude"],
@@ -149,7 +160,8 @@ def deployment_reception_masks(
             cell_ids,
             positions,
             buffer_size=buffer_size.m_as("m"),
-            nside=2**cell_ids.dggs.grid_info.level,
+            # a leaf set has one level per leaf: no single nside
+            nside=1 if key == "zuniq" else 2**cell_ids.dggs.grid_info.level,
             factor=2**16,
             intersect=True,
             ellipsoid=ellipsoid,
@@ -157,7 +169,7 @@ def deployment_reception_masks(
     else:
         raise ValueError("dims should be 'cells'")
 
-    return masks.drop_vars(["cell_ids"])
+    return masks.drop_vars([key])
 
 
 def buffer_points_cells(
@@ -190,12 +202,19 @@ def buffer_points_cells(
         radius_deg = np.degrees(radius)
         depth = int(np.log2(nside))
         vector_ang = _unit_vector_to_lonlat(vector, ellipsoid)
+        if leaf_mode:
+            return _cone_leaves(
+                cell_ids, vector_ang, radius_deg, ellipsoid, radius_m=buffer_size
+            )
         selected_cells, _, _ = hpg.nested.cone_coverage(
             vector_ang, radius_deg, depth, delta_depth=0, ellipsoid=ellipsoid, flat=True
         )
         return np.isin(cell_ids, selected_cells, assume_unique=True)
 
     radius_ = buffer_size / sphere_radius
+    leaf_mode = cell_ids.name == "zuniq"
+    if leaf_mode and (not np.isfinite(buffer_size) or buffer_size <= 0):
+        raise ValueError("the acoustic buffer radius must be finite and positive")
 
     masks = xr.apply_ufunc(
         _buffer_masks,
@@ -213,7 +232,79 @@ def buffer_points_cells(
         vectorize=True,
     )
 
-    return masks.assign_coords(cell_ids=cell_ids)
+    return masks.assign_coords({cell_ids.name: cell_ids})
+
+
+def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid, *, radius_m, max_sub_levels=6):
+    """Share of each leaf (``zuniq``) inside the disc around ``lonlat``, in ``[0, 1]``.
+
+    Candidates are the leaves that ``cone_coverage`` finds at their own level (it
+    keeps every cell that touches the disc, so a coarse leaf whose nearest point is
+    beyond the radius can be a candidate).  The share of a candidate is the fraction
+    of its sub-cells whose centre is within ``radius_m`` (geodesic, healpix-geo, in
+    metres): the children down to the level whose side is at most ``radius / 8``.
+    When that takes more than ``max_sub_levels`` splits, query only the children near
+    the disc at that finer level. The share is over the area of the leaf (the leaf
+    does not say where its water is). Leaves with share 0 are not in range.
+
+    On a one-level set the result is what the uniform grid does: 1 for the cells
+    ``cone_coverage`` returns, 0 for the others.
+    """
+    import healpix_geo.zuniq
+
+    from pangeo_fish.leaf_terms import _ha, point_distances_m
+
+    nested, levels = healpix_geo.zuniq.to_nested(np.asarray(zuniq, dtype="uint64"))
+    share = np.zeros(zuniq.shape, dtype=float)
+    levels_present = np.unique(levels)
+    one_level = levels_present.size == 1
+    # The angular search is a conservative candidate query for the metric disc.
+    query_radius = radius_deg * (1.01 if ellipsoid == "WGS84" and not one_level else 1)
+    for level in levels_present:
+        sel = np.flatnonzero(levels == level)
+        cells, _, _ = hpg.nested.cone_coverage(
+            lonlat,
+            query_radius,
+            int(level),
+            delta_depth=0,
+            ellipsoid=ellipsoid,
+            flat=True,
+        )
+        cand = sel[np.isin(nested[sel], cells, assume_unique=True)]
+        if cand.size == 0:
+            continue
+        if one_level:
+            share[cand] = 1.0
+            continue
+        side = float(
+            np.sqrt(_ha().leaf_area(zuniq=zuniq[cand[:1]], ellipsoid=ellipsoid)[0])
+        )
+        k = int(np.ceil(np.log2(max(side / (radius_m / 8.0), 1.0))))
+        if k > 29 - int(level):
+            raise ValueError(f"acoustic radius {radius_m:g} m is too small to resolve")
+        if k > max_sub_levels:
+            # At this resolution the cone covers only O(8**2) fine cells.
+            fine_level = int(level) + k
+            fine, _, _ = hpg.nested.cone_coverage(
+                lonlat, query_radius, fine_level, ellipsoid=ellipsoid, flat=True
+            )
+            distances = point_distances_m(
+                lonlat[0], lonlat[1], fine_level, fine, ellipsoid
+            )
+            parents, counts = np.unique(
+                fine[distances <= radius_m] >> np.uint64(2 * k), return_counts=True
+            )
+            fractions = dict(zip(parents, counts / 4**k))
+            share[cand] = [fractions.get(parent, 0.0) for parent in nested[cand]]
+            continue
+        children = (
+            nested[cand][:, None].astype("uint64") << np.uint64(2 * k)
+        ) + np.arange(4**k, dtype="uint64")[None, :]
+        d = point_distances_m(
+            lonlat[0], lonlat[1], int(level) + k, children.ravel(), ellipsoid
+        ).reshape(children.shape)
+        share[cand] = (d <= radius_m).mean(axis=1)
+    return share
 
 
 def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"]):
@@ -283,6 +374,7 @@ def emission_probability(
     chunk_time=24,
     dims=["cells"],
     ellipsoid=None,
+    overlap_threshold=0.5,
 ):
     """Construct emission probability maps from acoustic detections
 
@@ -292,15 +384,28 @@ def emission_probability(
         The tag data.
     grid : xarray.Dataset
         The target grid. Must have the ``cell_ids`` and ``time``
-        coordinates and the ``mask`` variable.
+        coordinates and the ``mask`` variable. A mixed-level leaf set (coordinate
+        ``zuniq`` instead of ``cell_ids``) is accepted: a receiver reaches the leaves
+        that intersect its disc, taken at the level of each leaf, and the map is a
+        likelihood per leaf (see ``docs/leaf-grid.md``).
     buffer_size : pint.Quantity
         The size of the buffer around each station. Must be given in
         a length unit.
     nondetections : {"mask", "ignore"}, default: "ignore"
         How to deal with non-detections in time slices without detections:
 
-        - "mask": set the buffer around stations without detections to ``0``.
+        - "mask": set the buffer around stations without detections to ``0``.  On a
+          leaf set only the leaves with more than ``overlap_threshold`` of their
+          area in range are set to 0.
         - "ignore": all valid pixels are equally probable.
+    overlap_threshold : float, default: 0.5
+        Leaf set only, ``nondetections="mask"``: a leaf is excluded when the share of
+        its area within the detection radius is above this.  A leaf mostly out of
+        range can still hold the fish that was not detected, and excluding it would
+        remove likely positions; a leaf mostly in range is mostly excluded.  On one
+        level the share is 0 or 1 and the threshold changes nothing.  The detection
+        itself (a leaf set) weights each leaf by its share, so a leaf partly in range
+        is proportionally less likely than one fully in range.
     cell_ids : {"keep"}, default: "keep"
         How to deal with model cell ids for the computation of reception masks:
         the cell ids given by the model are used. ``"recompute"`` (rebuilding the
@@ -315,11 +420,9 @@ def emission_probability(
     emission : xarray.Dataset
         The resulting emission probability maps.
     """
+    key = _cells_key(grid)
     if ellipsoid is None:
-        info = getattr(grid.dggs, "grid_info", None)
-        ellipsoid = getattr(info, "ellipsoid", None) or grid["cell_ids"].attrs.get(
-            "ellipsoid"
-        )
+        ellipsoid = _grid_ellipsoid(grid)
     if dims != ["cells"]:
         raise ValueError("dims is not filed right: try 'cells' ")
 
@@ -343,7 +446,7 @@ def emission_probability(
 
     maps = deployment_reception_masks(
         tag["stations"].to_dataset(),
-        grid[["cell_ids", "longitude", "latitude"]],
+        grid[[key, "longitude", "latitude"]],
         buffer_size,
         method=cell_ids,
         dims=dims,
@@ -358,12 +461,12 @@ def emission_probability(
         )
 
     if nondetections == "ignore":
-        fill_map = xr.ones_like(grid["cell_ids"], dtype=float).pipe(
-            utils.normalize, dim=dims
-        )
+        fill_map = xr.ones_like(grid[key], dtype=float).pipe(utils.normalize, dim=dims)
     elif nondetections == "mask":
         # fill_map = maps.any(dim="deployment_id").pipe(np.logical_not).astype(float)
-        fill_map = create_masked_fill_map(tag, grid, maps, chunk_time, dims)
+        fill_map = create_masked_fill_map(
+            tag, grid, maps > overlap_threshold, chunk_time, dims
+        )
     else:
         raise ValueError("invalid nondetections treatment argument")
 
