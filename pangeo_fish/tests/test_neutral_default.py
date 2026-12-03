@@ -17,7 +17,7 @@ from pangeo_fish import runstore, tide
 from pangeo_fish import tide_healpix as th
 from pangeo_fish.helpers import combine_pdfs, normalize_pdf
 from pangeo_fish.hmm.estimator import EagerEstimator
-from pangeo_fish.hmm.prediction import Gaussian1DHealpix
+from pangeo_fish.hmm.prediction import GaussianHealpixAnalyse
 from pangeo_fish.pdf import combine_emission_pdf, neutralize_missing_terms
 
 LEVEL = 2
@@ -87,14 +87,10 @@ def _states(normalized):
     )
     decoded = normalized.dggs.decode(GRID).dggs.assign_latlon_coords()
     factory = curry(
-        Gaussian1DHealpix,
+        GaussianHealpixAnalyse,
         cell_ids=decoded["cell_ids"].data,
         grid_info=decoded.dggs.grid_info,
         truncate=4.0,
-        weights_threshold=1e-8,
-        pad_kwargs={"mode": "constant", "constant_value": 0},
-        optimize_convolution=True,
-        ellipsoid="WGS84",
     )
     estimator = EagerEstimator(predictor_factory=factory, sigma=[500.0])
     return np.asarray(estimator.predict_proba(decoded))

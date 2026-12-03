@@ -43,7 +43,6 @@ dependencies = [
   "movingpandas==0.21.3",
   "xhealpixify",
   "xdggs>=0.7",
-  "healpix-convolution",
   "cf_xarray>=0.10.4",
   "pint",
   "pint-xarray",
