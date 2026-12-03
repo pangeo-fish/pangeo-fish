@@ -33,6 +33,17 @@ High-level Functions
    render_distributions
 
 
+Currents
+--------
+
+.. currentmodule:: pangeo_fish.currents
+.. autosummary::
+   :toctree: generated
+
+   max_current_speed
+   drift_bounds
+
+
 Diagnostics
 -----------
 
