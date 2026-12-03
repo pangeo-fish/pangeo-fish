@@ -2129,6 +2129,8 @@ def combine_pdfs(
     chunks: dict,
     dims=None,
     plot=False,
+    missing="neutral",
+    on_contradiction="warn",
     **kwargs,
 ):
     """Combine and normalize 2 probability distributions (pdfs).
@@ -2145,6 +2147,10 @@ def combine_pdfs(
         Spatial dimensions to transpose the combined dataset. Relevant in case of a 2D, such as ["x", "y"] or ["y", "x"]
     plot : bool, default: False
         Whether to plot the sum of the distributions along the time dimension.
+    missing : {"neutral", "keep"}, default: "neutral"
+        Passed to :func:`pangeo_fish.pdf.combine_emission_pdf`.
+    on_contradiction : {"warn", "error"}, default: "warn"
+        Passed to :func:`pangeo_fish.pdf.combine_emission_pdf`.
 
 
     Returns
@@ -2163,7 +2169,12 @@ def combine_pdfs(
 
     num_times = time_mask.sum().to_numpy().item()  # type: int
     if num_times != 0:
-        warnings.warn(f"The combined pdf sums to 0 for {num_times} times.", UserWarning)
+        warnings.warn(
+            f"The combined pdf has no evidence ('pdf' NaN or acoustic 0 everywhere) at "
+            f"{num_times} times. They are replaced by the acoustic values; other "
+            "terms without evidence are made neutral (missing='neutral').",
+            UserWarning,
+        )
         # temparory fix: replaces by the values from acoustic
         time_mask = time_mask.compute()
         mask = (merged["mask"].notnull()).compute()
@@ -2173,7 +2184,9 @@ def combine_pdfs(
             mask, drop=False
         )
 
-    combined = merged.pipe(combine_emission_pdf).chunk(chunks)
+    combined = merged.pipe(
+        combine_emission_pdf, missing=missing, on_contradiction=on_contradiction
+    ).chunk(chunks)
 
     # optional spatial transposition
     if (dims is not None) and ("cells" not in dims):
@@ -2221,6 +2234,8 @@ def normalize_pdf(
     plot=False,
     exclude=("initial", "final", "mask"),
     excluded_pdf=None,
+    missing="neutral",
+    on_contradiction="warn",
     **kwargs,
 ):
     """Normalize a probability distributions (pdf).
@@ -2237,6 +2252,14 @@ def normalize_pdf(
         Whether to plot the sum of the distributions along the time dimension.
     exclude : what you don't want to be considered as a pdf it will be ignored by the merging
     excluded_pdf : tuple of str, pdf contained in ds that you don't want to use for the normalization
+    missing : {"neutral", "keep"}, default: "neutral"
+        A time step without evidence for a term (no tag sample, no tide window, ...)
+        is "no information": the term is 1 on the ocean cells there before the terms
+        are multiplied. ``"keep"`` is the old behaviour (a NaN term makes the product
+        NaN). See :func:`pangeo_fish.pdf.neutralize_missing_terms`.
+    on_contradiction : {"warn", "error"}, default: "warn"
+        Time steps whose product has no mass although every term had evidence; see
+        :func:`pangeo_fish.pdf.combine_emission_pdf`.
 
     Returns
     -------
@@ -2250,10 +2273,18 @@ def normalize_pdf(
     num_times = time_mask.sum().to_numpy().item()  # type: int
     if num_times != 0:
         warnings.warn(
-            f'The variable "pdf" in `ds` sums to 0 for {num_times} times.', UserWarning
+            f'The variable "pdf" in `ds` has no value at {num_times} times (no '
+            "evidence). With missing='neutral' (the default) the term is neutral "
+            "there (the other terms decide); with missing='keep' the product is NaN.",
+            UserWarning,
         )
     total_exclude = exclude + excluded_pdf if excluded_pdf is not None else exclude
-    normalized = ds.pipe(combine_emission_pdf, exclude=total_exclude).chunk(chunks)
+    normalized = ds.pipe(
+        combine_emission_pdf,
+        exclude=total_exclude,
+        missing=missing,
+        on_contradiction=on_contradiction,
+    ).chunk(chunks)
 
     # optional spatial transposition
     if (dims is not None) and ("cells" not in dims):

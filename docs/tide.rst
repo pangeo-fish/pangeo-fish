@@ -142,7 +142,9 @@ window gets a uniform tide PDF:
 the bathymetry PDF of the demo already says that the fish cannot be where the
 seabed is shallower than its deepest depth. ``non_tidal="bathymetry"`` restores
 the bathymetry-only likelihood of the MATLAB, which then counts the bathymetry
-twice; ``merge_tide_with_total`` keeps it on those days (``has_likelihood``).
+twice; ``merge_tide_with_total`` keeps it on those days (``has_pdf_tide``, stored by earlier versions as
+``has_likelihood``). The other days stay NaN in the ``pdf_tide`` of the run and
+``combine_emission_pdf`` makes them neutral, like for every other term.
 
 The error parameters are those of the MATLAB code and have not been calibrated
 for this package:

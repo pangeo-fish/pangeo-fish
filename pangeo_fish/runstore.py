@@ -1018,7 +1018,22 @@ def _open_run_group(loc, group, storage_options, chunks, where):
         raise RunStoreError(_deleting_message(where))
     redoing = REDO_ATTR in run.attrs
     run.attrs = _public_attrs(run.attrs)
-    return _without_incomplete(run, where, redoing)
+    return _with_legacy_flags(_without_incomplete(run, where, redoing))
+
+
+#: Evidence flags of runs written before the flag of a term was named after it:
+#: ``{name in the store: flag read by combine_emission_pdf}``. The mapping is made
+#: when the run is read, so that the store of a run (a record of what was computed)
+#: is never rewritten and ``pangeo_fish.pdf`` only knows one name per term.
+_LEGACY_FLAGS = {"tide_has_likelihood": "has_pdf_tide"}
+
+
+def _with_legacy_flags(run):
+    """Add the flag of a term under its current name, read from the old store name."""
+    for old, new in _LEGACY_FLAGS.items():
+        if old in run.variables and new not in run.variables:
+            run = run.assign_coords({new: run[old]})
+    return run
 
 
 def _deleting_message(target_root):

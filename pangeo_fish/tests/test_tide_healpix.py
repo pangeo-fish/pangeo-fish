@@ -554,7 +554,9 @@ def test_merge_tide_matches_cell_ids_and_grid(
         cell_ids=total.cell_ids.assign_attrs(ellipsoid=tide_ellipsoid)
     )
     with xr.open_zarr(tmp_path / "merged.zarr") as written:
-        xr.testing.assert_identical(written.pdf_bathy, expected_bathy)
+        xr.testing.assert_identical(
+            written.pdf_bathy.drop_vars("has_pdf_tide"), expected_bathy
+        )
 
 
 @pytest.mark.parametrize("use_xarray", [False, True])

@@ -305,7 +305,7 @@ def test_combine_neutral_keeps_the_other_terms_evidence():
 
     # historical behaviour: the NaN temperature wipes out the day
     with np.errstate(all="ignore"):
-        keep = combine_emission_pdf(ds)
+        keep = combine_emission_pdf(ds, missing="keep")
     assert keep["pdf_normalized"].isnull().sel(time=1).all()
 
     with pytest.warns(UserWarning, match="no evidence"):
@@ -353,13 +353,13 @@ def test_combine_neutral_reports_contradictions():
         combine_emission_pdf(ds, missing="neutral", on_contradiction="error")
 
 
-def test_combine_default_does_not_add_flags_or_check():
+def test_combine_keep_does_not_add_flags_or_check():
     nan = [np.nan] * 4
     ds = _terms(
         temp=[[0.5, 0.3, 0.2, np.nan], nan], bathy=[[1.0, 1.0, 1.0, np.nan]] * 2
     )
     with np.errstate(all="ignore"):
-        actual = combine_emission_pdf(ds)
+        actual = combine_emission_pdf(ds, missing="keep")
     assert "has_pdf_temperature" not in actual.coords
 
 
