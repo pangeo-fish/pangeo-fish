@@ -254,13 +254,13 @@ def forward_backward(
     initial_probability : array-like
         The probability of the first hidden state. It is the state at step 0 as
         given: the filter does NOT multiply it by ``emission[0]`` (the release
-        position is known). The posterior does not depend on ``emission[0]``
-        when ``initial_probability`` is a single cell (a delta) or when
-        ``emission[0]`` is constant on its support. For a spread initial
-        probability (a normal around the release) it does: the first emission is
-        not applied to it, and a cell of its support that ``emission[0]`` excludes
-        is kept. Multiply ``emission[0]`` into the initial probability and
-        renormalise to apply it.
+        position is known). With a fixed sigma the smoothed states do not depend on
+        ``emission[0]`` at all, not even for a spread initial probability (a
+        normal around the release): ``emission[0]`` only enters the
+        normalisation of step 0 in the score, and a cell of the support of the
+        initial probability that ``emission[0]`` excludes is kept. The result
+        could differ only if ``emission[0]`` were multiplied into the initial
+        probability (and renormalised) before the smoothing.
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
 
@@ -270,8 +270,9 @@ def forward_backward(
     the emission: ``pangeo_fish.pdf.combine_emission_pdf`` multiplies the
     variable ``final`` into the last time step of the combined ``pdf``, so the
     forward filter, the backward pass and the Viterbi decoder all see it, and
-    the last smoothed state is proportional to the last forward state times
-    ``final``.
+    the last smoothed state equals the last forward state computed from that
+    ``pdf``, that is the forward state before ``final`` is applied, times
+    ``final``, normalised (``final`` is applied once).
 
     Returns
     -------

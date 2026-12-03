@@ -410,7 +410,7 @@ def test_only_the_coarse_sea_leaves_are_stuck(land_handling):
     assert result["stuck_by_level"] == {"7": int(expected.sum())}
     assert result["water_by_level"] == {"7": n7, "8": n8}
     assert result["n_stuck"] == int(expected.sum()) < result["n_water"] == n7 + n8
-    area = area_km2(levels)
+    area = area_km2(levels) * leaves.wet_fraction  # the water area of a leaf
     assert result["stuck_area_share"] == pytest.approx(area[expected].sum() / area[water].sum())
     assert result["stuck_area_km2"] == pytest.approx(area[expected].sum())
     assert result["max_stuck_level"] == 7
@@ -750,3 +750,47 @@ def test_first_emission_is_not_multiplied_into_a_spread_initial(tmp_path):
     other = states_of(tmp_path, "product", base, skewed, product)
     assert abs(got[0, first] - other[0, first]) > 0.05
     assert not np.allclose(got, other, atol=1e-3)
+
+
+def test_water_area_is_the_wet_part_of_the_leaves():
+    """Half-wet leaves count for half their area; the share stays in [0, 1]."""
+    base = make_ds(wet=True, river=True)
+    leaves = read_leaf_set(base)
+    assert leaves.wet_fraction is not None and (leaves.wet_fraction < 1).any()
+    kernels = MixedWaterKernels(leaves)
+    result = mixed.stuck_leaves(kernels, sigma_km=2.0)
+    water = ~leaves.blocked
+    full = mixed.leaf_area_km2(leaves)
+    assert result["water_area_km2"] == pytest.approx((full * leaves.wet_fraction)[water].sum())
+    assert result["water_area_km2"] < full[water].sum()
+
+
+def test_a_fixed_sigma_below_100_m_runs_to_the_end(coarse_water_fine_land):
+    """0.45 km/day at hourly steps is 0.0919 km: the fit and the diagnostic accept it."""
+    emission, _ = coarse_water_fine_land
+    ds = stamped(
+        emission,
+        [0, 0, 1, 1, 1],
+        {"0": {"max_speed_km_per_day": 4000.0}, "1": {"fixed_sigma_km_per_day": 0.45}},
+        ["alive", "carcass"],
+        hourly=True,
+    )
+    params, _ = stuck_run(ds)
+    assert params["fixed_sigma"]["1"] == pytest.approx(0.45 * np.sqrt(1 / 24))
+    assert params["stuck_leaves"]["1"]["sigma_km"] == pytest.approx(0.0918559, rel=1e-5)
+
+
+def test_the_record_is_keyed_by_the_real_predictor_value(coarse_water_fine_land):
+    """Only predictor value 1 is in the data: the record is under "1", a carcass."""
+    emission, _ = coarse_water_fine_land
+    ds = stamped(
+        emission,
+        [1, 1, 1, 1, 1],
+        {"0": {"max_speed_km_per_day": 4000.0}, "1": {"fixed_sigma_km_per_day": 45.0}},
+        ["alive", "carcass"],
+        hourly=True,
+    )
+    params, _ = stuck_run(ds)
+    assert list(params["stuck_leaves"]) == ["1"]
+    entry = params["stuck_leaves"]["1"]
+    assert entry["behaviour"] == "carcass" and entry["fixed"] is True

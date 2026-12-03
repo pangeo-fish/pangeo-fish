@@ -2678,22 +2678,25 @@ def _check_emission_mass(ds: xr.Dataset, variable: str = "pdf") -> None:
 _FINAL_MAX_SIGMA_KM = 63.71
 
 
-def _stuck_leaves_by_sigma(kernels, sigmas, *, fixed, kinds):
+def _stuck_leaves_by_sigma(kernels, sigmas, *, fixed, kinds, values=None):
     """``stuck_leaves`` of the operator of every sigma of a mixed-grid fit.
 
     ``sigmas`` is ``params["sigma"]`` (km per time step, one per predictor value);
-    the entries of ``fixed`` were held fixed. The operators come from the kernel
-    cache of the fit (the sigmas of the last evaluations are still in it).
+    ``values`` gives the predictor value of each sigma (default: 0, 1, ...), and
+    the entries of ``fixed`` (predictor values) were held fixed. The operators come
+    from the kernel cache of the fit (the sigmas of the last evaluations are still
+    in it). The sigma is passed as the same explicit km length the fit used.
     Returns the dict recorded in ``params["stuck_leaves"]`` (keys are the
     predictor values as strings) and emits ONE ``UserWarning`` that lists every
     sigma with a stuck water leaf.
     """
     out = {}
     lines = []
-    for k, sigma in enumerate(sigmas):
-        entry = stuck_leaves(kernels, sigma_km=float(sigma))
+    values = list(range(len(sigmas))) if values is None else [int(v) for v in values]
+    for k, sigma in zip(values, sigmas):
+        entry = stuck_leaves(kernels, sigma_km=length_to_km(float(sigma), min_bare_km=0))
         entry["fixed"] = k in fixed
-        name = kinds[k] if kinds is not None and k < len(kinds) else None
+        name = kinds[k] if kinds is not None and 0 <= k < len(kinds) else None
         if name is not None:
             entry["behaviour"] = str(name)
         out[str(k)] = entry
@@ -2719,6 +2722,15 @@ def _stuck_leaves_by_sigma(kernels, sigmas, *, fixed, kinds):
             stacklevel=3,
         )
     return out
+
+
+def _sigma_predictor_values(ds, predictor_index, sigmas, sigma_indices):
+    """The predictor value of each fitted sigma (``None``: 0, 1, ... in order)."""
+    if predictor_index not in ds or sigma_indices is None:
+        return None
+    indices = np.asarray(ds[predictor_index].values)
+    values = [int(indices[idx[0]]) for idx in sigma_indices if len(idx)]
+    return values if len(values) == len(sigmas) else None
 
 
 def optimize_pdf(
@@ -3102,6 +3114,7 @@ def optimize_pdf(
         **({"fixed_sigma": fixed_sigma} if fixed_sigma else {}),
     )
 
+    sigma_indices = None
     if final:
         optimized = optimizer.fit_final_pos(ds)
     elif multivariate and predictor_index in ds:
@@ -3146,6 +3159,9 @@ def optimize_pdf(
             params["sigma"],
             fixed=fixed_sigma,
             kinds=ds.attrs.get("predictor_kinds"),
+            values=_sigma_predictor_values(
+                ds, predictor_index, params["sigma"], sigma_indices
+            ),
         )
     ds = _with_plain_limits(ds)
     ds = ds.assign_attrs(

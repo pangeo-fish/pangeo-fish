@@ -449,8 +449,9 @@ def stuck_leaves(
         ``n_water`` and ``n_stuck`` (leaves), ``stuck_by_level`` and
         ``water_by_level`` (leaf count by level, keys are the levels as strings,
         only levels with a water leaf, resp. a stuck one), ``water_area_km2`` and
-        ``stuck_area_km2``, ``stuck_area_share`` (share of the water area, from
-        ``healpix_analyse.leaf_area``, that is stuck), ``max_stuck_level`` (the
+        ``stuck_area_km2``, ``stuck_area_share`` (water area = leaf area from
+        ``healpix_analyse.leaf_area`` times ``wet_fraction`` (1 if absent); the
+        share of the water area that is stuck), ``max_stuck_level`` (the
         largest level with a stuck leaf, ``None`` if none).
     """
     threshold = STUCK_LEAVING_MASS if threshold is None else float(threshold)
@@ -475,6 +476,9 @@ def stuck_leaves(
         values, counts = np.unique(levels[selection], return_counts=True)
         return {str(int(v)): int(c) for v, c in zip(values, counts)}
 
+    # the water area of a leaf is its area times the share that is water
+    if leaves.wet_fraction is not None:
+        area = area * np.asarray(leaves.wet_fraction, dtype=float)
     water_area = float(area[water].sum())
     stuck_area = float(area[stuck].sum())
     return {
