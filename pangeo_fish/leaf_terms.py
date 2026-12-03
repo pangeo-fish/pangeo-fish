@@ -13,8 +13,9 @@ Mass or likelihood
 On a mixed grid the ``states`` are probability *mass* per leaf.  The emission terms
 are *likelihoods*: the value of the evidence for a fish *at* the leaf, whatever the
 leaf size (a coarse leaf is not more likely because it is big; the area enters through
-the mass of the state).  Only ``initial`` and ``final`` are masses (they are the prior
-and the posterior of the first and the last state).
+the mass of the state).  Only ``initial`` is a mass (the release: the prior of the
+first state).  ``final`` (a recapture) is an observation, so a likelihood: the
+within-leaf mean.
 
 - :func:`temperature_term`: likelihood (``pdf.normal`` of the difference at the leaf).
 - :func:`bathy_term`: likelihood, the share of the seabed of the leaf deeper than the
@@ -22,14 +23,19 @@ and the posterior of the first and the last state).
 - :func:`tide_term`: likelihood of the existing tide code, on the leaves.
 - :func:`acoustic.emission_probability` (leaf set): likelihood, the receivers' disc.
 - :func:`gaussian_mass_on_leaves` (``distributions.healpix.normal_at`` on a leaf set):
-  mass, for ``initial`` and ``final``.
+  mass, for ``initial`` (the release).
+- :func:`gaussian_likelihood_on_leaves`: within-leaf mean likelihood, for ``final``
+  (a recapture is an observation multiplied into the last emission).
 - :func:`emission_on_leaves`: the terms and the masses in one dataset, then
   ``combine_emission_pdf``.
 """
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
+import pandas as pd
 import scipy.special
 import xarray as xr
 
@@ -42,6 +48,7 @@ __all__ = [
     "bathy_term",
     "tide_term",
     "gaussian_mass_on_leaves",
+    "gaussian_likelihood_on_leaves",
     "emission_on_leaves",
 ]
 
@@ -77,7 +84,7 @@ def _check_on_leaves(term, leaves, name):
 # --------------------------------------------------------------------------
 
 
-def temperature_term(diff, grid, *, differences_std):
+def temperature_term(diff, grid, *, differences_std, missing_leaves="mean"):
     """Temperature likelihood of the leaves, as the uniform ``pdf`` term.
 
     ``pdf = normal(diff, mean=0, std=differences_std)`` with the same meaning of
@@ -96,18 +103,50 @@ def temperature_term(diff, grid, *, differences_std):
         The leaf set; ``diff`` must be on the same leaves in the same order.
     differences_std : float
         Standard deviation of the difference.
+    missing_leaves : {"mean", "nan", "drop_step"}
+        What to do with a *water* leaf without model value at a step where other water
+        leaves have one (a partial gap; land is always NaN):
+
+        - ``"mean"`` (default): the leaf gets the mean likelihood of the valid water
+          leaves of that step, so it is neither favoured nor excluded (a leaf
+          supported by the other terms, e.g. the only leaf a receiver reaches, keeps
+          its mass);
+        - ``"drop_step"``: the step has no temperature evidence
+          (``has_pdf_temperature`` 0) as soon as one water leaf is missing;
+        - ``"nan"``: the leaf stays NaN, which removes it from the product at that
+          step (the uniform grid does that).
 
     Returns
     -------
     xarray.DataArray
-        ``pdf``, with the coordinate ``has_pdf_temperature`` (on ``time``).
+        ``pdf``, with the coordinate ``has_pdf_temperature`` (on ``time``); the
+        attribute ``filled_leaves_per_step`` counts the water leaves given the mean
+        likelihood at each step (``"mean"``).
     """
+    if missing_leaves not in ("mean", "nan", "drop_step"):
+        raise ValueError("missing_leaves must be 'mean', 'nan' or 'drop_step'")
     leaves = _as_leaves(grid)
     _check_on_leaves(diff, leaves, "diff")
     pdf = normal(diff, mean=0, std=differences_std, dims=[CELLS])
     water = xr.DataArray(~leaves.blocked, dims=CELLS)
-    has = (diff.notnull() & water).any(dim=CELLS).astype(int)
-    return pdf.assign_coords(has_pdf_temperature=has)
+    valid = pdf.notnull() & water
+    has = valid.any(dim=CELLS).astype(int)
+    gap = water & pdf.isnull()  # water leaves without value, per step
+    n_gap = gap.sum(dim=CELLS)
+    filled = np.zeros(pdf.sizes.get("time", 1), dtype=int)
+    if missing_leaves == "drop_step":
+        has = xr.where(n_gap > 0, 0, has).astype(int)
+    elif missing_leaves == "mean":
+        mean = pdf.where(valid).mean(dim=CELLS)
+        partial = gap & (has > 0)
+        pdf = xr.where(partial, mean, pdf).transpose(*pdf.dims)
+        filled = np.atleast_1d(partial.sum(dim=CELLS).values).astype(int)
+    out = pdf.assign_coords(has_pdf_temperature=has)
+    out.attrs.update(
+        missing_leaves=missing_leaves,
+        filled_leaves_per_step=[int(v) for v in filled],
+    )
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -137,7 +176,8 @@ def _depth_survival(
     - a leaf without any pixel (``depth_filled``: the depth is the value spread along
       the water) has no min and max: a normal distribution around that depth with
       ``filled_depth_std_m``, never NaN;
-    - a fish deeper than ``depth_max`` of the leaf gets ``floor``.
+    - a fish deeper than ``depth_max`` of the leaf gets ``floor``, a fish not deeper
+      than ``depth_min`` gets 1, on every path (``shares`` or not).
     """
     mean = leaves_depth["mean"][None, :]
     filled = leaves_depth["filled"][None, :]
@@ -168,6 +208,8 @@ def _depth_survival(
             out = np.where(np.isfinite(piece) & ~filled, piece, out)
             beyond = (depth > high) & ~filled & np.isfinite(high)
             out = np.where(beyond, 0.0, out)
+        # a fish shallower than the shallowest pixel is possible whatever the path
+        out = np.where(~filled & (depth <= low), 1.0, out)
     return np.maximum(np.where(np.isfinite(out), out, floor), floor)
 
 
@@ -181,6 +223,8 @@ def bathy_term(
     shares=None,
     min_std_m=1.0,
     floor=1e-14,
+    ssh_tolerance="1h",
+    allow_missing_depth=False,
 ):
     """Likelihood that the seabed of a leaf is deeper than the fish (alive fish).
 
@@ -211,7 +255,12 @@ def bathy_term(
         (``depth_filled``): the uncertainty of a depth that was spread along the
         water.  Required, there is no default for it.
     ssh : xarray.DataArray, optional
-        Water level (m) above mean sea level, ``(time, cells)`` or ``(time,)``.
+        Water level (m) above mean sea level, ``(time, cells)`` or ``(time,)``, with
+        its ``time`` labels: it is aligned to the time of ``fish_depth`` by label
+        (nearest within ``ssh_tolerance``), never by position.  A step without SSH
+        value (no label in range, or NaN) is the depth term without tide; the number
+        of such steps is the attribute ``ssh_missing_steps``.  No label in range for
+        any step is an error.
     margin_m : float
         Extra depth (m) allowed below the seabed.
     shares : mapping ``{depth_in_m: name}``, optional
@@ -224,6 +273,13 @@ def bathy_term(
         Smallest std (m) of the seabed of a leaf with pixels.
     floor : float
         Smallest likelihood.
+    ssh_tolerance : str or pandas.Timedelta
+        Largest gap between a time of ``fish_depth`` and the SSH label used for it.
+    allow_missing_depth : bool
+        A water leaf with no depth at all (``depth_mean`` missing and no filled
+        depth) raises ``ValueError`` (run
+        :func:`pangeo_fish.leaf_inputs.fill_leaf_depth` first).  With ``True`` such a
+        leaf gets the neutral likelihood 1, counted in ``missing_depth_leaves``.
 
     Returns
     -------
@@ -231,8 +287,8 @@ def bathy_term(
         ``pdf_bathy`` on ``(time, cells)`` with the coordinate ``has_pdf_bathy``
         (``time``), NaN on land leaves.
     """
-    if not filled_depth_std_m > 0:
-        raise ValueError("filled_depth_std_m must be positive")
+    if not (np.isfinite(filled_depth_std_m) and filled_depth_std_m > 0):
+        raise ValueError("filled_depth_std_m must be finite and positive")
     leaves = _as_leaves(grid)
     ds = grid if isinstance(grid, xr.Dataset) else None
     if ds is None:
@@ -254,6 +310,13 @@ def bathy_term(
         leaf_depth["filled"] = np.asarray(ds["depth_count"].values) == 0
     else:
         leaf_depth["filled"] = ~np.isfinite(leaf_depth["min"])
+    no_depth = ~leaves.blocked & ~np.isfinite(leaf_depth["mean"])
+    if no_depth.any() and not allow_missing_depth:
+        raise ValueError(
+            f"{int(no_depth.sum())} water leaves have no depth (depth_mean missing, not"
+            " filled): run leaf_inputs.fill_leaf_depth first, or pass"
+            " allow_missing_depth=True (those leaves then get the neutral likelihood 1)"
+        )
     table = None
     if shares:
         items = sorted(shares.items())
@@ -266,13 +329,28 @@ def bathy_term(
         )
     time = fish_depth["time"]
     deepest = np.asarray(fish_depth.values, dtype=float)[:, None]
+    ssh_missing = 0
     if ssh is not None:
-        ssh_values = np.asarray(ssh.transpose("time", ...).values, dtype=float)
-        if ssh_values.ndim == 1:
-            ssh_values = ssh_values[:, None]
+        if "time" not in ssh.dims:
+            raise ValueError("ssh must have a 'time' dimension (with its labels)")
         if ssh.ndim == 2:
             _check_on_leaves(ssh, leaves, "ssh")
-        deepest = deepest - ssh_values
+        ssh = ssh.sortby("time")
+        aligned = ssh.reindex(
+            time=time.values, method="nearest", tolerance=pd.Timedelta(ssh_tolerance)
+        )
+        aligned = aligned.transpose("time", ...)
+        ssh_values = np.asarray(aligned.values, dtype=float)
+        if ssh_values.ndim == 1:
+            ssh_values = ssh_values[:, None]
+        if np.isnan(ssh_values).all():
+            raise ValueError(
+                "no SSH time label within ssh_tolerance of the times of fish_depth"
+            )
+        gap = np.isnan(ssh_values)
+        ssh_missing = int(gap.any(axis=1).sum())
+        # a missing SSH: the depth term without tide
+        deepest = deepest - np.where(gap, 0.0, ssh_values)
     depth = np.broadcast_to(deepest, (deepest.shape[0], len(leaves))) - margin_m
     like = _depth_survival(
         depth,
@@ -284,6 +362,7 @@ def bathy_term(
     )
     observed = np.isfinite(np.asarray(fish_depth.values, dtype=float))
     like = np.where(observed[:, None], like, 1.0)
+    like[:, no_depth] = 1.0
     like[:, leaves.blocked] = np.nan
     return xr.DataArray(
         like,
@@ -294,7 +373,12 @@ def bathy_term(
             "has_pdf_bathy": ("time", observed.astype(int)),
         },
         name="pdf_bathy",
-        attrs={"margin_m": float(margin_m), "filled_depth_std_m": filled_depth_std_m},
+        attrs={
+            "margin_m": float(margin_m),
+            "filled_depth_std_m": filled_depth_std_m,
+            "ssh_missing_steps": ssh_missing,
+            "missing_depth_leaves": int(no_depth.sum()),
+        },
     )
 
 
@@ -363,6 +447,87 @@ def tide_term(depth, constants, grid, *, method="still", water_column=None, **kw
 # --------------------------------------------------------------------------
 
 
+def point_distances_m(lon, lat, level, ids, ellipsoid):
+    """Geodesic distance (m) from the point ``(lon, lat)`` to the centres of the cells.
+
+    ``healpix_geo.nested.geodesic_distances`` between cells of level 29 (a centimetre):
+    both the point and the cell centres are put there, so that the position is the
+    point itself, not the centre of the cell that contains it.
+    """
+    import healpix_geo.nested as hgn
+
+    point = np.asarray(
+        hgn.lonlat_to_healpix(
+            np.array([float(lon)]), np.array([float(lat)]), 29, ellipsoid=ellipsoid
+        ),
+        dtype="uint64",
+    )
+    ids = np.asarray(ids, dtype="uint64")
+    c_lon, c_lat = hgn.healpix_to_lonlat(ids, int(level), ellipsoid=ellipsoid)
+    fine = hgn.lonlat_to_healpix(c_lon, c_lat, 29, ellipsoid=ellipsoid)
+    return hgn.geodesic_distances(
+        point, np.asarray(fine, dtype="uint64")[None, :], 29, ellipsoid=ellipsoid
+    )[0]
+
+
+def _gaussian_leaf_means(
+    leaves, pos, sigma, *, points_per_sigma, max_sub_levels, truncate
+):
+    """Within-leaf mean of ``exp(-d**2 / (2 sigma**2))`` and the leaf area (m2).
+
+    Zero on land leaves and beyond ``truncate`` sigma.  Warns when the split cap
+    leaves children larger than ``sigma / points_per_sigma``.
+    """
+    sigma_m = float(length_to_km(sigma, "sigma")) * 1000.0
+    lon, lat = (
+        float(np.ravel(getattr(pos[k], "data", pos[k]))[0])
+        for k in ("longitude", "latitude")
+    )
+    ellipsoid = leaves.ellipsoid
+    area = _ha().leaf_area(zuniq=leaves.zuniq, ellipsoid=ellipsoid)
+    mean = np.zeros(len(leaves))
+    step = sigma_m / points_per_sigma
+
+    def distances(level, ids):
+        return point_distances_m(lon, lat, level, ids, ellipsoid)
+
+    capped = []  # (cap level, sigma / child side)
+    for level in np.unique(leaves.levels):
+        sel = np.flatnonzero((leaves.levels == level) & ~leaves.blocked)
+        side = np.sqrt(area[sel])
+        near = distances(int(level), leaves.ids[sel]) - 1.5 * side <= truncate * sigma_m
+        sel, side = sel[near], side[near]
+        need = np.ceil(np.log2(np.maximum(side / step, 1.0))).astype(int)
+        sub = np.minimum(np.clip(need, 0, max_sub_levels), 29 - int(level))
+        if (sub < need).any():
+            capped.append(
+                (
+                    int(level) + int(sub[sub < need].max()),
+                    float(np.min(sigma_m / (side[sub < need] / 2.0 ** sub[sub < need]))),
+                )
+            )
+        for k in np.unique(sub):
+            group = sel[sub == k]
+            n_child = 4 ** int(k)
+            children = (
+                leaves.ids[group][:, None].astype("uint64") << np.uint64(2 * k)
+            ) + np.arange(n_child, dtype="uint64")[None, :]
+            d = distances(int(level) + int(k), children.ravel()).reshape(children.shape)
+            mean[group] = np.exp(-0.5 * (d / sigma_m) ** 2).mean(axis=1)
+    if capped:
+        cap_level = max(c for c, _ in capped)
+        ratio = min(r for _, r in capped)
+        warnings.warn(
+            f"the split cap (max_sub_levels={max_sub_levels}, children down to level"
+            f" {cap_level}) leaves children larger than sigma / {points_per_sigma:g}:"
+            f" sigma is only {ratio:.1f} child sides at worst; the integral over the"
+            " coarse leaves is less accurate, raise max_sub_levels",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return mean, area, (lon, lat), sigma_m
+
+
 def gaussian_mass_on_leaves(
     grid,
     pos,
@@ -371,15 +536,18 @@ def gaussian_mass_on_leaves(
     points_per_sigma=4.0,
     max_sub_levels=7,
     truncate=8.0,
-    wet_fraction=False,
+    wet_fraction=True,
 ):
     """Probability mass of a Gaussian of the geodesic distance, in each leaf.
 
-    The mass of a leaf is the integral of ``exp(-d**2 / (2 sigma**2))`` over its
-    area, normalised so that the masses of the water leaves sum to 1.  The integral
+    This is the *release* (``initial``) distribution: the probability that the fish
+    starts in the leaf.  The mass of a leaf is the integral of
+    ``exp(-d**2 / (2 sigma**2))`` over its area, normalised so that the masses of the
+    water leaves sum to 1.  The integral
     is a sum over the sub-cells of the leaf: a leaf larger than ``sigma /
     points_per_sigma`` is split into the children of the level that makes them that
-    small (at most ``max_sub_levels`` levels down), and each child counts its
+    small (at most ``max_sub_levels`` levels down, with a warning when that is not
+    enough), and each child counts its
     area times the value at its centre.  The distances are geodesic, in metres, on the
     ellipsoid of the leaf set (``healpix_geo.nested.geodesic_distances`` between the
     point ``pos`` and the centre of the child, both put on level-29 cells so that the
@@ -389,6 +557,10 @@ def gaussian_mass_on_leaves(
     about 1 % of the mass of a leaf (it is tested against a finer integration);
     a leaf not larger than ``sigma / points_per_sigma`` is the value at its centre
     times its area.
+
+    For a recapture (``final``), which is an observation multiplied into the last
+    emission, use :func:`gaussian_likelihood_on_leaves`: a mass would favour the big
+    leaves.
 
     Parameters
     ----------
@@ -400,70 +572,33 @@ def gaussian_mass_on_leaves(
     sigma : float or pint.Quantity
         Standard deviation, a length in km as everywhere (``length_to_km``).
     wet_fraction : bool
-        Multiply each leaf by its water share (the Gaussian over the water of the leaf
-        rather than over the leaf).  Default ``False``: a water leaf counts whole.
+        Multiply each leaf by its water share, when the leaf set has it (the mass over
+        the water part of the leaf, a leaf half land is half as likely to hold the
+        release).  Default ``True``; ``False`` counts a water leaf whole.
 
     Returns
     -------
     xarray.DataArray or None
         Mass per leaf on ``cells`` (coordinate ``zuniq``), zero on land leaves, sums
-        to 1.
+        to 1 (attribute ``kind="mass"``).
 
     Raises
     ------
     ValueError
         When no water leaf is within ``truncate`` sigma of ``pos``.
     """
-    import healpix_geo.nested as hgn
-
     if not pos:
         return None
     leaves = _as_leaves(grid)
-    sigma_m = float(length_to_km(sigma, "sigma")) * 1000.0
-    lon, lat = (
-        float(np.ravel(getattr(pos[k], "data", pos[k]))[0])
-        for k in ("longitude", "latitude")
+    mean, area, (lon, lat), sigma_m = _gaussian_leaf_means(
+        leaves,
+        pos,
+        sigma,
+        points_per_sigma=points_per_sigma,
+        max_sub_levels=max_sub_levels,
+        truncate=truncate,
     )
-    ellipsoid = leaves.ellipsoid
-    area = _ha().leaf_area(zuniq=leaves.zuniq, ellipsoid=ellipsoid)
-    mass = np.zeros(len(leaves))
-    step = sigma_m / points_per_sigma
-
-    # Both ends of a distance are taken at level 29 (cells of a centimetre), so that
-    # the position is the point itself, not the centre of a cell that contains it.
-    pos29 = np.asarray(
-        hgn.lonlat_to_healpix(
-            np.array([lon]), np.array([lat]), 29, ellipsoid=ellipsoid
-        ),
-        dtype="uint64",
-    )
-
-    def distances(level, ids):
-        ids = np.asarray(ids, dtype="uint64")
-        c_lon, c_lat = hgn.healpix_to_lonlat(ids, level, ellipsoid=ellipsoid)
-        fine = hgn.lonlat_to_healpix(c_lon, c_lat, 29, ellipsoid=ellipsoid)
-        return hgn.geodesic_distances(
-            pos29, np.asarray(fine, dtype="uint64")[None, :], 29, ellipsoid=ellipsoid
-        )[0]
-
-    for level in np.unique(leaves.levels):
-        sel = np.flatnonzero((leaves.levels == level) & ~leaves.blocked)
-        side = np.sqrt(area[sel])
-        near = distances(int(level), leaves.ids[sel]) - 1.5 * side <= truncate * sigma_m
-        sel, side = sel[near], side[near]
-        sub = np.clip(
-            np.ceil(np.log2(np.maximum(side / step, 1.0))), 0, max_sub_levels
-        ).astype(int)
-        sub = np.minimum(sub, 29 - int(level))
-        for k in np.unique(sub):
-            group = sel[sub == k]
-            n_child = 4 ** int(k)
-            children = (
-                leaves.ids[group][:, None].astype("uint64") << np.uint64(2 * k)
-            ) + np.arange(n_child, dtype="uint64")[None, :]
-            d = distances(int(level) + int(k), children.ravel()).reshape(children.shape)
-            value = np.exp(-0.5 * (d / sigma_m) ** 2).mean(axis=1)
-            mass[group] = value * area[group]
+    mass = mean * area
     if wet_fraction and leaves.wet_fraction is not None:
         mass = mass * leaves.wet_fraction
     total = mass.sum()
@@ -477,6 +612,56 @@ def gaussian_mass_on_leaves(
         dims=CELLS,
         coords={"zuniq": _zuniq_coord(leaves, grid)},
         name="mass",
+        attrs={"kind": "mass"},
+    )
+
+
+def gaussian_likelihood_on_leaves(
+    grid,
+    pos,
+    sigma,
+    *,
+    points_per_sigma=4.0,
+    max_sub_levels=7,
+    truncate=8.0,
+):
+    """Within-leaf mean of a Gaussian of the geodesic distance, per leaf (``final``).
+
+    A recapture position is an observation: the likelihood of a leaf is the mean of
+    ``exp(-d**2 / (2 sigma**2))`` over the area of the leaf (the integral divided by
+    the integrated area), so a flat Gaussian gives the same value on a coarse and a
+    fine leaf; the leaf size enters only through the mass of the state.  Normalised
+    to sum 1 over the water leaves (a constant factor).  Integration and warnings as
+    :func:`gaussian_mass_on_leaves`.
+
+    Returns
+    -------
+    xarray.DataArray or None
+        Likelihood per leaf (attribute ``kind="likelihood"``), zero on land leaves.
+    """
+    if not pos:
+        return None
+    leaves = _as_leaves(grid)
+    mean, _, (lon, lat), sigma_m = _gaussian_leaf_means(
+        leaves,
+        pos,
+        sigma,
+        points_per_sigma=points_per_sigma,
+        max_sub_levels=max_sub_levels,
+        truncate=truncate,
+    )
+    total = mean.sum()
+    if not total > 0:
+        raise ValueError(
+            f"no water leaf within {truncate} sigma ({truncate * sigma_m / 1000:.1f} km)"
+            f" of the position ({lon}, {lat})"
+        )
+    return xr.DataArray(
+        mean / total,
+        dims=CELLS,
+        coords={"zuniq": _zuniq_coord(leaves, grid)},
+        name="likelihood",
+        attrs={"kind": "likelihood"},
     )
 
 
@@ -502,7 +687,11 @@ def emission_on_leaves(
         coordinates (and ``use_*`` for the segments) are what
         :func:`pangeo_fish.pdf.combine_emission_pdf` reads.
     initial, final : xarray.DataArray, optional
-        The masses (:func:`gaussian_mass_on_leaves`).
+        ``initial`` is the release mass (:func:`gaussian_mass_on_leaves`); ``final``
+        is an observation multiplied into the last emission, so it must be the
+        within-leaf mean likelihood (:func:`gaussian_likelihood_on_leaves`).  A
+        ``final`` marked ``kind="mass"`` is refused (it would over-weight the big
+        leaves), an ``initial`` marked ``kind="likelihood"`` too.
     combine : bool
         Return ``combine_emission_pdf(missing="neutral")`` of the dataset (default),
         or the dataset of the terms.
@@ -517,6 +706,13 @@ def emission_on_leaves(
     for name, mass in (("initial", initial), ("final", final)):
         if mass is not None:
             _check_on_leaves(mass, leaves, name)
+            wrong = {"initial": "likelihood", "final": "mass"}[name]
+            if mass.attrs.get("kind") == wrong:
+                right = {
+                    "initial": "gaussian_mass_on_leaves",
+                    "final": "gaussian_likelihood_on_leaves",
+                }[name]
+                raise ValueError(f"{name} must come from {right}, not a {wrong}")
             data[name] = mass.rename(name)
     keep = [
         v

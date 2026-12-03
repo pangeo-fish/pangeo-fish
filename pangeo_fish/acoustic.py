@@ -203,7 +203,9 @@ def buffer_points_cells(
         depth = int(np.log2(nside))
         vector_ang = _unit_vector_to_lonlat(vector, ellipsoid)
         if leaf_mode:
-            return _cone_leaves(cell_ids, vector_ang, radius_deg, ellipsoid)
+            return _cone_leaves(
+                cell_ids, vector_ang, radius_deg, ellipsoid, radius_m=buffer_size
+            )
         selected_cells, _, _ = hpg.nested.cone_coverage(
             vector_ang, radius_deg, depth, delta_depth=0, ellipsoid=ellipsoid, flat=True
         )
@@ -231,18 +233,29 @@ def buffer_points_cells(
     return masks.assign_coords({cell_ids.name: cell_ids})
 
 
-def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid):
-    """Leaves (``zuniq``) that intersect the cone around ``lonlat``.
+def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid, *, radius_m, max_sub_levels=6):
+    """Share of each leaf (``zuniq``) inside the disc around ``lonlat``, in ``[0, 1]``.
 
-    One ``cone_coverage`` per level present: a leaf is selected when it is among the
-    cells of its own level that intersect the disc (what the one-level grid does).
+    Candidates are the leaves that ``cone_coverage`` finds at their own level (it
+    keeps every cell that touches the disc, so a coarse leaf whose nearest point is
+    beyond the radius can be a candidate).  The share of a candidate is the fraction
+    of its sub-cells whose centre is within ``radius_m`` (geodesic, healpix-geo, in
+    metres): the children down to the level whose side is at most ``radius / 8``
+    (at most ``max_sub_levels`` levels).  The share is over the area of the leaf (the
+    leaf does not say where its water is).  Leaves with share 0 are not in range.
+
+    On a one-level set the result is what the uniform grid does: 1 for the cells
+    ``cone_coverage`` returns, 0 for the others.
     """
     import healpix_geo.zuniq
 
+    from pangeo_fish.leaf_terms import _ha, point_distances_m
+
     nested, levels = healpix_geo.zuniq.to_nested(np.asarray(zuniq, dtype="uint64"))
-    selected = np.zeros(zuniq.shape, dtype=bool)
+    share = np.zeros(zuniq.shape, dtype=float)
+    one_level = np.unique(levels).size == 1
     for level in np.unique(levels):
-        sel = levels == level
+        sel = np.flatnonzero(levels == level)
         cells, _, _ = hpg.nested.cone_coverage(
             lonlat,
             radius_deg,
@@ -251,8 +264,25 @@ def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid):
             ellipsoid=ellipsoid,
             flat=True,
         )
-        selected[sel] = np.isin(nested[sel], cells, assume_unique=True)
-    return selected
+        cand = sel[np.isin(nested[sel], cells, assume_unique=True)]
+        if cand.size == 0:
+            continue
+        if one_level:
+            share[cand] = 1.0
+            continue
+        side = float(np.sqrt(_ha().leaf_area(zuniq=zuniq[cand[:1]], ellipsoid=ellipsoid)[0]))
+        k = int(
+            np.clip(np.ceil(np.log2(max(side / (radius_m / 8.0), 1.0))), 0, max_sub_levels)
+        )
+        k = min(k, 29 - int(level))
+        children = (
+            nested[cand][:, None].astype("uint64") << np.uint64(2 * k)
+        ) + np.arange(4**k, dtype="uint64")[None, :]
+        d = point_distances_m(
+            lonlat[0], lonlat[1], int(level) + k, children.ravel(), ellipsoid
+        ).reshape(children.shape)
+        share[cand] = (d <= radius_m).mean(axis=1)
+    return share
 
 
 def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"]):
@@ -322,6 +352,7 @@ def emission_probability(
     chunk_time=24,
     dims=["cells"],
     ellipsoid=None,
+    overlap_threshold=0.5,
 ):
     """Construct emission probability maps from acoustic detections
 
@@ -341,8 +372,18 @@ def emission_probability(
     nondetections : {"mask", "ignore"}, default: "ignore"
         How to deal with non-detections in time slices without detections:
 
-        - "mask": set the buffer around stations without detections to ``0``.
+        - "mask": set the buffer around stations without detections to ``0``.  On a
+          leaf set only the leaves with more than ``overlap_threshold`` of their
+          area in range are set to 0.
         - "ignore": all valid pixels are equally probable.
+    overlap_threshold : float, default: 0.5
+        Leaf set only, ``nondetections="mask"``: a leaf is excluded when the share of
+        its area within the detection radius is above this.  A leaf mostly out of
+        range can still hold the fish that was not detected, and excluding it would
+        remove likely positions; a leaf mostly in range is mostly excluded.  On one
+        level the share is 0 or 1 and the threshold changes nothing.  The detection
+        itself (a leaf set) weights each leaf by its share, so a leaf partly in range
+        is proportionally less likely than one fully in range.
     cell_ids : {"keep"}, default: "keep"
         How to deal with model cell ids for the computation of reception masks:
         the cell ids given by the model are used. ``"recompute"`` (rebuilding the
@@ -403,7 +444,9 @@ def emission_probability(
         fill_map = xr.ones_like(grid[key], dtype=float).pipe(utils.normalize, dim=dims)
     elif nondetections == "mask":
         # fill_map = maps.any(dim="deployment_id").pipe(np.logical_not).astype(float)
-        fill_map = create_masked_fill_map(tag, grid, maps, chunk_time, dims)
+        fill_map = create_masked_fill_map(
+            tag, grid, maps > overlap_threshold, chunk_time, dims
+        )
     else:
         raise ValueError("invalid nondetections treatment argument")
 

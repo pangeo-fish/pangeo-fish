@@ -5,6 +5,8 @@ References are numpy computations or the uniform-grid functions of the package o
 one-level leaf set (leaves all of one level); nothing needs the network.
 """
 
+import warnings
+
 import healpix_geo.nested
 import numpy as np
 import pandas as pd
@@ -222,9 +224,17 @@ def test_bathy_one_level_matches_the_uniform_histogram_term(flat):
     got = out.values[:, keep]
     # the uniform term does not know the deepest pixel: compare where the fish is not
     # deeper than every pixel of the leaf
-    ok = deepest[:, None] <= flat["depth_max"].values[keep][None, :]
+    low = flat["depth_min"].values[keep][None, :]
+    ok = (deepest[:, None] <= flat["depth_max"].values[keep][None, :]) & (
+        deepest[:, None] > low
+    )
     np.testing.assert_allclose(got[ok], reference[ok], rtol=1e-12, atol=1e-14)
-    assert ok.sum() > 30
+    assert ok.sum() > 15
+    # a fish not deeper than the shallowest pixel is possible (1); the uniform term
+    # interpolates the histogram between two thresholds, so it gives a little less
+    above = deepest[:, None] <= low
+    assert above.sum() > 0
+    assert (got[above] == 1.0).all() and (reference[above] <= 1.0 + 1e-12).all()
 
 
 # --------------------------------------------------------------------------
@@ -315,7 +325,13 @@ def reference_mass(leaves, lon, lat, sigma_km, sub=3):
 
 def test_mass_matches_a_fine_integration_on_mixed_levels(grid, leaves):
     pos = {"longitude": 3.05, "latitude": 51.28}
-    mass = normal_at(grid, pos, 6.0)  # the generic entry point
+    mass = lt.gaussian_mass_on_leaves(grid, pos, 6.0, wet_fraction=False)
+    # the generic entry point is the release mass over the water part
+    wet = normal_at(grid, pos, 6.0)
+    np.testing.assert_allclose(
+        wet.values,
+        lt.gaussian_mass_on_leaves(grid, pos, 6.0).values,
+    )
     assert mass.dims == ("cells",) and "zuniq" in mass.coords
     assert mass.values.sum() == pytest.approx(1.0)
     assert (mass.values[leaves.blocked] == 0).all()
@@ -334,7 +350,7 @@ def test_mass_of_a_coarse_and_a_fine_leaf_at_the_same_distance_is_proportional_t
     sigma = 4000.0
     free = np.flatnonzero(~leaves.blocked)
     mass = lt.gaussian_mass_on_leaves(
-        leaves, {"longitude": 3.1, "latitude": 51.25}, sigma
+        leaves, {"longitude": 3.1, "latitude": 51.25}, sigma, wet_fraction=False
     )
     area = 4.0 ** (-leaves.levels.astype(float))
     coarse = free[leaves.levels[free] == 10][:5]
@@ -356,7 +372,7 @@ def test_mass_accepts_a_pint_sigma_and_wet_fraction(grid):
     a = lt.gaussian_mass_on_leaves(grid, pos, ureg.Quantity(5.0, "km"))
     b = lt.gaussian_mass_on_leaves(grid, pos, 5.0)
     np.testing.assert_allclose(a.values, b.values)
-    c = lt.gaussian_mass_on_leaves(grid, pos, 5.0, wet_fraction=True)
+    c = lt.gaussian_mass_on_leaves(grid, pos, 5.0, wet_fraction=False)
     assert c.values.sum() == pytest.approx(1.0) and not np.allclose(c.values, b.values)
 
 
@@ -385,44 +401,103 @@ def receiver_tag(lon, lat, hours=4, detect=True):
 
 
 def boundary_receiver(leaves, radius_m=3000.0):
-    """A fine leaf and a coarse leaf both reached by the disc around the fine centre."""
+    """A receiver at the centre of a leaf, and a leaf of another level that the disc
+    also reaches (some of its area is within the radius): ``(other, centre)``."""
     radius_deg = np.degrees(radius_m / 6378137.0)  # same conversion as the uniform code
-    for fine in np.flatnonzero(~leaves.blocked & (leaves.levels == 12)):
-        sel = acoustic._cone_leaves(
-            leaves.zuniq, (leaves.lon[fine], leaves.lat[fine]), radius_deg, "WGS84"
+    for centre in np.flatnonzero(~leaves.blocked & (leaves.levels == 11)):
+        share = acoustic._cone_leaves(
+            leaves.zuniq,
+            (leaves.lon[centre], leaves.lat[centre]),
+            radius_deg,
+            "WGS84",
+            radius_m=radius_m,
         )
-        coarse = np.flatnonzero(sel & ~leaves.blocked & (leaves.levels == 10))
-        if coarse.size and sel.sum() > 2:
-            return fine, coarse[0]
+        other = np.flatnonzero(
+            (share > 0) & ~leaves.blocked & (leaves.levels != leaves.levels[centre])
+        )
+        if other.size:
+            return other[0], centre
     raise AssertionError("no leaf at the boundary of two levels in the fixture")
 
 
-def test_reception_masks_on_leaves_follow_the_level_of_each_leaf(grid, leaves):
-    fine, coarse = boundary_receiver(leaves)
-    lon, lat = leaves.lon[fine], leaves.lat[fine]
-    stations = receiver_tag(lon, lat)["stations"].to_dataset()
-    masks = acoustic.deployment_reception_masks(
-        stations, grid[["zuniq"]], ureg.Quantity(3.0, "km")
+def dense_distances(leaves, i, lon, lat, extra=5):
+    """Distances (m) from a point to the centres of the descendants of leaf ``i`` taken
+    ``extra`` levels down (a sampling much denser than the one of the code)."""
+    level = int(leaves.levels[i]) + extra
+    kids = (np.uint64(leaves.ids[i]) << np.uint64(2 * extra)) + np.arange(
+        4**extra, dtype="uint64"
     )
+    c_lon, c_lat = healpix_geo.nested.healpix_to_lonlat(kids, level, ellipsoid="WGS84")
+    at29 = healpix_geo.nested.lonlat_to_healpix(c_lon, c_lat, 29, ellipsoid="WGS84")
+    pos = healpix_geo.nested.lonlat_to_healpix(
+        np.array([lon]), np.array([lat]), 29, ellipsoid="WGS84"
+    )
+    return healpix_geo.nested.geodesic_distances(
+        pos, at29[None, :], 29, ellipsoid="WGS84"
+    )[0]
+
+
+def masks_for(grid, lon, lat, radius_km=3.0):
+    stations = receiver_tag(lon, lat)["stations"].to_dataset()
+    return acoustic.deployment_reception_masks(
+        stations, grid[["zuniq"]], ureg.Quantity(radius_km, "km")
+    )
+
+
+def test_reception_masks_on_leaves_use_the_overlap_with_the_disc(grid, leaves):
+    # an INDEPENDENT expectation: dense sampling of every leaf, not the code's
+    fine, coarse = boundary_receiver(leaves)
+    lon, lat = leaves.lon[coarse], leaves.lat[coarse]
+    masks = masks_for(grid, lon, lat)
     assert masks.dims == ("deployment_id", "cells") and "zuniq" not in masks.coords
-    sel = masks.sel(deployment_id=7).values
-    assert sel.sum() >= 2
-    # reference: the leaf is selected when its own-level cell intersects the disc
-    # (one cone_coverage per level, what the uniform grid does at its level)
-    for level in np.unique(leaves.levels):
-        cells, _, _ = healpix_geo.nested.cone_coverage(
-            (lon, lat),
-            3000.0 / 6378137.0 * 180 / np.pi,
-            int(level),
-            delta_depth=0,
-            ellipsoid="WGS84",
-            flat=True,
-        )
-        on = leaves.levels == level
-        np.testing.assert_array_equal(sel[on], np.isin(leaves.ids[on], cells))
-    # both the coarse and the fine leaf of the boundary are reached
-    assert sel[fine] and sel[coarse]
-    assert set(leaves.levels[sel]) >= {10, 12}
+    share = masks.sel(deployment_id=7).values
+    assert ((share >= 0) & (share <= 1)).all()
+    assert share[fine] > 0 and share[coarse] > 0
+    assert np.unique(leaves.levels[share > 0]).size >= 2
+    # every water leaf near the receiver: share = dense fraction within 3 km
+    near = np.flatnonzero(~leaves.blocked)
+    for i in near:
+        d = dense_distances(leaves, i, lon, lat, extra=4)
+        if d.min() < 8000:
+            ref = float((d <= 3000.0).mean())
+            assert share[i] == pytest.approx(ref, abs=0.06), i
+    # an out-of-range coarse leaf that touches the disc at its own level (the old
+    # selection) is not selected: its nearest point is farther than the radius
+    out = None
+    for f in np.flatnonzero(~leaves.blocked & (leaves.levels == 12)):
+        m = masks_for(grid, leaves.lon[f], leaves.lat[f]).sel(deployment_id=7).values
+        deg = np.degrees(3000.0 / 6378137.0)
+        for c in np.flatnonzero(~leaves.blocked & (leaves.levels == 10)):
+            cells, _, _ = healpix_geo.nested.cone_coverage(
+                (leaves.lon[f], leaves.lat[f]),
+                deg,
+                10,
+                delta_depth=0,
+                ellipsoid="WGS84",
+                flat=True,
+            )
+            if np.isin(leaves.ids[c], cells) and m[c] == 0:
+                d = dense_distances(leaves, c, leaves.lon[f], leaves.lat[f])
+                assert d.min() > 3000.0  # truly out of range
+                out = c
+                break
+        if out is not None:
+            break
+    assert out is not None, "no out-of-range coarse leaf among the old candidates"
+
+
+def test_a_partly_covered_coarse_leaf_gets_a_share_between_0_and_1(grid, leaves):
+    k = int(np.flatnonzero(~leaves.blocked & (leaves.levels == 10))[0])
+    lon, lat = leaves.lon[k], leaves.lat[k]
+    share = masks_for(grid, lon, lat).sel(deployment_id=7).values
+    area = float(
+        lt._ha().leaf_area(zuniq=leaves.zuniq[k : k + 1], ellipsoid="WGS84")[0]
+    )
+    ref = float((dense_distances(leaves, k, lon, lat) <= 3000.0).mean())
+    assert 0.0 < share[k] < 1.0
+    assert share[k] == pytest.approx(ref, abs=0.03)
+    # a disc cannot cover more of the leaf than its own area allows
+    assert share[k] <= np.pi * 3000.0**2 / area * 1.02
 
 
 def test_reception_masks_one_level_equal_the_uniform_masks(flat):
@@ -454,36 +529,40 @@ def test_reception_masks_one_level_equal_the_uniform_masks(flat):
 @pytest.mark.parametrize("nondetections", ["mask", "ignore"])
 def test_emission_probability_on_leaves(grid, leaves, nondetections):
     fine, coarse = boundary_receiver(leaves)
-    lon, lat = leaves.lon[fine], leaves.lat[fine]
+    lon, lat = leaves.lon[coarse], leaves.lat[coarse]
     tag = receiver_tag(lon, lat, hours=3)
     g = grid[["mask"]].assign_coords(
         time=("time", pd.date_range("2023-08-01", periods=3, freq="1D"))
     )
     # time bounds: one-day steps (as the grid of the pipeline)
     out = acoustic.emission_probability(
-        tag, g, ureg.Quantity(2.0, "km"), nondetections=nondetections
+        tag, g, ureg.Quantity(3.0, "km"), nondetections=nondetections
     )["acoustic"]
     assert out.dims == ("time", "cells")
-    inside = (
+    share = (
         acoustic.deployment_reception_masks(
-            tag["stations"].to_dataset(), g[["zuniq"]], ureg.Quantity(2.0, "km")
+            tag["stations"].to_dataset(), g[["zuniq"]], ureg.Quantity(3.0, "km")
         )
         .sel(deployment_id=7)
         .values
-        & ~leaves.blocked
     )
+    inside = (share > 0) & ~leaves.blocked
     p = out.values
     # normalised over all leaves, then masked (as the uniform term): a land leaf in
     # range takes its share away
     assert (np.nansum(p, 1) <= 1.0 + 1e-12).all() and (np.nansum(p, 1) > 0.3).all()
-    # the day of the detection: only the leaves in range, all equal (a likelihood)
+    # the day of the detection: only the leaves in range, proportional to the share
+    # of the leaf in range (a partly covered leaf is less likely)
     assert (p[0, ~inside & ~leaves.blocked] == 0).all()
-    assert np.allclose(p[0, inside], p[0, inside][0])
+    assert np.allclose(p[0, inside] / share[inside], (p[0, inside] / share[inside])[0])
+    assert 0 < share[inside].min() < share[inside].max() <= 1.0 + 1e-12
     if nondetections == "mask":
-        # a day without detection excludes the leaves in range, the others are equal
-        # (NaN: what the uniform term gives to the cells it excludes)
-        assert np.isnan(p[1, inside]).all()
-        others = ~inside & ~leaves.blocked
+        # a day without detection excludes the leaves mostly in range (share above
+        # overlap_threshold 0.5), the others are equal (NaN: what the uniform term
+        # gives to the cells it excludes)
+        excluded = inside & (share > 0.5)
+        assert excluded.any() and np.isnan(p[1, excluded]).all()
+        others = ~excluded & ~leaves.blocked
         assert np.allclose(p[1, others], p[1, others][0])
         assert out["has_pdf_acoustic"].values.tolist() == [1, 1, 1]
     else:
@@ -572,6 +651,193 @@ def test_combination_neutralises_the_steps_without_evidence(grid, leaves):
 
 
 # --------------------------------------------------------------------------
+# review fixes: depth lower bound, SSH labels, missing depth, final, missing leaves
+# --------------------------------------------------------------------------
+
+
+def test_a_fish_shallower_than_depth_min_is_possible_on_every_path(grid, leaves):
+    ds = grid.copy()
+    n = len(leaves)
+    for name in ("mean", "min", "max"):
+        ds[f"depth_{name}"] = ("cells", np.full(n, 20.0))
+    ds["depth_std"] = ("cells", np.zeros(n))
+    ds["depth_filled"] = ("cells", np.zeros(n, dtype=bool))
+    ds["depth_d50"] = ("cells", np.zeros(n))  # no pixel deeper than 50 m
+    ds["depth_d150"] = ("cells", np.zeros(n))
+    water = ~leaves.blocked
+    for shares in (None, {50.0: "d50", 150.0: "d150"}):
+        out = lt.bathy_term(
+            fish([10.0, 30.0]), ds, filled_depth_std_m=10, shares=shares
+        )
+        assert (out.values[0, water] == 1.0).all(), shares
+        assert (out.values[1, water] == pytest.approx(1e-14)), shares
+
+
+def ssh_series(leaves, values, order=1):
+    return xr.DataArray(
+        np.asarray(values, float),
+        dims="time",
+        coords={"time": times(len(values))},
+    ).isel(time=slice(None, None, order))
+
+
+def test_ssh_is_aligned_by_time_label_not_by_position(grid, leaves):
+    water = ~leaves.blocked
+    eta = ssh_series(leaves, [0.0, 10.0, 25.0])
+    f = fish([60.0, 60.0, 60.0])
+    a = lt.bathy_term(f, grid, filled_depth_std_m=10, ssh=eta)
+    # the same series, stored in reverse order with its labels
+    b = lt.bathy_term(f, grid, filled_depth_std_m=10, ssh=eta.isel(time=[2, 1, 0]))
+    np.testing.assert_array_equal(a.values[:, water], b.values[:, water])
+    # and it is the tide of each label: step k equals the fish at 60 - eta_k
+    ref = lt.bathy_term(fish([60.0, 50.0, 35.0]), grid, filled_depth_std_m=10)
+    np.testing.assert_allclose(a.values[:, water], ref.values[:, water])
+    assert a.attrs["ssh_missing_steps"] == 0
+    # labels that match no time step are an error
+    far = eta.assign_coords(time=eta["time"] + pd.Timedelta("100D"))
+    with pytest.raises(ValueError, match="SSH time label"):
+        lt.bathy_term(f, grid, filled_depth_std_m=10, ssh=far)
+
+
+def test_a_missing_ssh_step_is_the_depth_term_without_tide(grid, leaves):
+    water = ~leaves.blocked
+    eta = ssh_series(leaves, [0.0, np.nan, 25.0])
+    f = fish([60.0, 60.0, 60.0])
+    out = lt.bathy_term(f, grid, filled_depth_std_m=10, ssh=eta)
+    notide = lt.bathy_term(f, grid, filled_depth_std_m=10)
+    np.testing.assert_array_equal(out.values[1, water], notide.values[1, water])
+    assert out.attrs["ssh_missing_steps"] == 1
+    # a label only in a gap longer than the tolerance: same fallback
+    short = eta.isel(time=[0, 2])
+    out2 = lt.bathy_term(f, grid, filled_depth_std_m=10, ssh=short, ssh_tolerance="1h")
+    np.testing.assert_array_equal(out2.values[1, water], notide.values[1, water])
+    assert out2.attrs["ssh_missing_steps"] == 1
+
+
+def test_filled_depth_std_must_be_finite_and_positive_depth_must_exist(grid, leaves):
+    for bad in (np.nan, np.inf, -1.0, 0.0):
+        with pytest.raises(ValueError, match="filled_depth_std_m"):
+            lt.bathy_term(fish([30.0]), grid, filled_depth_std_m=bad)
+    ds = grid.copy()
+    k = int(np.flatnonzero(~leaves.blocked)[5])
+    for name in ("mean", "std", "min", "max"):
+        v = ds[f"depth_{name}"].values.copy()
+        v[k] = np.nan
+        ds[f"depth_{name}"] = ("cells", v)
+    ds["depth_filled"] = ("cells", np.zeros(len(leaves), dtype=bool))
+    with pytest.raises(ValueError, match="fill_leaf_depth"):
+        lt.bathy_term(fish([30.0]), ds, filled_depth_std_m=10)
+    out = lt.bathy_term(
+        fish([30.0, 400.0]), ds, filled_depth_std_m=10, allow_missing_depth=True
+    )
+    assert (out.values[:, k] == 1.0).all() and out.attrs["missing_depth_leaves"] == 1
+
+
+def test_final_is_the_within_leaf_mean_not_the_mass(grid, leaves):
+    # a nearly flat Gaussian: the likelihood of a level-10 and a level-12 leaf agree
+    # (the mass of the level-10 leaf is 16 times that of the level-12 one)
+    pos = {"longitude": 3.1, "latitude": 51.25}
+    sigma = 4000.0
+    like = lt.gaussian_likelihood_on_leaves(leaves, pos, sigma)
+    mass = lt.gaussian_mass_on_leaves(leaves, pos, sigma, wet_fraction=False)
+    free = np.flatnonzero(~leaves.blocked)
+    coarse = free[leaves.levels[free] == 10]
+    fine = free[leaves.levels[free] == 12]
+    assert like.attrs["kind"] == "likelihood" and mass.attrs["kind"] == "mass"
+    assert like.values[coarse].mean() / like.values[fine].mean() == pytest.approx(
+        1.0, rel=0.01
+    )
+    assert mass.values[coarse].mean() / mass.values[fine].mean() > 10
+    assert like.values.sum() == pytest.approx(1.0)
+    # emission_on_leaves refuses the wrong kind in each slot
+    with pytest.raises(ValueError, match="gaussian_likelihood_on_leaves"):
+        lt.emission_on_leaves(grid, {}, final=mass)
+    with pytest.raises(ValueError, match="gaussian_mass_on_leaves"):
+        lt.emission_on_leaves(grid, {}, initial=like)
+
+
+def test_initial_mass_is_over_the_water_part_by_default(grid, leaves):
+    pos = {"longitude": 3.1, "latitude": 51.25}
+    wet = leaves.wet_fraction
+    assert wet is not None and (wet[~leaves.blocked] < 1).any()
+    on = lt.gaussian_mass_on_leaves(grid, pos, 5.0)
+    off = lt.gaussian_mass_on_leaves(grid, pos, 5.0, wet_fraction=False)
+    water = ~leaves.blocked
+    expected = off.values * wet
+    np.testing.assert_allclose(on.values, expected / expected.sum())
+    assert not np.allclose(on.values[water], off.values[water])
+
+
+def test_a_split_cap_that_leaves_big_children_warns(leaves):
+    pos = {"longitude": 3.1, "latitude": 51.25}
+    with pytest.warns(RuntimeWarning, match="split cap.*level") as rec:
+        lt.gaussian_mass_on_leaves(leaves, pos, 0.5, max_sub_levels=1)
+    assert "child sides" in str(rec[0].message)
+
+
+def _gap_diff(leaves, gap_leaf, n=2):
+    diff = np.full((n, len(leaves)), 0.5)
+    diff[0, gap_leaf] = np.nan
+    return xr.DataArray(
+        diff,
+        dims=("time", "cells"),
+        coords={"time": times(n), "zuniq": ("cells", leaves.zuniq)},
+    )
+
+
+def test_missing_leaves_modes_of_the_temperature_term(grid, leaves):
+    water = np.flatnonzero(~leaves.blocked)
+    j = int(water[4])
+    rng = np.random.default_rng(1)
+    diff = _gap_diff(leaves, j)
+    diff.values[:, water] += rng.normal(0, 1, (2, water.size))
+    diff.values[0, j] = np.nan
+    diff.values[:, leaves.blocked] = np.nan  # land
+    ref = normal(diff, mean=0, std=STD, dims=["cells"]).values
+    others = np.setdiff1d(water, [j])
+    mean = lt.temperature_term(diff, grid, differences_std=STD)  # default "mean"
+    assert mean.values[0, j] == pytest.approx(ref[0, others].mean())
+    np.testing.assert_array_equal(mean.values[1], ref[1])
+    assert mean.attrs["filled_leaves_per_step"] == [1, 0]
+    assert mean["has_pdf_temperature"].values.tolist() == [1, 1]
+    assert np.isnan(mean.values[:, leaves.blocked]).all()
+    keep = lt.temperature_term(diff, grid, differences_std=STD, missing_leaves="nan")
+    assert np.isnan(keep.values[0, j]) and keep["has_pdf_temperature"].values.tolist() == [1, 1]
+    drop = lt.temperature_term(
+        diff, grid, differences_std=STD, missing_leaves="drop_step"
+    )
+    assert drop["has_pdf_temperature"].values.tolist() == [0, 1]
+    with pytest.raises(ValueError, match="missing_leaves"):
+        lt.temperature_term(diff, grid, differences_std=STD, missing_leaves="x")
+
+
+def test_a_nan_leaf_does_not_remove_the_only_leaf_the_receiver_reaches(grid, leaves):
+    water = np.flatnonzero(~leaves.blocked)
+    j = int(water[4])
+    diff = _gap_diff(leaves, j)
+    acoustic_term = np.zeros((2, len(leaves)))
+    acoustic_term[:, j] = 1.0
+    acoustic_term[:, leaves.blocked] = np.nan
+    ac = xr.DataArray(
+        acoustic_term,
+        dims=("time", "cells"),
+        coords={
+            "time": times(2),
+            "zuniq": ("cells", leaves.zuniq),
+            "has_pdf_acoustic": ("time", [1, 1]),
+        },
+    )
+    with_mean = lt.temperature_term(diff, grid, differences_std=STD)
+    out = lt.emission_on_leaves(grid, {"pdf": with_mean, "acoustic": ac})
+    assert out["pdf_normalized"].values[0, j] == pytest.approx(1.0)
+    removed = lt.temperature_term(diff, grid, differences_std=STD, missing_leaves="nan")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gone = lt.emission_on_leaves(grid, {"pdf": removed, "acoustic": ac})
+    assert not gone["pdf_normalized"].values[0, j] > 0  # NaN or 0: the mass is lost
+
+
+# --------------------------------------------------------------------------
 # end to end
 # --------------------------------------------------------------------------
 
@@ -617,7 +883,9 @@ def test_terms_to_track_end_to_end(grid, leaves, tmp_path, synthetic_astronomy):
     )
     pos = {"longitude": centre[0], "latitude": centre[1]}
     initial = normal_at(grid, pos, 8.0)
-    final = normal_at(grid, {"longitude": 3.0, "latitude": 51.3}, 8.0)
+    final = lt.gaussian_likelihood_on_leaves(
+        grid, {"longitude": 3.0, "latitude": 51.3}, 8.0
+    )
     # tide of a tag on the seabed over the whole record
     record = _synthetic_record(consts, int(np.flatnonzero(water)[10]), days=n_steps)
     tide = lt.tide_term(record, consts, grid, sigma=0.3)
