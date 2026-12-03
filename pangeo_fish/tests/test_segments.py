@@ -893,6 +893,9 @@ def test_end_to_end_through_the_public_helpers(combined, tmp_path):
     runstore.write_step(fitted, run, "combined")
     segments.write_segments(run, table)
 
+    assert "time_bnds" in fitted.variables  # carried through the fit
+    # an in-memory emission with time_bnds goes through the HMM too
+    compute_states(ds=fitted, target_root=run, chunks=chunks, save=False)
     states = compute_states(target_root=run, chunks=chunks, save=True)
     np.testing.assert_allclose(states["states"].sum("cells").values, 1.0, atol=1e-6)
     assert runstore.open_step(run, "states") is not None  # saved, not silently dropped
