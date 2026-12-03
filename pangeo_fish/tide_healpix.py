@@ -65,13 +65,49 @@ def _names(constituents):
 # ----------------------------------------------------------------------------
 
 
+def _id_name(obj):
+    """Name of the cell coordinate of ``obj``: ``"zuniq"`` for leaves, else ``"cell_ids"``."""
+    return "zuniq" if "zuniq" in getattr(obj, "coords", ()) else "cell_ids"
+
+
+def _is_leaf_ids(cell_ids):
+    """True for the ZUNIQ ids of a mixed-level leaf set (a DataArray named ``zuniq``)."""
+    return getattr(cell_ids, "name", None) == "zuniq" or (
+        dict(getattr(cell_ids, "attrs", {})).get("indexing_scheme") == "zuniq"
+    )
+
+
+def make_leaf_ids(zuniq, ellipsoid="WGS84"):
+    """Return the ZUNIQ ids of a leaf set as a DataArray on ``cells`` named ``zuniq``.
+
+    The leaf sets of :func:`pangeo_fish.leaf_grid.build_leaf_set` identify their
+    cells by ``zuniq`` (the level is in the code), so the constants of a leaf
+    set carry a ``zuniq`` coordinate instead of ``cell_ids``.
+    """
+    values = np.asarray(getattr(zuniq, "values", zuniq), dtype="uint64")
+    attrs = {"grid_name": "healpix", "indexing_scheme": "zuniq", "ellipsoid": ellipsoid}
+    return xr.DataArray(values, dims=CELL_DIM, attrs=attrs, name="zuniq")
+
+
 def _grid_info(cell_ids):
     """DGGS attributes of ``cell_ids`` (a DataArray).
 
     The level is required. An ellipsoid that is not recorded is the default one
     (WGS84), with a :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
+    ZUNIQ leaf ids (a DataArray named ``zuniq``) have no single level: their
+    ``level`` is ``None`` and their ``indexing_scheme`` is ``"zuniq"``.
     """
     attrs = dict(getattr(cell_ids, "attrs", {}))
+    if _is_leaf_ids(cell_ids):
+        ellipsoid = attrs.get("ellipsoid")
+        if ellipsoid is None:
+            ellipsoid = resolve_ellipsoid(None, stacklevel=3)
+        return {
+            "grid_name": "healpix",
+            "level": None,
+            "indexing_scheme": "zuniq",
+            "ellipsoid": ellipsoid,
+        }
     if attrs.get("level") is None:
         raise ValueError(
             "cell_ids must carry the DGGS attribute 'level': set it explicitly"
@@ -107,6 +143,13 @@ def cell_centers(cell_ids):
     from healpix_geo.nested import healpix_to_lonlat
 
     info = _grid_info(cell_ids)
+    if info["indexing_scheme"] == "zuniq":
+        import healpix_geo.zuniq
+
+        lon, lat = healpix_geo.zuniq.healpix_to_lonlat(
+            np.asarray(cell_ids.values, dtype="uint64"), info["ellipsoid"]
+        )
+        return (np.asarray(lon) + 180.0) % 360.0 - 180.0, np.asarray(lat)
     lon, lat = healpix_to_lonlat(
         np.asarray(cell_ids.values, dtype="uint64"),
         info["level"],
@@ -154,6 +197,8 @@ def harmonic_constants_dataset(constants, constituents, cell_ids, attrs=None):
         )
     dims = (CONSTITUENT_DIM, CELL_DIM)
     var_attrs = {"units": "m", "phase_convention": PHASE_CONVENTION}
+    id_key = "zuniq" if _is_leaf_ids(cell_ids) else "cell_ids"
+    id_attrs = {k: v for k, v in info.items() if v is not None}
     ds = xr.Dataset(
         {
             "tide_real": (dims, constants.real, var_attrs | {"long_name": "A cos G"}),
@@ -161,7 +206,7 @@ def harmonic_constants_dataset(constants, constituents, cell_ids, attrs=None):
         },
         coords={
             CONSTITUENT_DIM: (CONSTITUENT_DIM, _names(constituents)),
-            "cell_ids": (CELL_DIM, np.asarray(cell_ids.values, "uint64"), info),
+            id_key: (CELL_DIM, np.asarray(cell_ids.values, "uint64"), id_attrs),
         },
         attrs=dict(attrs or {}),
     )
@@ -217,7 +262,8 @@ def select_constants(
     for name in ("tide_real", "tide_imag"):
         if name not in ds:
             raise ValueError(f"harmonic constants need the variable {name!r}")
-    info = _grid_info(ds["cell_ids"])
+    key = _id_name(ds)
+    info = _grid_info(ds[key])
     if ellipsoid is not None:
         _check_same_grid(info, info | {"ellipsoid": ellipsoid})
     if constituents is not None:
@@ -227,10 +273,12 @@ def select_constants(
             raise KeyError(f"constituents not in the dataset: {missing}")
         ds = ds.sel({CONSTITUENT_DIM: [names[str(c).lower()] for c in constituents]})
     if cell_ids is not None:
-        if isinstance(cell_ids, xr.DataArray) and "level" in cell_ids.attrs:
+        if isinstance(cell_ids, xr.DataArray) and (
+            "level" in cell_ids.attrs or _is_leaf_ids(cell_ids)
+        ):
             _check_same_grid(info, _grid_info(cell_ids))
         wanted = np.asarray(getattr(cell_ids, "values", cell_ids), dtype="uint64")
-        pos = pd.Index(np.asarray(ds["cell_ids"].values)).get_indexer(wanted)
+        pos = pd.Index(np.asarray(ds[key].values)).get_indexer(wanted)
         missing = pos < 0
         if require_all_cells and missing.any():
             raise ValueError(
@@ -242,7 +290,7 @@ def select_constants(
         ds = ds.assign(
             {name: ds[name].where(found) for name in ("tide_real", "tide_imag")}
         )
-        ds = ds.assign_coords(cell_ids=(CELL_DIM, wanted, info))
+        ds = ds.assign_coords({key: (CELL_DIM, wanted, ds[key].attrs)})
     return ds
 
 
@@ -372,7 +420,8 @@ def _tide_from_basis(constants, basis):
     )
     eta = eta.transpose("time", CELL_DIM).rename("tide_elevation")
     eta.attrs = {"units": "m", "long_name": "tide elevation"}
-    return eta.assign_coords(cell_ids=constants["cell_ids"])
+    key = _id_name(constants)
+    return eta.assign_coords({key: constants[key]})
 
 
 # ----------------------------------------------------------------------------
@@ -472,15 +521,22 @@ def _bin_nodal_basis(series, binned, freq, constituents, modulations=None):
 
 def _per_cell(values, constants, name, dtype):
     """Per-cell values in the order of ``constants``: aligned on ``cell_ids`` when given."""
-    cell_ids = constants["cell_ids"].values
-    if isinstance(values, xr.DataArray) and "cell_ids" in values.coords:
+    key = _id_name(constants)
+    cell_ids = constants[key].values
+    other = None
+    if isinstance(values, xr.DataArray):
+        other = next((k for k in ("zuniq", "cell_ids") if k in values.coords), None)
+    if other is not None and other != key:
+        raise ValueError(
+            f"{name} is on {other!r} but the constants are on {key!r}: the cell"
+            " schemes (leaf ZUNIQ ids and nested ids) do not mix"
+        )
+    if other is not None:
         if values.dims != (CELL_DIM,):
             raise ValueError(f"{name} must have the single dimension {CELL_DIM!r}")
-        if "level" in values["cell_ids"].attrs:
-            _check_same_grid(
-                _grid_info(constants["cell_ids"]), _grid_info(values["cell_ids"])
-            )
-        pos = pd.Index(np.asarray(values["cell_ids"].values)).get_indexer(cell_ids)
+        if "level" in values[key].attrs or key == "zuniq":
+            _check_same_grid(_grid_info(constants[key]), _grid_info(values[key]))
+        pos = pd.Index(np.asarray(values[key].values)).get_indexer(cell_ids)
         if (pos < 0).any():
             raise ValueError(f"{name} lacks {int((pos < 0).sum())} cells of constants")
         return np.asarray(values.values[pos], dtype=dtype)
@@ -697,7 +753,10 @@ def still_tag_tide_likelihood(
             "tide_found": ("time", tide_found),
             "ocean_mask": (CELL_DIM, allowed),
         },
-        coords={"time": starts.values, "cell_ids": constants["cell_ids"]},
+        coords={
+            "time": starts.values,
+            _id_name(constants): constants[_id_name(constants)],
+        },
         attrs={
             "sigma_m": float(sigma),
             "n_eff": "n_samples" if n_eff is None else float(n_eff),
@@ -1189,7 +1248,10 @@ def pedersen_tide_likelihood(
             "n_samples": ("time", n_samples),
             "ocean_mask": (CELL_DIM, allowed),
         },
-        coords={"time": starts.values, "cell_ids": constants["cell_ids"]},
+        coords={
+            "time": starts.values,
+            _id_name(constants): constants[_id_name(constants)],
+        },
         attrs={
             "method": "pedersen",
             "reference": PEDERSEN_REFERENCE,
@@ -1363,7 +1425,8 @@ def write_harmonic_constants(
     Parameters
     ----------
     constants : xarray.Dataset
-        Output of :func:`harmonic_constants_dataset` or :func:`constants_to_healpix`.
+        Output of :func:`harmonic_constants_dataset` or :func:`constants_to_healpix`
+        (on ``cell_ids``, or on ``zuniq`` for a leaf set).
     store : str or path
     chunk_cells : int
         Cells per chunk (contiguous nested ranges when the cells are sorted).
@@ -1374,8 +1437,9 @@ def write_harmonic_constants(
     """
     from pangeo_fish.storage import _with_dggs_attrs
 
-    _grid_info(constants["cell_ids"])
-    order = np.argsort(constants["cell_ids"].values, kind="stable")
+    key = _id_name(constants)  # "zuniq" for the constants of a leaf set
+    _grid_info(constants[key])
+    order = np.argsort(constants[key].values, kind="stable")
     ds = constants.isel({CELL_DIM: order})
     ds = ds.assign(
         {name: ds[name].astype(dtype) for name in ("tide_real", "tide_imag")}
