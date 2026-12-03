@@ -355,6 +355,7 @@ def _mixed_settings(kwargs, n_sigma):
         "kernel_cache_size": max(3, n_sigma) if cache is None else int(cache),
         "truncate": None if truncate is None else float(truncate),
         "ellipsoid": _parse_none(kwargs.get("ellipsoid")),
+        "csr_backend": _parse_none(kwargs.get("csr_backend")),
     }
 
 
@@ -2416,6 +2417,7 @@ def _get_predictor_factory(
     shortest_path: str = "scipy",
     max_step_km: float | None = None,
     kernel_cache_size: int = 3,
+    csr_backend: str | None = None,
 ):
     """Build the predictor factory (a curried predictor class) for ``conv_method``.
 
@@ -2425,7 +2427,8 @@ def _get_predictor_factory(
     ``kernel_cache_size`` is its ``maxsize``, the number of sigmas whose operators
     are kept (set it to the number of distinct sigmas of the run). ``max_step_km`` is
     a hard cap: a ``max_sigma`` above it raises a ``ValueError`` before any
-    distance is computed. ``land_barrier`` is refused (use ``land_handling``).
+    distance is computed. ``csr_backend`` (None, "torch", "scipy" or "gather")
+    chooses how the operators are applied. ``land_barrier`` is refused (use ``land_handling``).
     """
     if dims == ["x", "y"]:
         raise ValueError("dims must be ['cells'], ['x','y'] is not used anymore")
@@ -2498,6 +2501,7 @@ def _get_predictor_factory(
                 shortest_path=shortest_path,
                 max_step_km=max_step_km,
                 maxsize=kernel_cache_size,
+                csr_backend=csr_backend,
                 **({} if truncate is None else {"truncate": truncate}),
             )
             predictor = curry(GaussianMixedHealpixAnalyse, kernels=kernels)
@@ -2754,6 +2758,7 @@ def optimize_pdf(
     shortest_path: str = "scipy",
     max_step_km: float | pint.Quantity | None = None,
     kernel_cache_size: int | None = None,
+    csr_backend: str | None = None,
     **kwargs,
 ) -> dict:
     """Optimize a temporal probability distribution.
@@ -2810,6 +2815,11 @@ def optimize_pdf(
      kernel_cache_size : int, optional
          Only for conv_method="HealpixAnalyseMixedConv": number of sigmas whose
          operators are kept. Default: the number of distinct sigmas, at least 3.
+    csr_backend : {None, "torch", "scipy", "gather"}, optional
+        Only for conv_method="HealpixAnalyseMixedConv": how the movement operators
+        are applied (CSR matrix built once per operator, or the old gather).
+        Default: scipy (one thread, safe everywhere); torch is faster but see
+        docs/choosing-conv-method.md for the OpenMP caveat.
      device : str or torch.device, default "cpu"
          Device that runs the convolution, e.g. ``"cuda"`` for a GPU (this needs
          the CUDA build of PyTorch). Only the PyTorch methods can use a GPU:
@@ -3081,6 +3091,7 @@ def optimize_pdf(
         shortest_path=shortest_path,
         max_step_km=max_step_km,
         kernel_cache_size=kernel_cache_size,
+        csr_backend=csr_backend,
     )
     if mixed:
         if several_sigmas and max_step_km is None:
@@ -4626,6 +4637,7 @@ def create_parameters(
     shortest_path="scipy",
     max_step_km=None,
     kernel_cache_size=None,
+    csr_backend=None,
     truncate=4.0,
     ellipsoid=None,
     emission=None,
@@ -4692,6 +4704,10 @@ def create_parameters(
     kernel_cache_size : int, optional
         Only for ``GaussianMixedHealpixAnalyse``: number of sigmas whose operators
         are kept (at least 1). Default: the number of sigmas, at least 3.
+    csr_backend : {None, "torch", "scipy", "gather"}, optional
+        Only for ``GaussianMixedHealpixAnalyse``: how the operators are applied;
+        default (None): scipy; "torch" is faster, with an OpenMP caveat (see
+        docs/choosing-conv-method.md).
     truncate : float, default: 4.0
         Only for ``GaussianMixedHealpixAnalyse`` without ``max_step_km``: the kernel
         radius in units of sigma (ignored, and not recorded, with ``max_step_km``).
@@ -4780,6 +4796,7 @@ def create_parameters(
                     else kernel_cache_size
                 ),
                 "ellipsoid": ellipsoid,
+                "csr_backend": csr_backend or "scipy",  # the resolved value
                 "normalization": "source",
             },
         }

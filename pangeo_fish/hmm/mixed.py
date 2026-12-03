@@ -31,6 +31,7 @@ from pangeo_fish.mixed import ELLIPSOIDS, LeafSet
 
 __all__ = ["MixedWaterKernels"]
 
+CSR_BACKENDS = ("torch", "scipy", "gather")
 LAND_HANDLING = ("lattice", "none")
 SHORTEST_PATH = ("scipy", "builtin")
 
@@ -39,6 +40,8 @@ SHORTEST_PATH = ("scipy", "builtin")
 class _Entry:
     operator: object
     transpose: object = None
+    csr: object = None
+    csr_transpose: object = None
 
 
 def _positive(value, name):
@@ -46,6 +49,9 @@ def _positive(value, name):
     if not (np.isfinite(value) and value > 0):
         raise ValueError(f"{name} must be finite and positive, got {value!r}")
     return value
+
+
+DEFAULT_CSR_BACKEND = "scipy"
 
 
 def _library_error(error):
@@ -94,11 +100,25 @@ class MixedWaterKernels:
         with fewer, a pass over the time steps rebuilds operators (a full
         shortest path search each when ``max_step_km`` is not given).
 
+    csr_backend : {None, "torch", "scipy", "gather"}, default: None
+        How the predictor applies the operators. ``"torch"`` and ``"scipy"``:
+        ``healpix_analyse.filter_operator_csr``, a CSR matrix built once per
+        operator (and once per transpose) and kept with it in the cache, applied
+        by a sparse matrix-vector product (``"torch"`` is threaded). ``"gather"``:
+        the previous path, ``apply_filter_operator`` at every step, kept for
+        comparison. ``None``: ``"scipy"`` (one thread, safe everywhere). ``"torch"``
+        is faster but only when chosen: with a numpy from conda-forge imported
+        before a pip torch (two OpenMP runtimes) it can crash with several
+        threads, see ``docs/choosing-conv-method.md``. The results are the same
+        to rounding. Float32 inputs are computed in float64 and cast back, so
+        the CSR keeps one copy of its weights.
+
     Notes
     -----
     What is kept: for each of the last ``maxsize`` sigmas, the operator, and its
-    transpose once the backward pass asked for it (about twice the memory of the
-    operator). With ``max_step_km`` the distances (one pair per leaf pair within
+    transpose tuple once :py:meth:`transpose` or the ``"gather"`` backward pass
+    asked for it; with a CSR backend, also the CSR matrix of each direction
+    (built from the operator, the backward one without a transpose tuple). With ``max_step_km`` the distances (one pair per leaf pair within
     the radius) are kept as long as the object lives; they are not counted in
     ``maxsize``. Nothing else is cached. The cache is guarded by a lock.
     """
@@ -113,7 +133,12 @@ class MixedWaterKernels:
         truncate: float = 4.0,
         ellipsoid: str | None = None,
         maxsize: int = 3,
+        csr_backend: str | None = None,
     ):
+        if csr_backend is not None and csr_backend not in CSR_BACKENDS:
+            raise ValueError(
+                f"csr_backend must be None or one of {CSR_BACKENDS}, got {csr_backend!r}"
+            )
         if land_handling not in LAND_HANDLING:
             raise ValueError(
                 f"land_handling must be one of {LAND_HANDLING}, got {land_handling!r}"
@@ -154,6 +179,7 @@ class MixedWaterKernels:
         self.land_handling = land_handling
         self.shortest_path = shortest_path
         self.maxsize = int(maxsize)
+        self.csr_backend = csr_backend or DEFAULT_CSR_BACKEND  # the resolved value
         self.truncate = _positive(truncate, "truncate")
         self.max_step_km = (
             None
@@ -191,6 +217,7 @@ class MixedWaterKernels:
             "max_step_km": self.max_step_km,
             "truncate": self.truncate,
             "kernel_cache_size": self.maxsize,
+            "csr_backend": self.csr_backend,
             "ellipsoid": self.leaf_set.ellipsoid,
         }
 
@@ -257,3 +284,35 @@ class MixedWaterKernels:
                     entry.operator
                 )
             return entry.transpose
+
+    @property
+    def resolved_csr_backend(self) -> str:
+        """The backend in use (the default, ``"scipy"``, when none was given)."""
+        return self.csr_backend
+
+    def matrix(self, sigma_km, *, transpose: bool = False):
+        """What the predictor applies for ``sigma_km``.
+
+        A ``FilterOperatorCSR`` (built once, kept in the cache with the operator)
+        for the ``"torch"`` and ``"scipy"`` backends; the plain operator tuple for
+        ``"gather"``.
+        """
+        backend = self.csr_backend
+        with self._lock:
+            entry = self._entry(sigma_km)
+            if backend == "gather":
+                if transpose and entry.transpose is None:
+                    entry.transpose = healpix_analyse.transpose_filter_operator(
+                        entry.operator
+                    )
+                return entry.transpose if transpose else entry.operator
+            attr = "csr_transpose" if transpose else "csr"
+            matrix = getattr(entry, attr)
+            if matrix is None:
+                # the transposed matrix is built straight from the operator: no
+                # transpose tuple is made and kept
+                matrix = healpix_analyse.filter_operator_csr(
+                    entry.operator, backend=backend, transpose=transpose
+                )
+                setattr(entry, attr, matrix)
+            return matrix

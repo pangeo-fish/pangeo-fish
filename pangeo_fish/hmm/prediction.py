@@ -230,7 +230,9 @@ class GaussianMixedHealpixAnalyse(Predictor):
 
     ``sigma`` is in km per time step. ``predict`` computes ``A @ X`` and
     ``predict_backward`` ``A.T @ X``, with the transpose from the library. This
-    predictor runs on the CPU only.
+    predictor runs on the CPU only. The operators are applied as CSR matrices
+    built once per operator (``kernels.csr_backend``), or by gather
+    (``"gather"``).
 
     Every term is on the leaves of ``kernels.leaf_set`` in the same order. An
     ``xarray`` argument with a ``zuniq`` coordinate is checked against it before
@@ -259,7 +261,13 @@ class GaussianMixedHealpixAnalyse(Predictor):
         if hasattr(X, "compute"):
             X = X.compute()
         X = np.asarray(X)
-        filtered = apply_filter_operator(X, *operator)
+        if isinstance(operator, tuple):  # "gather"
+            filtered = apply_filter_operator(X, *operator)
+        else:
+            # a FilterOperatorCSR, built once per operator, float64 weights: a
+            # float32 input would add a float32 copy of the matrix to its cache,
+            # so it is computed in float64 and cast back (as the gather does)
+            filtered = np.asarray(operator.apply(np.asarray(X, dtype=np.float64)))
         if np.issubdtype(X.dtype, np.floating):
             filtered = filtered.astype(X.dtype, copy=False)
         if mask is None:
@@ -268,12 +276,12 @@ class GaussianMixedHealpixAnalyse(Predictor):
 
     def predict(self, X, *, mask=None):
         self._check_terms(X, mask)  # before any operator is built
-        return self._apply(self.kernels.operator(self.sigma), X, mask)
+        return self._apply(self.kernels.matrix(self.sigma), X, mask)
 
     def predict_backward(self, X, *, mask=None):
         """Transpose of ``predict``."""
         self._check_terms(X, mask)
-        return self._apply(self.kernels.transpose(self.sigma), X, mask)
+        return self._apply(self.kernels.matrix(self.sigma, transpose=True), X, mask)
 
 
 @dataclass
