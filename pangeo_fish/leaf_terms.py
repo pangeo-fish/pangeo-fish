@@ -53,6 +53,8 @@ __all__ = [
 ]
 
 CELLS = "cells"
+DEFAULT_TIME_CHUNK = 32
+DEFAULT_CELL_CHUNK = 4096
 
 
 def _ha():
@@ -156,9 +158,13 @@ def temperature_term(diff, grid, *, differences_std, missing_leaves="mean"):
 
 def _depth_survival(
     depth,
-    leaves_depth,
-    *,
-    shares,
+    mean,
+    std,
+    low,
+    high,
+    filled,
+    *share_table,
+    knots,
     filled_depth_std_m,
     min_std_m,
     floor,
@@ -179,11 +185,7 @@ def _depth_survival(
     - a fish deeper than ``depth_max`` of the leaf gets ``floor``, a fish not deeper
       than ``depth_min`` gets 1, on every path (``shares`` or not).
     """
-    mean = leaves_depth["mean"][None, :]
-    filled = leaves_depth["filled"][None, :]
-    low = leaves_depth["min"][None, :]
-    high = leaves_depth["max"][None, :]
-    std = np.maximum(np.nan_to_num(leaves_depth["std"], nan=0.0), min_std_m)[None, :]
+    std = np.maximum(np.nan_to_num(std, nan=0.0), min_std_m)
     with np.errstate(invalid="ignore", divide="ignore"):
         # truncated normal
         a = scipy.special.ndtr((high - mean) / std)
@@ -194,8 +196,8 @@ def _depth_survival(
         # no pixel: a normal around the filled depth
         free = scipy.special.ndtr((mean - depth) / filled_depth_std_m)
         out = np.where(filled | np.isnan(low), free, trunc)
-        if shares is not None:
-            knots, table = shares  # (K,), (N, K)
+        if knots is not None:
+            (table,) = share_table  # (N, K)
             idx = np.clip(
                 np.searchsorted(knots, depth, side="right"), 1, len(knots) - 1
             )
@@ -225,6 +227,8 @@ def bathy_term(
     floor=1e-14,
     ssh_tolerance="1h",
     allow_missing_depth=False,
+    time_chunk=DEFAULT_TIME_CHUNK,
+    cell_chunk=DEFAULT_CELL_CHUNK,
 ):
     """Likelihood that the seabed of a leaf is deeper than the fish (alive fish).
 
@@ -280,6 +284,9 @@ def bathy_term(
         depth) raises ``ValueError`` (run
         :func:`pangeo_fish.leaf_inputs.fill_leaf_depth` first).  With ``True`` such a
         leaf gets the neutral likelihood 1, counted in ``missing_depth_leaves``.
+    time_chunk, cell_chunk : int
+        Positive Dask chunk sizes for the likelihood (32 time steps and 4096 cells by
+        default). SSH diagnostics reduce over these chunks before returning.
 
     Returns
     -------
@@ -289,6 +296,8 @@ def bathy_term(
     """
     if not (np.isfinite(filled_depth_std_m) and filled_depth_std_m > 0):
         raise ValueError("filled_depth_std_m must be finite and positive")
+    if time_chunk < 1 or cell_chunk < 1:
+        raise ValueError("time_chunk and cell_chunk must be positive")
     leaves = _as_leaves(grid)
     ds = grid if isinstance(grid, xr.Dataset) else None
     if ds is None:
@@ -317,68 +326,95 @@ def bathy_term(
             " filled): run leaf_inputs.fill_leaf_depth first, or pass"
             " allow_missing_depth=True (those leaves then get the neutral likelihood 1)"
         )
-    table = None
+    knots = None
+    share_table = []
     if shares:
         items = sorted(shares.items())
         knots = np.array([float(k) for k, _ in items])
         if len(knots) < 2 or not np.all(np.diff(knots) > 0):
             raise ValueError("shares needs at least two distinct depths")
-        table = (
-            knots,
-            np.stack([np.asarray(ds[f"depth_{n}"].values, float) for _, n in items], 1),
+        table = np.stack(
+            [np.asarray(ds[f"depth_{n}"].values, float) for _, n in items], 1
         )
+        share_table.append(xr.DataArray(table, dims=(CELLS, "depth_threshold")))
+
     time = fish_depth["time"]
-    deepest = np.asarray(fish_depth.values, dtype=float)[:, None]
+    deepest = xr.DataArray(fish_depth.data, dims="time", coords={"time": time.values})
+    deepest = deepest.astype(float).chunk({"time": time_chunk})
+    chunks = {"time": time_chunk, CELLS: cell_chunk}
+    observed = np.isfinite(deepest)
+    depth = deepest
     ssh_missing = 0
     if ssh is not None:
-        if "time" not in ssh.dims:
-            raise ValueError("ssh must have a 'time' dimension (with its labels)")
+        if set(ssh.dims) not in ({"time"}, {"time", CELLS}):
+            raise ValueError("ssh must have dimensions 'time' or ('time', 'cells')")
         if ssh.ndim == 2:
             _check_on_leaves(ssh, leaves, "ssh")
-        ssh = ssh.sortby("time")
-        aligned = ssh.reindex(
-            time=time.values, method="nearest", tolerance=pd.Timedelta(ssh_tolerance)
+        # Strip ancillary coordinates so the spatial dimension stays positional
+        # after checking the zuniq IDs.
+        ssh = xr.DataArray(
+            ssh.data, dims=ssh.dims, coords={"time": ssh["time"].values}
+        ).chunk({dim: chunks[dim] for dim in ssh.dims})
+        aligned = (
+            ssh.sortby("time")
+            .reindex(
+                time=time.values,
+                method="nearest",
+                tolerance=pd.Timedelta(ssh_tolerance),
+            )
+            .astype(float)
         )
-        aligned = aligned.transpose("time", ...)
-        ssh_values = np.asarray(aligned.values, dtype=float)
-        if ssh_values.ndim == 1:
-            ssh_values = ssh_values[:, None]
-        if np.isnan(ssh_values).all():
+        aligned = aligned.chunk({dim: chunks[dim] for dim in aligned.dims})
+        gap = aligned.isnull()
+        gap_by_step = gap.any(CELLS) if CELLS in gap.dims else gap
+        diagnostics = xr.Dataset(
+            {"all_missing": gap.all(), "missing_steps": gap_by_step.sum()}
+        ).compute()
+        if bool(diagnostics.all_missing):
             raise ValueError(
                 "no SSH time label within ssh_tolerance of the times of fish_depth"
             )
-        gap = np.isnan(ssh_values)
-        ssh_missing = int(gap.any(axis=1).sum())
-        # a missing SSH: the depth term without tide
-        deepest = deepest - np.where(gap, 0.0, ssh_values)
-    depth = np.broadcast_to(deepest, (deepest.shape[0], len(leaves))) - margin_m
-    like = _depth_survival(
-        depth,
-        leaf_depth,
-        shares=table,
-        filled_depth_std_m=float(filled_depth_std_m),
-        min_std_m=float(min_std_m),
-        floor=floor,
+        ssh_missing = int(diagnostics.missing_steps)
+        depth = depth - aligned.fillna(0.0)
+
+    water = xr.DataArray(~leaves.blocked, dims=CELLS).chunk({CELLS: cell_chunk})
+    depth, _ = xr.broadcast(depth - margin_m, water)
+    stats = [
+        xr.DataArray(leaf_depth[key], dims=CELLS).chunk({CELLS: cell_chunk})
+        for key in ("mean", "std", "min", "max", "filled")
+    ]
+    like = xr.apply_ufunc(
+        _depth_survival,
+        depth.transpose("time", CELLS),
+        *stats,
+        *(table.chunk({CELLS: cell_chunk}) for table in share_table),
+        input_core_dims=[[]] * 6 + [["depth_threshold"]] * len(share_table),
+        dask="parallelized",
+        output_dtypes=[float],
+        kwargs={
+            "knots": knots,
+            "filled_depth_std_m": float(filled_depth_std_m),
+            "min_std_m": float(min_std_m),
+            "floor": floor,
+        },
     )
-    observed = np.isfinite(np.asarray(fish_depth.values, dtype=float))
-    like = np.where(observed[:, None], like, 1.0)
-    like[:, no_depth] = 1.0
-    like[:, leaves.blocked] = np.nan
-    return xr.DataArray(
-        like,
-        dims=("time", CELLS),
-        coords={
-            "time": time.values,
-            "zuniq": _zuniq_coord(leaves, grid),
-            "has_pdf_bathy": ("time", observed.astype(int)),
-        },
-        name="pdf_bathy",
-        attrs={
-            "margin_m": float(margin_m),
-            "filled_depth_std_m": filled_depth_std_m,
-            "ssh_missing_steps": ssh_missing,
-            "missing_depth_leaves": int(no_depth.sum()),
-        },
+    like = (
+        like.where(observed, 1.0)
+        .where(~xr.DataArray(no_depth, dims=CELLS), 1.0)
+        .where(water)
+    )
+    return (
+        like.rename("pdf_bathy")
+        .assign_coords(
+            zuniq=_zuniq_coord(leaves, grid),
+            has_pdf_bathy=observed.astype(int),
+        )
+        .assign_attrs(
+            margin_m=float(margin_m),
+            filled_depth_std_m=filled_depth_std_m,
+            ssh_missing_steps=ssh_missing,
+            missing_depth_leaves=int(no_depth.sum()),
+        )
     )
 
 
@@ -387,7 +423,16 @@ def bathy_term(
 # --------------------------------------------------------------------------
 
 
-def tide_term(depth, constants, grid, *, method="still", water_column=None, **kwargs):
+def tide_term(
+    depth,
+    constants,
+    grid,
+    *,
+    method="still",
+    water_column=None,
+    cell_chunk=DEFAULT_CELL_CHUNK,
+    **kwargs,
+):
     """Tide likelihood of a tag on the seabed, on the leaves.
 
     A thin call of :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`
@@ -399,6 +444,10 @@ def tide_term(depth, constants, grid, *, method="still", water_column=None, **kw
     leaves.  The likelihood is that of a fish at the centre of the leaf, so it is
     a likelihood, not a mass; its normalisation over the leaves (sum 1) is a constant
     per time step.
+
+    Computation uses one observation window per task in time and Dask chunks
+    of ``cell_chunk`` cells (4096 by default) in space. Detection and normalisation
+    reduce over the full cell axis.
 
     Returns
     -------
@@ -413,7 +462,9 @@ def tide_term(depth, constants, grid, *, method="still", water_column=None, **kw
         raise ValueError("tide_term needs the leaf-set dataset (it holds the depths)")
     if not np.array_equal(constants["zuniq"].values, leaves.zuniq):
         raise ValueError("constants are not on the leaves of the grid, in order")
-    coord = grid["zuniq"].variable
+    if cell_chunk < 1:
+        raise ValueError("cell_chunk must be positive")
+    constants = constants.chunk({CELLS: cell_chunk, th.CONSTITUENT_DIM: -1})
     if water_column is None:
         water_column = xr.DataArray(
             np.asarray(grid["depth_mean"].values, float),
@@ -424,7 +475,6 @@ def tide_term(depth, constants, grid, *, method="still", water_column=None, **kw
         ~leaves.blocked, dims=CELLS, coords={"zuniq": constants["zuniq"]}
     )
     kwargs.setdefault("ocean_mask", mask)
-    del coord
     if method == "still":
         lik = th.still_tag_tide_likelihood(
             depth, constants, water_column=water_column, **kwargs
@@ -437,7 +487,7 @@ def tide_term(depth, constants, grid, *, method="still", water_column=None, **kw
         raise ValueError(f"method must be 'still' or 'pedersen', got {method!r}")
     out = lik["pdf"].rename("pdf_tide")
     return out.assign_coords(
-        has_pdf_tide=("time", np.asarray(flag.values).astype(int)),
+        has_pdf_tide=flag.astype(int),
         zuniq=_zuniq_coord(leaves, grid),
     ).drop_vars("cell_ids", errors="ignore")
 

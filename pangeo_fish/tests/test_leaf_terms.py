@@ -276,7 +276,16 @@ def test_tide_one_level_leaf_set_equals_the_uniform_path(
         ref = th.pedersen_tide_likelihood(
             record, uniform_const, wc, ocean_mask=water, **kw
         )["pdf"]
-    term = lt.tide_term(record, leaf_const, flat, method=method, **kw)
+    term = lt.tide_term(
+        record,
+        leaf_const.chunk({"cells": 41}),
+        flat,
+        method=method,
+        cell_chunk=17,
+        **kw,
+    )
+    assert term.chunksizes["time"] == (1, 1, 1)
+    assert len(term.chunksizes["cells"]) > 1 and max(term.chunksizes["cells"]) == 17
     assert term.name == "pdf_tide" and "zuniq" in term.coords
     np.testing.assert_allclose(term.values, ref.values, rtol=1e-12, atol=0)
     assert term["has_pdf_tide"].dims == ("time",)
@@ -685,7 +694,21 @@ def test_ssh_is_aligned_by_time_label_not_by_position(grid, leaves):
     water = ~leaves.blocked
     eta = ssh_series(leaves, [0.0, 10.0, 25.0])
     f = fish([60.0, 60.0, 60.0])
-    a = lt.bathy_term(f, grid, filled_depth_std_m=10, ssh=eta)
+    spatial_eta = (
+        eta.expand_dims(cells=len(leaves))
+        .assign_coords(zuniq=("cells", leaves.zuniq))
+        .chunk({"time": 2, "cells": 41})
+    )
+    a = lt.bathy_term(
+        f.chunk({"time": 2}),
+        grid,
+        filled_depth_std_m=10,
+        ssh=spatial_eta,
+        time_chunk=1,
+        cell_chunk=17,
+    )
+    assert a.chunksizes["time"] == (1, 1, 1)
+    assert len(a.chunksizes["cells"]) > 1 and max(a.chunksizes["cells"]) == 17
     # the same series, stored in reverse order with its labels
     b = lt.bathy_term(f, grid, filled_depth_std_m=10, ssh=eta.isel(time=[2, 1, 0]))
     np.testing.assert_array_equal(a.values[:, water], b.values[:, water])
@@ -845,8 +868,11 @@ def test_a_nan_leaf_does_not_remove_the_only_leaf_the_receiver_reaches(grid, lea
 
 
 def test_terms_to_track_end_to_end(
-    grid, leaves, tmp_path, synthetic_astronomy
-):  # noqa: F811
+    grid,
+    leaves,
+    tmp_path,
+    synthetic_astronomy,  # noqa: F811
+):
     n_steps = 4
     water = ~leaves.blocked
     t = times(n_steps)
