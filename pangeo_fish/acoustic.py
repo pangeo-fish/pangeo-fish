@@ -213,6 +213,8 @@ def buffer_points_cells(
 
     radius_ = buffer_size / sphere_radius
     leaf_mode = cell_ids.name == "zuniq"
+    if leaf_mode and (not np.isfinite(buffer_size) or buffer_size <= 0):
+        raise ValueError("the acoustic buffer radius must be finite and positive")
 
     masks = xr.apply_ufunc(
         _buffer_masks,
@@ -240,9 +242,10 @@ def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid, *, radius_m, max_sub_leve
     keeps every cell that touches the disc, so a coarse leaf whose nearest point is
     beyond the radius can be a candidate).  The share of a candidate is the fraction
     of its sub-cells whose centre is within ``radius_m`` (geodesic, healpix-geo, in
-    metres): the children down to the level whose side is at most ``radius / 8``
-    (at most ``max_sub_levels`` levels).  The share is over the area of the leaf (the
-    leaf does not say where its water is).  Leaves with share 0 are not in range.
+    metres): the children down to the level whose side is at most ``radius / 8``.
+    When that takes more than ``max_sub_levels`` splits, query only the children near
+    the disc at that finer level. The share is over the area of the leaf (the leaf
+    does not say where its water is). Leaves with share 0 are not in range.
 
     On a one-level set the result is what the uniform grid does: 1 for the cells
     ``cone_coverage`` returns, 0 for the others.
@@ -253,12 +256,15 @@ def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid, *, radius_m, max_sub_leve
 
     nested, levels = healpix_geo.zuniq.to_nested(np.asarray(zuniq, dtype="uint64"))
     share = np.zeros(zuniq.shape, dtype=float)
-    one_level = np.unique(levels).size == 1
-    for level in np.unique(levels):
+    levels_present = np.unique(levels)
+    one_level = levels_present.size == 1
+    # The angular search is a conservative candidate query for the metric disc.
+    query_radius = radius_deg * (1.01 if ellipsoid == "WGS84" and not one_level else 1)
+    for level in levels_present:
         sel = np.flatnonzero(levels == level)
         cells, _, _ = hpg.nested.cone_coverage(
             lonlat,
-            radius_deg,
+            query_radius,
             int(level),
             delta_depth=0,
             ellipsoid=ellipsoid,
@@ -273,12 +279,24 @@ def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid, *, radius_m, max_sub_leve
         side = float(
             np.sqrt(_ha().leaf_area(zuniq=zuniq[cand[:1]], ellipsoid=ellipsoid)[0])
         )
-        k = int(
-            np.clip(
-                np.ceil(np.log2(max(side / (radius_m / 8.0), 1.0))), 0, max_sub_levels
+        k = int(np.ceil(np.log2(max(side / (radius_m / 8.0), 1.0))))
+        if k > 29 - int(level):
+            raise ValueError(f"acoustic radius {radius_m:g} m is too small to resolve")
+        if k > max_sub_levels:
+            # At this resolution the cone covers only O(8**2) fine cells.
+            fine_level = int(level) + k
+            fine, _, _ = hpg.nested.cone_coverage(
+                lonlat, query_radius, fine_level, ellipsoid=ellipsoid, flat=True
             )
-        )
-        k = min(k, 29 - int(level))
+            distances = point_distances_m(
+                lonlat[0], lonlat[1], fine_level, fine, ellipsoid
+            )
+            parents, counts = np.unique(
+                fine[distances <= radius_m] >> np.uint64(2 * k), return_counts=True
+            )
+            fractions = dict(zip(parents, counts / 4**k))
+            share[cand] = [fractions.get(parent, 0.0) for parent in nested[cand]]
+            continue
         children = (
             nested[cand][:, None].astype("uint64") << np.uint64(2 * k)
         ) + np.arange(4**k, dtype="uint64")[None, :]

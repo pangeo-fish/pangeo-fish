@@ -100,7 +100,9 @@ def temperature_term(diff, grid, *, differences_std, missing_leaves="mean"):
     Parameters
     ----------
     diff : xarray.DataArray
-        Dimensions ``(time, cells)`` (more are kept), coordinate ``zuniq``.
+        Dimensions ``(time, cells)``, with optional extra dimensions, and coordinate
+        ``zuniq``. An entirely missing slice of an extra dimension gets a neutral
+        factor if another slice at the same time has evidence.
     grid : xarray.Dataset or LeafSet
         The leaf set; ``diff`` must be on the same leaves in the same order.
     differences_std : float
@@ -109,8 +111,8 @@ def temperature_term(diff, grid, *, differences_std, missing_leaves="mean"):
         What to do with a *water* leaf without model value at a step where other water
         leaves have one (a partial gap; land is always NaN):
 
-        - ``"mean"`` (default): the leaf gets the mean likelihood of the valid water
-          leaves of that step, so it is neither favoured nor excluded (a leaf
+        - ``"mean"`` (default): the leaf gets the water-area-weighted mean likelihood
+          of the valid water leaves of that step (a leaf
           supported by the other terms, e.g. the only leaf a receiver reaches, keeps
           its mass);
         - ``"drop_step"``: the step has no temperature evidence
@@ -122,28 +124,36 @@ def temperature_term(diff, grid, *, differences_std, missing_leaves="mean"):
     -------
     xarray.DataArray
         ``pdf``, with the coordinate ``has_pdf_temperature`` (on ``time``); the
-        attribute ``filled_leaves_per_step`` counts the water leaves given the mean
-        likelihood at each step (``"mean"``).
+        attribute ``filled_leaves_per_step`` counts the water leaf values given the
+        mean likelihood at each step, summed over any extra dimensions.
     """
     if missing_leaves not in ("mean", "nan", "drop_step"):
         raise ValueError("missing_leaves must be 'mean', 'nan' or 'drop_step'")
     leaves = _as_leaves(grid)
     _check_on_leaves(diff, leaves, "diff")
-    pdf = normal(diff, mean=0, std=differences_std, dims=[CELLS])
     water = xr.DataArray(~leaves.blocked, dims=CELLS)
-    valid = pdf.notnull() & water
-    has = valid.any(dim=CELLS).astype(int)
-    gap = water & pdf.isnull()  # water leaves without value, per step
-    n_gap = gap.sum(dim=CELLS)
-    filled = np.zeros(pdf.sizes.get("time", 1), dtype=int)
+    pdf = normal(diff, mean=0, std=differences_std, dims=[CELLS]).where(water)
+    valid = pdf.notnull()
+    has = valid.any(CELLS)
+    extra_dims = [dim for dim in has.dims if dim != "time"]
+    gap = water & ~valid
+    filled = np.zeros(pdf.sizes["time"], dtype=int)
     if missing_leaves == "drop_step":
-        has = xr.where(n_gap > 0, 0, has).astype(int)
+        has = has & ~gap.any([CELLS, *extra_dims])
     elif missing_leaves == "mean":
-        mean = pdf.where(valid).mean(dim=CELLS)
-        partial = gap & (has > 0)
-        pdf = xr.where(partial, mean, pdf).transpose(*pdf.dims)
-        filled = np.atleast_1d(partial.sum(dim=CELLS).values).astype(int)
-    out = pdf.assign_coords(has_pdf_temperature=has)
+        area = _ha().leaf_area(zuniq=leaves.zuniq, ellipsoid=leaves.ellipsoid)
+        if leaves.wet_fraction is not None:
+            area = area * leaves.wet_fraction
+        mean = pdf.weighted(xr.DataArray(area, dims=CELLS)).mean(CELLS)
+        partial = gap & has
+        pdf = xr.where(partial, mean, pdf)
+        filled = partial.sum([CELLS, *extra_dims]).values
+    has_step = has.any(extra_dims) if extra_dims else has
+    if extra_dims:
+        pdf = pdf.where(~(water & ~has & has_step), 1.0)
+    out = pdf.transpose(..., CELLS).assign_coords(
+        has_pdf_temperature=has_step.astype(int)
+    )
     out.attrs.update(
         missing_leaves=missing_leaves,
         filled_leaves_per_step=[int(v) for v in filled],
@@ -355,26 +365,21 @@ def bathy_term(
         ssh = xr.DataArray(
             ssh.data, dims=ssh.dims, coords={"time": ssh["time"].values}
         ).chunk({dim: chunks[dim] for dim in ssh.dims})
-        aligned = (
-            ssh.sortby("time")
-            .reindex(
-                time=time.values,
-                method="nearest",
-                tolerance=pd.Timedelta(ssh_tolerance),
-            )
-            .astype(float)
+        ssh = ssh.sortby("time")
+        tolerance = pd.Timedelta(ssh_tolerance)
+        indexer = ssh.get_index("time").get_indexer(
+            time.values, method="nearest", tolerance=tolerance
         )
-        aligned = aligned.chunk({dim: chunks[dim] for dim in aligned.dims})
-        gap = aligned.isnull()
-        gap_by_step = gap.any(CELLS) if CELLS in gap.dims else gap
-        diagnostics = xr.Dataset(
-            {"all_missing": gap.all(), "missing_steps": gap_by_step.sum()}
-        ).compute()
-        if bool(diagnostics.all_missing):
+        if not (indexer >= 0).any():
             raise ValueError(
                 "no SSH time label within ssh_tolerance of the times of fish_depth"
             )
-        ssh_missing = int(diagnostics.missing_steps)
+        aligned = ssh.reindex(time=time.values, method="nearest", tolerance=tolerance)
+        aligned = aligned.astype(float)
+        aligned = aligned.chunk({dim: chunks[dim] for dim in aligned.dims})
+        gap = aligned.isnull()
+        gap_by_step = gap.any(CELLS) if CELLS in gap.dims else gap
+        ssh_missing = int(gap_by_step.sum().compute())
         depth = depth - aligned.fillna(0.0)
 
     water = xr.DataArray(~leaves.blocked, dims=CELLS).chunk({CELLS: cell_chunk})
@@ -447,7 +452,9 @@ def tide_term(
 
     Computation uses one observation window per task in time and Dask chunks
     of ``cell_chunk`` cells (4096 by default) in space. Detection and normalisation
-    reduce over the full cell axis.
+    reduce over the full cell axis. On days with evidence, allowed water leaves
+    without usable tide data get the mean likelihood of the evaluated water leaves,
+    before normalisation.
 
     Returns
     -------
@@ -474,22 +481,34 @@ def tide_term(
     mask = xr.DataArray(
         ~leaves.blocked, dims=CELLS, coords={"zuniq": constants["zuniq"]}
     )
-    kwargs.setdefault("ocean_mask", mask)
+    supplied_mask = kwargs.pop("ocean_mask", None)
+    if supplied_mask is not None:
+        mask = mask & th._per_cell(supplied_mask, constants, "ocean_mask", bool)
     if method == "still":
         lik = th.still_tag_tide_likelihood(
-            depth, constants, water_column=water_column, **kwargs
+            depth, constants, water_column=water_column, ocean_mask=mask, **kwargs
         )
         flag = lik["tide_found"]
     elif method == "pedersen":
-        lik = th.pedersen_tide_likelihood(depth, constants, water_column, **kwargs)
+        lik = th.pedersen_tide_likelihood(
+            depth, constants, water_column, ocean_mask=mask, **kwargs
+        )
         flag = lik["has_likelihood"]
     else:
         raise ValueError(f"method must be 'still' or 'pedersen', got {method!r}")
     out = lik["pdf"].rename("pdf_tide")
-    return out.assign_coords(
-        has_pdf_tide=flag.astype(int),
-        zuniq=_zuniq_coord(leaves, grid),
-    ).drop_vars("cell_ids", errors="ignore")
+    evaluated = lik["ocean_mask"]
+    missing = mask & ~evaluated & (flag > 0)
+    filled = out.where(~missing, out.where(evaluated).mean(CELLS))
+    out = xr.where(missing.any(CELLS), filled / filled.sum(CELLS), out)
+    return (
+        out.rename("pdf_tide")
+        .assign_coords(
+            has_pdf_tide=flag.astype(int),
+            zuniq=_zuniq_coord(leaves, grid),
+        )
+        .drop_vars("cell_ids", errors="ignore")
+    )
 
 
 # --------------------------------------------------------------------------
@@ -731,7 +750,9 @@ def emission_on_leaves(
     ----------
     grid : xarray.Dataset
         The leaf set (``mask``, ``wet_fraction``, the water contacts and the
-        coordinates are carried through; they are never multiplied in).
+        coordinates are carried through). Its ``time`` axis is authoritative when
+        present. Otherwise use the temperature term's axis, then the bathymetry
+        term's, then the first supplied time-dependent term.
     terms : mapping name -> DataArray
         The emission terms, e.g. ``{"pdf": temperature_term(...), "pdf_bathy":
         bathy_term(...), "pdf_tide": tide_term(...), "acoustic": ...}``; each on
@@ -755,6 +776,26 @@ def emission_on_leaves(
     for name, term in terms.items():
         _check_on_leaves(term, leaves, name)
         data[name] = term.rename(name)
+    time = grid.get("time") if "time" in grid.dims else None
+    if time is None:
+        candidates = [data.get("pdf"), data.get("pdf_bathy"), *data.values()]
+        time = next(
+            (
+                term["time"]
+                for term in candidates
+                if term is not None and "time" in term.dims
+            ),
+            None,
+        )
+    if time is not None:
+        for name, term in data.items():
+            if "time" in term.dims:
+                no_evidence = {
+                    key: 0
+                    for key, coord in term.coords.items()
+                    if str(key).startswith("has_") and coord.dims == ("time",)
+                }
+                data[name] = term.reindex(time=time.to_index(), fill_value=no_evidence)
     for name, mass in (("initial", initial), ("final", final)):
         if mass is not None:
             _check_on_leaves(mass, leaves, name)
@@ -772,6 +813,8 @@ def emission_on_leaves(
         if v in grid.variables
     ]
     ds = xr.Dataset(data).merge(grid[keep], compat="override", join="exact")
+    if time is not None:
+        ds = ds.assign_coords(time=time.variable)
     ds = ds.assign_coords(
         {
             c: grid[c]

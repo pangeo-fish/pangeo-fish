@@ -124,7 +124,9 @@ def test_temperature_is_the_uniform_normal_and_flags_missing_steps(grid, leaves)
     )
     term = lt.temperature_term(da, grid, differences_std=STD)
     ref = normal(da, mean=0, std=STD, dims=["cells"])
-    np.testing.assert_array_equal(term.values, ref.values)
+    water = ~leaves.blocked
+    np.testing.assert_array_equal(term.values[:, water], ref.values[:, water])
+    assert np.isnan(term.values[:, ~water]).all()
     assert term["has_pdf_temperature"].values.tolist() == [1, 1, 0, 1]
     # a term on other leaves is refused
     with pytest.raises(ValueError, match="same order"):
@@ -290,6 +292,40 @@ def test_tide_one_level_leaf_set_equals_the_uniform_path(
     np.testing.assert_allclose(term.values, ref.values, rtol=1e-12, atol=0)
     assert term["has_pdf_tide"].dims == ("time",)
     assert (term.values[:, ~water] == 0).all() or np.isnan(term.values[:, ~water]).all()
+
+
+@pytest.mark.parametrize("method", ["still", "pedersen"])
+def test_tide_missing_water_leaf_gets_mean(
+    grid,
+    leaves,
+    synthetic_astronomy,  # noqa: F811
+    method,
+):
+    water = np.flatnonzero(~leaves.blocked)
+    source, missing, excluded = water[:3]
+    values = random_constants(leaves)
+    values[:, missing] = np.nan + 1j * np.nan
+    const = th.harmonic_constants_dataset(
+        values, ["M2", "S2", "K1", "O1"], th.make_leaf_ids(leaves.zuniq, "WGS84")
+    )
+    record = _synthetic_record(
+        const, source, days=3, depth=float(grid.depth_mean[source])
+    )
+    mask = ~leaves.blocked
+    mask[excluded] = False
+    options = {"sigma": 0.3} if method == "still" else {"tide_found": flags(record)}
+    term = lt.tide_term(
+        record, const, grid, method=method, ocean_mask=mask, cell_chunk=17, **options
+    ).compute()
+    used = term.has_pdf_tide.values.astype(bool)
+    assert used.any()
+    available = mask & np.isfinite(grid.depth_mean.values)
+    available[missing] = False
+    expected = term.values[used][:, available].mean(axis=1)
+    assert (expected > 0).all()
+    np.testing.assert_allclose(term.values[used, missing], expected)
+    np.testing.assert_array_equal(term.values[:, excluded], 0)
+    np.testing.assert_allclose(term.sum("cells"), 1.0)
 
 
 def test_tide_refuses_constants_on_other_leaves(grid, leaves):
@@ -507,6 +543,21 @@ def test_a_partly_covered_coarse_leaf_gets_a_share_between_0_and_1(grid, leaves)
     assert share[k] == pytest.approx(ref, abs=0.03)
     # a disc cannot cover more of the leaf than its own area allows
     assert share[k] <= np.pi * 3000.0**2 / area * 1.02
+
+
+def test_a_small_disc_on_a_coarse_water_leaf_keeps_detections(grid, leaves):
+    k = int(np.flatnonzero(~leaves.blocked & (leaves.levels == 10))[0])
+    lon, lat = leaves.lon[k], leaves.lat[k]
+    radius_km = 0.020
+    share = masks_for(grid, lon, lat, radius_km).sel(deployment_id=7)
+    assert 0 < share.values[k] < 0.01
+    tag = receiver_tag(lon, lat, hours=3)
+    g = grid.assign_coords(time=pd.date_range("2023-08-01", periods=3, freq="1D"))
+    term = acoustic.emission_probability(
+        tag, g, ureg.Quantity(radius_km, "km")
+    ).acoustic
+    assert term.has_pdf_acoustic.values[0] == 1
+    assert term.values[0, k] == pytest.approx(1.0)
 
 
 def test_reception_masks_one_level_equal_the_uniform_masks(flat):
@@ -737,6 +788,15 @@ def test_a_missing_ssh_step_is_the_depth_term_without_tide(grid, leaves):
     assert out2.attrs["ssh_missing_steps"] == 1
 
 
+def test_ssh_with_matching_times_but_no_values_is_neutral(grid, leaves):
+    f = fish([35.0, 60.0, 75.0])
+    ssh = ssh_series(leaves, [np.nan] * 3)
+    actual = lt.bathy_term(f, grid, filled_depth_std_m=10, ssh=ssh)
+    expected = lt.bathy_term(f, grid, filled_depth_std_m=10)
+    xr.testing.assert_allclose(actual.compute(), expected.compute())
+    assert actual.attrs["ssh_missing_steps"] == 3
+
+
 def test_filled_depth_std_must_be_finite_and_positive_depth_must_exist(grid, leaves):
     for bad in (np.nan, np.inf, -1.0, 0.0):
         with pytest.raises(ValueError, match="filled_depth_std_m"):
@@ -819,7 +879,10 @@ def test_missing_leaves_modes_of_the_temperature_term(grid, leaves):
     ref = normal(diff, mean=0, std=STD, dims=["cells"]).values
     others = np.setdiff1d(water, [j])
     mean = lt.temperature_term(diff, grid, differences_std=STD)  # default "mean"
-    assert mean.values[0, j] == pytest.approx(ref[0, others].mean())
+    area = lt._ha().leaf_area(zuniq=leaves.zuniq, ellipsoid=leaves.ellipsoid)
+    wet_area = area * leaves.wet_fraction
+    expected = np.average(ref[0, others], weights=wet_area[others])
+    assert mean.values[0, j] == pytest.approx(expected)
     np.testing.assert_array_equal(mean.values[1], ref[1])
     assert mean.attrs["filled_leaves_per_step"] == [1, 0]
     assert mean["has_pdf_temperature"].values.tolist() == [1, 1]
@@ -834,6 +897,49 @@ def test_missing_leaves_modes_of_the_temperature_term(grid, leaves):
     assert drop["has_pdf_temperature"].values.tolist() == [0, 1]
     with pytest.raises(ValueError, match="missing_leaves"):
         lt.temperature_term(diff, grid, differences_std=STD, missing_leaves="x")
+
+
+def test_temperature_extra_dimensions_keep_a_time_only_flag(grid, leaves):
+    k = np.flatnonzero(~leaves.blocked)[0]
+    diff = (
+        _gap_diff(leaves, k).expand_dims(segment=["valid", "missing"]).copy(deep=True)
+    )
+    diff.loc[{"segment": "missing", "time": diff.time.values[0]}] = np.nan
+    term = lt.temperature_term(
+        diff.chunk({"time": 1, "cells": 41}), grid, differences_std=STD
+    )
+    assert term.dims == ("segment", "time", "cells")
+    assert term.has_pdf_temperature.dims == ("time",)
+    np.testing.assert_array_equal(term.has_pdf_temperature, [1, 1])
+    assert term.attrs["filled_leaves_per_step"] == [1, 0]
+    np.testing.assert_array_equal(term.values[1, 0, ~leaves.blocked], 1)
+    assert np.isnan(term.values[:, :, leaves.blocked]).all()
+    combined = lt.emission_on_leaves(grid, {"pdf": term}).pdf_normalized
+    np.testing.assert_allclose(combined.sum("cells"), 1.0)
+
+
+@pytest.mark.parametrize("use_grid_time", [True, False])
+def test_combination_keeps_the_tracking_dates_and_recapture(
+    grid, leaves, use_grid_time
+):
+    k = int(np.flatnonzero(~leaves.blocked)[0])
+    diff = _gap_diff(leaves, k, n=4)
+    term = lt.temperature_term(diff, grid, differences_std=STD)
+    tide_time = pd.date_range(diff.time.values[0], periods=7, freq="1D")
+    tide = (
+        xr.full_like(term.drop_vars("has_pdf_temperature"), 1.0)
+        .reindex(time=tide_time[2:], fill_value=1.0)
+        .assign_coords(has_pdf_tide=("time", [1] * 5))
+    )
+    final = xr.zeros_like(diff.isel(time=0, drop=True))
+    final[{"cells": k}] = 1.0
+    if use_grid_time:
+        grid = grid.assign_coords(time=diff.time)
+    out = lt.emission_on_leaves(grid, {"pdf_tide": tide, "pdf": term}, final=final)
+    np.testing.assert_array_equal(out.time.values, diff.time.values)
+    result = out.pdf_normalized.values
+    assert result[-1, k] == pytest.approx(1.0)
+    assert (result[:-1, k] < 1).all()
 
 
 def test_a_nan_leaf_does_not_remove_the_only_leaf_the_receiver_reaches(grid, leaves):
