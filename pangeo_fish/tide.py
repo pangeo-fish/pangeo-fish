@@ -945,17 +945,16 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
     The result has exactly the cells and days of the emission terms of the run
     (:py:func:`pangeo_fish.runstore.open_terms`); ``initial``, ``final``, ``mask``
     and the other terms are kept untouched.
-    Cells or days for which the tide store has no value (outside its grid or
-    period, or NaN) receive a neutral tide factor and a warning gives the counts.
+    A day without tide evidence (``has_pdf_tide`` 0, or outside the period of the
+    tide store) is left NaN: like for every other term, the neutral factor is given
+    by :py:func:`pangeo_fish.pdf.combine_emission_pdf` (``missing="neutral"``, the
+    default), not here.
 
-    The neutral factor is the one that leaves the product ``pdf * pdf_tide``
-    unchanged in shape after normalisation, i.e. a constant over cells:
-
-    - for a day with no tide information at all: ``1 / n_cells`` everywhere
-      (same as the uniform pdf the tide methods give when no tide is detected);
-    - for a day where only some cells are missing: the mean of the tide
-      likelihood over that day's available cells, so that unknown cells are
-      neither favoured nor penalised against the known ones.
+    Cells missing on a day that has evidence (outside the tide grid, or NaN)
+    receive a neutral tide factor, the mean of the tide likelihood over that day's
+    available cells (``1 / n_cells`` if no cell is available), so that unknown
+    cells are neither favoured nor penalised against the known ones. A warning gives
+    the counts.
 
     The ellipsoid attributes of the two stores must agree. A store without the
     attribute (an older store, computed on a sphere) is not the same as a store
@@ -979,7 +978,9 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
     emission_with_bathy_tide : xarray.Dataset
         Merged dataset on the ``cell_ids`` and ``time`` of the total emission, with the
         tide likelihood stored as ``pdf_tide`` (``tide_found``, ``has_likelihood``
-        and ``ocean_mask`` removed).
+        and ``ocean_mask`` removed). The evidence of each day is the time coordinate
+        ``has_pdf_tide`` (1 = the day carries tide evidence); ``pdf_tide`` is NaN on
+        the days without evidence.
     tide_mask : xarray.DataArray
         Daily ``tide_found`` (0 on days without a tidal window, including days that
         carry only the bathymetry-only likelihood), broadcast over the cells.
@@ -996,7 +997,7 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
     total = runstore.open_terms(target_root, storage_options=storage_options)
     if total is None:
         raise FileNotFoundError(f"{target_root} has no emission terms")
-    total = total.drop_vars(["pdf_tide"], errors="ignore").load()
+    total = total.drop_vars(["pdf_tide", "has_pdf_tide"], errors="ignore").load()
     daily = runstore.open_source(
         target_root,
         "sources/tide",
@@ -1055,33 +1056,51 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
         covered = np.zeros(n_cells, dtype=bool)
         covered[has_cell] = ocean.values[cell_idx[has_cell]] >= 0.5
         values[:, ~covered] = np.nan
-    # Days without evidence: the same neutral factor in every cell. ``has_likelihood``
-    # (written by ``write_tide_pdf_healpix``) is separate from ``tide_found``: a day
-    # without a tidal window can still carry the bathymetry-only likelihood of
-    # ``pedersen_tide_likelihood(..., non_tidal="bathymetry")``. Stores without it
-    # (``tide_to_healpix``) have evidence only on tidal days.
-    evidence = "has_likelihood" if "has_likelihood" in daily else "tide_found"
-    if evidence in daily:
-        stored = np.full(n_time, np.nan)
-        stored[has_time] = daily[evidence].values[time_idx[has_time]]
-        values[stored == 0, :] = 1.0 / n_cells
+    # Evidence of each day, read from the daily store: ``has_pdf_tide`` (or the
+    # ``has_likelihood`` of the stores written before), separate from ``tide_found``:
+    # a day without a tidal window can still carry the bathymetry-only likelihood of
+    # ``pedersen_tide_likelihood(..., non_tidal="bathymetry")``. Stores without a
+    # flag (``tide_to_healpix``) have evidence only on tidal days. The days without
+    # evidence stay NaN: the common routine of ``combine_emission_pdf`` gives them
+    # the neutral factor, like for every other term.
+    evidence = next(
+        (n for n in ("has_pdf_tide", "has_likelihood", "tide_found") if n in daily),
+        None,
+    )
+    has_evidence = np.zeros(n_time)
+    if evidence is not None:
+        has_evidence[has_time] = np.nan_to_num(
+            daily[evidence].values[time_idx[has_time]]
+        )
+    has_evidence = (has_evidence > 0).astype(int)
+    if evidence is not None:
+        values[has_evidence == 0, :] = np.nan
+    else:  # no way to tell: the days of the store are taken as evidence
+        has_evidence = has_time.astype(int)
 
-    missing = ~np.isfinite(values)
+    # Cells missing on a day with evidence: the mean of that day's available cells
+    # (a constant over the day, so the unknown cells are neither favoured nor
+    # penalised against the known ones).
+    missing = ~np.isfinite(values) & (has_evidence[:, None] > 0)
+    empty_days = missing.all(axis=1)
+    partial_days = missing.any(axis=1) & ~empty_days
+    # days outside the period of the tide store: no information either
+    no_information = int((~has_time | empty_days).sum())
     if missing.any():
-        empty_days = missing.all(axis=1)
-        partial_days = missing.any(axis=1) & ~empty_days
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows
             day_mean = np.nanmean(np.where(missing, np.nan, values), axis=1)
         day_mean[empty_days] = 1.0 / n_cells
         values = np.where(missing, day_mean[:, None], values)
+    if missing.any() or (~has_time).any():
         warnings.warn(
             "merge_tide_with_total: the tide likelihood does not cover the whole total "
-            f"emission. Filled with a neutral (constant) factor: {int((~has_cell).sum())}"
-            f" of {n_cells} cells absent from the tide grid, {int(empty_days.sum())} of "
-            f"{n_time} days without tide information, {int(partial_days.sum())} days "
-            f"with some cells missing ({int(missing.sum())} cell-days in total). "
-            "The tide term has no effect there.",
+            f"emission: {int((~has_cell).sum())} of {n_cells} cells absent from the "
+            f"tide grid, {no_information} of {n_time} days without tide information, "
+            f"{int(partial_days.sum())} days with some cells missing "
+            f"({int(missing.sum())} cell-days in total). Missing cells get the "
+            "constant of their day; the days without tide evidence stay NaN "
+            "(has_pdf_tide = 0) and are made neutral when the terms are combined.",
             UserWarning,
             stacklevel=2,
         )
@@ -1096,7 +1115,7 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
         pdf_tide=(("time", "cells"), values),
         tide_found=daily_flag("tide_found"),
         behav_found=daily_flag("behav_found"),
-    )
+    ).assign_coords(has_pdf_tide=("time", has_evidence))
     merged.attrs = total.attrs.copy()
     # the ellipsoid of the total store is kept as it is: recorded, it equals the one of
     # the tide store (checked above); unrecorded in both, it stays unrecorded (nothing
@@ -1106,12 +1125,6 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
     behav_mask = merged["behav_found"].broadcast_like(merged["pdf_tide"])
     if save:
         tide_step = merged[["pdf_tide", "tide_found", "behav_found"]]
-        if "has_likelihood" in daily:
-            flag = np.zeros(n_time)
-            flag[has_time] = np.nan_to_num(
-                daily["has_likelihood"].values[time_idx[has_time]]
-            )
-            tide_step = tide_step.assign(has_likelihood=("time", flag))
         runstore.write_step(
             tide_step, target_root, "tide", storage_options=storage_options
         )

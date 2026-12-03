@@ -83,7 +83,7 @@ def neutralize_missing_terms(
     mask_var="mask",
     infer=True,
     infer_exclude=("acoustic",),
-    sparse_terms=("acoustic",),
+    sparse_terms=("acoustic", "pdf_tide"),
     max_missing_fraction=0.5,
     keep_inferred_flags=False,
 ):
@@ -118,9 +118,9 @@ def neutralize_missing_terms(
         This reads the term once to get a boolean per time step.
     infer_exclude : sequence of str
         Terms whose evidence is never inferred from NaN.
-    sparse_terms : sequence of str, default: ("acoustic",)
+    sparse_terms : sequence of str, default: ("acoustic", "pdf_tide")
         Terms that normally have evidence on few time steps only (acoustic
-        detections with ``nondetections="ignore"``). Their ``has_<term>`` flag is
+        detections with ``nondetections="ignore"``, days with a tidal window). Their ``has_<term>`` flag is
         trusted: they are neutralised without a warning and are exempt from
         ``max_missing_fraction``. Not trusted blindly, though: a flag that is
         undefined (NaN, e.g. after joining a term with another time axis) counts
@@ -128,9 +128,13 @@ def neutralize_missing_terms(
         evidence at any time step warns.
     max_missing_fraction : float, default: 0.5
         Raise a ``ValueError`` when more than this fraction of the time steps of a
-        term (other than ``sparse_terms``) has no evidence: a term that is missing
-        almost everywhere is most likely misaligned in time, not missing on a few
-        days.
+        term (other than ``sparse_terms``) has *inferred* no evidence (no flag, NaN on
+        every ocean cell): a term that is missing almost everywhere is most likely
+        misaligned in time, not missing on a few days. An explicit flag of 0 is a
+        deliberate "no evidence" (a tide term outside the tidal windows, a term
+        switched off by a behaviour segment) and is never counted. An explicit flag
+        that is undefined (NaN) at more than this fraction of the time steps raises
+        too, for every term.
     keep_inferred_flags : bool, default: False
         Also return the flags that were inferred from NaN as ``has_<term>``
         coordinates. They are off by default: an inferred flag is a function of the
@@ -148,10 +152,10 @@ def neutralize_missing_terms(
     Raises
     ------
     ValueError
-        When a term is missing at more than ``max_missing_fraction`` of the time
-        steps: that looks like a misalignment, not like missing data. Also when the
-        flag of a sparse term (``sparse_terms``) is undefined (NaN) at more than
-        ``max_missing_fraction`` of the time steps.
+        When a term without an explicit flag is inferred to be missing at more than
+        ``max_missing_fraction`` of the time steps: that looks like a misalignment,
+        not like missing data. Also when an explicit flag is undefined (NaN) at more
+        than ``max_missing_fraction`` of the time steps. A flag of 0 never counts.
 
     Warns
     -----
@@ -224,10 +228,10 @@ def neutralize_missing_terms(
         term, mask, from_producer, sparse, has, unaligned, _, flag_name = entry
         n_missing = int((~has).sum())
         n_time = has.sizes["time"]
-        if sparse and from_producer:
-            # A sparse term is trusted when the producer says "no evidence", not when
-            # the flag is unknown (NaN, e.g. after a join with another time axis)
-            # or when there is no evidence anywhere.
+        if from_producer:
+            # An explicit flag of 0 is a deliberate "no evidence" and is never counted
+            # against ``max_missing_fraction``. A flag that is unknown (NaN, e.g. after
+            # a join with another time axis) is, since it may be a misaligned time axis.
             n_unaligned = int(unaligned.sum())
             if n_unaligned > max_missing_fraction * n_time:
                 raise ValueError(
@@ -244,7 +248,7 @@ def neutralize_missing_terms(
                     UserWarning,
                     stacklevel=2,
                 )
-            if n_missing == n_time:
+            if sparse and n_missing == n_time:
                 warnings.warn(
                     f"neutralize_missing_terms: '{name}' has no evidence at any of "
                     f"the {n_time} time steps, so it has no effect. Check that its "
@@ -253,7 +257,11 @@ def neutralize_missing_terms(
                     stacklevel=2,
                 )
         if n_missing:
-            if not sparse and n_missing > max_missing_fraction * n_time:
+            if (
+                not sparse
+                and not from_producer
+                and n_missing > max_missing_fraction * n_time
+            ):
                 raise ValueError(
                     f"'{name}' has no evidence at {n_missing} of {n_time} time steps "
                     f"(more than max_missing_fraction={max_missing_fraction}). Check "
@@ -308,7 +316,7 @@ def _check_contradictions(pdf, raw, terms, spatial_dims, mask_var, on_contradict
 def combine_emission_pdf(
     raw,
     exclude=("initial", "final", "mask"),
-    missing="keep",
+    missing="neutral",
     on_contradiction="warn",
 ):
     """Multiply the emission terms and normalise the product at each time step.
@@ -319,11 +327,11 @@ def combine_emission_pdf(
         The emission terms (data variables not in ``exclude``).
     exclude : sequence of str
         Variables that are not terms.
-    missing : {"keep", "neutral"}, default: "keep"
-        What to do with a time step without evidence for a term. ``"keep"`` is the
-        historical behaviour (a NaN term makes the whole product NaN there).
-        ``"neutral"`` gives it a constant factor first, see
-        :func:`neutralize_missing_terms`, and then checks the product (below).
+    missing : {"neutral", "keep"}, default: "neutral"
+        What to do with a time step without evidence for a term. ``"neutral"``
+        gives it a constant factor first, see :func:`neutralize_missing_terms`, and
+        then checks the product (below). ``"keep"`` is the historical behaviour (a
+        NaN term makes the whole product NaN there).
     on_contradiction : {"warn", "error"}, default: "warn"
         With ``missing="neutral"``: what to do with the time steps whose product has
         no mass on the ocean cells although every term had evidence (the terms
@@ -340,8 +348,8 @@ def combine_emission_pdf(
 
     Notes
     -----
-    A data variable whose name starts with ``has_`` (for example ``has_likelihood``
-    of the tide stores, or an evidence flag stored as a variable) is never a term,
+    A data variable whose name starts with ``has_`` (for example ``has_pdf_tide``
+    of the tide term, or an evidence flag stored as a variable) is never a term,
     whatever ``missing`` is: it is not multiplied in. Before, it was multiplied in
     like any other data variable.
     """
