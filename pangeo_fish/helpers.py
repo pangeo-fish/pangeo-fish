@@ -63,10 +63,11 @@ from pangeo_fish.io import (
     save_html_hvplot,
 )
 from pangeo_fish.mixed import (
+    STUCK_LEAVING_MASS,
     check_same_leaves,
     leaf_area_km2,
     read_leaf_set,
-    wet_leaf_spacing_km,
+    stuck_leaves,
 )
 from pangeo_fish.pdf import combine_emission_pdf, normal
 from pangeo_fish.sigma import (
@@ -2677,88 +2678,47 @@ def _check_emission_mass(ds: xr.Dataset, variable: str = "pdf") -> None:
 _FINAL_MAX_SIGMA_KM = 63.71
 
 
-#: A fitted sigma within this share of the sigma floor counts as "at the floor".
-SIGMA_FLOOR_MARGIN = 0.05
+def _stuck_leaves_by_sigma(kernels, sigmas, *, fixed, kinds):
+    """``stuck_leaves`` of the operator of every sigma of a mixed-grid fit.
 
-
-def _mixed_sigma_floor(
-    ds,
-    *,
-    ellipsoid,
-    truncate,
-    max_step_km,
-    sigma_min_km,
-    sigma_min_explicit,
-    enabled,
-):
-    """The smallest sigma that lets a water leaf reach its nearest neighbour.
-
-    The kernel radius is ``truncate * sigma`` (or ``max_step_km`` when it is
-    given); below the distance to the nearest adjacent leaf the rows of a leaf
-    are the identity and it cannot move. Returns ``None`` off a mixed grid (or
-    when the leaf set cannot be read: the kernels then report it), else the
-    dict recorded in ``params["sigma_floor"]``: ``spacing_min_km`` (over water
-    leaves), ``truncate``, ``sigma_min_km`` (the floor, ``spacing / truncate``),
-    ``applied`` (whether it is the lower bound of the search).
+    ``sigmas`` is ``params["sigma"]`` (km per time step, one per predictor value);
+    the entries of ``fixed`` were held fixed. The operators come from the kernel
+    cache of the fit (the sigmas of the last evaluations are still in it).
+    Returns the dict recorded in ``params["stuck_leaves"]`` (keys are the
+    predictor values as strings) and emits ONE ``UserWarning`` that lists every
+    sigma with a stuck water leaf.
     """
-    if not enabled:
-        return None
-    try:
-        leaves = read_leaf_set(ds, ellipsoid=ellipsoid)
-        spacing = wet_leaf_spacing_km(leaves)
-    except ValueError:
-        return None
-    radius_truncate = 4.0 if truncate is None else float(truncate)
-    floor = {
-        "spacing_min_km": spacing,
-        "truncate": radius_truncate,
-        "max_step_km": max_step_km,
-        "sigma_min_km": spacing / radius_truncate,
-        "applied": False,
-    }
-    if max_step_km is not None:
-        # the cap fixes the kernel radius whatever sigma is: no floor on sigma
-        if max_step_km < spacing:
-            warnings.warn(
-                f"max_step_km={max_step_km:g} km is below the smallest distance"
-                f" between a water leaf and its neighbour ({spacing:g} km): no leaf"
-                " can move. Raise max_step_km or refine less.",
-                UserWarning,
-                stacklevel=3,
+    out = {}
+    lines = []
+    for k, sigma in enumerate(sigmas):
+        entry = stuck_leaves(kernels, sigma_km=float(sigma))
+        entry["fixed"] = k in fixed
+        name = kinds[k] if kinds is not None and k < len(kinds) else None
+        if name is not None:
+            entry["behaviour"] = str(name)
+        out[str(k)] = entry
+        if entry["n_stuck"]:
+            label = f"sigma {entry['sigma_km']:.4g} km"
+            if len(sigmas) > 1:
+                label += f" (predictor value {k}" + (f", {name!r}" if name else "")
+                label += ", fixed)" if entry["fixed"] else ")"
+            lines.append(
+                f"{label}: {entry['n_stuck']} of {entry['n_water']} water leaves"
+                f" ({100 * entry['stuck_area_share']:.3g} % of the water area),"
+                f" by level {entry['stuck_by_level']}"
             )
-        return floor
-    if np.isfinite(spacing) and floor["sigma_min_km"] > float(sigma_min_km):
-        if sigma_min_explicit:
-            warnings.warn(
-                f"sigma_min={float(sigma_min_km):g} km is below the leaf-spacing"
-                f" floor ({floor['sigma_min_km']:g} km = {spacing:g} km / truncate"
-                f" {radius_truncate:g}): the finest water leaves cannot move at the"
-                " bottom of the search.",
-                UserWarning,
-                stacklevel=3,
-            )
-        else:
-            floor["applied"] = True
-    return floor
-
-
-def _warn_below_floor(sigma_km, floor, what):
-    """Warn when a sigma that is held fixed is below the leaf-spacing floor."""
-    if (
-        floor is None
-        or floor.get("max_step_km") is not None
-        or not np.isfinite(floor["sigma_min_km"])
-        or sigma_km >= floor["sigma_min_km"]
-    ):
-        return
-    warnings.warn(
-        f"{what} is {sigma_km:g} km per time step, below the leaf-spacing floor"
-        f" ({floor['sigma_min_km']:g} km = {floor['spacing_min_km']:g} km /"
-        f" truncate {floor['truncate']:g}): the finest water leaves cannot move."
-        " Raise the fixed sigma or refine the leaf set less.",
-        UserWarning,
-        stacklevel=3,
-    )
+    if lines:
+        warnings.warn(
+            "Stuck leaves: less than"
+            f" {100 * STUCK_LEAVING_MASS:g} % of the mass leaves them in one time"
+            " step, so the fish cannot get out of them in one step and, with"
+            " Gaussian weights, hardly in several. " + "; ".join(lines) + ". Use a"
+            " finer leaf set where the fish moves, or a larger sigma bound"
+            " (max_step_km does not help). See pangeo_fish.mixed.stuck_leaves.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return out
 
 
 def optimize_pdf(
@@ -2769,7 +2729,7 @@ def optimize_pdf(
     maximum_speed: pint.Quantity,
     tolerance: float,
     earth_radius: pint.Quantity | None = None,
-    sigma_min: float | pint.Quantity | None = None,
+    sigma_min: float | pint.Quantity = DEFAULT_SIGMA_MIN_KM,
     dims: list[str] = ["cells"],
     conv_method: str = "FFTConv",
     ellipsoid: str = None,
@@ -2811,21 +2771,11 @@ def optimize_pdf(
      earth_radius : pint.Quantity, optional
          Ignored (a ``FutureWarning`` is emitted): sigma is a distance in km and
          the search needs no radius.
-     sigma_min : float or pint.Quantity, optional
+     sigma_min : float or pint.Quantity, default: 0.6371
          Lower bound of the search for sigma, in km (a ``pint`` length is
-         accepted). The default (``None``) is 0.6371 km (``DEFAULT_SIGMA_MIN_KM``):
-         ``1e-4`` rad, the lower bound of the versions that searched sigma in
-         radians, on the authalic sphere of WGS84. Below it no movement can be
-         resolved at the grid levels used for tags. On a mixed-level grid
-         (``conv_method="HealpixAnalyseMixedConv"``) the default is raised to
-         the sigma floor ``spacing / truncate`` when that is larger, where
-         ``spacing`` is the smallest distance from a water leaf to its nearest
-         adjacent leaf (``healpix_analyse.leaf_spacing``): below it the kernel
-         radius (``truncate * sigma``) does not reach the next leaf and the leaf
-         cannot move. The floor is recorded in ``params["sigma_floor"]``. A
-         ``sigma_min`` given explicitly is used as given (a warning if it is
-         below the floor), and so is ``max_step_km`` (it fixes the kernel radius,
-         so there is no sigma floor, but a warning if it is below the spacing).
+         accepted). The default is ``1e-4`` rad, the lower bound of the versions
+         that searched sigma in radians, on the authalic sphere of WGS84. Below it
+         no movement can be resolved at the grid levels used for tags.
      dims : list of str, default: ["cells"]
          The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``
     conv_method : str, default "FFTConv"
@@ -2852,6 +2802,8 @@ def optimize_pdf(
      max_step_km : float or pint.Quantity, optional
          Only for conv_method="HealpixAnalyseMixedConv": hard cap on the kernel
          radius per time step. The upper bound of every sigma is lowered to it.
+         It does not keep a small sigma from leaving the coarse water leaves
+         stuck (see the diagnostic ``params["stuck_leaves"]`` below).
      kernel_cache_size : int, optional
          Only for conv_method="HealpixAnalyseMixedConv": number of sigmas whose
          operators are kept. Default: the number of distinct sigmas, at least 3.
@@ -2961,6 +2913,18 @@ def optimize_pdf(
          sqrt(1 day / time step)``, a speed that does not depend on the time step).
          With ``multivariate=True``, the entry ``"optimizer"`` holds ``success``
          (whether the optimiser reached its tolerance), ``nfev`` and ``message``.
+         On a mixed-level grid, ``"stuck_leaves"`` has one entry per sigma
+         (predictor value as a string; fitted and fixed sigmas): the water leaves
+         that the operator of that sigma leaves in place, i.e. from which less
+         than ``pangeo_fish.mixed.STUCK_LEAVING_MASS`` (1 %) of the mass leaves in
+         one step: ``n_stuck`` and ``n_water``, ``stuck_by_level``,
+         ``stuck_area_share`` (of the water area), ``max_stuck_level``, ``fixed``.
+         A warning lists them. A sigma that is small compared to the coarse water
+         leaves leaves them stuck; the search range is not changed. The remedy is
+         a finer leaf set where the fish moves, or a larger sigma bound;
+         ``max_step_km`` does not help (see
+         :py:func:`pangeo_fish.mixed.stuck_leaves`, which checks a sigma before
+         the fit).
     """
     predictor_index = "predictor_index"
 
@@ -2980,10 +2944,7 @@ def optimize_pdf(
             stacklevel=2,
         )
     tolerance_km = length_to_km(tolerance, "tolerance", min_bare_km=0)
-    sigma_min_explicit = sigma_min is not None
-    sigma_min_km = length_to_km(
-        DEFAULT_SIGMA_MIN_KM if sigma_min is None else sigma_min, "sigma_min"
-    )
+    sigma_min_km = length_to_km(sigma_min, "sigma_min")
 
     if final and predictor_index in ds:
         raise NotImplementedError(
@@ -3050,29 +3011,6 @@ def optimize_pdf(
                 f"{cap_km:g} km: there is no sigma to search. Raise max_step_km."
             )
         max_sigma = min(max_sigma, cap_km)
-    floor = _mixed_sigma_floor(
-        ds,
-        ellipsoid=ellipsoid,
-        truncate=truncate,
-        max_step_km=cap_km,
-        sigma_min_km=sigma_min_km,
-        sigma_min_explicit=sigma_min_explicit,
-        enabled=mixed,
-    )
-    search_min_km = floor["sigma_min_km"] if floor and floor["applied"] else None
-    if search_min_km is not None and search_min_km >= max_sigma:
-        warnings.warn(
-            f"The upper bound of sigma ({max_sigma:g} km) is not above the sigma floor"
-            f" of the leaf set ({search_min_km:g} km = {floor['spacing_min_km']:g} km"
-            f" / truncate {floor['truncate']:g}): the floor is not used, and the"
-            " fish cannot move from the finest water leaves. Raise the maximum"
-            " speed or refine less.",
-            UserWarning,
-            stacklevel=2,
-        )
-        floor["applied"] = False
-        search_min_km = None
-    lower_km = sigma_min_km if search_min_km is None else search_min_km
     sigma_bounds_dict = None
     fixed_sigma = {}
     if "predictor_index" in ds:
@@ -3099,7 +3037,6 @@ def optimize_pdf(
                             " Raise max_step_km or lower the fixed sigma."
                         )
                     fixed_sigma[i] = per_step
-                    _warn_below_floor(per_step, floor, f"The fixed sigma{name}")
                     sigma_bounds_dict[i] = (sigma_min_km, max(per_step, sigma_min_km))
                     continue
                 max_sigma_i = _get_max_sigma(ds, adjustment_factor, entry["speed"])
@@ -3113,11 +3050,7 @@ def optimize_pdf(
                         f"bound sigma_min={float(sigma_min_km):g} km: no sigma can be searched. "
                         "Raise its maximum speed or lower sigma_min."
                     )
-                sigma_bounds_dict[i] = (
-                    (lower_km, max_sigma_i)
-                    if lower_km < max_sigma_i
-                    else (sigma_min_km, max_sigma_i)
-                )
+                sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
 
     # The largest sigma the optimiser can try bounds the convolution kernel.
     largest_sigma = max(
@@ -3163,7 +3096,7 @@ def optimize_pdf(
 
     optimizer = EagerBoundsSearch(
         estimator,
-        (lower_km, max_sigma),
+        (sigma_min_km, max_sigma),
         optimizer_kwargs={"disp": 3, "xtol": tolerance_km},
         sigma_bounds=sigma_bounds_dict,
         **({"fixed_sigma": fixed_sigma} if fixed_sigma else {}),
@@ -3208,27 +3141,12 @@ def optimize_pdf(
             "n_leaves": len(leaves),
             "n_blocked": int(leaves.blocked.sum()),
         }
-        if floor is not None:
-            params["sigma_floor"] = floor
-            fitted = [
-                float(v)
-                for k, v in enumerate(params["sigma"])
-                if str(k) not in {str(i) for i in fixed_sigma}
-            ]
-            for value in fitted:
-                if floor["applied"] and value <= floor["sigma_min_km"] * (
-                    1.0 + SIGMA_FLOOR_MARGIN
-                ):
-                    warnings.warn(
-                        f"The fitted sigma ({value:g} km) sits at the leaf-spacing"
-                        f" floor ({floor['sigma_min_km']:g} km): the grid may be too"
-                        " coarse for the movement. A finer leaf set near the water,"
-                        " or a larger sigma, would resolve it.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                    break
-
+        params["stuck_leaves"] = _stuck_leaves_by_sigma(
+            _factory_kernels(predictor_factory),
+            params["sigma"],
+            fixed=fixed_sigma,
+            kinds=ds.attrs.get("predictor_kinds"),
+        )
     ds = _with_plain_limits(ds)
     ds = ds.assign_attrs(
         ds.attrs
@@ -4652,7 +4570,9 @@ def stamp_parameter_indices_from_mask(
         :py:func:`optimize_pdf` turns each maximum
         speed into the upper bound of that behaviour's sigma; the minimum speed is not
         used (the lower bound is the ``sigma_min`` of ``optimize_pdf``, 0.6371 km by
-        default). If omitted, every behaviour uses the
+        default, also on a mixed-level grid, where a small sigma leaves the coarse
+        water leaves stuck: ``params["stuck_leaves"]`` of ``optimize_pdf`` says
+        which, per behaviour). If omitted, every behaviour uses the
         bound derived from ``maximum_speed``.
     Returns
     -------

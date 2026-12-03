@@ -1,13 +1,18 @@
-"""Outputs on a mixed-level grid: density, the sigma floor, the end constraint.
+"""Outputs on a mixed-level grid: density, stuck leaves, the end constraint.
 
 The leaf sets are the ones of ``test_mixed_kernels`` (level 7 with a refined
 river). References are computed in the tests from ``healpix_analyse`` public
 functions, dense operators and numpy, never from the helpers under test.
 """
 
+import inspect
+import json
+import warnings
+
 import healpix_analyse
 import healpix_geo.nested
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 from pint_xarray import unit_registry as ureg
@@ -16,10 +21,10 @@ from pangeo_fish import helpers, mixed, runstore
 from pangeo_fish.hmm.mixed import MixedWaterKernels
 from pangeo_fish.mixed import read_leaf_set
 from pangeo_fish.pdf import combine_emission_pdf
+from pangeo_fish.sigma import DEFAULT_SIGMA_MIN_KM
 from pangeo_fish.tests.test_decode_mixed import emission_for, random_inputs
 from pangeo_fish.tests.test_mixed_helpers import (
     CHUNKS,
-    METHOD,
     STEPS,
     fit,
     make_emission,
@@ -31,7 +36,13 @@ from pangeo_fish.tests.test_mixed_kernels import (
     touching_pairs,
 )
 
-pytestmark = pytest.mark.filterwarnings('ignore:A "predictor_index" entry:RuntimeWarning')
+pytestmark = [
+    pytest.mark.filterwarnings('ignore:A "predictor_index" entry:RuntimeWarning'),
+    # the fits below run on toy leaf sets (level 7 leaves, 55 km wide): their
+    # sigmas leave leaves stuck, which is what the warning is for. The tests of
+    # the warning catch it, and the tests that must not warn turn it into an error.
+    pytest.mark.filterwarnings("ignore:Stuck leaves"),
+]
 
 
 def area_km2(levels):
@@ -188,6 +199,7 @@ def test_uniform_grid_output_is_unchanged_by_default(tmp_path):
     assert list(states.data_vars) == ["states"]
     params = runstore.read_parameters(root)
     assert "sigma_floor" not in params
+    assert "stuck_leaves" not in params
     # on request: the same mass divided by the (equal) cell area
     dense_ = helpers.compute_states(
         target_root=root, chunks={"time": 1, "cells": -1}, save=False, density=True
@@ -202,7 +214,7 @@ def test_uniform_grid_output_is_unchanged_by_default(tmp_path):
     assert dense_["states"].shape[-1] == n
 
 
-# --- 2. the sigma floor ----------------------------------------------------------
+# --- 2. stuck leaves ----------------------------------------------------------
 
 
 def with_refined_blocked_leaves(ds, n=2):
@@ -265,165 +277,298 @@ def spying_search(monkeypatch):
     return seen
 
 
-def test_floor_comes_from_the_water_leaves_only(coarse_water_fine_land):
-    """Fails if blocked leaves count in the minimum spacing (the finest leaves are land)."""
-    _, leaves = coarse_water_fine_land
-    spacing = healpix_analyse.leaf_spacing(zuniq=leaves.zuniq, ellipsoid="WGS84") / 1e3
-    assert spacing[leaves.blocked].min() < 0.8 * spacing[~leaves.blocked].min()
-    assert mixed.wet_leaf_spacing_km(leaves) == pytest.approx(spacing[~leaves.blocked].min())
-    assert mixed.wet_leaf_spacing_km(leaves) > spacing.min()
+def nearest_water_distance_m(leaves, land_handling="lattice"):
+    """The shortest distance a water leaf moves through water, from the library.
 
-
-def test_the_floor_is_the_lower_bound_of_the_search(coarse_water_fine_land, monkeypatch):
-    """Fails if the default lower bound is not spacing / truncate (raised above 0.6371 km)."""
-    emission, leaves = coarse_water_fine_land
-    seen = spying_search(monkeypatch)
-    params, _ = fit(emission, land_handling="none", maximum_speed=ureg.Quantity(400, "km/day"))
-    expected = mixed.wet_leaf_spacing_km(leaves) / 4.0  # truncate 4 by default
-    assert expected > helpers.DEFAULT_SIGMA_MIN_KM
-    assert seen[0][0] == pytest.approx(expected)
-    floor = params["sigma_floor"]
-    assert floor["applied"] is True
-    assert floor["sigma_min_km"] == pytest.approx(expected)
-    assert floor["spacing_min_km"] == pytest.approx(mixed.wet_leaf_spacing_km(leaves))
-    assert floor["truncate"] == 4.0
-    assert params["sigma"][0] >= expected - 1e-9
-
-
-def test_the_truncate_of_the_run_sets_the_floor(coarse_water_fine_land, monkeypatch):
-    emission, leaves = coarse_water_fine_land
-    seen = spying_search(monkeypatch)
-    helpers.optimize_pdf(
-        ds=emission,
-        adjustment_factor=1.0,
-        truncate=2.0,
-        maximum_speed=ureg.Quantity(400, "km/day"),
-        tolerance=5.0,
-        conv_method=METHOD,
-        land_handling="none",
+    Same distances as the kernel (``multiorder_water_distances``, lattice
+    corrected), not the centre-to-centre spacing: the nearest leaf may be land.
+    """
+    distances = healpix_analyse.multiorder_water_distances(
+        leaves.levels,
+        leaves.ids,
+        max_distance_m=1.0e6,
+        correction="lattice" if land_handling == "lattice" else "none",
+        blocked=leaves.blocked,
+        wet_fraction=leaves.wet_fraction,
+        water_contacts=leaves.contacts,
+        ellipsoid="WGS84",
+        shortest_path="scipy",
     )
-    assert seen[0][0] == pytest.approx(mixed.wet_leaf_spacing_km(leaves) / 2.0)
+    off = distances.target != distances.source
+    nearest = np.full(len(leaves), np.inf)
+    np.minimum.at(nearest, distances.source[off], distances.distance[off])
+    return nearest[~leaves.blocked].min()
 
 
-def test_explicit_sigma_min_is_used_as_given_with_a_warning(coarse_water_fine_land, monkeypatch):
+def dense_leaving(operator):
+    """Reference: share of the mass that leaves each leaf, from the dense operator."""
+    matrix = dense(operator)  # rows are targets, a column is a source
+    return 1.0 - np.diag(matrix) / matrix.sum(axis=0)
+
+
+def stuck_run(emission, **kwargs):
+    """A fit whose warnings about stuck leaves are returned with the parameters."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        params, _ = fit(emission, land_handling="none", **kwargs)
+    return params, [w for w in caught if "Stuck leaves" in str(w.message)]
+
+
+def test_leaving_mass_is_one_minus_the_diagonal(coarse_water_fine_land):
+    _, leaves = coarse_water_fine_land
+    kernels = MixedWaterKernels(leaves)
+    for sigma in (10.0, 16.0, 30.0):
+        operator = kernels.operator(sigma)
+        water = ~leaves.blocked  # a blocked leaf has an empty column (0 / 0 here)
+        np.testing.assert_allclose(
+            mixed.leaving_mass(operator)[water], dense_leaving(operator)[water], atol=1e-14
+        )
+
+
+def test_a_sigma_below_the_real_water_distance_leaves_every_leaf_stuck(
+    coarse_water_fine_land,
+):
+    """Fails if the distance used is the nominal spacing (the nearest leaf is land)."""
     emission, leaves = coarse_water_fine_land
-    seen = spying_search(monkeypatch)
-    with pytest.warns(UserWarning, match="below the leaf-spacing floor"):
+    reach = nearest_water_distance_m(leaves) / 1000.0  # km, through water
+    truncate = 4.0
+    sigma = 0.9 * reach / truncate  # the kernel radius does not reach any other leaf
+    # the nominal centre-to-centre spacing of the finest leaves is much shorter
+    nominal = healpix_analyse.leaf_spacing(zuniq=leaves.zuniq, ellipsoid="WGS84")
+    assert nominal.min() / 1000.0 < 0.9 * reach
+    kernels = MixedWaterKernels(leaves)
+    result = mixed.stuck_leaves(kernels, sigma_km=sigma)
+    n_water = int((~leaves.blocked).sum())
+    assert result["n_water"] == n_water
+    assert result["n_stuck"] == n_water
+    assert result["stuck_area_share"] == pytest.approx(1.0)
+    assert result["max_stuck_level"] == 7
+    # the operator is the identity on the water leaves
+    water = np.flatnonzero(~leaves.blocked)
+    matrix = dense(kernels.operator(sigma))[np.ix_(water, water)]
+    np.testing.assert_array_equal(matrix, np.eye(water.size))
+    # the fit warns, once, and records it
+    with pytest.warns(UserWarning, match="Stuck leaves") as caught:
+        params, _ = fit(
+            emission, land_handling="none", maximum_speed=ureg.Quantity(sigma, "km/day")
+        )
+    assert len([w for w in caught if "Stuck leaves" in str(w.message)]) == 1
+    entry = params["stuck_leaves"]["0"]
+    assert entry["n_stuck"] == n_water
+    assert entry["stuck_by_level"] == {"7": n_water}
+    assert entry["fixed"] is False
+    assert entry["sigma_km"] == pytest.approx(params["sigma"][0])
+    json.dumps(params["stuck_leaves"])  # plain numbers, strings and lists
+
+
+def test_a_sigma_above_it_leaves_none_stuck_and_does_not_warn(coarse_water_fine_land):
+    emission, leaves = coarse_water_fine_land
+    kernels = MixedWaterKernels(leaves)
+    assert mixed.stuck_leaves(kernels, sigma_km=60.0)["n_stuck"] == 0
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*Stuck leaves.*")
         params, _ = fit(
             emission,
             land_handling="none",
-            sigma_min=ureg.Quantity(1, "km"),
+            sigma_min=ureg.Quantity(60, "km"),
             maximum_speed=ureg.Quantity(400, "km/day"),
         )
-    assert seen[0][0] == pytest.approx(1.0)
-    assert params["sigma_floor"]["applied"] is False
-    # above the floor: used as given, no warning
-    floor = mixed.wet_leaf_spacing_km(leaves) / 4.0
-    seen.clear()
-    import warnings
-
-    with warnings.catch_warnings():
-        warnings.filterwarnings("error", message=".*leaf-spacing floor.*")
-        fit(
-            emission,
-            land_handling="none",
-            sigma_min=ureg.Quantity(2 * floor, "km"),
-            maximum_speed=ureg.Quantity(400, "km/day"),
-        )
-    assert seen[0][0] == pytest.approx(2 * floor)
+    assert params["sigma"][0] >= 60.0
+    entry = params["stuck_leaves"]["0"]
+    assert entry["n_stuck"] == 0 and entry["max_stuck_level"] is None
+    assert entry["stuck_by_level"] == {}
 
 
-def test_a_fit_at_the_floor_warns(coarse_water_fine_land, monkeypatch):
-    """Fails if a fish that stays put (sigma at the bottom of the search) is not reported."""
-    _, leaves = coarse_water_fine_land
-    n = len(leaves)
-    free = np.flatnonzero(~leaves.blocked)
-    start = free[0]
-    pdf = np.full((STEPS, n), 1e-6)
-    pdf[:, start] = 1.0
-    initial = np.zeros(n)
-    initial[start] = 1.0
-    emission = emission_on(
-        with_refined_blocked_leaves(make_ds(river=False)), pdf=pdf, initial=initial
-    )
-    # the cost of a still fish is flat in sigma near the floor (the fit lands
-    # 20 to 30 % above it): widen the margin that counts as "at the floor"
-    monkeypatch.setattr(helpers, "SIGMA_FLOOR_MARGIN", 0.5)
-    with pytest.warns(UserWarning, match="sits at the leaf-spacing floor"):
-        params, _ = fit(emission, land_handling="none", maximum_speed=ureg.Quantity(400, "km/day"))
-    floor = params["sigma_floor"]["sigma_min_km"]
-    assert params["sigma"][0] <= floor * 1.5
-
-
-def test_a_fit_well_above_the_floor_does_not_warn(coarse_water_fine_land):
-    import warnings
-
+def test_the_search_range_is_not_touched(coarse_water_fine_land, monkeypatch):
+    """The lower bound stays the default 0.6371 km on a mixed grid."""
     emission, _ = coarse_water_fine_land
-    with warnings.catch_warnings():
-        warnings.filterwarnings("error", message=".*leaf-spacing floor.*")
-        params, _ = fit(emission, land_handling="none", maximum_speed=ureg.Quantity(400, "km/day"))
-    assert params["sigma"][0] > 1.05 * params["sigma_floor"]["sigma_min_km"]
+    seen = spying_search(monkeypatch)
+    stuck_run(emission, maximum_speed=ureg.Quantity(400, "km/day"))
+    assert seen[0][0] == pytest.approx(DEFAULT_SIGMA_MIN_KM)
+    assert inspect.signature(helpers.optimize_pdf).parameters["sigma_min"].default == (
+        DEFAULT_SIGMA_MIN_KM
+    )
 
 
-def test_max_step_km_below_the_spacing_warns(coarse_water_fine_land):
+@pytest.mark.parametrize("land_handling", ["lattice", "none"])
+def test_only_the_coarse_sea_leaves_are_stuck(land_handling):
+    """Level 7 leaves stuck, the finer river leaves (level 8) moving: counts and
+    area share per level, from the dense operator and the leaf areas."""
+    emission, leaves = make_emission()
+    kernels = MixedWaterKernels(leaves, land_handling=land_handling)
+    sigma = 9.0
+    operator = kernels.operator(sigma)
+    water = ~leaves.blocked
+    left = dense_leaving(operator)
+    expected = water & (left < 1e-2)
+    result = mixed.stuck_leaves(kernels, sigma_km=sigma)
+    levels = np.asarray(leaves.levels)
+    assert set(levels[water]) == {7, 8}
+    assert (levels[expected] == 7).all() and (levels[water & ~expected] == 8).all()
+    n7, n8 = int(((levels == 7) & water).sum()), int(((levels == 8) & water).sum())
+    assert n7 > 0 and n8 > 0
+    assert result["stuck_by_level"] == {"7": int(expected.sum())}
+    assert result["water_by_level"] == {"7": n7, "8": n8}
+    assert result["n_stuck"] == int(expected.sum()) < result["n_water"] == n7 + n8
+    area = area_km2(levels)
+    assert result["stuck_area_share"] == pytest.approx(area[expected].sum() / area[water].sum())
+    assert result["stuck_area_km2"] == pytest.approx(area[expected].sum())
+    assert result["max_stuck_level"] == 7
+    # a larger threshold counts more leaves, a smaller one fewer
+    assert mixed.stuck_leaves(kernels, sigma_km=sigma, threshold=0.5)["n_stuck"] >= result["n_stuck"]
+    assert mixed.stuck_leaves(kernels, sigma_km=sigma, threshold=1e-12)["n_stuck"] <= result["n_stuck"]
+
+
+def test_the_largest_level_with_stuck_leaves():
+    """At a smaller sigma some of the finer river leaves are stuck too."""
+    _, leaves = make_emission()
+    kernels = MixedWaterKernels(leaves)
+    sigma = 7.2
+    expected = (~leaves.blocked) & (dense_leaving(kernels.operator(sigma)) < 1e-2)
+    levels = np.asarray(leaves.levels)
+    assert {7, 8} <= set(levels[expected])
+    result = mixed.stuck_leaves(kernels, sigma_km=sigma)
+    assert result["max_stuck_level"] == 8
+    assert result["stuck_by_level"] == {
+        "7": int((expected & (levels == 7)).sum()),
+        "8": int((expected & (levels == 8)).sum()),
+    }
+
+
+def test_stuck_leaves_takes_an_operator_or_kernels(coarse_water_fine_land):
+    _, leaves = coarse_water_fine_land
+    kernels = MixedWaterKernels(leaves)
+    by_kernels = mixed.stuck_leaves(kernels, sigma_km=20.0)
+    by_operator = mixed.stuck_leaves(kernels.operator(20.0), leaves)
+    assert by_operator["sigma_km"] is None
+    assert {k: v for k, v in by_kernels.items() if k != "sigma_km"} == {
+        k: v for k, v in by_operator.items() if k != "sigma_km"
+    }
+    with pytest.raises(ValueError, match="sigma_km is required"):
+        mixed.stuck_leaves(kernels)
+    with pytest.raises(ValueError, match="leaves is required"):
+        mixed.stuck_leaves(kernels.operator(20.0))
+
+
+def stamped(emission, index, bounds, kinds, hourly=False):
+    ds = emission.assign(predictor_index=("time", np.asarray(index, dtype=np.int32)))
+    if hourly:
+        ds = ds.assign_coords(time=pd.date_range("2025-01-01", periods=len(index), freq="1h"))
+    return ds.assign_attrs(sigma_bounds=bounds, predictor_kinds=kinds)
+
+
+def test_a_fixed_sigma_is_checked_at_its_per_step_value(coarse_water_fine_land):
+    """Hourly steps: ``fixed_sigma_km_per_day`` is converted with sqrt(step / 1 day).
+    The per-day value (45 km) leaves nothing stuck, the per-step one (about 9.2 km)
+    leaves every level 7 leaf stuck: a diagnostic that confuses them fails."""
     emission, leaves = coarse_water_fine_land
-    spacing = mixed.wet_leaf_spacing_km(leaves)
-    with pytest.warns(UserWarning, match="no leaf can move"):
+    per_day = 45.0
+    per_step = per_day * np.sqrt(1.0 / 24.0)
+    ds = stamped(
+        emission,
+        [0, 0, 1, 1, 1],
+        {"0": {"max_speed_km_per_day": 4000.0}, "1": {"fixed_sigma_km_per_day": per_day}},
+        ["alive", "carcass"],
+        hourly=True,
+    )
+    params, caught = stuck_run(ds)
+    assert params["fixed_sigma"]["1"] == pytest.approx(per_step)
+    entry = params["stuck_leaves"]["1"]
+    assert entry["fixed"] is True and entry["behaviour"] == "carcass"
+    assert entry["sigma_km"] == pytest.approx(per_step)
+    n_water = int((~leaves.blocked).sum())
+    assert entry["n_stuck"] == n_water
+    kernels = MixedWaterKernels(leaves)
+    assert mixed.stuck_leaves(kernels, sigma_km=per_day)["n_stuck"] == 0
+    assert mixed.stuck_leaves(kernels, sigma_km=per_step)["n_stuck"] == n_water
+    assert len(caught) == 1 and "'carcass'" in str(caught[0].message)
+    assert "fixed" in str(caught[0].message)
+
+
+def test_each_behaviour_has_its_own_diagnostic(coarse_water_fine_land):
+    """Two behaviours: one searched (fast), one with a small speed bound."""
+    emission, leaves = coarse_water_fine_land
+    ds = stamped(
+        emission,
+        [0, 0, 1, 1, 1],
+        {"0": {"max_speed_km_per_day": 400.0}, "1": {"max_speed_km_per_day": 8.0}},
+        ["alive", "resting"],
+    )
+    params, caught = stuck_run(ds)
+    assert sorted(params["stuck_leaves"]) == ["0", "1"]
+    fast, slow = params["stuck_leaves"]["0"], params["stuck_leaves"]["1"]
+    assert slow["sigma_km"] == pytest.approx(params["sigma"][1])
+    assert slow["sigma_km"] <= 8.0
+    assert slow["n_stuck"] == slow["n_water"] and slow["behaviour"] == "resting"
+    assert fast["sigma_km"] == pytest.approx(params["sigma"][0])
+    assert fast["sigma_km"] > 60.0 and fast["n_stuck"] == 0
+    assert fast["fixed"] is False and slow["fixed"] is False
+    # one warning for the call, which names the stuck behaviour only
+    assert len(caught) == 1
+    text = str(caught[0].message)
+    assert "predictor value 1" in text and "predictor value 0" not in text
+
+
+def test_one_warning_lists_every_stuck_behaviour(coarse_water_fine_land):
+    emission, _ = coarse_water_fine_land
+    ds = stamped(
+        emission,
+        [0, 0, 1, 1, 1],
+        {"0": {"max_speed_km_per_day": 6.0}, "1": {"max_speed_km_per_day": 8.0}},
+        ["alive", "resting"],
+    )
+    params, caught = stuck_run(ds)
+    assert all(params["stuck_leaves"][k]["n_stuck"] > 0 for k in ("0", "1"))
+    assert len(caught) == 1
+    text = str(caught[0].message)
+    assert "predictor value 0" in text and "predictor value 1" in text
+
+
+def test_the_diagnostic_is_recorded_in_the_run_and_reuses_the_kernels(
+    coarse_water_fine_land, tmp_path, monkeypatch
+):
+    emission, _ = coarse_water_fine_land
+    builds = []
+    original = MixedWaterKernels._build
+
+    def counting(self, sigma_m):
+        builds.append(sigma_m)
+        return original(self, sigma_m)
+
+    monkeypatch.setattr(MixedWaterKernels, "_build", counting)
+    root = str(tmp_path / "stuck.zarr")
+    runstore.write_step(emission, root, "combined")
+    seen = []
+    original_diag = helpers._stuck_leaves_by_sigma
+
+    def spy(*args, **kwargs):
+        seen.append(len(builds))
+        out = original_diag(*args, **kwargs)
+        seen.append(len(builds))
+        return out
+
+    monkeypatch.setattr(helpers, "_stuck_leaves_by_sigma", spy)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
         params, _ = fit(
             emission,
             land_handling="none",
-            max_step_km=spacing / 2,
-            sigma_min=ureg.Quantity(1, "km"),
+            save_parameters=True,
+            target_root=root,
             maximum_speed=ureg.Quantity(400, "km/day"),
         )
-    assert params["sigma_floor"]["applied"] is False  # the cap fixes the radius
-
-
-def test_a_fixed_sigma_below_the_floor_warns(coarse_water_fine_land):
-    emission, leaves = coarse_water_fine_land
-    floor = mixed.wet_leaf_spacing_km(leaves) / 4.0
-    index = np.array([0, 0, 1, 1, 1], dtype=np.int32)
-    ds = emission.assign(predictor_index=("time", index)).assign_attrs(
-        sigma_bounds={
-            "0": {"max_speed_km_per_day": 400.0},
-            "1": {"fixed_sigma_km_per_day": floor / 3},
-        },
-        predictor_kinds=["alive", "carcass"],
-    )
-    with pytest.warns(UserWarning, match=r"The fixed sigma 'carcass'.*floor"):
-        params, _ = fit(ds, land_handling="none")
-    assert params["fixed_sigma"]["1"] == pytest.approx(floor / 3)
-    # a fixed sigma above the floor does not warn
-    import warnings
-
-    ds = ds.assign_attrs(
-        sigma_bounds={
-            "0": {"max_speed_km_per_day": 400.0},
-            "1": {"fixed_sigma_km_per_day": 3 * floor},
-        }
-    )
-    with warnings.catch_warnings():
-        warnings.filterwarnings("error", message=".*The fixed sigma.*")
-        fit(ds, land_handling="none")
-
-
-def test_the_floor_is_recorded_for_the_run(coarse_water_fine_land, tmp_path):
-    emission, _ = coarse_water_fine_land
-    root, params = run_with_states(tmp_path, emission, maximum_speed=ureg.Quantity(400, "km/day"))
+    assert seen[1] == seen[0]  # the operator of the fitted sigma came from the cache
     stored = runstore.read_parameters(root)
-    assert stored["sigma_floor"]["spacing_min_km"] == pytest.approx(
-        params["sigma_floor"]["spacing_min_km"]
-    )
+    assert stored["stuck_leaves"] == params["stuck_leaves"]
 
 
-def test_an_unreachable_floor_is_not_forced_on_the_search(coarse_water_fine_land):
-    """The maximum speed allows less than the floor: warn, search from the default."""
-    emission, leaves = coarse_water_fine_land
-    spacing = mixed.wet_leaf_spacing_km(leaves)
-    slow = ureg.Quantity(spacing / 8, "km/day")  # upper bound below floor = spacing / 4
-    with pytest.warns(UserWarning, match="not above the sigma floor"):
-        params, _ = fit(emission, land_handling="none", maximum_speed=slow)
-    assert params["sigma_floor"]["applied"] is False
+def test_uniform_grids_have_no_diagnostic_and_no_warning(tmp_path):
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*[Ss]tuck.*")
+        warnings.filterwarnings("ignore", message="sigma .* is below half a pixel")
+        root, _, _ = uniform_run(tmp_path)
+    params = runstore.read_parameters(root)
+    assert "stuck_leaves" not in params and "sigma_floor" not in params
 
 
 # --- 3. the end constraint -------------------------------------------------------
@@ -505,8 +650,10 @@ def test_last_state_is_the_last_forward_state_times_final(end_run):
 def test_first_emission_does_not_change_the_posterior_when_non_zero_at_the_release(
     tmp_path,
 ):
-    """The filter takes ``initial`` as state 0: a first emission that is non-zero
-    on the release leaf (and different elsewhere) leaves the posterior as it is."""
+    """The filter takes ``initial`` as state 0. With a single release leaf (a delta),
+    a first emission that is non-zero on that leaf (and different elsewhere)
+    leaves the posterior as it is. This is not true of a spread ``initial``: see
+    ``test_first_emission_is_not_multiplied_into_a_spread_initial``."""
     base = make_ds(wet=True, river=True)
     leaves = read_leaf_set(base)
     n = len(leaves)
@@ -555,3 +702,51 @@ def test_first_emission_does_not_change_the_posterior_when_non_zero_at_the_relea
     states = helpers.compute_states(target_root=root, chunks=CHUNKS, save=False)
     first = states["states"].transpose("time", "cells").fillna(0).values[0]
     assert first[release] == pytest.approx(1.0)
+
+
+def states_of(tmp_path, name, base, pdf, initial):
+    emission = emission_on(base, pdf=pdf, initial=initial)
+    root = str(tmp_path / f"{name}.zarr")
+    runstore.write_step(emission, root, "combined")
+    helpers.create_parameters(
+        [SIGMA_KM],
+        n_steps=STEPS,
+        class_name="GaussianMixedHealpixAnalyse",
+        save_parameters=True,
+        target_root=root,
+    )
+    return (
+        helpers.compute_states(target_root=root, chunks=CHUNKS, save=False)["states"]
+        .transpose("time", "cells")
+        .fillna(0)
+        .values
+    )
+
+
+def test_first_emission_is_not_multiplied_into_a_spread_initial(tmp_path):
+    """State 0 is ``initial`` as given; ``emission[0]`` only enters the score.
+
+    With two release leaves (0.5 / 0.5) and ``emission[0]`` = 0.9 / 0.1 there,
+    the posterior is the one of a flat first emission, and is NOT the one of the
+    convention ``initial * emission[0]`` (0.9 / 0.1 at the start)."""
+    base = make_ds(wet=True, river=True)
+    leaves = read_leaf_set(base)
+    n = len(leaves)
+    first, second = np.flatnonzero(~leaves.blocked)[[2, 3]]
+    initial = np.zeros(n)
+    initial[[first, second]] = 0.5
+    pdf, _ = random_inputs(leaves, STEPS, 5, zeros=False)
+    skewed = pdf.copy()
+    skewed[0] = 1.0
+    skewed[0, [first, second]] = [0.9, 0.1]
+    flat = pdf.copy()
+    flat[0] = 1.0
+    got = states_of(tmp_path, "skewed", base, skewed, initial)
+    np.testing.assert_allclose(got, states_of(tmp_path, "flat", base, flat, initial), atol=1e-12)
+    np.testing.assert_allclose(got[0, [first, second]].sum(), 1.0, atol=1e-12)
+    # the other convention: release = normalised initial * emission[0]
+    product = np.zeros(n)
+    product[[first, second]] = [0.9, 0.1]
+    other = states_of(tmp_path, "product", base, skewed, product)
+    assert abs(got[0, first] - other[0, first]) > 0.05
+    assert not np.allclose(got, other, atol=1e-3)

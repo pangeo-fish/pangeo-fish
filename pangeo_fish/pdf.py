@@ -422,9 +422,10 @@ def combine_emission_pdf(
         )
 
     if "final" in raw:
-        # a copy: with a single term ``pdf`` is a view of the input, which the
-        # assignment below must not change
-        pdf = pdf.copy(deep=True)
+        if len(to_combine) == 1:
+            # a single term is a view of the input, which the assignment below
+            # must not change (with several terms the product is already new)
+            pdf = pdf.copy(deep=True)
         pdf[{"time": -1}] = pdf[{"time": -1}] * raw["final"]
 
     spatial_dims = _detect_spatial_dims(raw)

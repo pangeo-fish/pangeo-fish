@@ -254,8 +254,13 @@ def forward_backward(
     initial_probability : array-like
         The probability of the first hidden state. It is the state at step 0 as
         given: the filter does NOT multiply it by ``emission[0]`` (the release
-        position is known). The posterior is the same when ``emission[0]`` is
-        non-zero at the release cells, and not when it is zero there.
+        position is known). The posterior does not depend on ``emission[0]``
+        when ``initial_probability`` is a single cell (a delta) or when
+        ``emission[0]`` is constant on its support. For a spread initial
+        probability (a normal around the release) it does: the first emission is
+        not applied to it, and a cell of its support that ``emission[0]`` excludes
+        is kept. Multiply ``emission[0]`` into the initial probability and
+        renormalise to apply it.
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
 
