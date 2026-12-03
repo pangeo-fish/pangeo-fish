@@ -80,7 +80,17 @@ def normal_at(grid, pos, sigma):
     from healpix-geo in metres, on the ellipsoid of the grid, and no Earth radius is
     involved.  The result is normalised (it sums to 1).  A bare number below 0.1 km is
     refused (radians of earlier versions).
+
+    On a mixed-level leaf set (coordinate ``zuniq``) the result is the probability
+    *mass* of the Gaussian in each leaf, see
+    :py:func:`pangeo_fish.leaf_terms.gaussian_mass_on_leaves`.
     """
+    if "zuniq" in grid.coords:
+        # a mixed-level leaf set: the probability mass of the Gaussian in each leaf
+        from pangeo_fish.leaf_terms import gaussian_mass_on_leaves
+
+        return gaussian_mass_on_leaves(grid, pos, sigma)
+
     _decoded_grid_info(grid)
 
     if not pos:

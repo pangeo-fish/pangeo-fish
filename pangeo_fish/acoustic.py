@@ -11,7 +11,7 @@ from xhealpixify.conversions import geographic_to_cartesian
 
 from pangeo_fish import utils
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.dggs import resolve_ellipsoid
+from pangeo_fish.dggs import resolve_ellipsoid, zuniq_ellipsoid
 
 
 def _unit_vector_to_lonlat(vector, ellipsoid=None):
@@ -111,6 +111,19 @@ def count_detections(detections, by):
     return result.drop_vars(["time"]).assign_coords({"time": by["time"].variable})
 
 
+def _cells_key(grid):
+    """``"zuniq"`` for a mixed-level leaf set, ``"cell_ids"`` for a one-level grid."""
+    return "zuniq" if "zuniq" in grid.coords else "cell_ids"
+
+
+def _grid_ellipsoid(grid):
+    """The ellipsoid recorded on the cells of ``grid`` (``None``: not recorded)."""
+    if _cells_key(grid) == "zuniq":
+        return zuniq_ellipsoid(grid)
+    info = getattr(grid.dggs, "grid_info", None)
+    return getattr(info, "ellipsoid", None) or grid["cell_ids"].attrs.get("ellipsoid")
+
+
 def deployment_reception_masks(
     stations,
     grid,
@@ -119,14 +132,12 @@ def deployment_reception_masks(
     dims=["cells"],
     ellipsoid=None,
 ):
+    key = _cells_key(grid)
     if ellipsoid is None:
-        info = getattr(grid.dggs, "grid_info", None)
-        ellipsoid = getattr(info, "ellipsoid", None) or grid["cell_ids"].attrs.get(
-            "ellipsoid"
-        )
+        ellipsoid = _grid_ellipsoid(grid)
     rot = {
-        "lat": grid["cell_ids"].attrs.get("lat", 0),
-        "lon": grid["cell_ids"].attrs.get("lon", 0),
+        "lat": grid[key].attrs.get("lat", 0),
+        "lon": grid[key].attrs.get("lon", 0),
     }
     if method != "keep":
         raise ValueError(
@@ -135,7 +146,7 @@ def deployment_reception_masks(
             "with the HEALPix cells grids"
         )
 
-    cell_ids = grid["cell_ids"]
+    cell_ids = grid[key]
 
     positions = geographic_to_cartesian(
         lon=stations["deploy_longitude"],
@@ -149,7 +160,8 @@ def deployment_reception_masks(
             cell_ids,
             positions,
             buffer_size=buffer_size.m_as("m"),
-            nside=2**cell_ids.dggs.grid_info.level,
+            # a leaf set has one level per leaf: no single nside
+            nside=1 if key == "zuniq" else 2**cell_ids.dggs.grid_info.level,
             factor=2**16,
             intersect=True,
             ellipsoid=ellipsoid,
@@ -157,7 +169,7 @@ def deployment_reception_masks(
     else:
         raise ValueError("dims should be 'cells'")
 
-    return masks.drop_vars(["cell_ids"])
+    return masks.drop_vars([key])
 
 
 def buffer_points_cells(
@@ -190,12 +202,15 @@ def buffer_points_cells(
         radius_deg = np.degrees(radius)
         depth = int(np.log2(nside))
         vector_ang = _unit_vector_to_lonlat(vector, ellipsoid)
+        if leaf_mode:
+            return _cone_leaves(cell_ids, vector_ang, radius_deg, ellipsoid)
         selected_cells, _, _ = hpg.nested.cone_coverage(
             vector_ang, radius_deg, depth, delta_depth=0, ellipsoid=ellipsoid, flat=True
         )
         return np.isin(cell_ids, selected_cells, assume_unique=True)
 
     radius_ = buffer_size / sphere_radius
+    leaf_mode = cell_ids.name == "zuniq"
 
     masks = xr.apply_ufunc(
         _buffer_masks,
@@ -213,7 +228,31 @@ def buffer_points_cells(
         vectorize=True,
     )
 
-    return masks.assign_coords(cell_ids=cell_ids)
+    return masks.assign_coords({cell_ids.name: cell_ids})
+
+
+def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid):
+    """Leaves (``zuniq``) that intersect the cone around ``lonlat``.
+
+    One ``cone_coverage`` per level present: a leaf is selected when it is among the
+    cells of its own level that intersect the disc (what the one-level grid does).
+    """
+    import healpix_geo.zuniq
+
+    nested, levels = healpix_geo.zuniq.to_nested(np.asarray(zuniq, dtype="uint64"))
+    selected = np.zeros(zuniq.shape, dtype=bool)
+    for level in np.unique(levels):
+        sel = levels == level
+        cells, _, _ = hpg.nested.cone_coverage(
+            lonlat,
+            radius_deg,
+            int(level),
+            delta_depth=0,
+            ellipsoid=ellipsoid,
+            flat=True,
+        )
+        selected[sel] = np.isin(nested[sel], cells, assume_unique=True)
+    return selected
 
 
 def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"]):
@@ -292,7 +331,10 @@ def emission_probability(
         The tag data.
     grid : xarray.Dataset
         The target grid. Must have the ``cell_ids`` and ``time``
-        coordinates and the ``mask`` variable.
+        coordinates and the ``mask`` variable. A mixed-level leaf set (coordinate
+        ``zuniq`` instead of ``cell_ids``) is accepted: a receiver reaches the leaves
+        that intersect its disc, taken at the level of each leaf, and the map is a
+        likelihood per leaf (see ``docs/leaf-grid.md``).
     buffer_size : pint.Quantity
         The size of the buffer around each station. Must be given in
         a length unit.
@@ -315,11 +357,9 @@ def emission_probability(
     emission : xarray.Dataset
         The resulting emission probability maps.
     """
+    key = _cells_key(grid)
     if ellipsoid is None:
-        info = getattr(grid.dggs, "grid_info", None)
-        ellipsoid = getattr(info, "ellipsoid", None) or grid["cell_ids"].attrs.get(
-            "ellipsoid"
-        )
+        ellipsoid = _grid_ellipsoid(grid)
     if dims != ["cells"]:
         raise ValueError("dims is not filed right: try 'cells' ")
 
@@ -341,14 +381,16 @@ def emission_probability(
         .get("weights")
     )
 
-    maps = deployment_reception_masks(
-        tag["stations"].to_dataset(),
-        grid[["cell_ids", "longitude", "latitude"]],
-        buffer_size,
-        method=cell_ids,
-        dims=dims,
-        ellipsoid=ellipsoid,
-    ).chunk()  # chunks the map (to prevent autochunk which caused division by zero error)
+    maps = (
+        deployment_reception_masks(
+            tag["stations"].to_dataset(),
+            grid[[key, "longitude", "latitude"]],
+            buffer_size,
+            method=cell_ids,
+            dims=dims,
+            ellipsoid=ellipsoid,
+        ).chunk()
+    )  # chunks the map (to prevent autochunk which caused division by zero error)
 
     maps_index = maps.indexes["deployment_id"]
     weights_index = weights.indexes["deployment_id"]
@@ -358,9 +400,7 @@ def emission_probability(
         )
 
     if nondetections == "ignore":
-        fill_map = xr.ones_like(grid["cell_ids"], dtype=float).pipe(
-            utils.normalize, dim=dims
-        )
+        fill_map = xr.ones_like(grid[key], dtype=float).pipe(utils.normalize, dim=dims)
     elif nondetections == "mask":
         # fill_map = maps.any(dim="deployment_id").pipe(np.logical_not).astype(float)
         fill_map = create_masked_fill_map(tag, grid, maps, chunk_time, dims)
