@@ -1085,7 +1085,7 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
     empty_days = missing.all(axis=1)
     partial_days = missing.any(axis=1) & ~empty_days
     # days outside the period of the tide store: no information either
-    no_information = int((~has_time | empty_days).sum())
+    no_information = int((~has_time | empty_days | (has_evidence == 0)).sum())
     if missing.any():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows

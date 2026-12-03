@@ -18,7 +18,7 @@ from pangeo_fish import tide_healpix as th
 from pangeo_fish.helpers import combine_pdfs, normalize_pdf
 from pangeo_fish.hmm.estimator import EagerEstimator
 from pangeo_fish.hmm.prediction import Gaussian1DHealpix
-from pangeo_fish.pdf import combine_emission_pdf
+from pangeo_fish.pdf import combine_emission_pdf, neutralize_missing_terms
 
 LEVEL = 2
 N_TIME = 8
@@ -137,16 +137,44 @@ def test_gap_with_keep_still_gives_nan():
     assert np.isnan(kept["pdf"].values[GAP]).all()
 
 
-def test_no_gap_is_identical_to_keep():
-    ds = _emission()
-    default = _normalize(ds)
-    keep = _normalize(ds, missing="keep")
-    xr.testing.assert_identical(default["pdf"], keep["pdf"])
-    np.testing.assert_array_equal(_states(default), _states(keep))
-    # and the same for the bare combine, in memory
+def _with_acoustic_and_tide(ds):
+    """Acoustic (nondetections="ignore": uniform map without detection) and tide terms
+    as the old producers wrote them: finite everywhere, with their flags."""
+    n = ds.sizes["cells"]
+    rng = np.random.default_rng(5)
+    detected = np.array([0, 0, 1, 0, 0, 1, 0, 0])
+    acoustic = np.where(detected[:, None] > 0, rng.random((N_TIME, n)) + 0.1, 1.0 / n)
+    in_tide = np.array([1, 0, 1, 1, 0, 0, 1, 1])
+    tide_term = np.where(in_tide[:, None] > 0, rng.random((N_TIME, n)) + 0.1, 1.0 / n)
+    return ds.assign(
+        acoustic=(("time", "cells"), acoustic),
+        pdf_tide=(("time", "cells"), tide_term),
+    ).assign_coords(has_pdf_acoustic=("time", detected), has_pdf_tide=("time", in_tide))
+
+
+def test_no_gap_is_identical_to_keep_up_to_rounding():
+    # the evidence-free steps of acoustic and tide carry a finite uniform value in the
+    # old stores: neutralising replaces it by 1.0, a constant per step that the
+    # normalisation removes (values differ at the 1e-16 level)
+    for ds in (_emission(), _with_acoustic_and_tide(_emission())):
+        default = _normalize(ds)
+        keep = _normalize(ds, missing="keep")
+        np.testing.assert_allclose(
+            default["pdf"].values, keep["pdf"].values, rtol=1e-12, atol=0
+        )
+        np.testing.assert_allclose(
+            _states(default), _states(keep), rtol=1e-10, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            combine_emission_pdf(ds)["pdf_normalized"].values,
+            combine_emission_pdf(ds, missing="keep")["pdf_normalized"].values,
+            rtol=1e-12,
+            atol=0,
+        )
+    # without acoustic and tide the result is identical
+    plain = _emission()
     xr.testing.assert_identical(
-        combine_emission_pdf(ds)["pdf_normalized"],
-        combine_emission_pdf(ds, missing="keep")["pdf_normalized"],
+        _normalize(plain)["pdf"], _normalize(plain, missing="keep")["pdf"]
     )
 
 
@@ -384,73 +412,124 @@ def test_tide_with_few_evidence_days_is_neutralised_not_refused():
     np.testing.assert_allclose(out[0], only[0] / only[0].sum())
 
 
-def _term_with_flag(flag, name="pdf_tide"):
-    ds = _emission()
-    value = np.where(np.asarray(flag)[:, None] > 0, 2.0, np.nan) * np.ones(
-        (N_TIME, ds.sizes["cells"])
+def _long(n=10, **extra):
+    """The emission repeated over ``n`` time steps."""
+    ds = _emission().isel(time=[0] * n).assign_coords(time=np.arange(n))
+    return ds
+
+
+def _add(ds, name, has, flag=None):
+    n = ds.sizes["time"]
+    value = np.where(np.asarray(has)[:, None] > 0, 2.0, np.nan) * np.ones(
+        (n, ds.sizes["cells"])
     )
-    return ds.assign({name: (("time", "cells"), value)})
+    ds = ds.assign({name: (("time", "cells"), value)})
+    coords = {}
+    if flag is not None:
+        coords[flag] = ("time", np.asarray(has))
+    return ds.assign_coords(coords)
 
 
-def test_explicit_flag_of_zero_is_never_counted_against_max_missing_fraction():
+def test_temperature_flag_of_zero_on_70_percent_still_raises():
+    ds = _long()
+    has = np.ones(10, int)
+    has[:7] = 0
+    temp = ds["pdf"].values.copy()
+    temp[:7] = np.nan
+    ds = ds.assign(pdf=(ds["pdf"].dims, temp)).assign_coords(
+        has_pdf_temperature=("time", has)
+    )
+    with pytest.raises(ValueError, match="max_missing_fraction"):
+        combine_emission_pdf(ds)
+
+
+def test_use_zero_steps_are_not_counted_and_are_neutral():
+    ds = _long()
+    orig = ds["pdf"].values.copy()
+    has = np.ones(10, int)
+    has[:7] = 0
+    temp = ds["pdf"].values.copy()
+    temp[:7] = np.nan
+    use = np.ones(10, int)
+    use[:7] = 0  # the segments do not use temperature there
+    ds = ds.assign(pdf=(ds["pdf"].dims, temp)).assign_coords(
+        has_pdf_temperature=("time", has), use_pdf_temperature=("time", use)
+    )
+    out = combine_emission_pdf(ds)["pdf_normalized"].values
+    assert np.isfinite(out).all()
+    # use is not a term: the first steps follow the bathymetry alone
+    bathy = ds["pdf_bathy"].values[0]
+    np.testing.assert_allclose(out[0], bathy / bathy.sum())
+    # a use of 1 on a step without data is still missing data (counted)
+    use[:] = 1
+    with pytest.raises(ValueError, match="max_missing_fraction"):
+        combine_emission_pdf(ds.assign_coords(use_pdf_temperature=("time", use)))
+    # use also switches off a term that has data
+    ds = ds.assign_coords(
+        has_pdf_temperature=("time", np.ones(10, int)),
+        use_pdf_temperature=("time", [0] + [1] * 9),
+    ).assign(pdf=(ds["pdf"].dims, orig))
+    out = combine_emission_pdf(ds)["pdf_normalized"].values
+    np.testing.assert_allclose(out[0], bathy / bathy.sum())
+    both = orig[1] * ds["pdf_bathy"].values[1]
+    np.testing.assert_allclose(out[1], both / both.sum())
+
+
+def test_use_variable_is_not_a_term():
+    ds = _long(4)
+    plain = combine_emission_pdf(ds)["pdf_normalized"].values
+    with_use = ds.assign(
+        use_pdf_temperature=("time", [1, 1, 1, 1]),
+        use_wave=("time", [1.0, 1.0, 1.0, 0.0]),
+    )
+    out = combine_emission_pdf(with_use)
+    np.testing.assert_allclose(out["pdf_normalized"].values, plain)
+    assert not [v for v in out.variables if str(v).startswith("use_")]
+
+
+def test_tide_used_only_in_a_seabed_window_is_silent():
     n = 20
-    cells = np.arange(4 * 4**LEVEL, 6 * 4**LEVEL)
+    ds = _long(n)
+    window = np.zeros(n, int)
+    window[:4] = 1  # 20 %: the segment that uses the tide
     has = np.zeros(n, int)
-    has[[3, 12]] = 1  # 90 % of the steps without evidence
-    value = np.where(has[:, None] > 0, 2.0, np.nan) * np.ones((n, cells.size))
-    ds = xr.Dataset(
-        {
-            "pdf_tide": (("time", "cells"), value),
-            "pdf_bathy": (("time", "cells"), np.full((n, cells.size), 0.5)),
-            "mask": ("cells", np.ones(cells.size, bool)),
-        },
-        coords={
-            "time": np.arange(n),
-            "cell_ids": ("cells", cells),
-            "latitude": (
-                "cells",
-                np.linspace(-60, 60, cells.size),
-                {"units": "degrees_north"},
-            ),
-            "longitude": (
-                "cells",
-                np.linspace(0, 350, cells.size),
-                {"units": "degrees_east"},
-            ),
-            "has_pdf_tide": ("time", has),
-        },
+    has[[1, 2]] = 1  # detected tidal windows inside it
+    ds = _add(ds, "pdf_tide", has, flag="has_pdf_tide").assign_coords(
+        use_pdf_tide=("time", window)
     )
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # no error, no warning
-        out = combine_emission_pdf(ds)
-    assert np.isfinite(out["pdf_normalized"].values).all()
-    # a non-sparse term with the same explicit flag: no ValueError either
-    ds2 = ds.rename(pdf_tide="pdf_wave").rename(has_pdf_tide="has_pdf_wave")
-    with pytest.warns(UserWarning, match="no evidence"):
-        combine_emission_pdf(ds2)
+        warnings.simplefilter("error")  # no error, no per-call warning
+        out = combine_emission_pdf(ds)["pdf_normalized"].values
+    assert np.isfinite(out).all()
+    # outside the window, and inside it without a tidal window: bathymetry+temperature
+    only = ds["pdf"].values * ds["pdf_bathy"].values
+    np.testing.assert_allclose(out[5], only[5] / only[5].sum())
+    np.testing.assert_allclose(out[0], only[0] / only[0].sum())
+
+
+def test_sparse_tide_flag_with_nan_still_raises_and_non_sparse_zero_raises():
+    n = 10
+    ds = _long(n)
+    flag = np.full(n, np.nan)
+    flag[:3] = 1
+    bad = _add(ds, "pdf_tide", np.nan_to_num(flag)).assign_coords(
+        has_pdf_tide=("time", flag)
+    )
+    with pytest.raises(ValueError, match="undefined"):
+        combine_emission_pdf(bad)
+    # any other term with an explicit flag of 0 on 70 % of the steps is counted
+    has = np.zeros(n, int)
+    has[:3] = 1
+    wave = _add(ds, "pdf_wave", has, flag="has_pdf_wave")
+    with pytest.raises(ValueError, match="max_missing_fraction"):
+        combine_emission_pdf(wave)
+    # ... unless it is declared sparse
+    out = neutralize_missing_terms(wave, sparse_terms=("pdf_wave",))
+    assert np.isfinite(out["pdf_wave"].values[:, wave["mask"].values]).all()
 
 
 def test_inferred_term_missing_on_60_percent_still_raises():
     n = 10
-    ds = _emission().isel(time=[0] * n).assign_coords(time=np.arange(n))
-    ds = ds.assign(
-        pdf_wave=(
-            ("time", "cells"),
-            np.where(np.arange(n)[:, None] < 4, 1.0, np.nan)
-            * np.ones((n, ds.sizes["cells"])),
-        )
-    )
+    ds = _add(_long(n), "pdf_wave", np.arange(n) < 4)
     with pytest.raises(ValueError, match="more than max_missing_fraction"):
-        combine_emission_pdf(ds)
-
-
-def test_explicit_flag_with_nan_still_raises():
-    n = 10
-    ds = _emission().isel(time=[0] * n).assign_coords(time=np.arange(n))
-    flag = np.full(n, np.nan)
-    flag[:3] = 1
-    ds = ds.assign(
-        pdf_wave=(("time", "cells"), np.ones((n, ds.sizes["cells"])))
-    ).assign_coords(has_pdf_wave=("time", flag))
-    with pytest.raises(ValueError, match="undefined"):
         combine_emission_pdf(ds)

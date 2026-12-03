@@ -2169,7 +2169,12 @@ def combine_pdfs(
 
     num_times = time_mask.sum().to_numpy().item()  # type: int
     if num_times != 0:
-        warnings.warn(f"The combined pdf sums to 0 for {num_times} times.", UserWarning)
+        warnings.warn(
+            f"The combined pdf has no evidence ('pdf' NaN or acoustic 0 everywhere) at "
+            f"{num_times} times. They are replaced by the acoustic values; other "
+            "terms without evidence are made neutral (missing='neutral').",
+            UserWarning,
+        )
         # temparory fix: replaces by the values from acoustic
         time_mask = time_mask.compute()
         mask = (merged["mask"].notnull()).compute()
@@ -2268,7 +2273,10 @@ def normalize_pdf(
     num_times = time_mask.sum().to_numpy().item()  # type: int
     if num_times != 0:
         warnings.warn(
-            f'The variable "pdf" in `ds` sums to 0 for {num_times} times.', UserWarning
+            f'The variable "pdf" in `ds` has no value at {num_times} times (no '
+            "evidence). With missing='neutral' (the default) the term is neutral "
+            "there (the other terms decide); with missing='keep' the product is NaN.",
+            UserWarning,
         )
     total_exclude = exclude + excluded_pdf if excluded_pdf is not None else exclude
     normalized = ds.pipe(

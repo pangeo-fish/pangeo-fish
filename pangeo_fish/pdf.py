@@ -61,6 +61,16 @@ def _flag_name(name):
     return _FLAG_NAMES.get(name, f"has_{name}")
 
 
+def _use_name(name):
+    """Name of the optional usage variable of the term ``name``: ``has_X`` -> ``use_X``."""
+    return "use_" + _flag_name(name)[len("has_") :]
+
+
+def _is_flag(name):
+    """Evidence flags (``has_*``) and usage variables (``use_*``) are never terms."""
+    return str(name).startswith(("has_", "use_"))
+
+
 def _usable_mask(raw, term, mask_var):
     """Boolean ocean mask of ``term`` (cells where a value is expected).
 
@@ -104,6 +114,13 @@ def neutralize_missing_terms(
     all-NaN time step is a contradiction (e.g. a detection by a receiver without any
     grid cell in range), not a missing day.
 
+    A segment that does not use a term (a behaviour segment without tide, say) is not
+    "no data": it is written as an optional time coordinate (or variable)
+    ``use_<X>`` for the flag ``has_<X>`` (``use_pdf_temperature``, ``use_pdf_tide``,
+    ``use_pdf_acoustic``, ...; 0 = not used, missing = 1). The effective evidence is
+    ``has * use``, and the steps with ``use`` 0 are never counted by
+    ``max_missing_fraction``.
+
     Parameters
     ----------
     raw : xarray.Dataset
@@ -128,13 +145,10 @@ def neutralize_missing_terms(
         evidence at any time step warns.
     max_missing_fraction : float, default: 0.5
         Raise a ``ValueError`` when more than this fraction of the time steps of a
-        term (other than ``sparse_terms``) has *inferred* no evidence (no flag, NaN on
-        every ocean cell): a term that is missing almost everywhere is most likely
-        misaligned in time, not missing on a few days. An explicit flag of 0 is a
-        deliberate "no evidence" (a tide term outside the tidal windows, a term
-        switched off by a behaviour segment) and is never counted. An explicit flag
-        that is undefined (NaN) at more than this fraction of the time steps raises
-        too, for every term.
+        term (other than ``sparse_terms``) has no evidence, from its flag or inferred
+        from NaN: a term that is missing almost everywhere is most likely misaligned
+        in time, not missing on a few days. Steps that the segments switch off with
+        ``use_<term>`` = 0 are not counted. ``sparse_terms`` are exempt.
     keep_inferred_flags : bool, default: False
         Also return the flags that were inferred from NaN as ``has_<term>``
         coordinates. They are off by default: an inferred flag is a function of the
@@ -152,10 +166,10 @@ def neutralize_missing_terms(
     Raises
     ------
     ValueError
-        When a term without an explicit flag is inferred to be missing at more than
-        ``max_missing_fraction`` of the time steps: that looks like a misalignment,
-        not like missing data. Also when an explicit flag is undefined (NaN) at more
-        than ``max_missing_fraction`` of the time steps. A flag of 0 never counts.
+        When a term is missing at more than ``max_missing_fraction`` of the time
+        steps (not counting those it is switched off at): that looks like a
+        misalignment, not like missing data. Also when the flag of a sparse term
+        (``sparse_terms``) is undefined (NaN) at more than that fraction.
 
     Warns
     -----
@@ -175,7 +189,7 @@ def neutralize_missing_terms(
     info = {}
     for name in list(raw.data_vars):
         term = raw[name]
-        if name in exclude or name.startswith("has_") or "time" not in term.dims:
+        if name in exclude or _is_flag(name) or "time" not in term.dims:
             continue
 
         flag_name = _flag_name(name)
@@ -195,24 +209,39 @@ def neutralize_missing_terms(
             unaligned = None
         else:
             continue
+        # ``use_<X>`` (optional, on time): 0 = the segment does not use this term. Such
+        # a step is neutral whatever the evidence is, and is never counted as missing
+        # data. Effective evidence = has * use (use missing: 1).
+        use_name = _use_name(name)
+        if use_name in raw.variables:
+            use = raw[use_name]
+            if use.dims != ("time",):
+                raise ValueError(f"{use_name} must only have the time dimension")
+            used = (use.compute().fillna(1) > 0).astype(bool)
+        else:
+            used = xr.ones_like(has, dtype=bool)
+        counted = ~has & used  # missing data: the steps the segments do not switch off
+        unaligned_counted = None if unaligned is None else (unaligned & used)
+        has = has & used
         sparse = name in sparse_terms
         # a sparse term is combinable wherever its flag is defined, the others
         # wherever they have evidence
-        combinable = ~unaligned if (sparse and from_producer) else has
+        combinable = (~unaligned | ~used) if (sparse and from_producer) else has
         info[name] = (
             term,
             mask,
             from_producer,
             sparse,
             has,
-            unaligned,
+            unaligned_counted,
             combinable,
             flag_name,
+            counted,
         )
 
     # 2. terms that never meet in time are misaligned, not missing
     if len(info) > 1:
-        together = xr.concat([v[-2] for v in info.values()], dim="term").all("term")
+        together = xr.concat([v[6] for v in info.values()], dim="term").all("term")
         if not bool(together.any()):
             warnings.warn(
                 f"neutralize_missing_terms: the terms {sorted(info)} never have "
@@ -225,13 +254,14 @@ def neutralize_missing_terms(
     # 3. neutralise, with a warning for what is not expected
     out = raw
     for name, entry in info.items():
-        term, mask, from_producer, sparse, has, unaligned, _, flag_name = entry
-        n_missing = int((~has).sum())
+        term, mask, from_producer, sparse, has, unaligned, _, flag_name, counted = entry
+        n_missing = int((~has).sum())  # neutralised
+        n_counted = int(counted.sum())  # missing data: not switched off by ``use_``
         n_time = has.sizes["time"]
-        if from_producer:
-            # An explicit flag of 0 is a deliberate "no evidence" and is never counted
-            # against ``max_missing_fraction``. A flag that is unknown (NaN, e.g. after
-            # a join with another time axis) is, since it may be a misaligned time axis.
+        if sparse and from_producer:
+            # A sparse term is trusted when the producer says "no evidence", not when
+            # the flag is unknown (NaN, e.g. after a join with another time axis)
+            # or when there is no evidence anywhere.
             n_unaligned = int(unaligned.sum())
             if n_unaligned > max_missing_fraction * n_time:
                 raise ValueError(
@@ -248,29 +278,27 @@ def neutralize_missing_terms(
                     UserWarning,
                     stacklevel=2,
                 )
-            if sparse and n_missing == n_time:
+            if n_counted == n_time:
                 warnings.warn(
                     f"neutralize_missing_terms: '{name}' has no evidence at any of "
                     f"the {n_time} time steps, so it has no effect. Check that its "
-                    "data (detections, receivers) are the ones of this tag.",
+                    "data (detections, receivers, tidal windows) are the ones of "
+                    "this tag.",
                     UserWarning,
                     stacklevel=2,
                 )
         if n_missing:
-            if (
-                not sparse
-                and not from_producer
-                and n_missing > max_missing_fraction * n_time
-            ):
+            if not sparse and n_counted > max_missing_fraction * n_time:
                 raise ValueError(
-                    f"'{name}' has no evidence at {n_missing} of {n_time} time steps "
+                    f"'{name}' has no evidence at {n_counted} of {n_time} time steps "
                     f"(more than max_missing_fraction={max_missing_fraction}). Check "
-                    "that its time axis matches the one of the other terms."
+                    "that its time axis matches the one of the other terms (steps "
+                    f"the segments do not use are not counted: '{_use_name(name)}')."
                 )
-            if not sparse:
+            if not sparse and n_counted:
                 warnings.warn(
                     f"neutralize_missing_terms: '{name}' has no evidence at "
-                    f"{n_missing} of {n_time} time steps. They get a constant factor "
+                    f"{n_counted} of {n_time} time steps. They get a constant factor "
                     "on the ocean cells: this term has no effect there.",
                     UserWarning,
                     stacklevel=2,
@@ -348,10 +376,17 @@ def combine_emission_pdf(
 
     Notes
     -----
-    A data variable whose name starts with ``has_`` (for example ``has_pdf_tide``
-    of the tide term, or an evidence flag stored as a variable) is never a term,
-    whatever ``missing`` is: it is not multiplied in. Before, it was multiplied in
-    like any other data variable.
+    A data variable whose name starts with ``has_`` or ``use_`` (for example
+    ``has_pdf_tide`` of the tide term, or an evidence flag stored as a variable) is
+    never a term, whatever ``missing`` is: it is not multiplied in. Before, it was
+    multiplied in like any other data variable.
+
+    ``missing="keep"`` is the old behaviour for every term except the tide: the tide
+    merge (:func:`pangeo_fish.tide.merge_tide_with_total`) no longer fills the days
+    without tide evidence with ``1 / n_cells`` and leaves them NaN, which ``"keep"``
+    keeps (NaN product). Likewise, cells outside ``mask`` (land) of such a day stay
+    NaN; ``"neutral"`` only fills the cells of ``mask`` (the standard pipeline sets
+    land to NaN when regridding, so it is unaffected).
     """
     if missing not in ("keep", "neutral"):
         raise ValueError("missing must be 'keep' or 'neutral'")
@@ -364,7 +399,7 @@ def combine_emission_pdf(
     to_combine = [
         name
         for name in raw.data_vars
-        if name not in exclude and not name.startswith("has_")
+        if name not in exclude and not _is_flag(name)
     ]
     if len(to_combine) == 1:
         pdf = raw[first(to_combine)].rename("pdf")
@@ -390,6 +425,6 @@ def combine_emission_pdf(
     # would be read as the flags of the product, e.g. a ``has_pdf_temperature`` of the
     # temperature alone would neutralise the whole product in a later combine.
     normalized = normalized.drop_vars(
-        [c for c in normalized.coords if str(c).startswith("has_")]
+        [c for c in normalized.coords if _is_flag(c)]
     )
     return xr.merge([raw[exclude], normalized])

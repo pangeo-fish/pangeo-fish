@@ -1432,8 +1432,10 @@ def write_tide_pdf_healpix(
     a special case of the daily fraction written by ``tide_to_healpix``.
     ``has_likelihood`` is 1 when ``pdf`` carries evidence on that day: a tidal window,
     or the bathymetry-only likelihood of ``pedersen_tide_likelihood(...,
-    non_tidal="bathymetry")`` on a day without one. ``merge_tide_with_total`` replaces
-    only the days with ``has_likelihood == 0`` by the neutral factor.
+    non_tidal="bathymetry")`` on a day without one. ``merge_tide_with_total`` copies
+    it to the run as ``has_pdf_tide`` and leaves the ``pdf_tide`` of the days with
+    ``has_likelihood == 0`` NaN: ``combine_emission_pdf`` (``missing="neutral"``)
+    gives them the neutral factor, like for every other term.
     """
     from pangeo_fish.storage import _with_dggs_attrs
 

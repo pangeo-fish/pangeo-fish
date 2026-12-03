@@ -168,8 +168,9 @@ A time step _without evidence_ for a term is "no information": the term gets the
 After the normalisation that term then neither favours nor penalises any cell, and the other terms decide.
 Land (outside `mask`) is not touched.
 All terms use this one routine, the tide term too: `merge_tide_with_total` no longer fills the days without tide evidence with `1 / n_cells`, it leaves them `NaN` and writes `has_pdf_tide`.
-A tag with no gaps gives the same result as before; a tag with gaps no longer gives a `NaN` product on them, and it is the same as filling those steps with a constant by hand.
-`missing="keep"` (a term that is `NaN` on a time step makes the whole product `NaN` there) is still available for the old behaviour.
+A tag with no gaps gives the same result as before up to rounding (the evidence-free steps of the acoustic and tide terms carry a finite constant that becomes 1.0, which the normalisation removes; values differ at the 1e-16 level); a tag with gaps no longer gives a `NaN` product on them, and it is the same as filling those steps with a constant by hand.
+`missing="keep"` (a term that is `NaN` on a time step makes the whole product `NaN` there) is still available for the old behaviour of every term except the tide: the tide merge no longer fills its days without evidence with `1 / n_cells`, so with `"keep"` they are `NaN`.
+On such a day the land cells stay `NaN` too (the old merge put `1 / n_cells` there); `"neutral"` fills only the cells of `mask`, and the standard pipeline sets land to `NaN` when regridding, so it is unaffected.
 `normalize_pdf` takes `missing` and `on_contradiction` and passes them on.
 
 - **What counts as evidence.**
@@ -184,11 +185,16 @@ A tag with no gaps gives the same result as before; a tag with gaps no longer gi
   Its flag is trusted: no warning, and no limit on the missing fraction.
   Its evidence is never inferred from `NaN` either, since an all-`NaN` acoustic step with a detection is a contradiction (a receiver without a grid cell in range), not a missing day.
 - **Checks.**
-  `neutralize_missing_terms` raises a `ValueError` when a term _without an explicit flag_ is inferred to have no evidence (NaN on every ocean cell) at more than `max_missing_fraction` (0.5) of the time steps, which looks like a time axis that does not match (a shift, another year), not like missing days.
-  An explicit flag of 0 is a deliberate "no evidence" (tide outside the tidal windows, a term switched off by a behaviour segment): it is never counted, so a term whose flag is 0 on 90 % of the time steps combines without error.
-  An explicit flag that is undefined (`NaN`, after a join with another time axis) at more than that fraction raises the `ValueError`, for every term; fewer undefined steps warn and count as without evidence.
+  `neutralize_missing_terms` raises a `ValueError` when a term that is not sparse has no evidence (flag 0, or NaN on every ocean cell when there is no flag) at more than `max_missing_fraction` (0.5) of the time steps, which looks like a time axis that does not match (a shift, another year), not like missing days.
+  This matters for the temperature term, whose flag is derived from the NaN pattern of the difference: a tag that covers 10 to 40 % of the time axis raises.
+  The acoustic and tide terms are sparse (`sparse_terms`, which you can change or empty): they are exempt, and their flag is trusted.
+  A flag that is undefined (`NaN`, after a join with another time axis) of a sparse term at more than that fraction raises the `ValueError` too, and fewer undefined steps warn and count as without evidence.
+  A sparse term without evidence anywhere warns (for the tide: no tidal day at all).
   When the terms never have evidence at the same time step (their time axes do not overlap) it warns.
-  A sparse term (acoustic, tide) without evidence anywhere warns.
+- **Segments that do not use a term: `use_<X>`.**
+  "The segment does not use this term" is not "no data".
+  For a term whose flag is `has_X`, an optional time coordinate `use_X` (`use_pdf_temperature`, `use_pdf_tide`, `use_pdf_acoustic`, ...; 0 = not used, missing = 1) switches the term off: the effective evidence is `has * use`, so the term is neutral there, and the steps with `use` 0 are never counted by `max_missing_fraction`.
+  Like `has_*`, variables starting with `use_` are never terms.
   Each neutralised term that is not sparse gets a `UserWarning` with the number of time steps (also with an explicit flag; sparse terms, and so the tide term, are silent).
   With `missing="neutral"`, `combine_emission_pdf` also reports the time steps whose product has no mass although every term had evidence (the terms contradict each other); `on_contradiction="error"` makes that an error.
 - **The product carries no flags.**

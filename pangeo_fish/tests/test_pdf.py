@@ -410,17 +410,13 @@ def test_neutralize_sparse_acoustic_is_exempt_from_the_missing_fraction():
         [0.35 / 0.43, 0.06 / 0.43, 0.02 / 0.43, np.nan],
     )
 
-    # ... but the check still applies to a term whose lack of evidence is inferred
-    temp = ds["pdf"].values.copy()
-    temp[[1, 2, 3]] = np.nan
-    inferred = ds.assign(pdf=(ds["pdf"].dims, temp))
-    with pytest.raises(ValueError, match="max_missing_fraction"):
-        neutralize_missing_terms(inferred)
-    # an explicit flag of 0 is deliberate: never counted, sparse or not
+    # ... but the check still applies to the other terms
     ds = ds.assign(has_pdf_temperature=("time", [1, 0, 0, 0, 1]))
-    with pytest.warns(UserWarning, match="'pdf' has no evidence at 3 of 5"):
+    with pytest.raises(ValueError, match="max_missing_fraction"):
         neutralize_missing_terms(ds)
-    neutralize_missing_terms(ds.drop_vars("has_pdf_temperature"), sparse_terms=())
+    # and sparse_terms can be emptied to check acoustic too
+    with pytest.raises(ValueError, match="'acoustic'"):
+        neutralize_missing_terms(ds.drop_vars("has_pdf_temperature"), sparse_terms=())
 
 
 def _acoustic_ds(time, flag, n_time):
