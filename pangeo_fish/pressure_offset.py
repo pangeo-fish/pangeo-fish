@@ -372,9 +372,13 @@ def correct_linear_depth_drift(
 
     time = _as_dataset(tag_log)["time"].to_index()
     ((first_start, first_end),) = _segments(before_release, time, name="before_release")
-    ((last_start, last_end),) = _segments(after_detachment, time, name="after_detachment")
+    ((last_start, last_end),) = _segments(
+        after_detachment, time, name="after_detachment"
+    )
     if not first_start <= first_end < last_start <= last_end:
-        raise ValueError("the zero-depth reference periods must be ordered and disjoint")
+        raise ValueError(
+            "the zero-depth reference periods must be ordered and disjoint"
+        )
 
     estimate = estimate_pressure_offset(
         tag_log,
@@ -388,12 +392,16 @@ def correct_linear_depth_drift(
     )
     if not all(segment["used"] for segment in estimate["segments"]):
         details = "; ".join(estimate["warnings"])
-        raise ValueError(f"linear drift correction requires both reference periods: {details}")
+        raise ValueError(
+            f"linear drift correction requires both reference periods: {details}"
+        )
 
     corrected = correct_pressure_offset(tag_log, estimate, variable=variable)
     attrs = _as_dataset(corrected)[variable].attrs
     attrs["pressure_offset_method"] = "linear between two zero-depth reference periods"
-    for label, segment in zip(("before_release", "after_detachment"), estimate["segments"]):
+    for label, segment in zip(
+        ("before_release", "after_detachment"), estimate["segments"]
+    ):
         attrs[f"pressure_offset_{label}_start"] = segment["start"].isoformat()
         attrs[f"pressure_offset_{label}_stop"] = segment["stop"].isoformat()
         attrs[f"pressure_offset_{label}_m"] = segment["median"]
