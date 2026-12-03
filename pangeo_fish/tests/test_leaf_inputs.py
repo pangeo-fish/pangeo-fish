@@ -135,9 +135,7 @@ def test_depth_from_a_coarser_field_takes_the_containing_cell(grid, leaves):
 
 
 def test_depth_needs_a_level(grid):
-    nolevel = xr.DataArray(
-        np.ones(3), dims="cells", coords={"cell_ids": ("cells", [1, 2, 3])}
-    )
+    nolevel = xr.DataArray(np.ones(3), dims="cells", coords={"cell_ids": ("cells", [1, 2, 3])})
     with pytest.raises(ValueError, match="level"):
         li.depth_on_leaves(nolevel, grid)
 
@@ -243,9 +241,7 @@ def test_gebco_tiles_read_only_needed_cells(tmp_path, depth, grid, leaves, monke
         grid,
         fill=None,
     )
-    np.testing.assert_array_equal(
-        fromtiles["depth_mean"].values, direct["depth_mean"].values
-    )
+    np.testing.assert_array_equal(fromtiles["depth_mean"].values, direct["depth_mean"].values)
     monkeypatch.setattr(xr, "open_zarr", real_open)
     # a store without consolidated metadata is still read
     plain = tmp_path / "plain"
@@ -258,9 +254,7 @@ def test_gebco_tiles_read_only_needed_cells(tmp_path, depth, grid, leaves, monke
     np.testing.assert_array_equal(back["cell_ids"].values, np.arange(4))
     with pytest.raises(ValueError, match="no GEBCO tile"):
         with pytest.warns(UserWarning, match="not opened"):
-            li.open_gebco_depth(
-                grid, source_level=SOURCE_LEVEL, base_url=str(tmp_path / "x")
-            )
+            li.open_gebco_depth(grid, source_level=SOURCE_LEVEL, base_url=str(tmp_path / "x"))
 
 
 # ----------------------------------------------------------------------------
@@ -371,9 +365,7 @@ def test_diff_valid_transposed_all_missing_and_time_blocks(model, grid):
     ref = li.diff_on_leaves(model, grid, max_distance_m=30e3)
     # (a) diff as (cells, time) with a valid of the same shape
     ok = np.isfinite(model.values)
-    ct = li.diff_on_leaves(
-        model.transpose("cells", "time"), grid, max_distance_m=30e3, valid=ok.T
-    )
+    ct = li.diff_on_leaves(model.transpose("cells", "time"), grid, max_distance_m=30e3, valid=ok.T)
     ref_valid = li.diff_on_leaves(model, grid, max_distance_m=30e3, valid=ok)
     np.testing.assert_array_equal(ct.values, ref_valid.values)
     # (b) an all-missing step (nearest or parent): NaN and the documented warning
@@ -441,9 +433,7 @@ def test_zuniq_grid_roundtrip(tmp_path, leaves, synthetic_astronomy):  # noqa: F
         np.testing.assert_allclose(lat[m], elat, atol=1e-9)
         np.testing.assert_allclose(lon[m], (elon + 180) % 360 - 180, atol=1e-9)
     rng = np.random.default_rng(1)
-    c = rng.uniform(0.1, 1, (2, len(leaves))) * np.exp(
-        1j * rng.uniform(0, 6, (2, len(leaves)))
-    )
+    c = rng.uniform(0.1, 1, (2, len(leaves))) * np.exp(1j * rng.uniform(0, 6, (2, len(leaves))))
     ds = th.harmonic_constants_dataset(c, ["M2", "K1"], ids)
     assert "zuniq" in ds.coords and "cell_ids" not in ds.coords
     assert ds["zuniq"].attrs["indexing_scheme"] == "zuniq"
@@ -454,15 +444,11 @@ def test_zuniq_grid_roundtrip(tmp_path, leaves, synthetic_astronomy):  # noqa: F
     np.testing.assert_allclose(th.as_complex(out).values[0], c[1, [7, 3]])
     # the writer follows the zuniq coordinate: unsorted write, sorted read, same values
     perm = np.random.default_rng(2).permutation(len(leaves))
-    th.write_harmonic_constants(
-        ds.isel(cells=perm), tmp_path / "w.zarr", chunk_cells=50
-    )
+    th.write_harmonic_constants(ds.isel(cells=perm), tmp_path / "w.zarr", chunk_cells=50)
     back = th.open_harmonic_constants(tmp_path / "w.zarr", ids).load()
     assert "zuniq" in back.coords
     np.testing.assert_array_equal(back["zuniq"].values, ids.values)
-    np.testing.assert_allclose(
-        back["tide_real"].values, ds["tide_real"].values, rtol=1e-6
-    )
+    np.testing.assert_allclose(back["tide_real"].values, ds["tide_real"].values, rtol=1e-6)
     # leaf constants and nested constants never mix
     nested = th.make_cell_ids(np.array([1, 2]), 10, "WGS84")
     with pytest.raises(ValueError, match="mismatch"):
@@ -595,9 +581,7 @@ def test_tide_fill_does_not_cross_land(grid, leaves):
     assert np.isnan(c[east]).all()
     assert np.isfinite(c[river_leaves(leaves) & (leaves.lon <= 3.3)]).all()
     with pytest.raises(ValueError, match="method"):
-        li.tide_constants_on_leaves(
-            source_of(lambda lon, lat: lon < 3.2), grid, method="x"
-        )
+        li.tide_constants_on_leaves(source_of(lambda lon, lat: lon < 3.2), grid, method="x")
 
 
 def test_diff_time_chunk_and_valid_validation(model, grid):
@@ -661,3 +645,71 @@ def test_gebco_tile_without_cell_ids_is_an_error_not_a_warning(tmp_path, depth, 
         warnings.simplefilter("error")
         with pytest.raises(li.TileSchemaError, match="cell_ids"):
             li.open_gebco_depth(grid, source_level=SOURCE_LEVEL, base_url=str(tmp_path))
+
+
+def _as_ring(da, level):
+    ids = da["cell_ids"].values.astype("uint64")
+    ring = healpix_geo.nested.to_ring(ids, level).astype("int64")
+    out = da.assign_coords(cell_ids=("cells", ring, {"level": level, "indexing_scheme": "ring"}))
+    return out
+
+
+def test_ring_ids_give_the_same_leaf_outputs_as_nested(depth, model, grid):
+    ring_depth = _as_ring(depth, SOURCE_LEVEL)
+    a = li.depth_on_leaves(depth, grid)
+    b = li.depth_on_leaves(ring_depth, grid)
+    for k in a.coords:
+        np.testing.assert_array_equal(a[k].values, b[k].values)
+    ring_model = _as_ring(model, MODEL_LEVEL)
+    out_n = li.diff_on_leaves(model, grid, max_distance_m=30e3)
+    out_r = li.diff_on_leaves(ring_model, grid, max_distance_m=30e3)
+    np.testing.assert_array_equal(out_n.values, out_r.values)
+    bad = depth.assign_coords(
+        cell_ids=("cells", depth["cell_ids"].values, {"level": 13, "indexing_scheme": "zuniq"})
+    )
+    with pytest.raises(ValueError, match="NESTED or RING"):
+        li.depth_on_leaves(bad, grid)
+
+
+def test_fill_is_linear_along_a_narrow_river_across_a_level_change():
+    """A chain of level-11 then level-10 leaves, narrow water: linear in length."""
+    from types import SimpleNamespace
+
+    lon = np.linspace(3.0, 3.4, 4000)
+    lat = np.full_like(lon, 51.2)
+    fine = healpix_geo.nested.lonlat_to_healpix(lon, lat, 11, ellipsoid="WGS84")
+    path = fine[np.sort(np.unique(fine, return_index=True)[1])][:16].astype("uint64")
+    parents = path >> np.uint64(2)
+    k = next(i for i in range(3, len(path)) if parents[i] not in set(parents[:i].tolist()))
+    cells = [(int(c), 11) for c in path[:k]]
+    for c in path[k:]:
+        item = (int(c) >> 2, 10)
+        if item != cells[-1]:
+            cells.append(item)
+    chain = np.array(
+        [healpix_geo.nested.to_zuniq(np.array([c], dtype="uint64"), lev)[0] for c, lev in cells]
+    )
+    order = np.argsort(chain)  # position in the chain of each sorted leaf
+    zuniq = chain[order]
+    rank = np.empty(len(chain), int)
+    rank[order] = np.arange(len(chain))
+    lo, la = healpix_geo.zuniq.healpix_to_lonlat(zuniq, "WGS84")
+    assert len({lev for _, lev in cells}) == 2
+    n = len(chain)
+    leaves = SimpleNamespace(
+        zuniq=zuniq,
+        contacts=(rank[:-1], rank[1:]),
+        blocked=np.zeros(n, bool),
+        # one river width (wet area over leaf side): twice the share in a level-11 leaf
+        wet_fraction=np.where(healpix_geo.zuniq.to_nested(zuniq)[1] == 11, 0.1, 0.05),
+        ellipsoid="WGS84",
+    )
+    lo, la = lo[rank], la[rank]  # chain order
+    known = np.zeros(n, bool)
+    known[[rank[0], rank[-1]]] = True
+    values = np.zeros(n)
+    values[rank[-1]] = 1.0
+    out = li._spread(leaves, values, known)[rank]
+    seg = np.hypot(np.diff(lo) * np.cos(np.radians(la[:-1])), np.diff(la))
+    x = np.r_[0.0, np.cumsum(seg)] / seg.sum()
+    np.testing.assert_allclose(out, x, atol=0.04)
