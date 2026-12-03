@@ -67,3 +67,24 @@ The water mask and the depth availability are separate. A water leaf can have `d
 `penalty=0` is valid (the finest tree the cost allows); `penalty` must be finite and >= 0. `polygons` may be a generator: it is read once.
 
 `shapely` is needed for `polygons` only. A sphere grid is not accepted.
+
+## Inputs on leaves
+
+`pangeo_fish.leaf_inputs` puts the inputs of the HMM on the leaves. Every grid operation is a `healpix_analyse` call (`aggregate_to_leaves`, `field_to_leaves`, `source_ids_for_leaves`, `interpolate_along_water`), on the ellipsoid of the leaf set, with lengths in metres.
+
+```python
+from pangeo_fish import leaf_inputs as li
+
+src = li.open_gebco_depth(grid, source_level=13)          # network: only the tiles and cells the leaves need
+depth = li.depth_on_leaves(src, grid, thresholds={"deeper_50": 50.0}, fill="nearest")
+grid = grid.assign_coords(depth.coords)
+
+diff_leaves = li.diff_on_leaves(diff, grid, max_distance_m=20_000)    # diff: (time, cells) at one level
+tide = li.tide_constants_on_leaves("FES2022b_OceanTide_NSgrid.nc", grid)   # zuniq-indexed constants
+```
+
+- **Depth.** A leaf at or above the level of the field takes the statistics of the valid cells inside it, a finer leaf the cell that contains it. A water leaf with no valid depth (a river narrower than a pixel) gets `depth_mean` along the water from the leaves that have one (`fill="nearest"`; the linear interpolation in length on a river), never from water that land separates from it. `depth_filled` says which leaves were filled; `fill=None` leaves NaN. `fill_leaf_depth` fills the `depth_mean` of a leaf set that was built with a depth already.
+- **Model difference.** `rule="parent"` (default) with `fallback="nearest"`: the cell that contains the leaf, the mean of the valid cells inside a coarser leaf, else the nearest usable cell within `max_distance_m` (required). On a synthetic smooth field with a model coast 0.02 degree offshore, the error against the leaf mean was 0.022 K (parent) and 0.024 K (nearest) for a level 12 model, and 0.035 K and 0.033 K for level 11 (143 sea leaves, 5 coarser than the model): no rule wins everywhere, `parent` keeps the sub-leaf mean. Land leaves are NaN; water leaves with no value are counted in `n_water_leaves_without_value` and warned about, never filled silently.
+- **Tide.** `harmonic_constants_dataset` takes the ids of a leaf set (`make_leaf_ids`, a coordinate `zuniq` instead of `cell_ids`); `predict_tide` and the likelihoods carry it. `method="center"` (default) evaluates the source at the leaf centre, `"mean"` averages the covered cells of level `+ sub_levels`. River leaves beyond the model take the constants along the water (`interpolate_along_water` on the complex values: amplitude and unwrapped phase); `tide_filled` marks them.
+
+The outputs keep descriptors as coordinates of `cells`, so `combine_emission_pdf` never multiplies them.

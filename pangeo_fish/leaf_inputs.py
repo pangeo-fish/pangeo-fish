@@ -1,0 +1,566 @@
+"""Inputs of the HMM on a mixed-level leaf set.
+
+A leaf set (see :func:`pangeo_fish.leaf_grid.build_leaf_set`) is a dataset on the
+dimension ``cells`` identified by ``zuniq``.  The functions here put the inputs of
+the model on its leaves.  They call ``healpix_analyse`` for every grid operation
+(``aggregate_to_leaves``, ``field_to_leaves``, ``source_ids_for_leaves``,
+``interpolate_along_water``); lengths are in metres and the ellipsoid is the one
+of the leaf set.
+
+Contents
+--------
+- depth: :func:`depth_on_leaves`, :func:`fill_leaf_depth`, :func:`open_gebco_depth`;
+- model temperature difference: :func:`diff_on_leaves`;
+- tide: :func:`tide_constants_on_leaves` (the container is
+  :func:`pangeo_fish.tide_healpix.harmonic_constants_dataset` with a ``zuniq``
+  coordinate).
+
+Descriptors of the grid (depth statistics, flags) are coordinates of ``cells``,
+so that merging them with an emission never makes them likelihood terms.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from pangeo_fish.mixed import LeafSet, read_leaf_set
+
+CELLS = "cells"
+GEBCO_URL = (
+    "https://data.grid4earth.eu/trials/p2026-12-01-rc1/converted/gebco-2024/p2026-12-01"
+)
+_DEPTH_STATS = ("count", "mean", "std", "min", "max")
+
+
+def _ha():
+    import healpix_analyse
+
+    return healpix_analyse
+
+
+def _as_leaves(grid) -> LeafSet:
+    return grid if isinstance(grid, LeafSet) else read_leaf_set(grid)
+
+
+def _zuniq_coord(leaves, grid):
+    attrs = dict(grid["zuniq"].attrs) if isinstance(grid, xr.Dataset) else {}
+    attrs.setdefault("ellipsoid", leaves.ellipsoid)
+    return (CELLS, leaves.zuniq, attrs)
+
+
+def _spread(leaves, values, known):
+    """Values at ``known`` leaves spread along the water to the other water leaves.
+
+    Real or complex ``values`` over the leaves; only ``values[known]`` is read.
+    Leaves no known leaf reaches through water contacts, and blocked leaves, are NaN.
+    """
+    if leaves.contacts is None:
+        raise ValueError(
+            "filling along water needs the water contacts of the leaf set (build it with"
+            " polygons=, or use fill=None)"
+        )
+    dtype = complex if np.iscomplexobj(values) else float
+    if not known.any():
+        return np.full(values.shape, np.nan, dtype=dtype)
+    return _ha().interpolate_along_water(
+        zuniq=leaves.zuniq,
+        water_contacts=leaves.contacts,
+        known_leaves=np.flatnonzero(known),
+        known_values=values[known],
+        blocked=leaves.blocked,
+        ellipsoid=leaves.ellipsoid,
+    )
+
+
+# ----------------------------------------------------------------------------
+# depth
+# ----------------------------------------------------------------------------
+
+
+def _fill_mean(leaves, mean, count, fill):
+    """Mean depth with the water leaves that have no valid depth filled.
+
+    Returns ``(mean, filled)``; ``filled`` is True where a value was filled.
+    """
+    if fill not in ("nearest", None):
+        raise ValueError(f"fill must be 'nearest' or None, got {fill!r}")
+    mean = np.asarray(mean, dtype="float64").copy()
+    missing = ~leaves.blocked & ((np.asarray(count) == 0) | ~np.isfinite(mean))
+    filled = np.zeros(mean.shape, dtype=bool)
+    if fill is None or not missing.any():
+        return mean, filled
+    known = ~leaves.blocked & ~missing
+    spread = _spread(leaves, np.where(known, mean, 0.0), known)
+    filled = missing & np.isfinite(spread)
+    mean[filled] = spread[filled]
+    return mean, filled
+
+
+def fill_leaf_depth(grid, *, fill="nearest"):
+    """Fill the water leaves of a leaf set that have no valid depth.
+
+    A narrow river leaf is water by the polygons and can have ``depth_count == 0``
+    (no depth pixel centre inside it).  With ``fill="nearest"`` its ``depth_mean``
+    is taken along the water (``healpix_analyse.interpolate_along_water`` on the
+    water contacts: on a river, the linear interpolation in length between the
+    nearest leaves that have a depth, and the value of the last one beyond), so a
+    river leaf never takes the depth of water that land separates from it.
+
+    Parameters
+    ----------
+    grid : xarray.Dataset or LeafSet
+        A leaf set with ``depth_mean`` and ``depth_count`` (as written by
+        ``build_leaf_set(depth=...)``), and water contacts for ``fill="nearest"``.
+    fill : {"nearest", None}
+        ``None`` leaves NaN.
+
+    Returns
+    -------
+    xarray.Dataset
+        Coordinates on ``cells``: ``zuniq``, ``depth_mean`` (filled) and
+        ``depth_filled`` (bool, True where the value was filled).  Only
+        ``depth_mean`` is filled: ``depth_std``, ``depth_min``, ``depth_max``, the
+        thresholds and ``depth_count`` keep describing the pixels the leaf
+        contains.  A water leaf no depth reaches through water stays NaN and
+        ``depth_filled`` False.  Use ``grid.assign_coords(result.coords)``.
+    """
+    if not isinstance(grid, xr.Dataset):
+        raise TypeError(
+            "fill_leaf_depth needs the leaf-set dataset (depth_mean, depth_count)"
+        )
+    leaves = _as_leaves(grid)
+    mean, filled = _fill_mean(
+        leaves, grid["depth_mean"].values, grid["depth_count"].values, fill
+    )
+    return xr.Dataset(
+        coords={
+            "zuniq": _zuniq_coord(leaves, grid),
+            "depth_mean": (CELLS, mean, {"units": "m"}),
+            "depth_filled": (
+                CELLS,
+                filled,
+                {"long_name": "depth_mean filled along water"},
+            ),
+        }
+    )
+
+
+def _healpix_field(field, level, name):
+    """Values, NESTED ids and level of a one-dimensional HEALPix field."""
+    if field.ndim != 1:
+        raise ValueError(
+            f"{name} must be one-dimensional on HEALPix cells, got {field.dims}"
+        )
+    key = "cell_ids" if "cell_ids" in field.coords else field.dims[0]
+    if level is None:
+        level = field.coords[key].attrs.get("level") if key in field.coords else None
+    if level is None:
+        raise ValueError(f"{name} needs level= (or a 'level' attribute on cell_ids)")
+    return (
+        np.asarray(field.values),
+        np.asarray(field[key].values).astype("int64"),
+        int(level),
+    )
+
+
+def depth_on_leaves(
+    depth,
+    grid,
+    *,
+    depth_level=None,
+    land_depth=0.0,
+    thresholds=None,
+    fill="nearest",
+):
+    """Depth statistics of the leaves of a leaf set from a HEALPix depth field.
+
+    ``healpix_analyse.aggregate_to_leaves`` gives, for a leaf at or above the level
+    of the field, the statistics of the valid cells inside it; a leaf finer than the
+    field takes the cell that contains it.  A cell is valid when its depth is finite
+    and greater than ``land_depth``.
+
+    Parameters
+    ----------
+    depth : xarray.DataArray
+        Depth in metres, positive down, on HEALPix cells at one level (dimension
+        ``cells``, coordinate ``cell_ids`` with the attribute ``level``, or give
+        ``depth_level``).  The source may be partial (only the cells the leaves
+        need, see :func:`open_gebco_depth`).
+    grid : xarray.Dataset or LeafSet
+        The leaf set.
+    depth_level : int, optional
+        NESTED level of ``depth`` when ``cell_ids`` does not say it.
+    land_depth : float
+        Depths at or below it are land (not counted).
+    thresholds : mapping, optional
+        ``name -> value`` or ``name -> (op, value)``: the result has a coordinate
+        ``depth_<name>``, the share of the counted cells that satisfy it.
+    fill : {"nearest", None}
+        What to do with the water leaves that have no valid depth: see
+        :func:`fill_leaf_depth`.
+
+    Returns
+    -------
+    xarray.Dataset
+        Coordinates on ``cells``: ``zuniq``, ``depth_count``, ``depth_mean``,
+        ``depth_std`` (population), ``depth_min``, ``depth_max``,
+        ``depth_<name>`` and ``depth_filled``.  Use ``grid.assign_coords(result.coords)``.
+    """
+    leaves = _as_leaves(grid)
+    values, ids, level = _healpix_field(depth, depth_level, "depth")
+    values = values.astype("float64")
+    valid = np.isfinite(values) & (values > land_depth)
+    stats = _ha().aggregate_to_leaves(
+        np.where(valid, values, np.nan),
+        level,
+        ids,
+        zuniq=leaves.zuniq,
+        stats=_DEPTH_STATS,
+        thresholds=thresholds or None,
+        valid=valid,
+    )
+    mean, filled = _fill_mean(leaves, stats["mean"], stats["count"], fill)
+    coords = {
+        "zuniq": _zuniq_coord(leaves, grid),
+        "depth_count": (CELLS, stats["count"]),
+        "depth_mean": (CELLS, mean, {"units": "m"}),
+    }
+    for key in ("std", "min", "max"):
+        coords[f"depth_{key}"] = (CELLS, stats[key], {"units": "m"})
+    for name in thresholds or {}:
+        coords[f"depth_{name}"] = (CELLS, stats[name])
+    coords["depth_filled"] = (
+        CELLS,
+        filled,
+        {"long_name": "depth_mean filled along water"},
+    )
+    return xr.Dataset(coords=coords)
+
+
+def gebco_tiles(grid, *, source_level=13, tile_level=3):
+    """Level-``tile_level`` cells of the HEALPix GEBCO tiles that cover a leaf set.
+
+    The source cells the leaves read (``source_ids_for_leaves``) grouped by tile:
+    returns ``{tile: source ids}`` (NESTED ids at ``source_level``).
+    """
+    leaves = _as_leaves(grid)
+    ids = _ha().source_ids_for_leaves(source_level, zuniq=leaves.zuniq)
+    tiles = ids >> (2 * (source_level - tile_level))
+    return {int(t): ids[tiles == t] for t in np.unique(tiles)}
+
+
+def open_gebco_depth(
+    grid,
+    *,
+    source_level=13,
+    base_url=GEBCO_URL,
+    tile_level=3,
+    variable="sea_depth",
+    storage_options=None,
+    missing="warn",
+):
+    """Open the HEALPix GEBCO depth of the cells a leaf set needs (network).
+
+    Opens lazily only the level-``tile_level`` tiles that cover the leaves
+    (``gebco-2024_L3_C<cell>.zarr``, group ``gebco/<source_level>``) and keeps
+    only the cells :func:`gebco_tiles` lists.  ``base_url`` may be a local
+    directory with the same layout.  Not used by the tests with the real server.
+
+    Parameters
+    ----------
+    grid : xarray.Dataset or LeafSet
+    source_level : int
+        Level of the GEBCO group (8 to 14).  Use the level of the finest leaf, or
+        the level the depth should be read at.
+    variable : str
+        ``"sea_depth"`` (metres, positive down) or any variable of the group.
+    missing : {"warn", "raise"}
+        A tile that does not exist (open sea beyond the dataset) is skipped with a
+        warning, or raises.
+
+    Returns
+    -------
+    xarray.DataArray
+        ``variable`` on ``cells`` with the coordinate ``cell_ids`` (attribute
+        ``level``), ready for :func:`depth_on_leaves`.
+    """
+    pieces = []
+    for tile, ids in gebco_tiles(
+        grid, source_level=source_level, tile_level=tile_level
+    ).items():
+        url = f"{base_url}/gebco-2024_L{tile_level}_C{tile}.zarr"
+        try:
+            ds = xr.open_zarr(
+                url,
+                group=f"gebco/{source_level}",
+                chunks={},
+                consolidated=False,
+                storage_options=storage_options,
+            )
+        except (FileNotFoundError, KeyError, OSError) as err:
+            if missing == "raise":
+                raise
+            warnings.warn(
+                f"GEBCO tile {tile} not opened ({err!r}); its leaves have no depth",
+                stacklevel=2,
+            )
+            continue
+        cell_ids = np.asarray(ds["cell_ids"].values).astype("int64")
+        pos = pd.Index(cell_ids).get_indexer(ids)
+        pos = pos[pos >= 0]
+        da = ds[variable].isel({ds[variable].dims[-1]: pos})
+        piece = xr.DataArray(
+            np.asarray(da.values),
+            dims=CELLS,
+            coords={"cell_ids": (CELLS, cell_ids[pos], {"level": source_level})},
+            name=variable,
+        )
+        pieces.append(piece)
+    if not pieces:
+        raise ValueError("no GEBCO tile opened for these leaves")
+    out = xr.concat(pieces, dim=CELLS)
+    out["cell_ids"].attrs["level"] = source_level
+    return out
+
+
+# ----------------------------------------------------------------------------
+# model temperature difference
+# ----------------------------------------------------------------------------
+
+
+def diff_on_leaves(
+    diff,
+    grid,
+    *,
+    max_distance_m,
+    rule="parent",
+    fallback="nearest",
+    level=None,
+    valid=None,
+    return_distance=False,
+):
+    """Put a single-level HEALPix temperature difference onto the leaves.
+
+    Parameters
+    ----------
+    diff : xarray.DataArray
+        The model temperature minus the tag temperature on HEALPix cells at one
+        level (as from the uniform ``compute_diff`` path), with the dimension
+        ``cells``, the coordinate ``cell_ids`` (attribute ``level``, or give
+        ``level``) and any other dimension (``time``, ``depth``...).  NaN marks a
+        cell without a model value at that index (land, dry).
+    grid : xarray.Dataset or LeafSet
+        The leaf set.
+    max_distance_m : float
+        A value read from a model cell farther than this (metres, from the leaf
+        centre) is NaN.  Required: it is the choice of how far a coastal or river
+        leaf may borrow from the model.
+    rule : {"parent", "nearest"}
+        ``"parent"`` (default): a leaf at or finer than the field level takes the
+        cell that contains it, a coarser leaf the mean of the valid cells inside it;
+        ``fallback`` fills the rest.  ``"nearest"``: the nearest valid cell centre
+        to the leaf centre, at every index.
+    fallback : {"nearest", None}
+        With ``rule="parent"``: a leaf with no usable cell at an index takes the
+        nearest usable cell centre at that index, within ``max_distance_m``.
+    valid : array of bool, optional
+        Usable cells, ``(cells,)`` or the shape of ``diff``.
+    return_distance : bool
+        Also return the distance in metres of the cell each value came from (0 for
+        the leaf's own cells), same shape as the result.
+
+    Returns
+    -------
+    xarray.DataArray
+        ``diff`` on the leaves: dimensions of ``diff`` with ``cells`` last,
+        coordinate ``zuniq`` instead of ``cell_ids``, the other coordinates and the
+        attributes kept (plus ``leaf_rule`` and ``max_distance_m``).  Land (blocked)
+        leaves are NaN.  Water leaves that are NaN at some index are counted in the
+        attribute ``n_water_leaves_without_value`` and reported with a
+        ``RuntimeWarning``; they are never filled silently.
+    """
+    leaves = _as_leaves(grid)
+    if CELLS not in diff.dims:
+        raise ValueError(f"diff needs the dimension {CELLS!r}, got {diff.dims}")
+    lead = [d for d in diff.dims if d != CELLS]
+    arranged = diff.transpose(*lead, CELLS)
+    key = "cell_ids" if "cell_ids" in diff.coords else CELLS
+    if key not in diff.coords:
+        raise ValueError("diff needs the coordinate 'cell_ids'")
+    level = level if level is not None else diff[key].attrs.get("level")
+    if level is None:
+        raise ValueError("diff needs level= (or a 'level' attribute on cell_ids)")
+    if rule not in ("parent", "nearest"):
+        raise ValueError(f"rule must be 'parent' or 'nearest', got {rule!r}")
+    nearest_used = rule == "nearest" or fallback == "nearest"
+    res = _ha().field_to_leaves(
+        np.asarray(arranged.values, dtype="float64"),
+        int(level),
+        np.asarray(diff[key].values).astype("int64"),
+        zuniq=leaves.zuniq,
+        rule=rule,
+        fallback=fallback if rule == "parent" else None,
+        valid=valid,
+        ellipsoid=leaves.ellipsoid,
+        max_distance_m=float(max_distance_m) if nearest_used else None,
+    )
+    values = np.array(res.values, dtype="float64")
+    values[..., leaves.blocked] = np.nan
+    missing = ~leaves.blocked & np.isnan(values).reshape(-1, len(leaves)).any(axis=0)
+    attrs = dict(diff.attrs)
+    attrs.update(
+        leaf_rule=rule
+        if rule == "nearest"
+        else f"parent+{fallback}"
+        if fallback
+        else "parent",
+        max_distance_m=float(max_distance_m),
+        n_water_leaves_without_value=int(missing.sum()),
+    )
+    if missing.any():
+        warnings.warn(
+            f"{int(missing.sum())} water leaves have no model value within"
+            f" {max_distance_m} m at some index (NaN)",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    coords = {k: v for k, v in arranged.coords.items() if CELLS not in v.dims}
+    coords["zuniq"] = _zuniq_coord(leaves, grid)
+    out = xr.DataArray(
+        values, dims=(*lead, CELLS), coords=coords, attrs=attrs, name=diff.name
+    )
+    if return_distance:
+        dist = np.array(res.distance_m, dtype="float64")
+        dist[..., leaves.blocked] = np.nan
+        return out, xr.DataArray(dist, dims=out.dims, coords=coords, name="distance_m")
+    return out
+
+
+# ----------------------------------------------------------------------------
+# tide
+# ----------------------------------------------------------------------------
+
+
+def _evaluate(source, cell_ids, constituents):
+    """Complex constants (constituent, cells) of ``source`` at nested ``cell_ids``."""
+    from pangeo_fish import tide_healpix as th
+
+    if callable(source):
+        ds = source(cell_ids)
+    elif isinstance(source, xr.Dataset):
+        ds = th.constants_to_healpix(source, cell_ids)
+    else:
+        ds = th.fes2022b_constants_to_healpix(source, cell_ids, constituents)
+    return np.asarray(th.as_complex(ds).values), [
+        str(c) for c in ds["constituent"].values
+    ]
+
+
+def tide_constants_on_leaves(
+    source,
+    grid,
+    *,
+    method="center",
+    sub_levels=2,
+    constituents=None,
+    fill="nearest",
+):
+    """Harmonic constants of the tide on the leaves of a leaf set.
+
+    Parameters
+    ----------
+    source
+        A latitude/longitude constants dataset (``latlon_constants_from_tmd``,
+        ``latlon_constants_from_amplitude_phase``: bilinear on the complex values), the
+        path of the FES2022b native file, or a callable taking a DataArray of nested
+        cell ids with the DGGS attributes and returning a constants dataset on them.
+    grid : xarray.Dataset or LeafSet
+        The leaf set (WGS84).
+    method : {"mean", "center"}
+        ``"center"`` (default): the constants at the leaf centre.  ``"mean"``: the
+        mean of the constants at the centres of the ``4**sub_levels`` cells of level
+        ``level + sub_levels`` inside the leaf, over those that have constants (equal
+        areas), so a coastal leaf whose centre is beyond the model but that overlaps
+        it still has a value.  On a synthetic coast (model mask 0.12 degree short of the
+        grid coast, leaves of level 10 to 13), ``"center"`` has the smaller error after
+        the fill (0.050 against 0.054 for ``"mean"``) and ``"mean"`` leaves fewer
+        leaves empty (88 against 101 of 143 sea leaves): a mean over the cells that
+        happen to be covered is biased toward the covered side.
+    sub_levels : int
+        Depth of the subdivision for ``"mean"``.
+    constituents : sequence of str, optional
+        Passed to the FES reader.
+    fill : {"nearest", None}
+        Water leaves without constants (a river leaf beyond the model mesh) take
+        them along the water from the leaves that have some:
+        ``healpix_analyse.interpolate_along_water`` on the complex constants
+        (amplitude and unwrapped phase).  ``None`` leaves NaN.
+
+    Returns
+    -------
+    xarray.Dataset
+        As ``harmonic_constants_dataset`` with a ``zuniq`` coordinate (so
+        ``predict_tide`` and the likelihoods work on it) and the coordinate
+        ``tide_filled`` (bool).  A leaf has constants only if all constituents are
+        finite; land leaves are NaN.
+    """
+    from pangeo_fish import tide_healpix as th
+
+    if method not in ("center", "mean"):
+        raise ValueError(f"method must be 'center' or 'mean', got {method!r}")
+    leaves = _as_leaves(grid)
+    levels = leaves.levels
+    names = None
+    parts = {}
+    for lev in np.unique(levels):
+        sel = np.flatnonzero(levels == lev)
+        k = int(sub_levels) if method == "mean" else 0
+        nested = leaves.ids[sel].astype("uint64")
+        fine = (nested[:, None] << np.uint64(2 * k)) + np.arange(4**k, dtype="uint64")[
+            None
+        ]
+        da = th.make_cell_ids(fine.ravel(), int(lev) + k, leaves.ellipsoid)
+        values, names = _evaluate(source, da, constituents)
+        values = values.reshape(values.shape[0], sel.size, 4**k)
+        finite = np.isfinite(values.real) & np.isfinite(values.imag)
+        count = finite.sum(-1)
+        total = np.where(finite, values, 0.0).sum(-1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean = np.where(
+                count > 0, total / np.maximum(count, 1), np.nan + 1j * np.nan
+            )
+        parts[lev] = (sel, mean)
+    constants = np.full((len(names), len(leaves)), np.nan + 1j * np.nan)
+    for sel, mean in parts.values():
+        constants[:, sel] = mean
+    constants[:, leaves.blocked] = np.nan + 1j * np.nan
+    have = np.isfinite(constants.real).all(0) & np.isfinite(constants.imag).all(0)
+    filled = np.zeros(len(leaves), dtype=bool)
+    if fill == "nearest" and (~leaves.blocked & ~have).any():
+        spread = np.stack(
+            [
+                _spread(leaves, np.where(have, row, 0.0), have & ~leaves.blocked)
+                for row in constants
+            ]
+        )
+        ok = np.isfinite(spread.real).all(0) & np.isfinite(spread.imag).all(0)
+        filled = ~leaves.blocked & ~have & ok
+        constants[:, filled] = spread[:, filled]
+    elif fill not in ("nearest", None):
+        raise ValueError(f"fill must be 'nearest' or None, got {fill!r}")
+    ids = th.make_leaf_ids(leaves.zuniq, leaves.ellipsoid)
+    ds = th.harmonic_constants_dataset(
+        constants,
+        names,
+        ids,
+        attrs={
+            "leaf_method": method,
+            "leaf_sub_levels": int(sub_levels),
+            "leaf_fill": str(fill),
+        },
+    )
+    return ds.assign_coords(tide_filled=(CELLS, filled))
