@@ -21,6 +21,7 @@ so that merging them with an emission never makes them likelihood terms.
 
 from __future__ import annotations
 
+import collections
 import warnings
 
 import numpy as np
@@ -866,7 +867,10 @@ def _station_array(values, names):
         values = xr.DataArray(
             values.to_numpy(),
             dims=("time", "station"),
-            coords={"time": values.index.to_numpy(), "station": values.columns.astype(str)},
+            coords={
+                "time": values.index.to_numpy(),
+                "station": values.columns.astype(str).to_numpy(),
+            },
         )
     if not isinstance(values, xr.DataArray) or "station" not in values.dims:
         raise ValueError(
@@ -907,6 +911,9 @@ def _spread_known(leaves, slots, values):
         blocked=leaves.blocked,
         ellipsoid=leaves.ellipsoid,
     )
+
+
+_WEIGHT_CACHE = 32  # station patterns whose weight matrix is kept (LRU)
 
 
 def station_values_on_leaves(values, stations, grid, *, max_distance_m, region=None):
@@ -972,7 +979,7 @@ def station_values_on_leaves(values, stations, grid, *, max_distance_m, region=N
     flat = data.reshape(data.shape[0], n_rows)  # (kept stations, rows)
     out = np.full((flat.shape[1], len(leaves)), np.nan, dtype=complex if complex_ else float)
     used = np.zeros(flat.shape[1], dtype=int)
-    cache = {}
+    cache = collections.OrderedDict()  # station patterns -> weights, bounded
     for r in range(flat.shape[1]):
         col = flat[:, r]
         ok = np.isfinite(col.real) & np.isfinite(col.imag) if complex_ else np.isfinite(col)
@@ -990,12 +997,16 @@ def station_values_on_leaves(values, stations, grid, *, max_distance_m, region=N
             out[r] = _spread_known(leaves, known, vals)
         else:
             key = known.tobytes()
-            if key not in cache:
+            if key in cache:
+                cache.move_to_end(key)
+            else:
                 cache[key] = _weights(leaves, known, leaves.ellipsoid)
+                if len(cache) > _WEIGHT_CACHE:
+                    cache.popitem(last=False)
             with np.errstate(invalid="ignore"):
+                # leaves that no station reaches are NaN in every column of the
+                # matrix, hence NaN here
                 out[r] = cache[key] @ vals
-                # leaves that no station reaches are NaN in every column of the matrix
-                out[r][np.isnan(cache[key]).any(axis=1)] = np.nan
     out[:, leaves.blocked] = np.nan
     if region is not None:
         region = np.asarray(region)
@@ -1047,8 +1058,8 @@ def station_temperature_diff(station_field, tag):
     observations of that step of ``tag temperature - model temperature`` at the model
     level nearest the tag depth.  This does the same with the station field of
     :func:`station_values_on_leaves` (a temperature on leaves, with ``time``): the
-    observations are grouped by the windows around each step (edges halfway between
-    steps), and a step without observation is NaN.  A river gauge measures one
+    observations are grouped as ``compute_diff`` does (windows halfway between the
+    steps, right-closed: ``(edge_i, edge_i+1]``), and a step without observation is NaN.  A river gauge measures one
     temperature (near the surface): **the tag depth is ignored**, i.e. the river is
     assumed mixed over the depth a tag can reach there.  The sign is the one of
     ``diff_z`` (tag minus model), so the result can replace the model diff on river leaves.
@@ -1070,20 +1081,22 @@ def station_temperature_diff(station_field, tag):
     step = station_field["time"].values
     if step.size < 2:
         raise ValueError("station_field needs at least two time steps")
-    mid = step[:-1] + (step[1:] - step[:-1]) / 2
-    edges = np.concatenate([[step[0] - (mid[0] - step[0])], mid, [step[-1] + (step[-1] - mid[-1])]])
-    tt = tag["time"].values
-    temp = np.asarray(tag["temperature"].values, dtype="float64")
-    ok = np.isfinite(temp) & (tt >= edges[0]) & (tt < edges[-1])
-    bin_ = np.searchsorted(edges, tt[ok], side="right") - 1
-    total = np.bincount(bin_, weights=temp[ok], minlength=step.size)
-    count = np.bincount(bin_, minlength=step.size)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        tag_mean = xr.DataArray(
-            np.where(count > 0, total / np.maximum(count, 1), np.nan),
-            dims="time",
-            coords={"time": step},
-        )
+    from pangeo_fish.cf import bounds_to_bins
+    from pangeo_fish.tags import reshape_by_bins
+
+    # the windows and the grouping of compute_diff: cf bounds halfway between the
+    # steps, intervals (edge_i, edge_i+1], the first one including its lower edge
+    bins = (
+        xr.Dataset(coords={"time": step})
+        .cf.add_bounds(["time"], output_dim="bounds")
+        .pipe(bounds_to_bins, bounds_dim="bounds")
+        .get("time_bins")
+    )
+    temp = tag["temperature"].astype("float64")
+    log = xr.Dataset({"temperature": temp.where(np.isfinite(temp))})
+    reshaped = reshape_by_bins(log, dim="time", bins=bins, other_dim="obs")
+    tag_mean = reshaped["temperature"].mean("obs", skipna=True)
+    tag_mean = xr.DataArray(tag_mean.values, dims="time", coords={"time": step})
     out = (tag_mean - station_field.drop_vars("n_stations", errors="ignore")).rename("diff")
     return out.transpose(*station_field.dims).assign_attrs(
         station_field.attrs | {"diff_convention": "tag minus station (as diff_z)"}
@@ -1148,8 +1161,11 @@ def combine_station_and_model(station_field, model_diff_field, where):
     station = station.assign_coords({CELLS: model[CELLS]}) if CELLS in model.coords else station
     if "zuniq" in station.coords and "zuniq" in model.coords:
         station = station.drop_vars("zuniq")
-    out = xr.where(w, station.transpose(*model.dims), model, keep_attrs=True)
-    out = out.transpose(*model.dims)
+    out = xr.where(w, station.transpose(*model.dims), model, keep_attrs=False)
+    out = out.transpose(*model.dims).assign_attrs(
+        dict(model_diff_field.attrs)
+        | {"diff_convention": "tag minus expected temperature (model or station, see diff_source)"}
+    )
     return out.assign_coords(diff_source=(CELLS, where.astype("int8")))
 
 
