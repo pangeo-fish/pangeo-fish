@@ -5,6 +5,8 @@ to the east).  The references are numpy sums over the source cells, never the li
 functions.  Nothing needs the network.
 """
 
+import warnings
+
 import healpix_geo.nested
 import healpix_geo.zuniq
 import numpy as np
@@ -632,3 +634,30 @@ def test_gebco_network_error_propagates(grid, monkeypatch):
     with pytest.raises(ValueError, match="no GEBCO tile"):
         with pytest.warns(UserWarning, match="not opened"):
             li.open_gebco_depth(grid, source_level=SOURCE_LEVEL, base_url="http://x")
+
+
+def test_diff_valid_dataarray_goes_through_the_shape_check(model, grid):
+    small = model.isel(time=slice(0, 2))
+    bad = xr.DataArray(np.ones((3, small.sizes["cells"]), bool), dims=("time", "cells"))
+    with pytest.raises(ValueError, match="valid must be"):
+        li.diff_on_leaves(small, grid, max_distance_m=30e3, valid=bad, time_chunk=1)
+
+
+def test_gebco_tile_without_cell_ids_is_an_error_not_a_warning(tmp_path, depth, grid):
+    ids = depth["cell_ids"].values
+    tile_of = ids >> (2 * (SOURCE_LEVEL - 3))
+    tiles = np.unique(tile_of)
+    for k, tile in enumerate(tiles):
+        sel = tile_of == tile
+        data = {"sea_depth": ("cells", np.ones(sel.sum()))}
+        coords = {} if k == 0 else {"cell_ids": ("cells", ids[sel])}
+        xr.Dataset(data, coords=coords).to_zarr(
+            tmp_path / f"gebco-2024_L3_C{tile}.zarr",
+            group=f"gebco/{SOURCE_LEVEL}",
+            zarr_format=3,
+            consolidated=True,
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(li.TileSchemaError, match="cell_ids"):
+            li.open_gebco_depth(grid, source_level=SOURCE_LEVEL, base_url=str(tmp_path))

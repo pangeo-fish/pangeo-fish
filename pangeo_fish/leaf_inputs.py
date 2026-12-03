@@ -253,11 +253,16 @@ def gebco_tiles(grid, *, source_level=13, tile_level=3):
     return {int(t): ids[tiles == t] for t in np.unique(tiles)}
 
 
-try:
-    from zarr.errors import GroupNotFoundError as _GroupNotFound
-except ImportError:  # pragma: no cover
-    _GroupNotFound = KeyError
-_MISSING_TILE = (FileNotFoundError, KeyError, _GroupNotFound)
+_MISSING_TILE = (FileNotFoundError,)
+for _name in ("GroupNotFoundError", "NodeNotFoundError"):
+    try:
+        _MISSING_TILE += (getattr(__import__("zarr.errors", fromlist=[_name]), _name),)
+    except (ImportError, AttributeError):  # pragma: no cover
+        pass
+
+
+class TileSchemaError(ValueError):
+    """A tile or group exists but does not have the expected layout."""
 
 
 def _open_group(url, group, storage_options):
@@ -276,9 +281,8 @@ def _open_group(url, group, storage_options):
     if ds is None or "cell_ids" not in ds.variables:
         ds = xr.open_zarr(url, consolidated=False, **kwargs)
     if "cell_ids" not in ds.variables:
-        raise KeyError(
-            f"{url} group {group!r} has no 'cell_ids', with or without consolidated"
-            " metadata"
+        raise TileSchemaError(
+            f"{url} group {group!r} has no 'cell_ids', with or without consolidated metadata"
         )
     return ds
 
@@ -364,13 +368,20 @@ def _arrange_valid(valid, diff, arranged):
         return None
     if isinstance(valid, xr.DataArray):
         if valid.ndim > 1:
+            if set(valid.dims) != set(arranged.dims):
+                raise ValueError(
+                    "valid must be (cells,) or have the dimensions of diff"
+                )
             valid = valid.transpose(*arranged.dims)
-        return np.asarray(valid.values, dtype=bool)
-    valid = np.asarray(valid, dtype=bool)
-    if valid.ndim > 1:
-        if valid.ndim != diff.ndim:
-            raise ValueError("valid must be (cells,) or have the dimensions of diff")
-        valid = valid.transpose([diff.dims.index(d) for d in arranged.dims])
+        valid = np.asarray(valid.values, dtype=bool)
+    else:
+        valid = np.asarray(valid, dtype=bool)
+        if valid.ndim > 1:
+            if valid.ndim != diff.ndim:
+                raise ValueError(
+                    "valid must be (cells,) or have the dimensions of diff"
+                )
+            valid = valid.transpose([diff.dims.index(d) for d in arranged.dims])
     if valid.ndim <= 1:
         if valid.shape != (arranged.shape[-1],):
             raise ValueError(
@@ -379,8 +390,7 @@ def _arrange_valid(valid, diff, arranged):
             )
     elif valid.shape != arranged.shape:
         raise ValueError(
-            f"valid must be (cells,) or the shape of diff {arranged.shape}, got"
-            f" {valid.shape}"
+            f"valid must be (cells,) or the shape of diff {arranged.shape}, got {valid.shape}"
         )
     return valid
 
@@ -519,7 +529,9 @@ def diff_on_leaves(
         leaf_rule=(
             rule
             if rule == "nearest"
-            else f"parent+{fallback}" if fallback else "parent"
+            else f"parent+{fallback}"
+            if fallback
+            else "parent"
         ),
         max_distance_m=float(max_distance_m),
         n_water_leaves_without_value=int(missing.sum()),
@@ -621,9 +633,9 @@ def tide_constants_on_leaves(
         sel = np.flatnonzero(levels == lev)
         k = int(sub_levels) if method == "mean" else 0
         nested = leaves.ids[sel].astype("uint64")
-        fine = (nested[:, None] << np.uint64(2 * k)) + np.arange(
-            4**k, dtype="uint64"
-        )[None]
+        fine = (nested[:, None] << np.uint64(2 * k)) + np.arange(4**k, dtype="uint64")[
+            None
+        ]
         da = th.make_cell_ids(fine.ravel(), int(lev) + k, leaves.ellipsoid)
         values, names = _evaluate(source, da, constituents)
         values = values.reshape(values.shape[0], sel.size, 4**k)
