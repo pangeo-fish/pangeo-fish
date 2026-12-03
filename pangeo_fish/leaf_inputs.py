@@ -260,12 +260,19 @@ def _open_group(url, group, storage_options):
     metadata: without it the group opens empty.
     """
     kwargs = dict(group=group, chunks={}, storage_options=storage_options)
+    # network errors (OSError) propagate: a fallback would hide them behind an
+    # empty group
     try:
         ds = xr.open_zarr(url, consolidated=True, **kwargs)
-    except (KeyError, ValueError, OSError):
+    except (KeyError, ValueError):
         ds = None
     if ds is None or "cell_ids" not in ds.variables:
         ds = xr.open_zarr(url, consolidated=False, **kwargs)
+    if "cell_ids" not in ds.variables:
+        raise KeyError(
+            f"{url} group {group!r} has no 'cell_ids', with or without consolidated"
+            " metadata"
+        )
     return ds
 
 
