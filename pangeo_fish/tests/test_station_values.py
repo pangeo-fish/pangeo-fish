@@ -4,7 +4,6 @@ Same synthetic leaf set as ``test_leaf_inputs`` (a sea, a 220 m wide river to th
 Nothing needs the network.
 """
 
-
 import numpy as np
 import pandas as pd
 import pyproj
@@ -15,7 +14,14 @@ from pangeo_fish import leaf_inputs as li
 from pangeo_fish import tide_healpix as th
 from pangeo_fish.leaf_grid import build_leaf_set
 from pangeo_fish.mixed import read_leaf_set
-from pangeo_fish.tests.test_leaf_grid import LAKE, OPTIONS, RELEASE, RIVER, SEA, depth_values
+from pangeo_fish.tests.test_leaf_grid import (
+    LAKE,
+    OPTIONS,
+    RELEASE,
+    RIVER,
+    SEA,
+    depth_values,
+)
 from pangeo_fish.tests.test_leaf_inputs import field_on, river_leaves  # noqa: F401
 
 WGS84 = pyproj.Geod(ellps="WGS84")
@@ -42,14 +48,20 @@ def river(leaves):
 
 
 def stations_at(river, leaves, positions, extra=None):
-    rows = [(f"s{i}", leaves.lon[river[p]], leaves.lat[river[p]]) for i, p in enumerate(positions)]
+    rows = [
+        (f"s{i}", leaves.lon[river[p]], leaves.lat[river[p]])
+        for i, p in enumerate(positions)
+    ]
     return pd.DataFrame(rows + list(extra or []), columns=["name", "lon", "lat"])
 
 
 def along(leaves, path):
     """Cumulative geodesic length (m) along a list of leaf positions."""
     seg = WGS84.inv(
-        leaves.lon[path][:-1], leaves.lat[path][:-1], leaves.lon[path][1:], leaves.lat[path][1:]
+        leaves.lon[path][:-1],
+        leaves.lat[path][:-1],
+        leaves.lon[path][1:],
+        leaves.lat[path][1:],
     )[2]
     return np.concatenate([[0.0], np.cumsum(seg)])
 
@@ -70,10 +82,14 @@ def test_river_is_linear_in_length_between_two_stations(grid, leaves, river):
     assert out.attrs["stations_used"] == ["s0", "s1"]
 
 
-def test_station_on_land_moves_to_the_nearest_water_leaf_within_the_distance(grid, leaves, river):
+def test_station_on_land_moves_to_the_nearest_water_leaf_within_the_distance(
+    grid, leaves, river
+):
     land = np.flatnonzero(leaves.blocked)
     k = land[np.argmin(np.hypot(leaves.lon[land] - 3.3, leaves.lat[land] - 51.2999))]
-    st = pd.DataFrame({"name": ["hill"], "lon": [leaves.lon[k]], "lat": [leaves.lat[k]]})
+    st = pd.DataFrame(
+        {"name": ["hill"], "lon": [leaves.lon[k]], "lat": [leaves.lat[k]]}
+    )
     got = li.stations_to_leaves(st, grid, max_distance_m=20_000)
     leaf = int(got["leaf"].iloc[0])
     assert not leaves.blocked[leaf]
@@ -98,7 +114,9 @@ def test_a_station_beyond_the_distance_is_dropped_with_a_warning(grid, leaves, r
         got = li.stations_to_leaves(st, grid, max_distance_m=100.0)
     assert got.loc["far", "leaf"] == -1 and got.loc["far", "distance_m"] > 100.0
     assert (got.drop("far")["leaf"] >= 0).all()
-    vals = xr.DataArray([1.0, 3.0, 99.0], dims="station", coords={"station": st["name"]})
+    vals = xr.DataArray(
+        [1.0, 3.0, 99.0], dims="station", coords={"station": st["name"]}
+    )
     with pytest.warns(RuntimeWarning, match="far"):
         out = li.station_values_on_leaves(vals, st, grid, max_distance_m=100.0)
     assert out.attrs["stations_dropped"] == ["far"]
@@ -186,7 +204,9 @@ def test_station_temperature_diff_follows_the_diff_z_convention(grid, leaves, ri
     tag_t = pd.to_datetime(
         ["2024-01-01 00:10", "2024-01-01 00:20", "2024-01-01 02:00", "2024-01-01 03:00"]
     )
-    tag = xr.Dataset({"temperature": ("time", [14.0, 16.0, 11.0, np.nan])}, coords={"time": tag_t})
+    tag = xr.Dataset(
+        {"temperature": ("time", [14.0, 16.0, 11.0, np.nan])}, coords={"time": tag_t}
+    )
     d = li.station_temperature_diff(field, tag)
     # tag minus station: step 0 = mean(14, 16) - 12, step 2 = 11 - 12, no observation -> NaN
     assert d.dims == ("time", "cells")
@@ -207,10 +227,14 @@ def test_combine_station_and_model_uses_the_mask(grid, leaves, river):
     with pytest.raises(ValueError):
         li.combine_station_and_model(st, mo, where.astype(int))
     st_nan = st.copy()
-    st_nan[:, 0] = np.nan  # a river leaf without value stays NaN, never falls back silently
+    st_nan[:, 0] = (
+        np.nan
+    )  # a river leaf without value stays NaN, never falls back silently
     first = np.flatnonzero(where)[0]
     st_nan[:, first] = np.nan
-    assert np.isnan(li.combine_station_and_model(st_nan, mo, where).values[:, first]).all()
+    assert np.isnan(
+        li.combine_station_and_model(st_nan, mo, where).values[:, first]
+    ).all()
 
 
 def test_tide_gauges_on_river_fes_at_sea(grid, leaves, river):
@@ -227,7 +251,9 @@ def test_tide_gauges_on_river_fes_at_sea(grid, leaves, river):
         coords={"station": ["s0", "s1"], "constituent": ["M2"]},
     )
     where = river_leaves(leaves)
-    out = li.tide_constants_with_gauges(base, g, st, grid, where=where, max_distance_m=1.0)
+    out = li.tide_constants_with_gauges(
+        base, g, st, grid, where=where, max_distance_m=1.0
+    )
     c = th.as_complex(out).values[0]
     np.testing.assert_allclose(c[~where & ~leaves.blocked], fes[0, 0])
     np.testing.assert_allclose(c[river[2]], g.values[0, 0])
@@ -239,5 +265,10 @@ def test_tide_gauges_on_river_fes_at_sea(grid, leaves, river):
     assert "tide_filled" in out.coords and "zuniq" in out.coords
     with pytest.raises(ValueError, match="constituents"):
         li.tide_constants_with_gauges(
-            base, g.assign_coords(constituent=["S2"]), st, grid, where=where, max_distance_m=1.0
+            base,
+            g.assign_coords(constituent=["S2"]),
+            st,
+            grid,
+            where=where,
+            max_distance_m=1.0,
         )
