@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from pangeo_fish.dggs import canonical_ellipsoid
 from pangeo_fish.mixed import LeafSet, read_leaf_set
 
 CELLS = "cells"
@@ -170,19 +171,50 @@ def _nested_ids(ids, level, *attr_sources, name="field"):
     raise ValueError(f"{name} cells must be NESTED or RING indexed, got indexing_scheme={scheme!r}")
 
 
-def _healpix_field(field, level, name):
+def _recorded_ellipsoid(*attr_sources):
+    """The ellipsoid the first attribute mapping records (``ellipsoid`` or
+    ``dggs.ellipsoid``, as in the GEBCO tiles), or ``None``."""
+    for attrs in attr_sources:
+        if attrs.get("ellipsoid") is not None:
+            return attrs["ellipsoid"]
+        dggs = attrs.get("dggs")
+        if hasattr(dggs, "get") and dggs.get("ellipsoid") is not None:
+            return dggs["ellipsoid"]
+    return None
+
+
+def _check_ellipsoid(leaves, name, *attr_sources, stacklevel=4):
+    """Raise ``ValueError`` when the input is on another ellipsoid than the leaf set.
+
+    An input that records no ellipsoid is read as WGS84 (the package rule, with
+    :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`).
+    """
+    from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
+
+    got = resolve_ellipsoid(_recorded_ellipsoid(*attr_sources), stacklevel=stacklevel)
+    expected = canonical_ellipsoid(leaves.ellipsoid)
+    if got != expected:
+        raise ValueError(
+            f"{name} is on the ellipsoid {got!r} but the leaf set is on {expected!r}: the"
+            " same cell id is a different place (about 14 km apart in latitude);"
+            " regrid the input on the leaf set ellipsoid"
+        )
+
+
+def _healpix_field(field, level, name, leaves):
     """Values, NESTED ids and level of a one-dimensional HEALPix field."""
     if field.ndim != 1:
         raise ValueError(f"{name} must be one-dimensional on HEALPix cells, got {field.dims}")
-    key = "cell_ids" if "cell_ids" in field.coords else field.dims[0]
+    if "cell_ids" not in field.coords:
+        raise ValueError(f"{name} needs the coordinate 'cell_ids' (HEALPix cell ids)")
+    key = "cell_ids"
     if level is None:
-        level = field.coords[key].attrs.get("level") if key in field.coords else None
+        level = field.coords[key].attrs.get("level")
     if level is None:
         raise ValueError(f"{name} needs level= (or a 'level' attribute on cell_ids)")
+    _check_ellipsoid(leaves, name, field[key].attrs, field.attrs)
     ids = np.asarray(field[key].values).astype("int64")
-    ids = _nested_ids(
-        ids, level, field[key].attrs if key in field.coords else {}, field.attrs, name=name
-    )
+    ids = _nested_ids(ids, level, field[key].attrs, field.attrs, name=name)
     return np.asarray(field.values), ids, int(level)
 
 
@@ -230,7 +262,7 @@ def depth_on_leaves(
         ``depth_<name>`` and ``depth_filled``.  Use ``grid.assign_coords(result.coords)``.
     """
     leaves = _as_leaves(grid)
-    values, ids, level = _healpix_field(depth, depth_level, "depth")
+    values, ids, level = _healpix_field(depth, depth_level, "depth", leaves)
     values = values.astype("float64")
     valid = np.isfinite(values) & (values > land_depth)
     stats = _ha().aggregate_to_leaves(
@@ -338,9 +370,13 @@ def open_gebco_depth(
     Returns
     -------
     xarray.DataArray
-        ``variable`` on ``cells`` with the coordinate ``cell_ids`` (attribute
-        ``level``), ready for :func:`depth_on_leaves`.
+        ``variable`` on ``cells`` with the coordinate ``cell_ids`` (attributes
+        ``level``, ``indexing_scheme`` and ``ellipsoid``), ready for
+        :func:`depth_on_leaves`.  The tiles record their ellipsoid (``dggs.ellipsoid``,
+        WGS84 for the real ones); one that differs from the leaf set's raises
+        ``ValueError``.
     """
+    leaves = _as_leaves(grid)
     pieces = []
     for tile, ids in gebco_tiles(grid, source_level=source_level, tile_level=tile_level).items():
         url = f"{base_url}/gebco-2024_L{tile_level}_C{tile}.zarr"
@@ -356,6 +392,13 @@ def open_gebco_depth(
                 stacklevel=2,
             )
             continue
+        _check_ellipsoid(
+            leaves,
+            f"GEBCO tile {tile}",
+            ds["cell_ids"].attrs,
+            ds[variable].attrs,
+            ds.attrs,
+        )
         cell_ids = np.asarray(ds["cell_ids"].values).astype("int64")
         pos = pd.Index(cell_ids).get_indexer(ids)
         pos = pos[pos >= 0]
@@ -365,12 +408,17 @@ def open_gebco_depth(
             dims=CELLS,
             coords={"cell_ids": (CELLS, cell_ids[pos], {"level": source_level})},
             name=variable,
+            attrs={"positive": "down", "units": "m"} if variable == "sea_depth" else {},
         )
         pieces.append(piece)
     if not pieces:
         raise ValueError("no GEBCO tile opened for these leaves")
     out = xr.concat(pieces, dim=CELLS)
-    out["cell_ids"].attrs["level"] = source_level
+    out["cell_ids"].attrs.update(
+        level=source_level,
+        indexing_scheme="nested",
+        ellipsoid=canonical_ellipsoid(leaves.ellipsoid),
+    )
     return out
 
 
@@ -384,6 +432,15 @@ def _arrange_valid(valid, diff, arranged):
     if valid is None:
         return None
     if isinstance(valid, xr.DataArray):
+        if CELLS in valid.dims and "cell_ids" in valid.coords and "cell_ids" in arranged.coords:
+            pos = pd.Index(np.asarray(valid["cell_ids"].values).astype("int64")).get_indexer(
+                np.asarray(arranged["cell_ids"].values).astype("int64")
+            )
+            if (pos < 0).any():
+                raise ValueError(
+                    f"valid has no value for {int((pos < 0).sum())} cells of diff (by cell_ids)"
+                )
+            valid = valid.isel({CELLS: pos})
         if valid.ndim > 1:
             if set(valid.dims) != set(arranged.dims):
                 raise ValueError("valid must be (cells,) or have the dimensions of diff")
@@ -445,7 +502,9 @@ def diff_on_leaves(
         With ``rule="parent"``: a leaf with no usable cell at an index takes the
         nearest usable cell centre at that index, within ``max_distance_m``.
     valid : array of bool, optional
-        Usable cells, ``(cells,)`` or the shape of ``diff``.
+        Usable cells, ``(cells,)`` or the shape of ``diff``.  A DataArray with a
+        ``cell_ids`` coordinate is aligned to ``diff`` by cell id (a cell of ``diff``
+        it lacks is an error); otherwise it goes by position.
     return_distance : bool
         Also return the distance in metres of the cell each value came from (0 for
         the leaf's own cells), same shape as the result.
@@ -464,7 +523,10 @@ def diff_on_leaves(
         attributes kept (plus ``leaf_rule`` and ``max_distance_m``).  Land (blocked)
         leaves are NaN.  Water leaves that are NaN at some index are counted in the
         attribute ``n_water_leaves_without_value`` and reported with a
-        ``RuntimeWarning``; they are never filled silently.
+        ``RuntimeWarning``; they are never filled silently.  Steps where ``diff`` is
+        NaN everywhere (no observation) are not counted.  The result is allocated
+        eagerly, ``time x leaves`` float64 (plus the same for ``return_distance``):
+        ``time_chunk`` bounds the working memory, not the size of the result.
     """
     leaves = _as_leaves(grid)
     if time_chunk is not None and (
@@ -493,6 +555,7 @@ def diff_on_leaves(
         diff.attrs,
         name="diff",
     )
+    _check_ellipsoid(leaves, "diff", diff[key].attrs, diff.attrs)
     valid = _arrange_valid(valid, diff, arranged)
     axis = lead.index("time") if "time" in lead else None
     n_axis = arranged.shape[axis] if axis is not None else 1
@@ -537,7 +600,8 @@ def diff_on_leaves(
             out_d[has] = np.asarray(res.distance_m, dtype="float64")
         out_v[:, leaves.blocked] = np.nan
         out_d[:, leaves.blocked] = np.nan
-        missing |= ~leaves.blocked & np.isnan(out_v).any(axis=0)
+        if has.any():  # only the steps the tag has evidence for
+            missing |= ~leaves.blocked & np.isnan(out_v[has]).any(axis=0)
         values[index] = out_v.reshape(*block.shape[:-1], len(leaves))
         if dist is not None:
             dist[index] = out_d.reshape(values[index].shape)
@@ -567,6 +631,25 @@ def diff_on_leaves(
 # ----------------------------------------------------------------------------
 
 
+def _align_constants(da, cell_ids):
+    """``da`` as (constituent, cells) in the order of ``cell_ids``, aligned by id."""
+    if set(da.dims) != {"constituent", CELLS}:
+        raise ValueError(f"a tide source must return (constituent, cells) constants, got {da.dims}")
+    da = da.transpose("constituent", CELLS)
+    key = next((k for k in ("cell_ids", "zuniq") if k in da.coords), None)
+    if key is None:
+        if da.sizes[CELLS] != len(cell_ids):
+            raise ValueError(
+                f"a tide source returned {da.sizes[CELLS]} cells for {len(cell_ids)} asked"
+            )
+        return da
+    got = np.asarray(da[key].values).astype("uint64")
+    pos = pd.Index(got).get_indexer(np.asarray(cell_ids.values).astype("uint64"))
+    if (pos < 0).any():
+        raise ValueError(f"a tide source returned no constants for {int((pos < 0).sum())} cells")
+    return da.isel({CELLS: pos})
+
+
 def _evaluate(source, cell_ids, constituents):
     """Complex constants (constituent, cells) of ``source`` at nested ``cell_ids``."""
     from pangeo_fish import tide_healpix as th
@@ -577,7 +660,10 @@ def _evaluate(source, cell_ids, constituents):
         ds = th.constants_to_healpix(source, cell_ids)
     else:
         ds = th.fes2022b_constants_to_healpix(source, cell_ids, constituents)
-    return np.asarray(th.as_complex(ds).values), [str(c) for c in ds["constituent"].values]
+    da = th.as_complex(ds)
+    if callable(source):
+        da = _align_constants(da, cell_ids)
+    return np.asarray(da.values), [str(c) for c in da["constituent"].values]
 
 
 def tide_constants_on_leaves(
