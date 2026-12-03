@@ -26,9 +26,7 @@ class TestHealpix:
                 },
             ),
             (
-                xr.Dataset(
-                    coords={"cell_ids": ("cells", np.arange(0 * 4**3, 2 * 4**3))}
-                ),
+                xr.Dataset(coords={"cell_ids": ("cells", np.arange(0 * 4**3, 2 * 4**3))}),
                 {
                     "grid_name": "healpix",
                     "resolution": 3,
@@ -49,9 +47,7 @@ class TestHealpix:
     def test_normal_at(self, grid, grid_info, pos, sigma):
         grid_ = grid.dggs.decode(grid_info=grid_info)
 
-        pdf = distributions.healpix.normal_at(grid_, pos, sigma).dggs.decode(
-            grid_info=grid_info
-        )
+        pdf = distributions.healpix.normal_at(grid_, pos, sigma).dggs.decode(grid_info=grid_info)
 
         center = pdf.dggs.cell_centers().reset_coords().weighted(pdf.fillna(0)).mean()
         print(center)
@@ -85,20 +81,36 @@ class TestHealpixEllipsoid:
         from pangeo_fish.dggs import MissingEllipsoidWarning
 
         with pytest.warns(MissingEllipsoidWarning, match="not recorded"):
-            actual = distributions.healpix._geodesic_distances(
-                self._grid(None), self.POS
-            )
-        expected = distributions.healpix._geodesic_distances(
-            self._grid("WGS84"), self.POS
-        )
+            actual = distributions.healpix._geodesic_distances(self._grid(None), self.POS)
+        expected = distributions.healpix._geodesic_distances(self._grid("WGS84"), self.POS)
         np.testing.assert_array_equal(actual.data, expected.data)
 
     def test_recorded_sphere_is_not_the_default(self):
-        sphere = distributions.healpix._geodesic_distances(
-            self._grid("sphere"), self.POS
-        )
+        sphere = distributions.healpix._geodesic_distances(self._grid("sphere"), self.POS)
         wgs84 = distributions.healpix._geodesic_distances(self._grid("WGS84"), self.POS)
         assert not np.array_equal(sphere.data, wgs84.data)
+
+    def test_distances_match_pyproj_wgs84(self):
+        """Pin the distance itself against an independent geodesic solver."""
+        pyproj = pytest.importorskip("pyproj")
+        grid = self._grid("WGS84")
+        distances = distributions.healpix._geodesic_distances(grid, self.POS)
+        centers = grid.dggs.cell_centers()
+        lon = np.asarray(centers["longitude"])
+        lat = np.asarray(centers["latitude"])
+        # the distances start from the centre of the cell containing POS
+        info = distributions.healpix._grid_info(grid)
+        containing = int(info.geographic2cell_ids(lon=40.0, lat=50.0).ravel()[0])
+        olon, olat = info.cell_ids2geographic(np.array([containing]))
+        idx = np.linspace(0, lon.size - 1, 20).astype(int)
+        _, _, expected = pyproj.Geod(ellps="WGS84").inv(
+            np.full(idx.size, float(olon[0])),
+            np.full(idx.size, float(olat[0])),
+            lon[idx],
+            lat[idx],
+        )
+        actual = np.squeeze(distances.data)[idx]
+        np.testing.assert_allclose(actual, expected, atol=0.05)
 
     def test_normal_at_warns_once(self):
         import warnings
@@ -140,9 +152,7 @@ class TestPositionWidthInKm:
         import healpix_geo.nested as hgn
 
         info = grid.dggs.grid_info
-        center = info.geographic2cell_ids(
-            lon=pos["longitude"].data, lat=pos["latitude"].data
-        )
+        center = info.geographic2cell_ids(lon=pos["longitude"].data, lat=pos["latitude"].data)
         distances = hgn.geodesic_distances(
             np.reshape(center, (1,)).astype(np.uint64),
             np.reshape(grid["cell_ids"].data, (1, -1)).astype(np.uint64),
