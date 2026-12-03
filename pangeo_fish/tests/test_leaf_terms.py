@@ -49,7 +49,13 @@ def depth_field(level):
     return xr.DataArray(
         depth_values(lon, lat),
         dims="cells",
-        coords={"cell_ids": ("cells", ids.astype("int64"), {"level": level, "ellipsoid": "WGS84"})},
+        coords={
+            "cell_ids": (
+                "cells",
+                ids.astype("int64"),
+                {"level": level, "ellipsoid": "WGS84"},
+            )
+        },
     )
 
 
@@ -663,13 +669,25 @@ def test_one_level_temperature_and_bathy_match_the_uniform_pipeline(flat):
     uni = (
         diff_leaf.rename(cells="cells")
         .drop_vars("zuniq")
-        .assign_coords(cell_ids=("cells", leaves.ids.astype("int64"), {"level": level, "ellipsoid": "WGS84"}))
+        .assign_coords(
+            cell_ids=(
+                "cells",
+                leaves.ids.astype("int64"),
+                {"level": level, "ellipsoid": "WGS84"},
+            )
+        )
     )
     pdf_u = normal(uni, mean=0, std=STD, dims=["cells"])
     bathy_u = (
         terms["pdf_bathy"]
         .drop_vars("zuniq")
-        .assign_coords(cell_ids=("cells", leaves.ids.astype("int64"), {"level": level, "ellipsoid": "WGS84"}))
+        .assign_coords(
+            cell_ids=(
+                "cells",
+                leaves.ids.astype("int64"),
+                {"level": level, "ellipsoid": "WGS84"},
+            )
+        )
     )
     ds_u = xr.Dataset(
         {"pdf": pdf_u, "pdf_bathy": bathy_u, "mask": ("cells", water)},
