@@ -16,9 +16,9 @@ def score(emission, predictors, predictor_indices, initial_probability, mask=Non
     predictor: Predictor
         Algorithm for predicting the next time step.
     initial_probability : array-like
-        The probability of the first hidden state
-    final_probability : array-like, optional
-        The probability of the last hidden state
+        The probability of the first hidden state. It is the filtered state at
+        step 0 as given: the first emission is multiplied in the score only (the
+        normalization of step 0), not in the state that is propagated.
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
 
@@ -156,6 +156,11 @@ def forward(emission, predictors, predictor_indices, initial_probability, mask=N
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
 
+    Notes
+    -----
+    ``initial_probability`` is state 0 as given; it is not multiplied by
+    ``emission[0]``.
+
     Returns
     -------
     forward_predictions : array-like
@@ -247,11 +252,27 @@ def forward_backward(
     predictor: Predictor
         Algorithm for predicting the next time step.
     initial_probability : array-like
-        The probability of the first hidden state
-    final_probability : array-like, optional
-        The probability of the last hidden state
+        The probability of the first hidden state. It is the state at step 0 as
+        given: the filter does NOT multiply it by ``emission[0]`` (the release
+        position is known). With a fixed sigma the smoothed states do not depend on
+        ``emission[0]`` at all, not even for a spread initial probability (a
+        normal around the release): ``emission[0]`` only enters the
+        normalisation of step 0 in the score, and a cell of the support of the
+        initial probability that ``emission[0]`` excludes is kept. The result
+        could differ only if ``emission[0]`` were multiplied into the initial
+        probability (and renormalised) before the smoothing.
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
+
+    Notes
+    -----
+    There is no end-constraint argument. A known final position enters through
+    the emission: ``pangeo_fish.pdf.combine_emission_pdf`` multiplies the
+    variable ``final`` into the last time step of the combined ``pdf``, so the
+    forward filter, the backward pass and the Viterbi decoder all see it, and
+    the last smoothed state equals the last forward state computed from that
+    ``pdf``, that is the forward state before ``final`` is applied, times
+    ``final``, normalised (``final`` is applied once).
 
     Returns
     -------

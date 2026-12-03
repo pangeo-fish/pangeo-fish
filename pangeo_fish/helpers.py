@@ -49,7 +49,6 @@ from pangeo_fish.hmm.optimize import EagerBoundsSearch
 from pangeo_fish.hmm.optimize.scipy import detect_segments, group_sigma_indices
 from pangeo_fish.hmm.prediction import (
     FFTGaussian1DHealpix,
-    Gaussian1DHealpix,
     GaussianHealpixAnalyse,
     GaussianMixedHealpixAnalyse,
     LargeGaussianHealpixAnalyse,
@@ -62,7 +61,13 @@ from pangeo_fish.io import (
     read_stations,
     save_html_hvplot,
 )
-from pangeo_fish.mixed import check_same_leaves, read_leaf_set
+from pangeo_fish.mixed import (
+    STUCK_LEAVING_MASS,
+    check_same_leaves,
+    leaf_area_km2,
+    read_leaf_set,
+    stuck_leaves,
+)
 from pangeo_fish.pdf import DEFAULT_EXCLUDE, combine_emission_pdf, normal
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
@@ -182,7 +187,6 @@ def _get_package_versions():
     packages = []
     for package in [
         "pangeo-fish",
-        "healpix-convolution",
         "healpix-analyse",
         "healpix-geo",
         "xdggs",
@@ -1788,8 +1792,8 @@ def estimate_refinement_costs(
 
     ``relative_cost`` is not a run time. For ``"LargeHealpixConv"`` the cost
     of one prediction is roughly proportional to the number of cells; with
-    ``"HealpixConv"`` the kernel also grows with the level (about 4× per level
-    for a fixed maximum speed). Data download, the number of optimiser
+    ``"HealpixAnalyseConv"`` the kernel also grows with the level (about 4× per
+    level for a fixed maximum speed). Data download, the number of optimiser
     iterations, plotting and hardware are not modelled.
     """
     n_steps = int(n_steps)
@@ -2333,6 +2337,12 @@ def normalize_pdf(
     return normalized, figure
 
 
+_HEALPIX_CONV_REMOVED = (
+    "HealpixConv (healpix-convolution) was removed; "
+    "use conv_method='HealpixAnalyseConv' (healpix-analyse)"
+)
+
+
 def _blocked_cells(ds: xr.Dataset):
     """Ids of the non-ocean cells (``mask`` is True over the ocean)."""
     if "mask" not in ds:
@@ -2343,7 +2353,6 @@ def _blocked_cells(ds: xr.Dataset):
 
 # conv_method values whose predictor uses numpy / scipy instead of PyTorch
 _CPU_ONLY_CONV_METHODS = (
-    "HealpixConv",
     "HealpixAnalyseConv",
     "HealpixAnalyseMixedConv",
 )
@@ -2426,20 +2435,7 @@ def _get_predictor_factory(
         if ellipsoid is None and "cell_ids" in ds.variables:
             ellipsoid = ds["cell_ids"].attrs.get("ellipsoid")
         if conv_method == "HealpixConv":
-            if truncate is None:
-                raise ValueError(
-                    "truncate must not be None when using HealpixConv on 'cells'"
-                )
-            predictor = curry(
-                Gaussian1DHealpix,
-                cell_ids=ds["cell_ids"].data,
-                grid_info=ds.dggs.grid_info,
-                truncate=truncate,
-                weights_threshold=1e-8,
-                pad_kwargs={"mode": "constant", "constant_value": 0},
-                optimize_convolution=True,
-                ellipsoid=ellipsoid,
-            )
+            raise ValueError(_HEALPIX_CONV_REMOVED)
         elif conv_method == "LargeHealpixConv":
             predictor = curry(
                 UpDownGaussian1DHealpix,
@@ -2513,7 +2509,7 @@ def _get_predictor_factory(
                 else ""
             )
             raise ValueError(
-                f'Unknown helper "{conv_method}". Expected "HealpixConv", "LargeHealpixConv", "FFTConv", "HealpixAnalyseConv", "HealpixAnalyseLargeConv" or "HealpixAnalyseMixedConv".'
+                f'Unknown helper "{conv_method}". Expected "LargeHealpixConv", "FFTConv", "HealpixAnalyseConv", "HealpixAnalyseLargeConv" or "HealpixAnalyseMixedConv".'
                 + hint
             )
     else:
@@ -2672,6 +2668,63 @@ def _check_emission_mass(ds: xr.Dataset, variable: str = "pdf") -> None:
 _FINAL_MAX_SIGMA_KM = 63.71
 
 
+def _stuck_leaves_by_sigma(kernels, sigmas, *, fixed, kinds, values=None):
+    """``stuck_leaves`` of the operator of every sigma of a mixed-grid fit.
+
+    ``sigmas`` is ``params["sigma"]`` (km per time step, one per predictor value);
+    ``values`` gives the predictor value of each sigma (default: 0, 1, ...), and
+    the entries of ``fixed`` (predictor values) were held fixed. The operators come
+    from the kernel cache of the fit (the sigmas of the last evaluations are still
+    in it). The sigma is passed as the same explicit km length the fit used.
+    Returns the dict recorded in ``params["stuck_leaves"]`` (keys are the
+    predictor values as strings) and emits ONE ``UserWarning`` that lists every
+    sigma with a stuck water leaf.
+    """
+    out = {}
+    lines = []
+    values = list(range(len(sigmas))) if values is None else [int(v) for v in values]
+    for k, sigma in zip(values, sigmas):
+        entry = stuck_leaves(
+            kernels, sigma_km=length_to_km(float(sigma), min_bare_km=0)
+        )
+        entry["fixed"] = k in fixed
+        name = kinds[k] if kinds is not None and 0 <= k < len(kinds) else None
+        if name is not None:
+            entry["behaviour"] = str(name)
+        out[str(k)] = entry
+        if entry["n_stuck"]:
+            label = f"sigma {entry['sigma_km']:.4g} km"
+            if len(sigmas) > 1:
+                label += f" (predictor value {k}" + (f", {name!r}" if name else "")
+                label += ", fixed)" if entry["fixed"] else ")"
+            lines.append(
+                f"{label}: {entry['n_stuck']} of {entry['n_water']} water leaves"
+                f" ({100 * entry['stuck_area_share']:.3g} % of the water area),"
+                f" by level {entry['stuck_by_level']}"
+            )
+    if lines:
+        warnings.warn(
+            "Stuck leaves: less than"
+            f" {100 * STUCK_LEAVING_MASS:g} % of the mass leaves them in one time"
+            " step, so the fish cannot get out of them in one step and, with"
+            " Gaussian weights, hardly in several. " + "; ".join(lines) + ". Use a"
+            " finer leaf set where the fish moves, or a larger sigma bound"
+            " (max_step_km does not help). See pangeo_fish.mixed.stuck_leaves.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return out
+
+
+def _sigma_predictor_values(ds, predictor_index, sigmas, sigma_indices):
+    """The predictor value of each fitted sigma (``None``: 0, 1, ... in order)."""
+    if predictor_index not in ds or sigma_indices is None:
+        return None
+    indices = np.asarray(ds[predictor_index].values)
+    values = [int(indices[idx[0]]) for idx in sigma_indices if len(idx)]
+    return values if len(values) == len(sigmas) else None
+
+
 def optimize_pdf(
     *,
     ds: xr.Dataset,
@@ -2732,7 +2785,6 @@ def optimize_pdf(
     conv_method : str, default "FFTConv"
         Define the convolution used by the predictor. It can be:
          -"LargeHealpixConv"=>"UpDownGaussian1DHealpix": convolution method based on working on upper cell size (Up) before going back to lower (Down); legacy conversion of sigma to radians,
-         -"HealpixConv"=>"Gaussian1DHealpix": Simple convolution, slow; legacy conversion of sigma to radians,\\
          -"FFTConv"=>"FFTGaussian1DHealpix": Default, very fast, multiplies in fft space then comes back to real space; legacy conversion of sigma to radians,
          -"HealpixAnalyseConv"=>"GaussianHealpixAnalyse": sparse operator from healpix-analyse (WGS84 only); sigma goes to the library in metres,
          -"HealpixAnalyseLargeConv"=>"LargeGaussianHealpixAnalyse": large sigma, LargeConv.from_gaussian (WGS84 only); sigma goes to the library in metres,
@@ -2753,6 +2805,8 @@ def optimize_pdf(
      max_step_km : float or pint.Quantity, optional
          Only for conv_method="HealpixAnalyseMixedConv": hard cap on the kernel
          radius per time step. The upper bound of every sigma is lowered to it.
+         It does not keep a small sigma from leaving the coarse water leaves
+         stuck (see the diagnostic ``params["stuck_leaves"]`` below).
      kernel_cache_size : int, optional
          Only for conv_method="HealpixAnalyseMixedConv": number of sigmas whose
          operators are kept. Default: the number of distinct sigmas, at least 3.
@@ -2760,8 +2814,8 @@ def optimize_pdf(
          Device that runs the convolution, e.g. ``"cuda"`` for a GPU (this needs
          the CUDA build of PyTorch). Only the PyTorch methods can use a GPU:
          ``"FFTConv"``, ``"LargeHealpixConv"`` and ``"HealpixAnalyseLargeConv"``.
-         ``"HealpixConv"`` and ``"HealpixAnalyseConv"`` run on the CPU only and
-         raise a ValueError for another device. The predictions are returned as
+         ``"HealpixAnalyseConv"`` runs on the CPU only and
+         raises a ValueError for another device. The predictions are returned as
          numpy arrays on the CPU whatever the device.
      final : bool, default: False
          If True, optimize sigma by matching the predicted final state to the
@@ -2862,6 +2916,18 @@ def optimize_pdf(
          sqrt(1 day / time step)``, a speed that does not depend on the time step).
          With ``multivariate=True``, the entry ``"optimizer"`` holds ``success``
          (whether the optimiser reached its tolerance), ``nfev`` and ``message``.
+         On a mixed-level grid, ``"stuck_leaves"`` has one entry per sigma
+         (predictor value as a string; fitted and fixed sigmas): the water leaves
+         that the operator of that sigma leaves in place, i.e. from which less
+         than ``pangeo_fish.mixed.STUCK_LEAVING_MASS`` (1 %) of the mass leaves in
+         one step: ``n_stuck`` and ``n_water``, ``stuck_by_level``,
+         ``stuck_area_share`` (of the water area), ``max_stuck_level``, ``fixed``.
+         A warning lists them. A sigma that is small compared to the coarse water
+         leaves leaves them stuck; the search range is not changed. The remedy is
+         a finer leaf set where the fish moves, or a larger sigma bound;
+         ``max_step_km`` does not help (see
+         :py:func:`pangeo_fish.mixed.stuck_leaves`, which checks a sigma before
+         the fit).
     """
     predictor_index = "predictor_index"
 
@@ -3039,6 +3105,7 @@ def optimize_pdf(
         **({"fixed_sigma": fixed_sigma} if fixed_sigma else {}),
     )
 
+    sigma_indices = None
     if final:
         optimized = optimizer.fit_final_pos(ds)
     elif multivariate and predictor_index in ds:
@@ -3078,7 +3145,15 @@ def optimize_pdf(
             "n_leaves": len(leaves),
             "n_blocked": int(leaves.blocked.sum()),
         }
-
+        params["stuck_leaves"] = _stuck_leaves_by_sigma(
+            _factory_kernels(predictor_factory),
+            params["sigma"],
+            fixed=fixed_sigma,
+            kinds=ds.attrs.get("predictor_kinds"),
+            values=_sigma_predictor_values(
+                ds, predictor_index, params["sigma"], sigma_indices
+            ),
+        )
     ds = _with_plain_limits(ds)
     ds = ds.assign_attrs(
         ds.attrs
@@ -3559,14 +3634,7 @@ def _build_estimator(
             projection=projection,
         )
     elif "Gaussian1DHealpix" in cls_name:
-        predictor_factory = _get_predictor_factory(
-            emission,
-            truncate=truncate,
-            conv_method="HealpixConv",
-            dims=["cells"],
-            ellipsoid=ellipsoid,
-            device=device,
-        )
+        raise ValueError(_HEALPIX_CONV_REMOVED)
     else:
         raise RuntimeError("Could not infer predictor's class from the `.json` file.")
 
@@ -3578,6 +3646,31 @@ def _build_estimator(
     return estimator, emission, params
 
 
+def _add_states_density(states, emission, estimator, ellipsoid):
+    """Add ``states_density`` (km-2): ``states`` over the area of its cell or leaf."""
+    if _is_mixed_grid(emission):
+        area_km2 = leaf_area_km2(_factory_kernels(estimator.predictor_factory).leaf_set)
+    else:
+        import healpix_analyse
+
+        info = emission.dggs.grid_info
+        name = ellipsoid or getattr(info, "ellipsoid", None)
+        area_km2 = (
+            healpix_analyse.leaf_area(
+                np.array([info.level]), ellipsoid=resolve_ellipsoid(name)
+            )[0]
+            / 1.0e6
+        )
+    density = states["states"] / xr.DataArray(
+        np.asarray(area_km2), dims="cells" if np.ndim(area_km2) else ()
+    )
+    density.attrs = {
+        "units": "km-2",
+        "long_name": "probability per km2 (states divided by the cell or leaf area)",
+    }
+    return states.assign(states_density=density)
+
+
 def compute_states(
     *,
     ds=None,
@@ -3587,6 +3680,7 @@ def compute_states(
     ellipsoid=None,
     save=True,
     device: str | torch.device = "cpu",
+    density: bool | None = None,
     **kwargs,
 ):
     """Compute the positional temporal probabilities (states) of the fish.
@@ -3623,11 +3717,23 @@ def compute_states(
         `optimize_pdf`. It does not have to be the device used by
         `optimize_pdf`: a ``device`` recorded in the parameters of the run is not
         used. The states are returned on the CPU.
+    density : bool, optional
+        Whether to add ``states_density``, the probability per km2:
+        ``states`` divided by the area of its leaf (``healpix_analyse.leaf_area``
+        on the ellipsoid of the grid), with ``units: "km-2"``. The default
+        (``None``) adds it on a mixed-level grid only: there ``states`` is the
+        probability MASS of each leaf, and leaves of different sizes cannot be
+        compared on a map by their mass (a coarse leaf holds more mass than a
+        fine one for the same density). On a uniform grid the cells have equal
+        areas, mass and density differ by a constant, and the default output is
+        unchanged; ``density=True`` adds the variable there too.
 
     Returns
     -------
     states : xarray.Dataset
-        The positional temporal probabilities. In case of multi-sigma
+        The positional temporal probabilities (``states``, mass per cell or
+        leaf, summing to 1 at each time; ``states_density`` where asked, see
+        ``density``). In case of multi-sigma
         optimization, it also adds the variable "sigma" (km per time step,
         with the attribute ``units: "km"``; a ``sigma`` variable without
         ``units``, in a store written by an earlier version, is in radians, see
@@ -3671,6 +3777,14 @@ def compute_states(
                 {"units": SIGMA_UNITS, "long_name": "movement scale per time step"},
             )
         )
+
+    mixed = _is_mixed_grid(emission)
+    if density is None:
+        density = mixed
+    if mixed:
+        states["states"].attrs["long_name"] = "probability mass per leaf"
+    if density:
+        states = _add_states_density(states, emission, estimator, ellipsoid)
 
     states = _with_dggs_attrs(states)
 
@@ -4456,7 +4570,9 @@ def stamp_parameter_indices_from_mask(
         :py:func:`optimize_pdf` turns each maximum
         speed into the upper bound of that behaviour's sigma; the minimum speed is not
         used (the lower bound is the ``sigma_min`` of ``optimize_pdf``, 0.6371 km by
-        default). If omitted, every behaviour uses the
+        default, also on a mixed-level grid, where a small sigma leaves the coarse
+        water leaves stuck: ``params["stuck_leaves"]`` of ``optimize_pdf`` says
+        which, per behaviour). If omitted, every behaviour uses the
         bound derived from ``maximum_speed``.
     Returns
     -------
@@ -4539,7 +4655,6 @@ def create_parameters(
     class_name : str, default "FFTGaussian1DHealpix"
         Define the convolution used by the predictor. It can be:
         "UpDownGaussian1DHealpix",
-        "Gaussian1DHealpix",
         "FFTGaussian1DHealpix",
         "GaussianHealpixAnalyse",
         "LargeGaussianHealpixAnalyse",
@@ -4594,6 +4709,8 @@ def create_parameters(
         Parameters dictionary.
     """
     sigma = lengths_to_km(sigma, "sigma")
+    if class_name == "Gaussian1DHealpix":
+        raise ValueError(_HEALPIX_CONV_REMOVED)
     if class_name == "Foscat1DHealpix":
         raise ValueError(
             'class_name "Foscat1DHealpix" has been removed together with the foscat '
@@ -4607,7 +4724,6 @@ def create_parameters(
         )
     if class_name not in [
         "UpDownGaussian1DHealpix",
-        "Gaussian1DHealpix",
         "FFTGaussian1DHealpix",
         "GaussianHealpixAnalyse",
         "LargeGaussianHealpixAnalyse",
@@ -4673,7 +4789,7 @@ def create_parameters(
             "kwargs": {
                 "grid_info": "HealpixInfo(level=11, ellipsoid=None, indexing_scheme='nested')",
                 "sigma": None,
-                "truncate": 4.0 if class_name == "Gaussian1DHealpix" else None,
+                "truncate": None,
                 "kernel_size": None,
                 **(
                     {"projection": "conservative"}

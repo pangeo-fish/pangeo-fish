@@ -6,7 +6,6 @@ import dask.array as da
 import numpy as np
 import scipy.ndimage
 import torch
-from tlz.functoolz import curry
 from xarray.namedarray._typing import _arrayfunction_or_api as _ArrayLike
 from xdggs.grid import DGGSInfo
 
@@ -110,107 +109,6 @@ class Gaussian2DCartesian(Predictor):
         return np.where(mask, filtered, 0)
 
 
-@dataclass
-class Gaussian1DHealpix(Predictor):
-    """Gaussian filter of ``healpix-convolution`` (``conv_method="HealpixConv"``).
-
-    Legacy path (issues #258, #259 and #270): the backend only knows radians on a
-    sphere, so ``sigma`` (km) is converted with
-    :py:mod:`pangeo_fish.hmm.legacy_radians`, exact on a sphere and an
-    approximation on WGS84.
-    Replacement in ``healpix_analyse``: ``GaussianHealpixAnalyse``
-    (``gaussian_filter_operator(sigma_m=)``).
-    """
-
-    cell_ids: _ArrayLike
-    grid_info: DGGSInfo
-
-    sigma: float  # in km per time step
-    truncate: float = 4.0
-    kernel_size: int | None = None
-    weights_threshold: float | None = None
-
-    pad_kwargs: dict[str, Any] = field(
-        default_factory=lambda: {"mode": "constant", "constant_value": 0}
-    )
-    optimize_convolution: bool = True
-    ellipsoid: Any = None
-
-    def __post_init__(self):
-        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
-        import healpix_convolution as hc
-        import healpix_convolution.padding
-        import opt_einsum
-
-        self.ellipsoid = _predictor_ellipsoid(
-            self.ellipsoid, self.cell_ids, self.grid_info
-        )
-        # healpix-convolution works in radians
-        self.sigma_rad = float(legacy_km_to_radians(self.sigma, self.ellipsoid))
-        ring = hc.kernels.gaussian.compute_ring(
-            self.grid_info.level, self.sigma_rad, self.truncate, self.kernel_size
-        )
-        self.padder = hc.padding.pad(
-            self.cell_ids, grid_info=self.grid_info, ring=ring, **self.pad_kwargs
-        )
-        self.new_cell_ids, self.kernel = hc.kernels.gaussian_kernel(
-            self.cell_ids,
-            grid_info=self.grid_info,
-            sigma=self.sigma_rad,
-            truncate=self.truncate,
-            kernel_size=self.kernel_size,
-            weights_threshold=self.weights_threshold,
-        )
-
-        if self.optimize_convolution:
-            self.convolve = opt_einsum.contract_expression(
-                "...a,ba->...b", self.padder.cell_ids.shape, self.kernel, constants=[1]
-            )
-        else:
-            from healpix_convolution.convolution import convolve
-
-            self.convolve = curry(convolve, kernel=self.kernel)
-
-    def predict(self, X, *, mask=None):
-        padded = self.padder.apply(X)
-        filtered = self.convolve(padded)
-
-        if mask is None:
-            return filtered
-
-        return np.where(mask, filtered, 0)
-
-    def predict_backward(self, X, *, mask=None):
-        """Transpose of ``predict`` (transposed kernel, padding dropped)."""
-        from healpix_convolution.padding import ConstantPadding
-
-        padder = self.padder
-        if not isinstance(padder, ConstantPadding) or padder.constant_value != 0:
-            raise NotImplementedError(
-                "predict_backward needs zero constant padding; "
-                f"got {type(self.padder).__name__}."
-            )
-        if not hasattr(self, "_kernel_T"):
-            # transposed kernel in CSR form, built once
-            self._kernel_T = self.kernel.to_scipy_sparse().T.tocsr()
-            n_padded = self.padder.cell_ids.shape[0]
-            inserted = np.asarray(self.padder.insert_indices)
-            # np.insert places the values at insert_indices + (rank among inserts)
-            positions = inserted + np.arange(inserted.size)
-            self._kept = np.delete(np.arange(n_padded), positions)
-
-        if hasattr(X, "compute"):
-            X = X.compute()
-        X = np.asarray(X)
-        flat = X.reshape(-1, X.shape[-1])
-        padded = (self._kernel_T @ flat.T).T
-        adjoint = padded[:, self._kept].reshape(*X.shape[:-1], -1)
-        if mask is None:
-            return adjoint
-
-        return np.where(mask, adjoint, 0)
-
-
 import warnings
 
 
@@ -222,8 +120,7 @@ class GaussianHealpixAnalyse(Predictor):
     every time step with ``apply_filter_operator``.  ``sigma`` is in km per time
     step; ``healpix_analyse`` takes metres, so it is multiplied by 1000 (no
     radius is involved).
-    ``normalization="full_disc"`` (default) reproduces the zero padding of
-    ``Gaussian1DHealpix`` (mass that leaves the domain is lost);
+    ``normalization="full_disc"`` (default) is the zero padding (mass that leaves the domain is lost);
     ``"source"`` conserves the total mass of the input.
 
     With ``land_barrier=True`` the non-ocean cells (``blocked_cells``, a
