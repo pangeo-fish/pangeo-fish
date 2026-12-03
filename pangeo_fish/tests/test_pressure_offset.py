@@ -4,6 +4,7 @@ import pytest
 import xarray as xr
 
 from pangeo_fish.pressure_offset import (
+    correct_linear_depth_drift,
     correct_pressure_offset,
     estimate_pressure_offset,
 )
@@ -234,3 +235,44 @@ class TestCorrectPressureOffset:
             corrected["dst/pressure"], ds["pressure"] - estimate["offset"]
         )
         assert "pressure_offset" not in tree["dst/pressure"].attrs
+
+
+def test_correct_linear_depth_drift_from_air_and_surface():
+    time = pd.date_range("2024-05-01", periods=30, freq="h")
+    offset = -2.5 - (np.arange(30) - 4.5) * 4.5 / 20
+    true_depth = np.r_[np.zeros(10), np.full(10, 4.0), np.zeros(10)]
+    raw = xr.Dataset({"depth": ("time", true_depth + offset)}, coords={"time": time})
+    tag = xr.DataTree.from_dict({"dst": raw, "tagging_events": xr.Dataset()})
+
+    corrected = correct_linear_depth_drift(
+        tag,
+        before_release=slice(time[0], time[9]),
+        after_detachment=slice(time[20], time[29]),
+        variable="depth",
+        max_std=1.0,
+    )
+    np.testing.assert_allclose(corrected["dst/depth"][10:20], true_depth[10:20])
+    assert corrected["dst/depth"].attrs["pressure_offset_before_release_m"] == -2.5
+    assert corrected["dst/depth"].attrs["pressure_offset_after_detachment_m"] == -7.0
+    xr.testing.assert_identical(tag["dst"].to_dataset(), raw)
+    xr.testing.assert_identical(corrected["tagging_events"], tag["tagging_events"])
+
+
+def test_correct_linear_depth_drift_rejects_bad_second_reference():
+    ds = synthetic_tag()
+    with pytest.raises(ValueError, match="requires both reference periods"):
+        correct_linear_depth_drift(
+            ds,
+            before_release=BEFORE_RELEASE,
+            after_detachment=slice("2023-05-08", "2023-05-09"),
+        )
+
+
+def test_correct_linear_depth_drift_rejects_touching_references():
+    ds = synthetic_tag()
+    with pytest.raises(ValueError, match="ordered and disjoint"):
+        correct_linear_depth_drift(
+            ds,
+            before_release=slice(None, RELEASE),
+            after_detachment=slice(RELEASE, None),
+        )

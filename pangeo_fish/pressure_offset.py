@@ -11,7 +11,8 @@ is known to be in the air (before the release, after the recovery), and
 attributes. The in-air periods can be found with
 ``pangeo_fish.track_bounds.detect_start_of_track`` (``pre_release_period``, pass
 it as ``slice(*pre_release_period)``), from the tagging events, or by looking at the
-records.
+records. For linear drift with two verified zero-depth references, use
+:py:func:`correct_linear_depth_drift`.
 """
 
 import warnings
@@ -337,4 +338,63 @@ def correct_pressure_offset(tag_log, offset, *, variable="pressure"):
         tree = tag_log.copy()
         tree["dst"] = corrected
         return tree
+    return corrected
+
+
+def correct_linear_depth_drift(
+    tag_log,
+    *,
+    before_release,
+    after_detachment,
+    variable="pressure",
+    max_std=0.25,
+    min_records=10,
+    plausible_range=(-10.0, 10.0),
+    in_water=None,
+):
+    """Correct a tag's depth using two independently identified zero-depth periods.
+
+    Pass the full tag log and two inclusive time slices in chronological order:
+    a stable period in air before release and a stable period after detachment
+    when the tag was at the surface or in air. The caller identifies these periods
+    from the field records and the tag trace. Pressure or depth must already be
+    expressed in metres (positive down).
+
+    The median of each period is the offset at its midpoint. The correction
+    linearly interpolates those offsets and holds the nearest offset beyond the
+    two midpoints. Both periods must pass the same quality checks as
+    :func:`estimate_pressure_offset`; an invalid reference raises `ValueError`.
+    The return type matches the input Dataset or tag DataTree. The original log
+    is preserved and corrected depths are left signed for quality control.
+    """
+    if not (isinstance(before_release, slice) and isinstance(after_detachment, slice)):
+        raise TypeError("before_release and after_detachment must each be a time slice")
+
+    time = _as_dataset(tag_log)["time"].to_index()
+    ((first_start, first_end),) = _segments(before_release, time, name="before_release")
+    ((last_start, last_end),) = _segments(after_detachment, time, name="after_detachment")
+    if not first_start <= first_end < last_start <= last_end:
+        raise ValueError("the zero-depth reference periods must be ordered and disjoint")
+
+    estimate = estimate_pressure_offset(
+        tag_log,
+        [before_release, after_detachment],
+        variable=variable,
+        combine="linear",
+        max_std=max_std,
+        min_records=min_records,
+        plausible_range=plausible_range,
+        in_water=in_water,
+    )
+    if not all(segment["used"] for segment in estimate["segments"]):
+        details = "; ".join(estimate["warnings"])
+        raise ValueError(f"linear drift correction requires both reference periods: {details}")
+
+    corrected = correct_pressure_offset(tag_log, estimate, variable=variable)
+    attrs = _as_dataset(corrected)[variable].attrs
+    attrs["pressure_offset_method"] = "linear between two zero-depth reference periods"
+    for label, segment in zip(("before_release", "after_detachment"), estimate["segments"]):
+        attrs[f"pressure_offset_{label}_start"] = segment["start"].isoformat()
+        attrs[f"pressure_offset_{label}_stop"] = segment["stop"].isoformat()
+        attrs[f"pressure_offset_{label}_m"] = segment["median"]
     return corrected
