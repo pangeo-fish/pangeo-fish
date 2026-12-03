@@ -745,7 +745,10 @@ def still_tag_tide_likelihood(
             "tide_found": ("time", tide_found),
             "ocean_mask": (CELL_DIM, allowed),
         },
-        coords={"time": starts.values, _id_name(constants): constants[_id_name(constants)]},
+        coords={
+            "time": starts.values,
+            _id_name(constants): constants[_id_name(constants)],
+        },
         attrs={
             "sigma_m": float(sigma),
             "n_eff": "n_samples" if n_eff is None else float(n_eff),
@@ -1237,7 +1240,10 @@ def pedersen_tide_likelihood(
             "n_samples": ("time", n_samples),
             "ocean_mask": (CELL_DIM, allowed),
         },
-        coords={"time": starts.values, _id_name(constants): constants[_id_name(constants)]},
+        coords={
+            "time": starts.values,
+            _id_name(constants): constants[_id_name(constants)],
+        },
         attrs={
             "method": "pedersen",
             "reference": PEDERSEN_REFERENCE,
