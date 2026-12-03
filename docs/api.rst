@@ -74,7 +74,7 @@ Behaviour Segments
    segments_from_dataset
    step_intervals
    predictor_index_from_segments
-   evidence_flags
+   use_flags
    apply_segment_evidence
    movement_limits_from_segments
    stamp_segments

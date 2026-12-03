@@ -38,7 +38,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from pangeo_fish.pdf import _flag_name, _usable_mask
+from pangeo_fish.pdf import _flag_name
 
 #: Canonical names of the emission terms and the variable of each in the emission
 #: dataset (:py:func:`pangeo_fish.pdf.combine_emission_pdf`). ``seabed_depth`` is
@@ -444,22 +444,28 @@ def predictor_index_from_segments(
     return out, kinds
 
 
-def evidence_flags(time, segments, terms, outside=None, *, time_bnds=None, step_label="start"):
-    """The evidence flags ``has_<term>`` of the time steps, from the segments.
+def _use_name(term):
+    """Name of the variable that says whether the segments use ``term``."""
+    return "use_" + _flag_name(TERMS[term])[len("has_") :]
 
-    The flag of a term is 1 at a step only if *every* segment overlapping the step
-    uses the term (it is in its ``evidence``, or the cell is empty: every term; a
-    segment with ``none`` uses no term), 0 otherwise. The names are those of
-    :py:mod:`pangeo_fish.pdf` (``has_pdf_temperature``, ``has_pdf_acoustic``,
-    ``has_pdf_bathy``, ...). Use :py:func:`apply_segment_evidence` to combine them
-    with the flags of the producers.
+
+def use_flags(time, segments, terms, outside=None, *, time_bnds=None, step_label="start"):
+    """Whether the segments use each term, as ``use_<suffix>`` variables on ``time``.
+
+    ``use_<suffix>`` pairs with the producer's ``has_<suffix>``
+    (``has_pdf_temperature`` / ``use_pdf_temperature``, ``has_pdf_tide`` /
+    ``use_pdf_tide``, ``has_pdf_acoustic`` / ``use_pdf_acoustic``, ...). It is 1 at a
+    step only if *every* segment overlapping the step uses the term (it is in its
+    ``evidence``, or the cell is empty: every term; a segment with ``none`` uses no
+    term), 0 otherwise. The producers' ``has_*`` flags keep saying whether the
+    *data* exist; ``combine_emission_pdf`` uses a term where ``has * use`` is 1.
 
     Parameters
     ----------
     time : array-like of datetime
     segments : pandas.DataFrame
     terms : sequence of str
-        Canonical names (keys of :py:data:`TERMS`) to make flags for.
+        Canonical names (keys of :py:data:`TERMS`) to make variables for.
     outside : str, optional
         Kind of the steps wholly outside every segment (else an error): its evidence
         from the table if it has the kind, else every term.
@@ -476,11 +482,11 @@ def evidence_flags(time, segments, terms, outside=None, *, time_bnds=None, step_
     if unknown:
         raise SegmentsError(f"unknown terms {unknown}; valid names: {list(TERMS)}")
     per_step, _ = _rows_per_step(time, segments, time_bnds, step_label, outside, None)
-    flags = {}
+    use = {}
     for term in terms:
         value = [all(r["used"] is None or term in r["used"] for r in rows) for rows in per_step]
-        flags[_flag_name(TERMS[term])] = ("time", np.array(value, dtype=np.int8))
-    return xr.Dataset(flags, coords={"time": np.asarray(time)})
+        use[_use_name(term)] = ("time", np.array(value, dtype=np.int8))
+    return xr.Dataset(use, coords={"time": np.asarray(time)})
 
 
 def apply_segment_evidence(
@@ -491,53 +497,47 @@ def apply_segment_evidence(
     outside=None,
     step_label="start",
     time_bnds=None,
-    mask_var="mask",
-    infer_exclude=("acoustic",),
 ):
-    """Make the evidence flags of the terms of ``ds`` the AND of data and segments.
+    """Say which terms of ``ds`` the segments use, as ``use_<suffix>`` coordinates.
 
     Call it *before* the terms are multiplied
     (:py:func:`~pangeo_fish.helpers.normalize_pdf`,
     :py:func:`~pangeo_fish.pdf.combine_emission_pdf`); :py:func:`stamp_segments` comes
     after.
 
-    The effective flag of a term at a time step is 1 only if (a) the term has
-    evidence there and (b) every segment overlapping the step uses the term
-    (:py:func:`evidence_flags`). (a) is the flag of the producer (``has_<term>``
-    already in ``ds``, e.g. ``has_pdf_temperature``); a term without one is inferred
-    from the data as :py:func:`pangeo_fish.pdf.neutralize_missing_terms` does (the
-    term is not NaN on some ocean cell), except the terms in ``infer_exclude``
-    (acoustic), whose NaN is a contradiction and not a missing day: for them only (b)
-    applies.
-
-    The result is an explicit flag for every term (an explicit flag disables the
-    inference of ``neutralize_missing_terms``, so the inference is done here). A flag
-    the producer left undefined (NaN) stays undefined. Without an ``evidence``
-    column, ``ds`` is returned as it is.
+    A term is used at a step only if (a) it has evidence there, the data flag of
+    the producer (``has_<suffix>``, or the NaN inference of
+    :py:func:`pangeo_fish.pdf.neutralize_missing_terms`), and (b) the segments use it
+    (``use_<suffix>``, :py:func:`use_flags`): the effective evidence is
+    ``has * use``. The two stay separate: the producers' flags are not changed (they
+    keep describing the data, so a misaligned time axis is still seen) and the
+    segment decision is not stored in a flag. ``use_<suffix>`` is not a term;
+    ``max_missing_fraction`` counts only the steps where it is 1.
 
     Parameters
     ----------
     ds : xarray.Dataset
         The emission terms (``pdf``, ``pdf_bathy``, ``pdf_tide``, ``acoustic``,
-        ``pdf_light``) with ``time``, and their flags if any. Its ``time_bnds``
-        variable, if any, gives the step intervals.
+        ``pdf_light``) with ``time``. Its ``time_bnds`` variable, if any, gives the
+        step intervals.
     segments : pandas.DataFrame
     terms : sequence of str, optional
         Canonical names to handle; default: those present in ``ds``.
     outside, step_label, time_bnds
-        See :py:func:`evidence_flags`, :py:func:`step_intervals`.
+        See :py:func:`use_flags`, :py:func:`step_intervals`.
 
     Returns
     -------
     xarray.Dataset
-        ``ds`` with ``has_<term>`` coordinates replaced.
+        ``ds`` with ``use_<suffix>`` coordinates (replacing earlier ones). Without an
+        ``evidence`` column, ``ds`` is returned as it is: every term is used.
     """
     segments = read_segments(segments)
     if "evidence" not in segments:
         return ds
     if terms is None:
         terms = [t for t, var in TERMS.items() if var in ds.data_vars]
-    seg = evidence_flags(
+    use = use_flags(
         ds["time"],
         segments,
         terms,
@@ -545,20 +545,7 @@ def apply_segment_evidence(
         time_bnds=_bounds_of(ds, time_bnds),
         step_label=step_label,
     )
-    out = {}
-    for term in terms:
-        var = TERMS[term]
-        flag_name = _flag_name(var)
-        flag = seg[flag_name]
-        if flag_name in ds.variables:
-            flag = flag * ds[flag_name]
-        elif term not in infer_exclude and var in ds.data_vars:
-            data = ds[var]
-            mask = _usable_mask(ds, data, mask_var)
-            valid = data.notnull() if mask is None else data.where(mask).notnull()
-            spatial = [d for d in data.dims if d != "time"]
-            flag = flag * valid.any(dim=spatial).compute().astype(int)
-        out[flag_name] = flag.reset_coords(drop=True)
+    out = {name: v.reset_coords(drop=True) for name, v in use.data_vars.items()}
     return ds.drop_vars([n for n in out if n in ds.variables]).assign_coords(out)
 
 

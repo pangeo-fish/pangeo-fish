@@ -45,8 +45,8 @@ from pangeo_fish import runstore
 
 table = segments.read_segments(tag["segments"])
 
-# 1. before combining: the effective flag of a term = the producer's flag (or the
-#    NaN inference) AND the segment's evidence
+# 1. before combining: use_<term> = does the segment use the term? (the producers'
+#    has_<term> flags are left alone; the combination uses has * use)
 terms = segments.apply_segment_evidence(terms, table, step_label="center")
 
 # 2. combine and normalise (missing="neutral" is the default)
@@ -63,7 +63,7 @@ states = compute_states(target_root=run, chunks=chunks)
 tracks = decode_trajectories(target_root=run, chunks=chunks)
 ```
 
-* `apply_segment_evidence(ds, segments)`: the effective flag of a term at a step is the AND of (a) the term has evidence there (the producer's own `has_<term>`, or, without one, inferred from the data as `neutralize_missing_terms` does; the acoustic term is never inferred) and (b) every segment overlapping the step lists the term in `evidence`. A step with data outside the segment's evidence is neutral; a step inside the evidence without data is neutral; both: the term is used. The result is an explicit flag for every term, so the inference happens in this function. Without an `evidence` column the dataset is returned unchanged. A term neutral at many steps (the tide in a short seabed segment) is not refused: only the steps without evidence that the producer did not flag are counted in `max_missing_fraction`.
+* `apply_segment_evidence(ds, segments)`: adds one variable `use_<suffix>` on `time` for each term whose producer flag is `has_<suffix>` (`use_pdf_temperature`, `use_pdf_bathy`, `use_pdf_tide`, `use_pdf_acoustic`, ...): 1 where every segment overlapping the step lists the term in `evidence`, 0 where not. The producers' `has_*` flags are not touched: they stay pure data flags (they still show a misaligned time axis, and a stored flag never carries a segment decision). The combination uses a term where `has * use` is 1: a step with data outside the segment's evidence is neutral; a step inside the evidence without data is neutral; both: the term is used. `use_*` variables are never terms, and `max_missing_fraction` counts only the steps where `use` is 1, so a tide used in a short seabed segment is not refused. Without an `evidence` column the dataset is returned unchanged (every term is used). `use_flags` makes the same variables from a time axis alone.
 * `stamp_segments(combined, segments)`: adds the variable `predictor_index` and the attributes `predictor_kinds` (the kind of each index value, order of first appearance unless `kinds=` is given) and `sigma_bounds` (`movement_limits_from_segments`).
 
 ## In a run
@@ -75,5 +75,7 @@ The limits are plain JSON numbers with their units in the names, so the combined
 ```
 
 `optimize_pdf` reads this form (keys may be strings after a round trip) as well as the form of `stamp_parameter_indices_from_mask` (`{index: (min speed, max speed)}` with `pint` speeds), and returns the plain form. The kind of each `predictor_index` value is the attribute `predictor_kinds` of the combined step, next to `sigma_bounds` (also keyed by the index): the combined step owns both, so redoing it replaces both.
+
+The `use_*` variables are not stored in the run: they are a function of the table, the time axis and `step_label`, so they are recomputed from the copy of the table (`apply_segment_evidence(terms, open_segments(run), ...)`); storing them next to the terms would leave a stale decision behind when the table or the terms change.
 
 `write_segments(run, table)` stores the table as the child group `segments` of the run (a plain table on the dimension `segments_segment`, written with `write_source`) and `open_segments(run)` reads it back as the same table. As with every part of a run, it is never overwritten. Deleting from the node `segments` also deletes the steps computed from it. Call `write_segments` once per run, next to the write of the combined step.

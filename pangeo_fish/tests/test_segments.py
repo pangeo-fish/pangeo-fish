@@ -172,6 +172,8 @@ def test_step_intervals():
     assert (b - a).astype("timedelta64[D]").astype(int).tolist() == [1, 2]
     with pytest.raises(SegmentsError, match="not regular"):
         segments.step_intervals(t[[0, 1, 1]].append(t[[2]]))
+    with pytest.raises(SegmentsError, match="start before it ends"):
+        segments.step_intervals(t[:2], time_bnds=bnds[:, ::-1])
     with pytest.raises(SegmentsError, match="single time"):
         segments.step_intervals(t[:1])
     with pytest.raises(SegmentsError, match="step_label"):
@@ -230,6 +232,30 @@ def test_step_overlapping_two_segments_takes_the_largest_bound():
     assert kinds[index.values[1]] == "fast"
 
 
+def test_fixed_sigma_is_compared_per_day():
+    """5 km per 12 h step is 10 km/day: more than 8 km/day."""
+    df = segments.read_segments(
+        pd.DataFrame(
+            {
+                "start": ["2022-06-01 00:00", "2022-06-01 12:00"],
+                "end": ["2022-06-01 12:00", "2022-06-02 00:00"],
+                "kind": ["slow", "fixed"],
+                "max_speed_km_per_day": [8.0, np.nan],
+                "fixed_sigma_km": [np.nan, 5.0],
+            }
+        )
+    )
+    # 12 h steps labelled at their centre: [06:00, 18:00) overlaps both segments
+    time = pd.DatetimeIndex(["2022-06-01 12:00", "2022-06-02 00:00"])
+    index, kinds = segments.predictor_index_from_segments(time, df, step_label="center")
+    assert kinds[index.values[0]] == "fixed"
+    # a smaller sigma (3 km per step = 6 km/day) loses against 8 km/day
+    index, kinds = segments.predictor_index_from_segments(
+        time, df.assign(fixed_sigma_km=[np.nan, 3.0]), step_label="center"
+    )
+    assert kinds[index.values[0]] == "slow"
+
+
 def test_tie_goes_to_the_first_segment():
     df = segments.read_segments(
         pd.DataFrame(
@@ -280,14 +306,14 @@ def test_partly_outside_is_decided_by_the_overlap(table):
 
 def test_outside_uses_the_table_kind_or_every_term(table):
     time = TIME  # the last step [06-06 00:00, 06-06 12:00) is outside
-    flags = segments.evidence_flags(time, table, ["tide", "bathy"], outside="seabed")
-    assert flags["has_pdf_tide"].values[-1] == 1  # the seabed evidence has tide
-    assert flags["has_pdf_bathy"].values[-1] == 0  # but not bathy
-    flags = segments.evidence_flags(time, table, ["tide", "bathy"], outside="elsewhere")
-    assert flags["has_pdf_tide"].values[-1] == 1  # unknown kind: every term
-    assert flags["has_pdf_bathy"].values[-1] == 1
+    flags = segments.use_flags(time, table, ["tide", "bathy"], outside="seabed")
+    assert flags["use_pdf_tide"].values[-1] == 1  # the seabed evidence has tide
+    assert flags["use_pdf_bathy"].values[-1] == 0  # but not bathy
+    flags = segments.use_flags(time, table, ["tide", "bathy"], outside="elsewhere")
+    assert flags["use_pdf_tide"].values[-1] == 1  # unknown kind: every term
+    assert flags["use_pdf_bathy"].values[-1] == 1
     with pytest.raises(SegmentsError, match="wholly outside"):
-        segments.evidence_flags(time, table, ["tide"])
+        segments.use_flags(time, table, ["tide"])
     # the limits of a kind of the table apply; else the default
     out = segments.stamp_segments(xr.Dataset(coords={"time": time}), table, outside="seabed")
     assert out.attrs["predictor_kinds"] == ["alive", "seabed"]
@@ -303,31 +329,31 @@ def test_outside_uses_the_table_kind_or_every_term(table):
 # --- evidence ------------------------------------------------------------------------
 
 
-def test_evidence_flags_names_and_values(table):
-    flags = segments.evidence_flags(
+def test_use_flags_names_and_values(table):
+    flags = segments.use_flags(
         TIME[:-1], table, ["temperature", "bathy", "tide", "acoustic", "light"]
     )
     assert set(flags) == {
-        "has_pdf_temperature",
-        "has_pdf_bathy",
-        "has_pdf_tide",
-        "has_pdf_acoustic",
-        "has_pdf_light",
+        "use_pdf_temperature",
+        "use_pdf_bathy",
+        "use_pdf_tide",
+        "use_pdf_acoustic",
+        "use_pdf_light",
     }
     # alive: temperature+bathy; seabed: temperature+tide; last segment: no evidence = all
-    assert flags["has_pdf_tide"].values.tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
-    assert flags["has_pdf_bathy"].values.tolist() == [1, 1, 1, 1, 0, 0, 0, 0, 1, 1]
-    assert flags["has_pdf_acoustic"].values.tolist() == [0] * 8 + [1, 1]
-    assert flags["has_pdf_temperature"].values.tolist() == [1] * 10
+    assert flags["use_pdf_tide"].values.tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+    assert flags["use_pdf_bathy"].values.tolist() == [1, 1, 1, 1, 0, 0, 0, 0, 1, 1]
+    assert flags["use_pdf_acoustic"].values.tolist() == [0] * 8 + [1, 1]
+    assert flags["use_pdf_temperature"].values.tolist() == [1] * 10
     with pytest.raises(SegmentsError, match="unknown terms"):
-        segments.evidence_flags(TIME, table, ["sonar"], outside="x")
+        segments.use_flags(TIME, table, ["sonar"], outside="x")
 
 
 def test_none_means_no_term(table):
     df = table.assign(evidence=["none", "temperature", ""])
-    flags = segments.evidence_flags(TIME[:-1], df, ["temperature", "tide"])
-    assert flags["has_pdf_temperature"].values.tolist() == [0] * 4 + [1] * 6
-    assert flags["has_pdf_tide"].values.tolist() == [0] * 8 + [1, 1]
+    flags = segments.use_flags(TIME[:-1], df, ["temperature", "tide"])
+    assert flags["use_pdf_temperature"].values.tolist() == [0] * 4 + [1] * 6
+    assert flags["use_pdf_tide"].values.tolist() == [0] * 8 + [1, 1]
 
 
 def test_a_term_needs_every_overlapping_segment():
@@ -339,19 +365,19 @@ def test_a_term_needs_every_overlapping_segment():
         )
     )
     noon = pd.date_range("2022-06-01 12:00", periods=5, freq="1D")
-    flags = segments.evidence_flags(noon, df, ["bathy", "tide"], step_label="start")
+    flags = segments.use_flags(noon, df, ["bathy", "tide"], step_label="start")
     # the step [06-02 12:00, 06-03 12:00) overlaps alive (bathy) and seabed (tide)
-    assert flags["has_pdf_bathy"].values.tolist() == [1, 0, 0, 0, 1]
-    assert flags["has_pdf_tide"].values.tolist() == [0, 0, 1, 1, 1]
-    flags = segments.evidence_flags(noon, df, ["bathy", "tide"], step_label="center")
-    assert flags["has_pdf_bathy"].values.tolist() == [1, 1, 0, 0, 1]
-    assert flags["has_pdf_tide"].values.tolist() == [0, 0, 1, 1, 1]
+    assert flags["use_pdf_bathy"].values.tolist() == [1, 0, 0, 0, 1]
+    assert flags["use_pdf_tide"].values.tolist() == [0, 0, 1, 1, 1]
+    flags = segments.use_flags(noon, df, ["bathy", "tide"], step_label="center")
+    assert flags["use_pdf_bathy"].values.tolist() == [1, 1, 0, 0, 1]
+    assert flags["use_pdf_tide"].values.tolist() == [0, 0, 1, 1, 1]
 
 
 def test_no_evidence_column_means_all_terms_used(table):
     df = table.drop(columns="evidence")
-    flags = segments.evidence_flags(TIME[:-1], df, ["tide", "bathy"])
-    assert (flags["has_pdf_tide"] == 1).all() and (flags["has_pdf_bathy"] == 1).all()
+    flags = segments.use_flags(TIME[:-1], df, ["tide", "bathy"])
+    assert (flags["use_pdf_tide"] == 1).all() and (flags["use_pdf_bathy"] == 1).all()
 
 
 def _emission(time, tide=True):
@@ -367,27 +393,43 @@ def _emission(time, tide=True):
     return xr.Dataset(data, coords={"time": time, "latitude": [0, 1], "longitude": [0]})
 
 
-def test_apply_segment_evidence_is_the_and_of_data_and_segments(table):
+def test_apply_segment_evidence_writes_use_variables_and_keeps_the_has_flags(table):
     time = TIME[:-1]  # steps 0-3 alive (temperature+bathy), 4-7 seabed (temperature+tide)
-    emission = _emission(time)
-    # no tide data at step 5 (the segment allows it) and data at step 1 (it does not)
-    emission["pdf_tide"][{"time": 5}] = np.nan
+    producer = np.array([1, 1, 1, 1, 0, 1, 1, 1, 1, 1])
+    emission = _emission(time).assign_coords(has_pdf_tide=("time", producer))
     out = segments.apply_segment_evidence(emission, table)
-    assert out["has_pdf_tide"].values.tolist() == [0, 0, 0, 0, 1, 0, 1, 1, 1, 1]
-    assert (out["has_pdf_temperature"] == 1).all()
-    # the producer's own flag is multiplied
-    produced = emission.assign_coords(
-        has_pdf_tide=("time", np.array([1, 1, 1, 1, 0, 1, 1, 1, 1, 1]))
+    # separate variables: the data flag of the producer is left exactly as it was
+    np.testing.assert_array_equal(out["has_pdf_tide"], producer)
+    assert out["use_pdf_tide"].values.tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+    assert out["use_pdf_temperature"].values.tolist() == [1] * 10
+    assert out["use_pdf_tide"].dtype == np.int8
+    # only the terms of the dataset, unless asked
+    assert "use_pdf_bathy" not in out and "use_pdf_acoustic" not in out
+    out = segments.apply_segment_evidence(emission, table, terms=["acoustic", "bathy"])
+    assert out["use_pdf_acoustic"].values.tolist() == [0] * 8 + [1, 1]
+    assert out["use_pdf_bathy"].values.tolist() == [1] * 4 + [0] * 4 + [1, 1]
+    # applying it again replaces the variables
+    again = segments.apply_segment_evidence(
+        out, table.assign(evidence="tide"), terms=["bathy", "tide"]
     )
-    out = segments.apply_segment_evidence(produced, table, terms=["tide"])
-    assert out["has_pdf_tide"].values.tolist() == [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
-    # acoustic is never inferred from NaN: only the segment decides
-    ac = emission.assign(acoustic=emission["pdf_tide"] * np.nan)
-    out = segments.apply_segment_evidence(ac, table, terms=["acoustic"])
-    assert out["has_pdf_acoustic"].values.tolist() == [0] * 8 + [1, 1]
+    assert (again["use_pdf_bathy"] == 0).all()
     # without an evidence column the dataset is returned as it is
     plain = segments.apply_segment_evidence(emission, table.drop(columns="evidence"))
     assert plain is emission
+
+
+def test_data_and_segments_are_ANDed_by_the_combination(table):
+    """Three cases: data but the segment does not use the term; the segment uses
+    it but there are no data; both."""
+    time = TIME[:-1]
+    emission = _emission(time)
+    emission["pdf_tide"][{"time": 5}] = np.nan  # no tide data at step 5
+    flagged = segments.apply_segment_evidence(emission, table)
+    out = combine_emission_pdf(flagged)["pdf_normalized"].values[..., 0]
+    np.testing.assert_allclose(out[1], [0.75, 0.25])  # data, not used: neutral
+    np.testing.assert_allclose(out[5], [0.75, 0.25])  # used, no data: neutral
+    np.testing.assert_allclose(out[4], [0.25, 0.75])  # both: used
+    assert "use_pdf_tide" not in combine_emission_pdf(flagged)  # not carried on
 
 
 def test_apply_segment_evidence_reads_time_bnds_of_the_dataset(table):
@@ -399,7 +441,7 @@ def test_apply_segment_evidence_reads_time_bnds_of_the_dataset(table):
         emission, table, step_label="center", outside="alive"
     )
     by_bnds = segments.apply_segment_evidence(with_bnds, table, outside="alive")
-    np.testing.assert_array_equal(by_center["has_pdf_tide"], by_bnds["has_pdf_tide"])
+    np.testing.assert_array_equal(by_center["use_pdf_tide"], by_bnds["use_pdf_tide"])
 
 
 def test_segment_evidence_with_combine_and_normalize(table):
@@ -417,7 +459,7 @@ def test_segment_evidence_with_combine_and_normalize(table):
         )
     )
     emission = segments.apply_segment_evidence(_emission(time), df)
-    assert emission["has_pdf_tide"].values.sum() == 2
+    assert emission["use_pdf_tide"].values.sum() == 2
     for out in (
         combine_emission_pdf(emission)["pdf_normalized"],
         normalize_pdf(ds=emission, chunks={"time": 1})[0]["pdf"],
@@ -473,7 +515,7 @@ def test_stamp_segments(table):
         "1": {"fixed_sigma_km": 1.5},
     }
     assert out["predictor_index"].values.tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 0, 0]
-    assert "has_pdf_tide" not in out.coords  # the flags come before, not here
+    assert "use_pdf_tide" not in out.coords  # applied before combining, not here
 
 
 def test_example_file_after_conversion():
@@ -723,6 +765,8 @@ def test_end_to_end_through_the_public_helpers(combined, tmp_path):
 
     stored = runstore.open_step(run, "combined")
     assert list(stored.attrs["predictor_kinds"]) == ["alive", "seabed", "drift"]
+    # the segment decisions are not stored: they are recomputed from the copy of the table
+    assert not [v for v in stored.variables if str(v).startswith("use_")]
     assert stored.attrs["sigma_bounds"] == ds.attrs["sigma_bounds"]
     pd.testing.assert_frame_equal(segments.open_segments(run), table)
     # a reopened combined step is fitted again with the stored limits
