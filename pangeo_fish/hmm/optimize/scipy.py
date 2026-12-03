@@ -133,7 +133,9 @@ class GridSearch:
                 for params, result in zip(trials, results)
             ]
         )
-        optimized_params = combined.idxmin().to_dataarray(dim="variable").compute().item()
+        optimized_params = (
+            combined.idxmin().to_dataarray(dim="variable").compute().item()
+        )
 
         return self.estimator.set_params(
             **{more_itertools.first(self.search_grid): optimized_params}

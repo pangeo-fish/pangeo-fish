@@ -26,7 +26,9 @@ class TestHealpix:
                 },
             ),
             (
-                xr.Dataset(coords={"cell_ids": ("cells", np.arange(0 * 4**3, 2 * 4**3))}),
+                xr.Dataset(
+                    coords={"cell_ids": ("cells", np.arange(0 * 4**3, 2 * 4**3))}
+                ),
                 {
                     "grid_name": "healpix",
                     "resolution": 3,
@@ -47,7 +49,9 @@ class TestHealpix:
     def test_normal_at(self, grid, grid_info, pos, sigma):
         grid_ = grid.dggs.decode(grid_info=grid_info)
 
-        pdf = distributions.healpix.normal_at(grid_, pos, sigma).dggs.decode(grid_info=grid_info)
+        pdf = distributions.healpix.normal_at(grid_, pos, sigma).dggs.decode(
+            grid_info=grid_info
+        )
 
         center = pdf.dggs.cell_centers().reset_coords().weighted(pdf.fillna(0)).mean()
         print(center)
@@ -81,12 +85,18 @@ class TestHealpixEllipsoid:
         from pangeo_fish.dggs import MissingEllipsoidWarning
 
         with pytest.warns(MissingEllipsoidWarning, match="not recorded"):
-            actual = distributions.healpix._geodesic_distances(self._grid(None), self.POS)
-        expected = distributions.healpix._geodesic_distances(self._grid("WGS84"), self.POS)
+            actual = distributions.healpix._geodesic_distances(
+                self._grid(None), self.POS
+            )
+        expected = distributions.healpix._geodesic_distances(
+            self._grid("WGS84"), self.POS
+        )
         np.testing.assert_array_equal(actual.data, expected.data)
 
     def test_recorded_sphere_is_not_the_default(self):
-        sphere = distributions.healpix._geodesic_distances(self._grid("sphere"), self.POS)
+        sphere = distributions.healpix._geodesic_distances(
+            self._grid("sphere"), self.POS
+        )
         wgs84 = distributions.healpix._geodesic_distances(self._grid("WGS84"), self.POS)
         assert not np.array_equal(sphere.data, wgs84.data)
 
@@ -152,7 +162,9 @@ class TestPositionWidthInKm:
         import healpix_geo.nested as hgn
 
         info = grid.dggs.grid_info
-        center = info.geographic2cell_ids(lon=pos["longitude"].data, lat=pos["latitude"].data)
+        center = info.geographic2cell_ids(
+            lon=pos["longitude"].data, lat=pos["latitude"].data
+        )
         distances = hgn.geodesic_distances(
             np.reshape(center, (1,)).astype(np.uint64),
             np.reshape(grid["cell_ids"].data, (1, -1)).astype(np.uint64),
