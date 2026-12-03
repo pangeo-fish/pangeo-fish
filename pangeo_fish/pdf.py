@@ -397,9 +397,7 @@ def combine_emission_pdf(
     if missing == "neutral":
         raw = neutralize_missing_terms(raw, exclude=exclude)
     to_combine = [
-        name
-        for name in raw.data_vars
-        if name not in exclude and not _is_flag(name)
+        name for name in raw.data_vars if name not in exclude and not _is_flag(name)
     ]
     if len(to_combine) == 1:
         pdf = raw[first(to_combine)].rename("pdf")
@@ -424,7 +422,5 @@ def combine_emission_pdf(
     # (``has_<term>``, whatever their names) do not describe it. Carried along, they
     # would be read as the flags of the product, e.g. a ``has_pdf_temperature`` of the
     # temperature alone would neutralise the whole product in a later combine.
-    normalized = normalized.drop_vars(
-        [c for c in normalized.coords if _is_flag(c)]
-    )
+    normalized = normalized.drop_vars([c for c in normalized.coords if _is_flag(c)])
     return xr.merge([raw[exclude], normalized])
