@@ -12,7 +12,7 @@ from pangeo_fish import helpers
 
 matplotlib.use("Agg")
 
-TIMES = pd.date_range("2021-02-01", periods=6, freq="D")
+TIMES = pd.date_range("2020-06-01", periods=6, freq="D")
 
 
 def mixed_ds(states=None):
@@ -167,9 +167,9 @@ def test_label_groups_merge_consecutive_days_at_one_point():
     groups = cr._label_groups(lon, lat, shown)
     assert groups == [[0, 1, 2], [3, 4], [5]]  # day 5 returns to the first point
     assert [cr._day_label(TIMES, g) for g in groups] == [
-        "02/01-02/03",
-        "02/04-02/05",
-        "02/06",
+        "06/01-06/03",
+        "06/04-06/05",
+        "06/06",
     ]
     # every other day: neighbours in the shown days
     assert cr._label_groups(lon, lat, [0, 2, 4]) == [[0, 2], [4]]
@@ -239,8 +239,8 @@ def test_plots_smoke(grid):
     kw = dict(release=(lon[0], lat[0]), recapture=(lon[-1], lat[-1]))
     figs = [
         helpers.plot_credible_track(ds, region, track, every=2, **kw),
-        helpers.plot_credible_track(ds, region, track, every=1, start="2021-02-03", end=5, **kw),
-        helpers.plot_credible_track(ds, region, track, every=3, colour_from="2021-02-04"),
+        helpers.plot_credible_track(ds, region, track, every=1, start="2020-06-03", end=5, **kw),
+        helpers.plot_credible_track(ds, region, track, every=3, colour_from="2020-06-04"),
         helpers.plot_credible_sheet(ds, region, track, ncol=3, **kw),
     ]
     assert all(len(f.axes) >= 1 for f in figs)

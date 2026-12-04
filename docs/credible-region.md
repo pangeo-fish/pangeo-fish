@@ -26,7 +26,7 @@ track = ds["viterbi_track"]  # one cell per time step; or (lon, lat), or a table
 kw = dict(release=(lon0, lat0), recapture=(lon1, lat1))
 
 fig = helpers.plot_credible_track(ds, region, track, every=10, **kw)                    # overview
-fig = helpers.plot_credible_track(ds, region, track, every=2, start="2021-03-27",       # zoom
+fig = helpers.plot_credible_track(ds, region, track, every=2, start="2020-06-20",       # zoom
                                   **kw)
 fig = helpers.plot_credible_sheet(ds, region, track, **kw)                              # one panel per day
 table = helpers.credible_region_table(ds, region, track)  # n_cells, area, mass, track point, track_in_region
@@ -34,6 +34,6 @@ table = helpers.credible_region_table(ds, region, track)  # n_cells, area, mass,
 
 - Navy, pink, orange run over the period of the zoom. For an overview that uses the same colour for the same date, pass `colour_from=` the first day of the zoom: the earlier days go from light blue to navy.
 - Release is an orange triangle, recapture a pink star (`release=`, `recapture=`, `(lon, lat)`).
-- Consecutive days at the same point share one label (`"02/01-02/27"`); each label takes the first of eight offsets where it overlaps no other label.
+- Consecutive days at the same point share one label (`"06/01-06/09"`); each label takes the first of eight offsets where it overlaps no other label.
 - The cells are drawn with the vertices of `healpix_geo` on the ellipsoid recorded in the grid (WGS84 when none is recorded, with a warning).
 - Land: `coastline=` takes a shapely geometry (polygons are filled grey), a GeoDataFrame, or a list of `(lon, lat)` arrays. Without it the leaves of the grid that are land (`mask` False) are filled grey, and a grid without `mask` has no coast drawn. The functions use no coastline data of their own.

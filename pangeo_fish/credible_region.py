@@ -393,7 +393,7 @@ def _label_groups(lon, lat, shown, decimals=2):
 
 
 def _day_label(times, group):
-    """``"02/01"`` for one day, ``"02/01-02/27"`` for a group of several."""
+    """``"06/01"`` for one day, ``"06/01-06/09"`` for a group of several."""
 
     def md(t):
         return f"{times[t]:%m/%d}"
@@ -589,7 +589,7 @@ def plot_credible_track(
     The track is a line with one dot per day. Every ``every`` days (and on the last day
     shown) the date is written next to the dot and the credible region is drawn as a
     filled outline, under the line. Consecutive days at the same point (a fish that stays
-    on one cell) share one label, ``"02/01-02/27"``. Each label is put at the first of
+    on one cell) share one label, ``"06/01-06/09"``. Each label is put at the first of
     eight offsets where it overlaps no earlier label. The opacity of the regions is
     ``max(0.08, min(0.22, 4 / number_of_regions))``.
 
