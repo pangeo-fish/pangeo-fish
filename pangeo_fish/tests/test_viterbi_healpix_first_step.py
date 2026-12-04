@@ -85,7 +85,9 @@ def test_round_off_negatives_give_neither_nan_nor_warning():
     assert actual.cell_ids.values[0] == CELLS[7]
     # same path wherever the noisy values were not the best ones
     expected = viterbi_healpix(
-        make_emission(np.clip(pdf_noisy, 0, None), np.clip(initial_noisy, 0, None), mask),
+        make_emission(
+            np.clip(pdf_noisy, 0, None), np.clip(initial_noisy, 0, None), mask
+        ),
         [SIGMA],
     )
     np.testing.assert_array_equal(actual.cell_ids, expected.cell_ids)
