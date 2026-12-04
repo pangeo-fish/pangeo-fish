@@ -276,3 +276,65 @@ def test_correct_linear_depth_drift_rejects_touching_references():
             before_release=slice(None, RELEASE),
             after_detachment=slice(RELEASE, None),
         )
+
+
+def _asymmetric_gap_tag():
+    time = pd.date_range("2024-05-01", periods=301, freq="h")
+    hours = np.arange(301.0)
+    true_depth = np.where((hours > 100) & (hours < 200), 4.0, 0.0)
+    pressure = true_depth + 1.0 + 0.02 * hours
+    # valid records only at the start of reference 1, at the end of reference 2
+    pressure[10:101] = np.nan
+    pressure[200:291] = np.nan
+    ds = xr.Dataset({"pressure": ("time", pressure)}, coords={"time": time})
+    return ds, time, true_depth
+
+
+def test_correct_linear_depth_drift_anchors_offsets_at_valid_records():
+    ds, time, true_depth = _asymmetric_gap_tag()
+
+    corrected = correct_linear_depth_drift(
+        ds,
+        before_release=slice(time[0], time[100]),
+        after_detachment=slice(time[200], time[300]),
+        max_std=1.0,
+    )
+    np.testing.assert_allclose(
+        corrected["pressure"].sel(time=slice(time[101], time[199])),
+        true_depth[101:200],
+        atol=1e-9,
+    )
+    attrs = corrected["pressure"].attrs
+    assert attrs["pressure_offset_before_release_anchor"] == "2024-05-01T04:30:00"
+    assert attrs["pressure_offset_after_detachment_anchor"] == "2024-05-13T07:30:00"
+    assert attrs["pressure_offset_before_release_start"] == time[0].isoformat()
+
+
+def test_correct_linear_depth_drift_reports_in_water_check():
+    time = pd.date_range("2024-05-01", periods=30, freq="h")
+    true_depth = np.r_[np.zeros(10), np.full(10, 4.0), np.zeros(10)]
+    ds = xr.Dataset({"pressure": ("time", true_depth + 1.0)}, coords={"time": time})
+    kwargs = {
+        "before_release": slice(time[0], time[9]),
+        "after_detachment": slice(time[20], time[29]),
+        "max_std": 1.0,
+    }
+    # in-water records far below the references: negative once corrected
+    ds["pressure"][10:20] = -3.0
+
+    with pytest.warns(UserWarning, match="shallower than"):
+        corrected = correct_linear_depth_drift(ds, **kwargs)
+    attrs = corrected["pressure"].attrs
+    assert attrs["pressure_offset_negative_fraction"] == 1.0
+    assert attrs["pressure_offset_negative_checked_start"] == time[10].isoformat()
+    assert attrs["pressure_offset_negative_checked_stop"] == time[19].isoformat()
+    assert float(corrected["pressure"][10]) < 0  # values stay signed
+
+    # changing in_water changes the checked interval, not the corrected values
+    with pytest.warns(UserWarning, match="shallower than"):
+        narrow = correct_linear_depth_drift(
+            ds, **kwargs, in_water=slice(time[10], time[10])
+        )
+    attrs = narrow["pressure"].attrs
+    assert attrs["pressure_offset_negative_checked_stop"] == time[10].isoformat()
+    np.testing.assert_allclose(narrow["pressure"], corrected["pressure"])
