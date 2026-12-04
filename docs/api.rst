@@ -31,6 +31,11 @@ High-level Functions
    plot_distributions
    render_frames
    render_distributions
+   credible_region
+   credible_region_table
+   cell_areas_km2
+   plot_credible_track
+   plot_credible_sheet
 
 
 Currents
