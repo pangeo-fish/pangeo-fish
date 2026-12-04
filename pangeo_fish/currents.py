@@ -11,6 +11,8 @@ The module does not download anything. Open the currents with the same
 Copernicus Marine datasets as :py:func:`pangeo_fish.helpers.load_model` (for
 example ``cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m``, hourly 3D with tides, which
 holds ``uo`` and ``vo`` next to ``thetao``), and pass the lazy dataset.
+``load_model(..., variables=["uo", "vo"])`` loads them with the other model
+fields when the product has them.
 """
 
 import warnings

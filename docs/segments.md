@@ -92,6 +92,26 @@ A passive behaviour (`drift`, `carcass_drift`: carried by the water) cannot move
 
 The currents are the `uo` and `vo` of the same Copernicus Marine datasets as `load_model`, which loads them lazily next to the temperature when asked: `load_model(..., variables=["uo", "vo"])` (they keep their names and get the same time, space and depth selection; without `variables` the output is unchanged). The variables must be in the temperature dataset of the product, and a source that does not have them raises an error. The source is chosen by the caller: the IBI hourly 3D analysis/forecast `cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m` contains the tides, but the Copernicus hourly 3D products are deleted on a rolling window of about two years, so an older period needs the reanalysis (multi-year) product of the region instead (hourly where it exists; a daily mean lacks the tidal currents and gives a lower bound). `.zarr` stores and `.parq` references work too when they hold `uo` and `vo`.
 
+Products whose currents are in a separate dataset (the IBI reanalysis `phy-temp`, the North-West Shelf `-tem-` product) have no `uo` / `vo` in the dataset `load_model` opens, and `load_model(..., variables=["uo", "vo"])` raises an error. For them, open the currents dataset lazily yourself and pass it to `max_current_speed`:
+
+```python
+import copernicusmarine as cm
+
+currents = cm.open_dataset(
+    dataset_id="<currents dataset id of the product>",
+    variables=["uo", "vo"],
+    minimum_longitude=-10,
+    maximum_longitude=2,
+    minimum_latitude=44,
+    maximum_latitude=52,
+    start_datetime="2015-06-01",
+    end_datetime="2015-06-30",
+)
+r = max_current_speed(currents, depth_range=(0, 100))
+```
+
+Warning: hourly 3D `uo` / `vo` over months are tens of GB, read remotely several times by `max_current_speed` (the maximum first, then the comparisons): keep the box and the period as small as the study needs.
+
 ```python
 from pangeo_fish.helpers import load_model
 from pangeo_fish.currents import max_current_speed, drift_bounds
@@ -99,7 +119,7 @@ from pangeo_fish.currents import max_current_speed, drift_bounds
 model = load_model(
     tag_log=tag_log,
     time_slice=slice("2025-06-01", "2025-06-30"),
-    bbox={"longitude": (-10, 2), "latitude": (44, 52), "max_depth": 100},
+    bbox={"longitude": (-10, 2), "latitude": (44, 52), "max_depth": 150},
     copernicus_model_name="cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m",
     variables=["uo", "vo"],
 )
@@ -107,5 +127,7 @@ r = max_current_speed(model[["uo", "vo"]], depth_range=(0, 100))
 bounds = drift_bounds(r["max_km_per_day"], alive_max_km_per_day=60.0)
 # {"drift": v, "carcass_drift": v, "weakened": v + 20.0}
 ```
+
+`load_model` cuts the depth at `bbox["max_depth"]` minus the lowest sea surface height, for the currents as for the other variables: `max_depth` must be above the bottom of `depth_range` (here 150 m for 100 m), otherwise the deepest levels of the range are missing.
 
 The result also gives where and when the maximum occurs (`where`), the depth range used, and the numbers of values, cells and times. The surface layers carry the fastest currents, so `depth_range` matters; the bound is the maximum (`r["max_km_per_day"]`): a bound below the true maximum would make the fastest currents infeasible. `quantile=0.99` is only an optional diagnostic (it shows whether the maximum is a single-cell spike, at a river mouth or a strait for example), not the bound. `depth_range` is positive down and a negative (elevation) depth coordinate is refused; a box that crosses the antimeridian has `lon_min > lon_max`. `region` is a box, a shapely polygon or a boolean mask. The reduction is dask friendly: the maximum is computed first as a number, then compared chunk by chunk, so the speeds are never held whole in memory.

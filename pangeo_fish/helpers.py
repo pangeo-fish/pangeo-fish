@@ -978,11 +978,12 @@ _RESERVED_MODEL_NAMES = frozenset(
 )
 
 
-def _check_extra_variables(variables) -> list[str]:
+def _check_extra_variables(variables, dropped=()) -> list[str]:
     """Validate the ``variables`` argument of :func:`load_model`.
 
     Returns the list of the additional variable names (without duplicates, in
-    the order given); ``None`` gives an empty list.
+    the order given); ``None`` gives an empty list. ``dropped`` are further names
+    that the loader renames or drops (``land``, the keys of ``variable_names``).
     """
     if variables is None:
         return []
@@ -998,7 +999,7 @@ def _check_extra_variables(variables) -> list[str]:
         raise TypeError(
             f"``variables`` must contain only (non-empty) strings, got {variables!r}."
         )
-    reserved = sorted(set(variables) & _RESERVED_MODEL_NAMES)
+    reserved = sorted(set(variables) & (_RESERVED_MODEL_NAMES | set(dropped)))
     if reserved:
         raise ValueError(
             f"The variables {reserved} are always loaded or computed by "
@@ -1009,7 +1010,7 @@ def _check_extra_variables(variables) -> list[str]:
 
 
 def _require_variables(ds, variables, source) -> None:
-    missing = [v for v in variables if v not in ds.variables]
+    missing = [v for v in variables if v not in ds.data_vars]
     if missing:
         raise ValueError(
             f"{source} does not have the requested variables {missing}; "
@@ -1088,11 +1089,13 @@ def _open_copernicus_model(
             ds = copernicusmarine.open_dataset(
                 dataset_id=dataset_id, variables=variables, **spatial, **options
             )
-        except Exception as e:
+        except copernicusmarine.VariableDoesNotExistInTheDataset as e:
             if extra and set(extra) & set(variables):
                 raise ValueError(
-                    f"Copernicus dataset {dataset_id!r} could not be opened with the "
-                    f"additional variables {extra}: {e}"
+                    f"Copernicus dataset {dataset_id!r} does not have the "
+                    f"requested variables {extra}: {e} Products whose currents are "
+                    "in a separate dataset must be opened with "
+                    "``copernicusmarine.open_dataset`` on that dataset."
                 ) from e
             raise
         missing = set(variables) - set(ds.data_vars)
@@ -1223,7 +1226,7 @@ def _open_zarr_model(
     ValueError
         If the store has no ``time`` coordinate.
     """
-    extra = _check_extra_variables(variables)
+    extra = _check_extra_variables(variables, dropped=["land", *(variable_names or {})])
     ds = xr.open_zarr(zarr_url, storage_options=remote_options or None)
     _require_variables(ds, extra, f"The zarr store {zarr_url!r}")
     # the encoding of a zarr v3 store (serializer, ...) can make a later
@@ -1298,9 +1301,13 @@ def load_model(
         Supported for Copernicus Marine (``uri=None``; the variables must be in the
         temperature dataset of the product, e.g. the IBI hourly 3D analysis/forecast
         ``cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m``), ``.zarr`` stores and
-        ``.parq`` references (the variable must be in the store or reference). Intake
-        catalogs only have a fixed set of fields: a ``ValueError`` is raised.
-        A variable the source does not have raises a ``ValueError`` too.
+        ``.parq`` references (the variable must be in the store or reference; these
+        already keep every variable of the store, so ``variables`` only validates).
+        Intake catalogs only have a fixed set of fields: a ``ValueError`` is raised.
+        A variable the source does not have raises a ``ValueError`` too. Products
+        whose currents are in a separate dataset (IBI reanalysis ``phy-temp``,
+        North-West Shelf ``-tem-``) do not have ``uo`` / ``vo`` here: open that
+        currents dataset with ``copernicusmarine.open_dataset`` instead.
 
     Returns
     -------

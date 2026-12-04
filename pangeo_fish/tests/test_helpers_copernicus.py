@@ -595,31 +595,40 @@ def test_load_model_variables_default_unchanged(client, fields):
 
 def test_load_model_variables_currents(client, fields):
     mock, datasets = client
-    full = _with_currents(fields)
-    datasets[IBI] = full[["thetao", "uo", "vo"]]
+    hours = np.arange("2021-06-01T00", "2021-06-04T00", dtype="datetime64[h]").astype(
+        "datetime64[ns]"
+    )
+    hourly = _with_currents(fields.isel(time=[0] * hours.size)).assign_coords(
+        time=hours
+    )
+    datasets[IBI_HOURLY] = hourly[["thetao", "uo", "vo"]]
+    datasets[IBI_HOURLY_SSH] = hourly[["zos"]]
+    datasets[IBI_HOURLY_STATIC] = hourly[["deptho", "mask"]]
     kwargs = dict(
         uri=None,
         tag_log=None,
-        time_slice=PERIOD,
+        time_slice=slice("2021-06-01", "2021-06-03"),
         bbox=BBOX,
-        chunk_time=1,
-        copernicus_model_name=IBI,
+        chunk_time=24,
+        copernicus_model_name=IBI_HOURLY,
     )
     model = helpers.load_model(**kwargs, variables=["uo", "vo", "uo"])
     assert mock.call_args_list[0].kwargs["variables"] == ["thetao", "uo", "vo"]
+    assert mock.call_args_list[0].kwargs["end_datetime"] == "2021-06-03T23:59:59"
     assert mock.call_args_list[1].kwargs["variables"] == ["zos"]
     assert model["uo"].dims == ("time", "depth", "lat", "lon")
     assert model["uo"].chunks is not None  # lazy
-    assert model["uo"].chunks[0] == (1, 1, 1)
+    assert model["uo"].chunks[0] == (24, 24, 24)
     np.testing.assert_array_equal(
         model["uo"].values,
-        full["uo"]
+        hourly["uo"]
         .rename(latitude="lat", longitude="lon")
         .isel(depth=slice(0, 2))
         .values,
     )
     # the default variables are unchanged by the request
-    base = helpers.load_model(**{**kwargs}, variables=None)
+    base = helpers.load_model(**kwargs, variables=None)
+    assert "uo" not in base
     xr.testing.assert_identical(model[list(base.data_vars)], base)
 
 
@@ -641,10 +650,17 @@ def test_load_model_variables_missing_in_product(client):
         open_model(variables=["uo"])
 
 
-def test_load_model_variables_opener_error_is_explained(client):
+def test_load_model_variables_unknown_variable_is_explained(client):
     mock, _ = client
-    mock.side_effect = KeyError("uo")
-    with pytest.raises(ValueError, match="additional variables.*uo"):
+    mock.side_effect = helpers.copernicusmarine.VariableDoesNotExistInTheDataset("uo")
+    with pytest.raises(ValueError, match="requested variables.*uo"):
+        open_model(variables=["uo"])
+
+
+def test_load_model_variables_other_errors_unchanged(client):
+    mock, _ = client
+    mock.side_effect = ConnectionError("network down")
+    with pytest.raises(ConnectionError, match="network down"):
         open_model(variables=["uo"])
 
 
