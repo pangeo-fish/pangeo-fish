@@ -9,6 +9,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import copernicusmarine
+import dask
 import fsspec
 import healpix_geo as hg
 import holoviews as hv
@@ -1849,17 +1850,21 @@ def estimate_refinement_costs(
 
 
 def _dry_pairs(diff_ds):
-    """Dry (cell, time) pairs of ``compute_diff``, or None when they are not known.
+    """Dry (cell, time) pairs of ``compute_diff``, or None without ``H0`` and ``XE``.
 
     ``compute_diff`` sets ``diff`` to NaN where ``H0 + XE <= min_water_depth``
     (``drycells``) and records the threshold in the attribute ``min_water_depth``
-    (of the dataset or of ``diff``). The static ``ocean_mask`` does not know them.
+    (of the dataset or of ``diff``). Without the attribute (the model has no dry
+    cell and nothing was masked) there are no dry pairs. The static ``ocean_mask``
+    does not know them.
     """
+    if "H0" not in diff_ds or "XE" not in diff_ds:
+        return None
     threshold = diff_ds.attrs.get("min_water_depth")
     if threshold is None and "diff" in diff_ds:
         threshold = diff_ds["diff"].attrs.get("min_water_depth")
-    if threshold is None or "H0" not in diff_ds or "XE" not in diff_ds:
-        return None
+    if threshold is None:
+        return xr.zeros_like(diff_ds["H0"] + diff_ds["XE"], dtype=bool)
     return (diff_ds["H0"] + diff_ds["XE"]) <= float(threshold)
 
 
@@ -1953,8 +1958,9 @@ def compute_emission_pdf(
         filled, and counted in ``filled_cells``. ``"exclude"``: dry pairs are not
         water at that step, they are never filled and are not a gap for
         ``"drop_step"`` (they stay NaN, the earlier behaviour of the dry-cell
-        masking). ``"exclude"`` needs ``H0``, ``XE`` and the attribute
-        ``min_water_depth`` (set by ``compute_diff``) in ``diff_ds``, else it raises.
+        masking). ``"exclude"`` needs ``H0`` and ``XE`` in ``diff_ds`` (else it
+        raises); without the attribute ``min_water_depth`` (set by ``compute_diff``
+        when it masked dry cells) there are no dry pairs to exclude.
         The choice is stored in the attribute ``dry_cells``; with ``"fill"`` and
         ``"mean"`` the attribute ``n_dry_pairs_filled`` counts the dry pairs filled
         (they are included in ``filled_cells``). To keep the model temperature on
@@ -2029,8 +2035,7 @@ def compute_emission_pdf(
     dry_known = _dry_pairs(diff_ds)
     if dry_cells == "exclude" and dry_known is None:
         raise ValueError(
-            'dry_cells="exclude" needs H0, XE and the attribute min_water_depth in'
-            " diff_ds (compute_diff sets it)"
+            'dry_cells="exclude" needs H0 and XE in diff_ds (compute_diff keeps them)'
         )
     dry = dry_known if dry_cells == "exclude" else None
     raw_pdf = pdf
@@ -2064,24 +2069,27 @@ def compute_emission_pdf(
     if missing_cells == "mean":
         emission_pdf = emission_pdf.assign_coords(filled_cells=filled_cells)
     never_valid = {"dry_cells": dry_cells}
-    if missing_cells == "mean" and dry_cells == "fill" and dry_known is not None:
-        was_filled = dry_known & water & raw_pdf.isnull() & has_water_value
-        never_valid["n_dry_pairs_filled"] = int(was_filled.sum())
-    if (
-        missing_cells == "mean"
-        and "time" in raw_pdf.dims
-        and bool(has_water_value.any())
-    ):
-        n_never = int(count_never_valid(raw_pdf, water, dry=dry, dims=dims))
-        never_valid["n_water_cells_never_valid"] = n_never
-        if n_never:
-            warnings.warn(
-                f"{n_never} water cells have no model value at any time step: with"
-                ' missing_cells="mean" they carry the mean likelihood of the other'
-                " cells (a gap of the model coverage is hidden by the fill).",
-                UserWarning,
-                stacklevel=2,
-            )
+    if missing_cells == "mean":
+        # one pass over the data for the three counts (diff may be lazy, on S3)
+        lazy = {"has": has_water_value.any()}
+        if dry_cells == "fill" and dry_known is not None:
+            lazy["dry"] = (dry_known & water & raw_pdf.isnull() & has_water_value).sum()
+        if "time" in raw_pdf.dims:
+            lazy["never"] = count_never_valid(raw_pdf, water, dry=dry, dims=dims)
+        done = dict(zip(lazy, dask.compute(*lazy.values())))
+        if "dry" in done:
+            never_valid["n_dry_pairs_filled"] = int(done["dry"])
+        if "never" in done and bool(done["has"]):
+            n_never = int(done["never"])
+            never_valid["n_water_cells_never_valid"] = n_never
+            if n_never:
+                warnings.warn(
+                    f"{n_never} water cells have no model value at any time step: with"
+                    ' missing_cells="mean" they carry the mean likelihood of the other'
+                    " cells (a gap of the model coverage is hidden by the fill).",
+                    UserWarning,
+                    stacklevel=2,
+                )
     attrs = diff_ds.attrs.copy() | _get_package_versions()
     attrs.update(
         never_valid

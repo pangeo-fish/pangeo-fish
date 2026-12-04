@@ -81,8 +81,9 @@ the real position of the fish; filling it keeps it supported by the other terms.
 **Options.**
 
 - `compute_emission_pdf(..., dry_cells="exclude")`: dry pairs are not water at
-  that step, they are never filled and stay NaN (this needs `H0`, `XE` and the
-  `min_water_depth` attribute of `compute_diff`; it raises without them).
+  that step, they are never filled and stay NaN (this needs `H0` and `XE` in `diff_ds`, it raises without them; without the
+  `min_water_depth` attribute, e.g. IBI, daily products or GLORYS, there is no dry pair
+  and nothing is excluded).
   `attrs["dry_cells"]` records `"fill"` or `"exclude"`.
 - `compute_diff(..., min_water_depth=None)`: the model temperature is kept on
   dry cells, so nothing is missing (the warning still reports them).

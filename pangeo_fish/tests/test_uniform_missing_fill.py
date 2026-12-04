@@ -409,8 +409,46 @@ def test_dry_pairs_are_not_filled_when_excluded():
 def test_dry_cells_option_is_checked():
     with pytest.raises(ValueError, match="dry_cells"):
         _emission(_dry_ds(), dry_cells="drop")
-    with pytest.raises(ValueError, match="min_water_depth"):
+    with pytest.raises(ValueError, match="H0 and XE"):
         _emission(_diff_ds(), dry_cells="exclude")
+
+
+def test_exclude_without_dry_attribute_means_no_dry_pairs():
+    ds = _dry_ds()
+    ds["diff"].attrs.pop("min_water_depth")  # compute_diff found no dry cell
+    out = _emission(ds, dry_cells="exclude")
+    ref = _emission(ds)
+    np.testing.assert_array_equal(out["pdf"].values, ref["pdf"].values)
+    assert out.attrs["dry_cells"] == "exclude"
+
+
+def test_the_counts_cost_one_compute():
+    dask = pytest.importorskip("dask")
+    ds = _dry_ds().chunk({"time": 2})
+    ds["H0"] = ds["H0"].chunk()
+    calls = []
+
+    def counting(graph, keys, **kwargs):
+        calls.append(1)
+        return dask.threaded.get(graph, keys, **kwargs)
+
+    def run(**kw):
+        calls.clear()
+        with dask.config.set(scheduler=counting):
+            helpers.compute_emission_pdf(
+                diff_ds=ds,
+                events_ds=_events(ds),
+                differences_std=0.5,
+                initial_std=ureg.Quantity(20, "km"),
+                recapture_std=ureg.Quantity(20, "km"),
+                check_positions=False,
+                **kw,
+            )
+        return len(calls)
+
+    baseline = run(missing_cells="nan")
+    assert baseline >= 1  # the chunked input reaches the scheduler
+    assert run() <= baseline + 1
 
 
 def test_dry_pairs_do_not_drop_the_step():

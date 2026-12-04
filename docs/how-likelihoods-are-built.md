@@ -51,7 +51,7 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
   The cells of one HEALPix level have the same area (also on WGS84), so the weight is the variable `wet_fraction` of `diff_ds` when it exists, else 1.
   Land stays NaN.
   A dry (cell, time) pair of `compute_diff` ({doc}`dry-cells`) is a water cell without value like the others and is filled too (`dry_cells="fill"`, default; the detection is a model estimate).
-  `dry_cells="exclude"` keeps the dry pairs NaN and out of the gaps; it needs `H0`, `XE` and the attribute `min_water_depth` (set by `compute_diff`) in `diff_ds`.
+  `dry_cells="exclude"` keeps the dry pairs NaN and out of the gaps; it needs `H0` and `XE` in `diff_ds` (it raises without them); without the attribute `min_water_depth` (set by `compute_diff` when it masked dry cells) there are no dry pairs and nothing is excluded.
   The attribute `dry_cells` records the choice and `n_dry_pairs_filled` counts the dry pairs filled (they are in `filled_cells`).
   A step with no valid water cell is left as it is: `has_pdf_temperature` is 0 and `combine_emission_pdf(missing="neutral")` gives it the neutral factor.
   It is the rule of the mixed-level leaves (`temperature_term(missing_leaves=)`, same option values).
