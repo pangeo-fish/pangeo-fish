@@ -20,6 +20,55 @@ def filter_by_states(ds):
     return ds.where(ds["states"].sum(dim="time", skipna=True).compute() > 0, drop=True)
 
 
+#: Attribute set by ``open_distributions`` on a dataset regridded to 2D from a
+#: mixed-level grid (the ``zuniq`` coordinate does not survive the regridding).
+MIXED_GRID_ATTR = "mixed_grid"
+
+
+#: Label of the density colorbar (one spelling for every plot).
+DENSITY_LABEL = "State density (km$^{-2}$)"
+
+
+def _leaf_area_km2(ds):
+    """Leaf areas (km2): ``leaf_area`` (m2) of the dataset, else from ``zuniq``."""
+    if "leaf_area" in ds.variables:
+        return ds["leaf_area"] / 1.0e6
+    from pangeo_fish.mixed import leaf_area_km2, read_leaf_set
+
+    leaves = read_leaf_set(xr.Dataset(coords={"zuniq": ds["zuniq"]}))
+    return xr.DataArray(leaf_area_km2(leaves), dims="cells")
+
+
+def states_to_plot(ds):
+    """Choose the ``states`` variable to draw on a map: ``(name, array)``.
+
+    On a mixed-level grid (a ``zuniq`` coordinate, or a 2D dataset regridded from
+    one by ``open_distributions``) ``states`` is the probability mass per leaf and
+    cannot be compared between leaves of different sizes: the density
+    ``states_density`` (km-2) is drawn. On a one-level grid ``states`` is drawn.
+
+    A mixed dataset with ``zuniq`` but without ``states_density`` gets it from the
+    mass and the leaf area (``leaf_area`` of the dataset, else
+    :py:func:`pangeo_fish.mixed.leaf_area_km2`). A regridded mixed dataset without ``states_density`` cannot be
+    corrected: a ``ValueError`` asks for it.
+    """
+    mixed = "zuniq" in ds.coords or bool(ds.attrs.get(MIXED_GRID_ATTR, False))
+    if not mixed:
+        return "states", ds["states"]
+    if "states_density" in ds:
+        return "states_density", ds["states_density"]
+    if "zuniq" not in ds.coords:
+        raise ValueError(
+            "the dataset comes from a mixed-level grid but has no states_density:"
+            " the mass per leaf cannot be drawn on a map. Compute the states with"
+            " compute_states (it adds states_density on mixed grids)."
+        )
+    density = (ds["states"] / _leaf_area_km2(ds)).assign_attrs(
+        units="km-2", long_name="probability per km2"
+    )
+    return "states_density", density
+
+
 def create_single_frame(ds: xr.Dataset, figure, **kwargs):
     """Default function for plotting a snapshot (i.e, **timeless** data) of the ``emission`` and ``states`` distributions.
 
@@ -35,6 +84,12 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
         The latitude interval to plot
     vmax : mapping of str to float, optional
         Mapping of the maximum values for coloring the plots, indexed by "emission" and "states"
+        ("states_density" instead of "states" on a mixed grid)
+
+    Notes
+    -----
+    On a mixed-level grid the density ``states_density`` is drawn instead of the
+    mass ``states`` (see :py:func:`states_to_plot`).
 
     Returns
     -------
@@ -64,14 +119,26 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
 
     default_xlim = [ds_["longitude"].min(), ds_["longitude"].max()]
     default_ylim = [ds_["latitude"].min(), ds_["latitude"].max()]
+    states_name, states_da = states_to_plot(ds_)
+    states_label = "State Probability" if states_name == "states" else DENSITY_LABEL
     default_vmax = {
-        "states": ds_["states"].max().to_numpy().item(),
+        "states": states_da.max().to_numpy().item(),
         "emission": ds_["emission"].max().to_numpy().item(),
     }
 
     x0, x1 = kwargs.get("xlim", default_xlim)
     y0, y1 = kwargs.get("ylim", default_ylim)
-    default_vmax.update(kwargs.get("vmax", {}))
+    user_vmax = dict(kwargs.get("vmax", {}))
+    if states_name == "states_density":
+        if "states" in user_vmax and "states_density" not in user_vmax:
+            warnings.warn(
+                'vmax["states"] is ignored on a mixed grid, where the density is'
+                ' drawn: give vmax["states_density"] (km-2).',
+                UserWarning,
+            )
+        user_vmax.pop("states", None)
+        default_vmax["states"] = user_vmax.pop("states_density", default_vmax["states"])
+    default_vmax.update(user_vmax)
 
     formatter = mticker.ScalarFormatter(useMathText=True)
     formatter.set_scientific(True)
@@ -109,12 +176,12 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
         sharey=True,
     )
 
-    ds_["states"].plot(
+    states_da.plot(
         **(
             plot_kwargs
             | {
                 "ax": ax1,
-                "cbar_kwargs": cbar_kwargs | {"label": "State Probability"},
+                "cbar_kwargs": cbar_kwargs | {"label": states_label},
                 "vmax": default_vmax["states"],
             }
         )

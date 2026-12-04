@@ -98,7 +98,14 @@ from pangeo_fish.utils import (
     haversine_distance,
     temporal_resolution,
 )
-from pangeo_fish.visualization import filter_by_states, plot_map, render_frame
+from pangeo_fish.visualization import (
+    DENSITY_LABEL,
+    MIXED_GRID_ATTR,
+    filter_by_states,
+    plot_map,
+    render_frame,
+    states_to_plot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -449,6 +456,40 @@ def fill_nearest(a, max_dist=None):
 # --- conversion HEALPix -> grille 2D ---------------------------------------
 
 
+def _leaves_to_grid(da, shape, coords):
+    """DataArray (..., cells) on mixed-level leaves -> (..., latitude, longitude).
+
+    Each grid point takes the value of the leaf that contains it
+    (``healpix_analyse.leaves_containing``, on the ellipsoid recorded on ``zuniq``);
+    a point in no leaf is NaN. Copying is right for a per-area field such as
+    ``states_density``; it is wrong for the probability mass ``states``, whose
+    value depends on the leaf size (see ``open_distributions``).
+    """
+    import healpix_analyse
+
+    lat, lon = (np.asarray(coords[name]) for name in ("latitude", "longitude"))
+    lon_2d, lat_2d = np.meshgrid(lon, lat)
+    position = healpix_analyse.leaves_containing(
+        lon_2d.ravel(),
+        lat_2d.ravel(),
+        zuniq=np.asarray(da["zuniq"].values, dtype="uint64"),
+        ellipsoid=zuniq_ellipsoid(da),
+    )
+    inside = position >= 0
+    da = da.transpose(..., "cells")
+    batch_dims = [d for d in da.dims if d != "cells"]
+    values = da.values.astype("float32")[..., np.where(inside, position, 0)]
+    values = np.where(inside, values, np.nan)
+    out = values.reshape(*(da.sizes[d] for d in batch_dims), *shape)
+    return xr.DataArray(
+        out,
+        dims=batch_dims + ["latitude", "longitude"],
+        coords={**{d: da[d] for d in batch_dims if d in da.coords}, **coords},
+        name=da.name,
+        attrs=da.attrs,
+    )
+
+
 def healpix_to_grid(
     da,
     resampler,
@@ -464,6 +505,9 @@ def healpix_to_grid(
     The NaN mask is that of the nearest HEALPix cell to each pixel.
     fill_inside=True: fills only the interpolation NaNs *inside* the valid mask.
     """
+    if "zuniq" in da.coords:
+        return _leaves_to_grid(da, shape, coords)
+
     # 1) alignement sur les cellules du resampler
     cells = resampler.get_cell_ids().astype("int64")
     cell_dim = "cells"
@@ -4241,6 +4285,12 @@ def open_distributions(
         Since this function is assumed to be used for visualization and rendering tasks,\
         and that only 2D-indexed data is currently supported by ``pangeo-fish``, **the dataset returned is regridded to 2D.**
 
+    .. note::
+        On a mixed-level grid each grid point takes the value of the leaf that contains it,\
+        and the points in no leaf are NaN. This is right for densities, not for masses:\
+        the dataset has ``states_density`` (km-2, computed from ``states`` if the run lacks it)\
+        and **no** ``states``, and the attribute ``mixed_grid`` is 1.
+
     Parameters
     ----------
     target_root : str
@@ -4297,6 +4347,11 @@ def open_distributions(
     states = stored_states.pipe(_rechunk_existing, chunks).where(emission["mask"])
 
     data_hp = xr.merge([states, emission.drop_vars(["mask"])])
+    mixed_grid = _is_mixed_grid(data_hp)
+    if mixed_grid:
+        # the mass per leaf cannot be copied onto grid points: regrid the density
+        name, density = states_to_plot(data_hp)
+        data_hp = data_hp.drop_vars("states").assign(states_density=density)
 
     # if the data is 1D indexed, regrid it to 2D
     # since this function is expected to be used for plotting and rendering tasks
@@ -4309,11 +4364,15 @@ def open_distributions(
         lat_target = np.linspace(bbox["latitude"][0], bbox["latitude"][1], ny)
         lon_2d, lat_2d = np.meshgrid(lon_target, lat_target)
 
-        resampler_hp2grid = BilinearResampler(
-            lon_deg=lon_2d.ravel(),
-            lat_deg=lat_2d.ravel(),
-            level=refinement_level,
-            ellipsoid=ellipsoid,
+        resampler_hp2grid = (
+            None
+            if mixed_grid
+            else BilinearResampler(
+                lon_deg=lon_2d.ravel(),
+                lat_deg=lat_2d.ravel(),
+                level=refinement_level,
+                ellipsoid=ellipsoid,
+            )
         )
         target_coords = {"latitude": lat_target, "longitude": lon_target}
 
@@ -4322,6 +4381,10 @@ def open_distributions(
 
     data = data.assign_coords(longitude=center_longitude(data["longitude"], center=0))
     data = data.chunk({d: -1 if d != "time" else chunk_time for d in data.dims})
+    if mixed_grid:
+        # the regridded data no longer has zuniq: plot_distributions and
+        # render_frames read this to draw states_density, not the mass
+        data.attrs[MIXED_GRID_ATTR] = 1
 
     return data
 
@@ -4339,7 +4402,10 @@ def plot_distributions(*, data: xr.Dataset, bbox=None, **kwargs):
     Returns
     -------
     plot : holoviews.Layout
-        Interactive plot of the ``states`` and ``emission`` distributions
+        Interactive plot of the ``states`` and ``emission`` distributions. On a
+        mixed-level grid the density ``states_density`` (km-2) is drawn instead of
+        the mass ``states``, which cannot be compared between leaves of different
+        sizes (see :py:func:`pangeo_fish.visualization.states_to_plot`).
 
     See Also
     --------
@@ -4347,7 +4413,10 @@ def plot_distributions(*, data: xr.Dataset, bbox=None, **kwargs):
     """
 
     # TODO: adding coastlines reverts the xlim / ylim arguments
-    plot1 = plot_map(data["states"], bbox)
+    name, states = states_to_plot(data)
+    plot1 = plot_map(
+        states, bbox, **({"clabel": DENSITY_LABEL} if name == "states_density" else {})
+    )
     plot2 = plot_map(data["emission"], bbox)
     plot = hv.Layout([plot1, plot2]).cols(2)
 
