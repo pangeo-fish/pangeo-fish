@@ -575,6 +575,44 @@ def _normalize_tide_windows(loglik, allowed, used):
     return (weights / total.where(total > 0)).where(used, uniform)
 
 
+def _water_weight(constants, wet_fraction):
+    """Per-cell weight of the water-area-weighted mean: the wet fraction, else 1.
+
+    HEALPix cells of one level are equal in area (also on WGS84, the mapping is
+    equal-area), so the weight of a cell is its wet fraction.
+    """
+    if wet_fraction is None and "wet_fraction" in constants.variables:
+        wet_fraction = constants["wet_fraction"]
+    if wet_fraction is None:
+        return xr.DataArray(np.ones(constants.sizes[CELL_DIM]), dims=CELL_DIM)
+    wet = _per_cell(wet_fraction, constants, "wet_fraction", float)
+    return xr.DataArray(np.nan_to_num(wet, nan=0.0), dims=CELL_DIM)
+
+
+def _check_missing_cells(missing_cells):
+    if missing_cells not in ("mean", "nan"):
+        raise ValueError("missing_cells must be 'mean' or 'nan'")
+
+
+def _fill_missing_water(pdf, water, valid, used, weight):
+    """Give the water cells without a likelihood the weighted mean of the others.
+
+    At the steps flagged in ``used``, the allowed water cells without usable tide
+    data (no constants or no depth) get the water-area-weighted mean of the pdf of
+    the evaluated cells, then the pdf is normalised again over the cells.
+    The other steps and the cells that are valid are untouched. Returns the pdf and
+    the number of cells filled at each step.
+    """
+    missing = water & ~valid & used
+    w = weight.where(valid, 0.0)
+    total = w.sum(CELL_DIM)
+    mean = (pdf.where(valid, 0.0) * w).sum(CELL_DIM) / total.where(total > 0)
+    filled = xr.where(missing, mean, pdf)
+    normalised = filled / filled.sum(CELL_DIM)
+    out = xr.where(missing.any(CELL_DIM), normalised, pdf)
+    return out.transpose(*pdf.dims), missing.sum(CELL_DIM)
+
+
 def still_tag_tide_likelihood(
     depth,
     constants,
@@ -589,6 +627,8 @@ def still_tag_tide_likelihood(
     min_samples=12,
     detection_ratio=None,
     min_tidal_signal=0.05,
+    missing_cells="mean",
+    wet_fraction=None,
 ):
     """Tidal likelihood of a tag lying still on the seabed, on HEALPix cells.
 
@@ -658,11 +698,28 @@ def still_tag_tide_likelihood(
         threshold). Default: no detection, every window with enough samples is used.
     min_tidal_signal : float, default 0.05
         Minimum ``no_tide_rms`` (m) for a detection (a flat record has no tide).
+    missing_cells : {"mean", "nan"}, default "mean"
+        What to do with a water cell (``ocean_mask`` true) that has no usable tide
+        data (no constants, or no depth with ``water_column``) at a step that carries
+        evidence:
+
+        - ``"mean"``: the cell is kept and gets the water-area-weighted mean pdf of
+          the evaluated cells of that step, then the pdf is normalised again (the
+          rule of the mixed-level leaves, :func:`pangeo_fish.leaf_terms.tide_term`);
+        - ``"nan"``: the cell gets 0, as before (it is dropped from the product).
+
+        Without ``ocean_mask`` the water is not known and nothing is filled.
+    wet_fraction : array-like or xarray.DataArray, optional
+        Wet fraction of the cells, the weight of the mean (cells of one level have
+        the same area). Default: the variable ``wet_fraction`` of ``constants`` if
+        any, else 1 per water cell.
 
     Returns
     -------
     xarray.Dataset
-        ``pdf`` (time, cells), normalised over the allowed cells, ``log_likelihood``,
+        ``pdf`` (time, cells), normalised over the allowed cells (and the filled
+        cells with ``missing_cells="mean"``; ``n_filled_cells`` counts them per
+        step), ``log_likelihood``,
         ``rms`` (residual RMS, m, including the depth offset when ``water_column`` is
         given), ``n_samples``, ``no_tide_rms``, ``best_rms`` (smallest RMS of the
         demeaned residuals over the allowed cells, the detection statistic) and
@@ -676,6 +733,7 @@ def still_tag_tide_likelihood(
         If the depth record is empty or no cell has finite constants and passes
         the supplied masks.
     """
+    _check_missing_cells(missing_cells)
     series = _as_series(depth).dropna()
     if series.empty:
         raise ValueError("the depth record has no samples")
@@ -693,8 +751,10 @@ def still_tag_tide_likelihood(
         .all(CONSTITUENT_DIM)
         .values
     )
+    water = None
     if ocean_mask is not None:
-        allowed &= _per_cell(ocean_mask, constants, "ocean_mask", bool)
+        water = _per_cell(ocean_mask, constants, "ocean_mask", bool)
+        allowed &= water
     if water_column is not None:
         wc = _per_cell(water_column, constants, "water_column", float)
         allowed &= np.isfinite(wc)
@@ -765,16 +825,28 @@ def still_tag_tide_likelihood(
         )
     used_pdf = used & (allowed & np.isfinite(loglik)).any(CELL_DIM)
 
+    pdf = _normalize_tide_windows(loglik, allowed, used_pdf)
+    fill = missing_cells == "mean" and water is not None
+    if fill:
+        water = xr.DataArray(water, dims=CELL_DIM)
+        pdf, n_filled = _fill_missing_water(
+            pdf,
+            water,
+            allowed & np.isfinite(loglik),
+            used_pdf,
+            _water_weight(constants, wet_fraction),
+        )
     ds = xr.Dataset(
         {
-            "pdf": _normalize_tide_windows(loglik, allowed, used_pdf),
+            "pdf": pdf,
             "log_likelihood": loglik,
             "rms": rms.assign_attrs(units="m"),
             "n_samples": ("time", n_samples),
             "no_tide_rms": no_tide_rms,
             "best_rms": best_rms,
             "tide_found": used.astype(int),
-            "ocean_mask": allowed,
+            "ocean_mask": water if fill else allowed,
+            **({"n_filled_cells": n_filled.astype(int)} if fill else {}),
         },
         coords={
             "time": starts.values,
@@ -783,6 +855,7 @@ def still_tag_tide_likelihood(
         attrs={
             "sigma_m": float(sigma),
             "n_eff": "n_samples" if n_eff is None else float(n_eff),
+            "missing_cells": missing_cells,
             "depth_reference": "water_column" if water_column is not None else "mean",
             "freq": freq,
             "time_step": "segment" if time_step is None else time_step,
@@ -1005,6 +1078,8 @@ def pedersen_tide_likelihood(
     max_overlap_hours=1.0,
     ocean_mask=None,
     modulations=None,
+    missing_cells="mean",
+    wet_fraction=None,
 ):
     r"""Tidal likelihood of Pedersen et al. (2008) for a tag on the seabed, on HEALPix cells.
 
@@ -1122,6 +1197,14 @@ def pedersen_tide_likelihood(
     modulations : xarray.Dataset, optional
         Precomputed :func:`nodal_modulations` covering all sample times (then pyfes
         is not needed).
+    missing_cells : {"mean", "nan"}, default "mean"
+        Water cells (``ocean_mask`` true) without tide constants or without depth, at
+        a step with evidence: ``"mean"`` keeps them with the water-area-weighted mean
+        pdf of the evaluated cells of the step (pdf normalised again; the rule of the
+        mixed-level leaves), ``"nan"`` gives them 0 as before. Without ``ocean_mask``
+        nothing is filled.
+    wet_fraction : array-like or xarray.DataArray, optional
+        Weight of the mean, see :func:`still_tag_tide_likelihood`.
 
     Returns
     -------
@@ -1135,6 +1218,7 @@ def pedersen_tide_likelihood(
     """
     if non_tidal not in {"bathymetry", "uniform"}:
         raise ValueError("non_tidal must be 'bathymetry' or 'uniform'")
+    _check_missing_cells(missing_cells)
     series = _as_series(depth).dropna()
     if series.empty:
         raise ValueError("the depth record has no samples")
@@ -1146,8 +1230,10 @@ def pedersen_tide_likelihood(
         .all(CONSTITUENT_DIM)
         .values
     )
+    water = None
     if ocean_mask is not None:
-        allowed &= _per_cell(ocean_mask, constants, "ocean_mask", bool)
+        water = _per_cell(ocean_mask, constants, "ocean_mask", bool)
+        allowed &= water
     wc = _per_cell(water_column, constants, "water_column", float)
     allowed &= np.isfinite(wc)
     if not allowed.any():
@@ -1269,16 +1355,28 @@ def pedersen_tide_likelihood(
 
     loglik = _stack_tide_windows(loglik_rows, starts, allowed, constants)
     has_likelihood = (allowed & np.isfinite(loglik)).any(CELL_DIM)
+    pdf = _normalize_tide_windows(loglik, allowed, has_likelihood)
+    fill = missing_cells == "mean" and water is not None
+    if fill:
+        water = xr.DataArray(water, dims=CELL_DIM)
+        pdf, n_filled = _fill_missing_water(
+            pdf,
+            water,
+            allowed & np.isfinite(loglik),
+            has_likelihood,
+            _water_weight(constants, wet_fraction),
+        )
     return xr.Dataset(
         {
-            "pdf": _normalize_tide_windows(loglik, allowed, has_likelihood),
+            "pdf": pdf,
             "log_likelihood": loglik.where(has_likelihood),
             "tide_found": ("time", tidal.astype(int)),
             # Tidal windows and bathymetry-only days can both carry evidence.
             "has_likelihood": has_likelihood.astype(int),
             "n_windows": ("time", n_windows),
             "n_samples": ("time", n_samples),
-            "ocean_mask": allowed,
+            "ocean_mask": water if fill else allowed,
+            **({"n_filled_cells": n_filled.astype(int)} if fill else {}),
         },
         coords={
             "time": starts.values,
@@ -1289,6 +1387,7 @@ def pedersen_tide_likelihood(
             "reference": PEDERSEN_REFERENCE,
             "matlab_source": PEDERSEN_MATLAB_SOURCE,
             "window_hours": float(window_hours),
+            "missing_cells": missing_cells,
             "time_step": time_step,
             "white_noise_sd_m": float(white_noise_sd),
             "ar_decay_hours": float(ar_decay_hours),

@@ -9,6 +9,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import copernicusmarine
+import dask
 import fsspec
 import healpix_geo as hg
 import holoviews as hv
@@ -68,7 +69,13 @@ from pangeo_fish.mixed import (
     read_leaf_set,
     stuck_leaves,
 )
-from pangeo_fish.pdf import DEFAULT_EXCLUDE, combine_emission_pdf, normal
+from pangeo_fish.pdf import (
+    DEFAULT_EXCLUDE,
+    combine_emission_pdf,
+    count_never_valid,
+    fill_missing_water_cells,
+    normal,
+)
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
     SIGMA_UNITS,
@@ -1956,6 +1963,25 @@ def estimate_refinement_costs(
     return table
 
 
+def _dry_pairs(diff_ds):
+    """Dry (cell, time) pairs of ``compute_diff``, or None without ``H0`` and ``XE``.
+
+    ``compute_diff`` sets ``diff`` to NaN where ``H0 + XE <= min_water_depth``
+    (``drycells``) and records the threshold in the attribute ``min_water_depth``
+    (of the dataset or of ``diff``). Without the attribute (the model has no dry
+    cell and nothing was masked) there are no dry pairs. The static ``ocean_mask``
+    does not know them.
+    """
+    if "H0" not in diff_ds or "XE" not in diff_ds:
+        return None
+    threshold = diff_ds.attrs.get("min_water_depth")
+    if threshold is None and "diff" in diff_ds:
+        threshold = diff_ds["diff"].attrs.get("min_water_depth")
+    if threshold is None:
+        return xr.zeros_like(diff_ds["H0"] + diff_ds["XE"], dtype=bool)
+    return (diff_ds["H0"] + diff_ds["XE"]) <= float(threshold)
+
+
 def compute_emission_pdf(
     *,
     diff_ds: xr.Dataset,
@@ -1970,6 +1996,8 @@ def compute_emission_pdf(
     target_root=".",
     storage_options: dict = None,
     check_positions: bool = True,
+    missing_cells: str = "mean",
+    dry_cells: str = "fill",
     **kwargs,
 ):
     """Compute the temporal emission matrices given a dataset and tagging events.
@@ -2015,6 +2043,42 @@ def compute_emission_pdf(
         Whether to warn when the release (or recapture) distribution has almost
         no mass on the ocean cells, i.e. the cells where ``ocean_mask`` is
         positive (see :py:func:`pangeo_fish.diagnostics.check_event_position`).
+    missing_cells : {"mean", "nan", "drop_step"}, default: "mean"
+        What to do with a water cell (``ocean_mask`` positive) without model value at
+        a step where other water cells have one. The same options as
+        ``missing_leaves`` of :py:func:`pangeo_fish.leaf_terms.temperature_term`:
+
+        - ``"mean"``: the cell is kept and gets the water-area-weighted mean pdf of the
+          valid water cells of that step (weight: the variable ``wet_fraction`` of
+          ``diff_ds`` if any, else 1: the cells of one level have the same area);
+          land stays NaN;
+        - ``"nan"``: the cell stays NaN, which removes it from the product at that
+          step (the behaviour before the fill existed);
+        - ``"drop_step"``: the step has no temperature evidence
+          (``has_pdf_temperature`` 0) as soon as one water cell is missing. With
+          coastal NaN cells most steps can lose their evidence.
+
+        A step with no valid water cell has no evidence in every case. The policy is stored in the attribute
+        ``missing_cells``; with ``"mean"`` the coordinate ``filled_cells`` (on
+        ``time``) counts the cells given the mean, and the attribute
+        ``n_water_cells_never_valid`` counts the water cells without a value at any
+        step (a model coverage gap that the fill hides; a warning is given when it
+        is not zero).
+    dry_cells : {"fill", "exclude"}, default: "fill"
+        What ``missing_cells`` does with the dry (cell, time) pairs of
+        ``compute_diff`` (``H0 + XE <= min_water_depth``, see ``docs/dry-cells.md``).
+        The detection is a model estimate, so by default (``"fill"``) a dry pair is a
+        water cell without value like any other: with ``missing_cells="mean"`` it is
+        filled, and counted in ``filled_cells``. ``"exclude"``: dry pairs are not
+        water at that step, they are never filled and are not a gap for
+        ``"drop_step"`` (they stay NaN, the earlier behaviour of the dry-cell
+        masking). ``"exclude"`` needs ``H0`` and ``XE`` in ``diff_ds`` (else it
+        raises); without the attribute ``min_water_depth`` (set by ``compute_diff``
+        when it masked dry cells) there are no dry pairs to exclude.
+        The choice is stored in the attribute ``dry_cells``; with ``"fill"`` and
+        ``"mean"`` the attribute ``n_dry_pairs_filled`` counts the dry pairs filled
+        (they are included in ``filled_cells``). To keep the model temperature on
+        dry cells, pass ``min_water_depth=None`` to ``compute_diff``.
 
     Returns
     -------
@@ -2078,8 +2142,27 @@ def compute_emission_pdf(
                 event_name="recapture",
             )
 
+    pdf = normal(diff_ds["diff"], mean=0, std=differences_std, dims=dims)
+    water = diff_ds["ocean_mask"].fillna(0) > 0
+    if dry_cells not in ("fill", "exclude"):
+        raise ValueError("dry_cells must be 'fill' or 'exclude'")
+    dry_known = _dry_pairs(diff_ds)
+    if dry_cells == "exclude" and dry_known is None:
+        raise ValueError(
+            'dry_cells="exclude" needs H0 and XE in diff_ds (compute_diff keeps them)'
+        )
+    dry = dry_known if dry_cells == "exclude" else None
+    raw_pdf = pdf
+    pdf, has_water_value, filled_cells = fill_missing_water_cells(
+        pdf,
+        water,
+        dry=dry,
+        weight=diff_ds["wet_fraction"] if "wet_fraction" in diff_ds.variables else None,
+        dims=dims,
+        missing_cells=missing_cells,
+    )
     emission_pdf = (
-        normal(diff_ds["diff"], mean=0, std=differences_std, dims=dims)
+        pdf.rename("pdf")
         .to_dataset(name="pdf")
         .assign(
             valfilter(
@@ -2095,15 +2178,37 @@ def compute_emission_pdf(
     # Evidence flag read by ``combine_emission_pdf(missing="neutral")``: a time
     # step carries temperature evidence when the difference is defined on at least
     # one ocean cell (no tag sample or no model level gives NaN everywhere).
-    has_evidence = (
-        (diff_ds["diff"].notnull() & (diff_ds["ocean_mask"].fillna(0) > 0))
-        .any(dim=dims)
-        .astype(int)
-    )
+    has_evidence = has_water_value.astype(int)
     emission_pdf = emission_pdf.assign_coords(has_pdf_temperature=has_evidence)
+    if missing_cells == "mean":
+        emission_pdf = emission_pdf.assign_coords(filled_cells=filled_cells)
+    never_valid = {"dry_cells": dry_cells}
+    if missing_cells == "mean":
+        # one pass over the data for the three counts (diff may be lazy, on S3)
+        lazy = {"has": has_water_value.any()}
+        if dry_cells == "fill" and dry_known is not None:
+            lazy["dry"] = (dry_known & water & raw_pdf.isnull() & has_water_value).sum()
+        if "time" in raw_pdf.dims:
+            lazy["never"] = count_never_valid(raw_pdf, water, dry=dry, dims=dims)
+        done = dict(zip(lazy, dask.compute(*lazy.values())))
+        if "dry" in done:
+            never_valid["n_dry_pairs_filled"] = int(done["dry"])
+        if "never" in done and bool(done["has"]):
+            n_never = int(done["never"])
+            never_valid["n_water_cells_never_valid"] = n_never
+            if n_never:
+                warnings.warn(
+                    f"{n_never} water cells have no model value at any time step: with"
+                    ' missing_cells="mean" they carry the mean likelihood of the other'
+                    " cells (a gap of the model coverage is hidden by the fill).",
+                    UserWarning,
+                    stacklevel=2,
+                )
     attrs = diff_ds.attrs.copy() | _get_package_versions()
     attrs.update(
-        {
+        never_valid
+        | {
+            "missing_cells": missing_cells,
             "differences_std": differences_std,
             "initial_std": float(initial_std),
             "initial_std_units": "km",
