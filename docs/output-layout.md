@@ -159,22 +159,22 @@ target_root = runstore.prepare_run(
 `tracks`. Each owns variables, attributes, child groups or tracks of the run, and
 comes after the steps it is computed from:
 
-| step          | owns                                                                                                                                                     | comes after                                      |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `model_grid`  | child group `model_grid`                                                                                                                                 |                                                  |
-| `diff`        | `diff`, `XE`, `H0`, `ocean_mask`, attribute `resampling_info`                                                                                            | `model_grid`                                     |
-| `emission`    | `pdf_temperature`, `has_pdf_temperature`, `initial`, `final`, `mask`                                                                                     | `diff`                                           |
-| `bathy`       | `pdf_bathy`, `has_pdf_bathy`                                                                                                                             | `emission`                                       |
-| `acoustic`    | `pdf_acoustic`, `has_pdf_acoustic`                                                                                                                       | `emission`                                       |
-| `light`       | `pdf_light`, `has_pdf_light`                                                                                                                             | `emission`                                       |
-| `tide_source` | child group `sources/tide`                                                                                                                               | `diff`                                           |
-| `tide`        | `pdf_tide`, `has_pdf_tide` (`tide_has_likelihood` in runs of earlier versions), `tide_found`, `tide_behav_found`, attributes `tide_method`, `tide_model` | `emission`, `tide_source`                        |
-| `tide_variants` | `pdf_tide_<method>`, `has_pdf_tide_<method>` (from the step record)                                                                                  | `tide`                                           |
-| `tag_record`  | `tag_time`, `tag_temperature`, `tag_depth`                                                                                                               |                                                  |
-| `combined`    | `pdf_combined`, `predictor_index`, `initial`, `final`, `mask`, attributes `sources`, `sigma_bounds`                                                      | `emission`, `bathy`, `acoustic`, `light`, `tide` |
-| `parameters`  | attribute `parameters`                                                                                                                                   | `combined`                                       |
-| `states`      | `states`, `states_density`                                                                                                                               | `combined`, `parameters`                         |
-| `tracks`      | the group `tracks` and every track                                                                                                                       | `combined`, `parameters`, `states`               |
+| step            | owns                                                                                                                                                     | comes after                                      |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `model_grid`    | child group `model_grid`                                                                                                                                 |                                                  |
+| `diff`          | `diff`, `XE`, `H0`, `ocean_mask`, attribute `resampling_info`                                                                                            | `model_grid`                                     |
+| `emission`      | `pdf_temperature`, `has_pdf_temperature`, `initial`, `final`, `mask`                                                                                     | `diff`                                           |
+| `bathy`         | `pdf_bathy`, `has_pdf_bathy`                                                                                                                             | `emission`                                       |
+| `acoustic`      | `pdf_acoustic`, `has_pdf_acoustic`                                                                                                                       | `emission`                                       |
+| `light`         | `pdf_light`, `has_pdf_light`                                                                                                                             | `emission`                                       |
+| `tide_source`   | child group `sources/tide`                                                                                                                               | `diff`                                           |
+| `tide`          | `pdf_tide`, `has_pdf_tide` (`tide_has_likelihood` in runs of earlier versions), `tide_found`, `tide_behav_found`, attributes `tide_method`, `tide_model` | `emission`, `tide_source`                        |
+| `tide_variants` | `pdf_tide_<method>`, `has_pdf_tide_<method>` (from the step record)                                                                                      | `tide`                                           |
+| `tag_record`    | `tag_time`, `tag_temperature`, `tag_depth`                                                                                                               |                                                  |
+| `combined`      | `pdf_combined`, `predictor_index`, `initial`, `final`, `mask`, attributes `sources`, `sigma_bounds`                                                      | `emission`, `bathy`, `acoustic`, `light`, `tide` |
+| `parameters`    | attribute `parameters`                                                                                                                                   | `combined`                                       |
+| `states`        | `states`, `states_density`                                                                                                                               | `combined`, `parameters`                         |
+| `tracks`        | the group `tracks` and every track                                                                                                                       | `combined`, `parameters`, `states`               |
 
 (`runstore.REDO_DEPENDENCIES` is this table.) Deleting a step deletes the steps
 that come after it, directly or not: `"parameters"` leaves the differences, the
