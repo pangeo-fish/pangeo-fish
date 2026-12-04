@@ -47,6 +47,13 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
 
 - `pdf` is the normal density of `diff` with mean 0 and standard deviation `differences_std` (`scipy.stats.norm.pdf`).
   `differences_std` has the unit of `diff`, the model temperature unit.
+- A water cell (`ocean_mask` positive) without model value at a step where other water cells have one is filled, `missing_cells="mean"` (default): it gets the water-area-weighted mean of `pdf` over the valid water cells of that step and is kept.
+  The cells of one HEALPix level have the same area (also on WGS84), so the weight is the variable `wet_fraction` of `diff_ds` when it exists, else 1.
+  Land stays NaN.
+  A step with no valid water cell is left as it is: `has_pdf_temperature` is 0 and `combine_emission_pdf(missing="neutral")` gives it the neutral factor.
+  It is the rule of the mixed-level leaves (`temperature_term(missing_leaves=)`, same option values).
+  `missing_cells="nan"` keeps the cell NaN, which removes it from the product at that step (the behaviour before the fill, bit for bit); `"drop_step"` sets `has_pdf_temperature` to 0 as soon as one water cell is missing.
+  The policy is stored in the attribute `missing_cells`; the coordinate `filled_cells` (on `time`) counts the filled cells.
 - `initial` is a Gaussian around the `release` position.
   Its width is `initial_std`, in km (a number, or a `pint` length; a bare number below 0.1 km is refused, as for `sigma`).
   It is a function of the geodesic distance, on the ellipsoid of the grid and in metres (`healpix_geo.nested.geodesic_distances`), between each cell centre and the centre of the cell that holds the position; no Earth radius is involved.
@@ -327,6 +334,13 @@ The `sigma` variable that earlier versions wrote with the states has no `units` 
 New states have `units: "km"` on `sigma` and `sigma_units` in their attributes.
 
 ### Tide likelihood
+
+`still_tag_tide_likelihood` and `pedersen_tide_likelihood` take `missing_cells="mean"` (default) and `wet_fraction=`.
+With `ocean_mask`, a water cell without tide constants, without depth (`water_column`), or without a finite likelihood, at a step that carries evidence, gets the water-area-weighted mean `pdf` of the evaluated cells (weight: `wet_fraction`, else the variable `wet_fraction` of `constants`, else 1), and the `pdf` is normalised again; the cell is kept.
+`"nan"` gives such a cell 0, as before.
+Without `ocean_mask` the water is not known and nothing is filled.
+Steps without evidence stay as they were.
+The result has the attribute `missing_cells`, and `n_filled_cells` (per step) with `"mean"`.
 
 | Name               | Default                                   | Where                                                                    |
 | ------------------ | ----------------------------------------- | ------------------------------------------------------------------------ |

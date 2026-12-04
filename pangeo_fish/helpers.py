@@ -68,7 +68,12 @@ from pangeo_fish.mixed import (
     read_leaf_set,
     stuck_leaves,
 )
-from pangeo_fish.pdf import DEFAULT_EXCLUDE, combine_emission_pdf, normal
+from pangeo_fish.pdf import (
+    DEFAULT_EXCLUDE,
+    combine_emission_pdf,
+    fill_missing_water_cells,
+    normal,
+)
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
     SIGMA_UNITS,
@@ -1854,6 +1859,7 @@ def compute_emission_pdf(
     plot=False,
     save=False,
     target_root=".",
+    missing_cells: str = "mean",
     storage_options: dict = None,
     check_positions: bool = True,
     **kwargs,
@@ -1899,6 +1905,24 @@ def compute_emission_pdf(
         Only used if ``save=True``
     check_positions : bool, default: True
         Whether to warn when the release (or recapture) distribution has almost
+    missing_cells : {"mean", "nan", "drop_step"}, default: "mean"
+        What to do with a water cell (``ocean_mask`` positive) without model value at
+        a step where other water cells have one. The same options as
+        ``missing_leaves`` of :py:func:`pangeo_fish.leaf_terms.temperature_term`:
+
+        - ``"mean"``: the cell is kept and gets the water-area-weighted mean pdf of the
+          valid water cells of that step (weight: the variable ``wet_fraction`` of
+          ``diff_ds`` if any, else 1: the cells of one level have the same area);
+          land stays NaN;
+        - ``"nan"``: the cell stays NaN, which removes it from the product at that
+          step (the behaviour before the fill existed);
+        - ``"drop_step"``: the step has no temperature evidence
+          (``has_pdf_temperature`` 0) as soon as one water cell is missing.
+
+        A step with no valid water cell has no evidence in every case.
+        The policy is stored in the attribute ``missing_cells``; with ``"mean"`` or
+        ``"drop_step"`` the coordinate ``filled_cells`` (on ``time``) counts the
+        cells given the mean.
         no mass on the ocean cells, i.e. the cells where ``ocean_mask`` is
         positive (see :py:func:`pangeo_fish.diagnostics.check_event_position`).
 
@@ -1964,8 +1988,17 @@ def compute_emission_pdf(
                 event_name="recapture",
             )
 
+    pdf = normal(diff_ds["diff"], mean=0, std=differences_std, dims=dims)
+    water = diff_ds["ocean_mask"].fillna(0) > 0
+    pdf, has_water_value, filled_cells = fill_missing_water_cells(
+        pdf,
+        water,
+        weight=diff_ds["wet_fraction"] if "wet_fraction" in diff_ds.variables else None,
+        dims=dims,
+        missing_cells=missing_cells,
+    )
     emission_pdf = (
-        normal(diff_ds["diff"], mean=0, std=differences_std, dims=dims)
+        pdf.rename("pdf")
         .to_dataset(name="pdf")
         .assign(
             valfilter(
@@ -1981,15 +2014,14 @@ def compute_emission_pdf(
     # Evidence flag read by ``combine_emission_pdf(missing="neutral")``: a time
     # step carries temperature evidence when the difference is defined on at least
     # one ocean cell (no tag sample or no model level gives NaN everywhere).
-    has_evidence = (
-        (diff_ds["diff"].notnull() & (diff_ds["ocean_mask"].fillna(0) > 0))
-        .any(dim=dims)
-        .astype(int)
-    )
+    has_evidence = has_water_value.astype(int)
     emission_pdf = emission_pdf.assign_coords(has_pdf_temperature=has_evidence)
+    if missing_cells != "nan":
+        emission_pdf = emission_pdf.assign_coords(filled_cells=filled_cells)
     attrs = diff_ds.attrs.copy() | _get_package_versions()
     attrs.update(
         {
+            "missing_cells": missing_cells,
             "differences_std": differences_std,
             "initial_std": float(initial_std),
             "initial_std_units": "km",
