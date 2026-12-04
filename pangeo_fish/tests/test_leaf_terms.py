@@ -316,7 +316,9 @@ def test_tide_one_level_leaf_set_equals_the_uniform_path(
         cell_chunk=17,
         **kw,
     )
-    assert term.chunksizes["time"] == (1, 1, 1)
+    # one chunk per step: 3 days, plus the step of the last raw sample (00:00, Pedersen)
+    assert set(term.chunksizes["time"]) == {1}
+    assert term.sizes["time"] == (3 if method == "still" else 4)
     assert len(term.chunksizes["cells"]) > 1 and max(term.chunksizes["cells"]) == 17
     assert term.name == "pdf_tide" and "zuniq" in term.coords
     np.testing.assert_allclose(term.values, ref.values, rtol=1e-12, atol=0)

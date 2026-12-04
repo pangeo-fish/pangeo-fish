@@ -43,7 +43,11 @@ from dask import delayed
 from dask.array import from_delayed
 
 from pangeo_fish.dggs import resolve_ellipsoid
-from pangeo_fish.time_steps import carry_time_bounds, time_bounds_of
+from pangeo_fish.time_steps import (
+    carry_time_bounds,
+    hmm_time_steps,
+    time_bounds_of,
+)
 
 CONSTITUENT_DIM = "constituent"
 CELL_DIM = "cells"
@@ -484,37 +488,39 @@ def _check_overlap(overlap):
 
 
 def _output_steps(steps, time_step, record_start, record_end):
-    """The output steps: labels and half-open windows ``[a, b)`` (``int64`` ns).
+    """The output steps: the HMM steps, as ``(steps, labels, a, b)``.
 
-    With ``steps`` (the HMM steps of :func:`pangeo_fish.time_steps.hmm_time_steps`)
-    the labels and the windows are those of the HMM, as they are: the window of a
-    step is its ``time_bnds``, so its centre is ``start + (end - start) / 2``.
-    Without ``steps`` the labels are the centres ``T`` of the periods of
-    ``time_step`` (the convention of :func:`_window_labels`), each with the window
-    ``[T - time_step / 2, T + time_step / 2)``.
+    ``a`` and ``b`` are the half-open windows ``[a, b)`` as ``int64`` ns. With
+    ``steps`` (the HMM steps of :func:`pangeo_fish.time_steps.hmm_time_steps`) the
+    labels and windows are those of the HMM as they are: the window of a step is its
+    ``time_bnds``, its centre ``start + (end - start) / 2``. Without ``steps`` they
+    are made as the HMM makes them for ``hmm_time_step=time_step`` (label = start
+    of the step, ``time_label="start"``): the regular steps ``[t, t + time_step)``
+    from 00:00 (``floor``) that cover the record.
     """
-    if steps is not None:
-        bounds = time_bounds_of(steps)
-        if bounds is None:
-            raise ValueError("steps must have the windows time_bnds (hmm_time_steps)")
-        if steps["time_bnds"].attrs.get("closed", "left") != "left":
-            raise ValueError(
-                "steps with right-closed windows (legacy) are not supported"
-            )
-        a = pd.DatetimeIndex(np.asarray(bounds[:, 0])).as_unit("ns").asi8
-        b = pd.DatetimeIndex(np.asarray(bounds[:, 1])).as_unit("ns").asi8
-        labels = pd.DatetimeIndex(np.asarray(steps["time"].values)).as_unit("ns")
-        if (b <= a).any():
-            raise ValueError("steps: each window must start before it ends")
-        return labels, a, b
-    if time_step is None:
-        raise ValueError("a window needs time_step or steps (the output steps)")
-    first = _window_labels(record_start, time_step)
-    last = _window_labels(record_end, time_step)
-    labels = pd.date_range(first, last, freq=time_step)
-    width = int(_step_ns(time_step).astype(np.int64))
-    a = labels.as_unit("ns").asi8 - width // 2
-    return labels, a, a + width
+    if steps is None:
+        if time_step is None:
+            raise ValueError("the output steps need time_step or steps")
+        first = pd.Timestamp(record_start).floor(time_step)
+        last = pd.Timestamp(record_end).floor(time_step)
+        starts = pd.date_range(first, last, freq=time_step)
+        if len(starts) < 2:  # hmm_time_steps needs two labels to know the step
+            starts = pd.date_range(first, periods=2, freq=time_step)
+        steps = hmm_time_steps(starts.values, time_label="start")
+        steps = steps.isel(
+            time=slice(0, len(pd.date_range(first, last, freq=time_step)))
+        )
+    bounds = time_bounds_of(steps)
+    if bounds is None:
+        raise ValueError("steps must have the windows time_bnds (hmm_time_steps)")
+    if steps["time_bnds"].attrs.get("closed", "left") != "left":
+        raise ValueError("steps with right-closed windows (legacy) are not supported")
+    a = pd.DatetimeIndex(np.asarray(bounds[:, 0])).as_unit("ns").asi8
+    b = pd.DatetimeIndex(np.asarray(bounds[:, 1])).as_unit("ns").asi8
+    labels = pd.DatetimeIndex(np.asarray(steps["time"].values)).as_unit("ns")
+    if (b <= a).any():
+        raise ValueError("steps: each window must start before it ends")
+    return steps, labels, a, b
 
 
 def _window_ns(window):
@@ -717,9 +723,9 @@ def still_tag_tide_likelihood(
     with a separate bathymetry likelihood).
 
     ``sigma`` is the model error (tide model, surge, sensor), not the variability of
-    the depth within an hour. For each window (by default of length ``time_step``,
-    centred on its label ``T``: ``(T - 12 h, T + 12 h]`` for one day, like the
-    temperature emission; see ``window`` and ``steps`` for the other cases)::
+    the depth within an hour. For each window (by default the HMM step itself,
+    ``[T, T + time_step)`` labelled by its start ``T``, as the HMM steps of
+    :func:`pangeo_fish.time_steps.hmm_time_steps`; see ``window`` and ``steps``)::
 
         log L_c = -0.5 * n_eff * mean(r_c^2) / sigma^2
 
@@ -754,12 +760,15 @@ def still_tag_tide_likelihood(
         sample times. Each mean is attributed to the mean time of its samples.
         None: use the samples as they are.
     time_step : str or None, default "1D"
-        Output steps, and the window of the likelihood unless ``window`` is given.
-        None: one window for the whole record. Ignored when ``steps`` is given.
+        Output steps, made as the HMM makes them for ``hmm_time_step=time_step``
+        (``time_label="start"``): the regular steps ``[t, t + time_step)`` from
+        00:00, label = start, covering the record. Also the window of the likelihood
+        unless ``window`` is given. None: one window for the whole record. Ignored
+        when ``steps`` is given.
     window : str, optional
         Length of the window of each step (a pandas offset such as ``"25h"``),
-        separate from ``time_step``. Default None: the window is the step, exactly as
-        before (right-closed ``(T - time_step/2, T + time_step/2]``). With a ``window``
+        separate from ``time_step``. Default None: the window is the step,
+        ``[start, end)``. With a ``window``
         the likelihood of each output step is computed from the samples in
         ``[c - window/2, c + window/2)``, ``c`` the centre of the step, so hourly steps
         can have a 25 h window (each step then has about 25 depth means instead of
@@ -782,11 +791,11 @@ def still_tag_tide_likelihood(
         without samples, which get a uniform pdf) and the window is centred on the
         centre ``start + (end - start) / 2`` of the half-open step ``[start, end)``;
         without ``window``, the window is the step itself, ``[start, end)``. The
-        windows ``time_bnds`` are carried on the output. Default None: the labels
-        are the centres of the periods of ``time_step`` (``T``), which are half a
-        step before the labels of HMM steps that are labelled by their start (an
-        hourly step ``[s, s + 1 h)`` is labelled ``s`` by the HMM, but its centre is
-        ``s + 30 min``): use ``steps`` in an HMM run.
+        windows ``time_bnds`` are carried on the output. Default None: the steps are
+        made from ``time_step`` (see there), which is what the HMM does for
+        ``hmm_time_step``. Earlier versions labelled the centre ``T`` of
+        ``(T - time_step/2, T + time_step/2]``: their daily results are half a step
+        (12 h) off the HMM steps of a model labelled by the start of its day.
     n_eff : float, optional
         Effective number of independent samples per window.
     ocean_mask : array-like of bool, optional
@@ -830,8 +839,9 @@ def still_tag_tide_likelihood(
         given), ``n_samples``, ``no_tide_rms``, ``best_rms`` (smallest RMS of the
         demeaned residuals over the allowed cells, the detection statistic) and
         ``tide_found`` (time, 1 when the window is used as evidence, else 0), with
-        ``cell_ids`` and its grid attributes. ``time`` is the centre of each window
-        (the labels of ``steps`` when given). Windows without valid samples (e.g. ``valid`` all False) get a uniform pdf.
+        ``cell_ids`` and its grid attributes. ``time`` is the start of each step (the
+        HMM label; ``time_bnds`` gives the windows). Windows without valid samples
+        (e.g. ``valid`` all False) get a uniform pdf.
 
     Raises
     ------
@@ -843,7 +853,10 @@ def still_tag_tide_likelihood(
     series = _as_series(depth).dropna()
     if series.empty:
         raise ValueError("the depth record has no samples")
-    record_start, record_end = series.index.min(), series.index.max()
+    # the steps cover the record, valid or not; the last mean sits before the last
+    # sample (bins are closed on the right: a sample at 00:00 is in the hour before)
+    means = _bin_average(series, freq).index
+    record_start, record_end = series.index.min(), means.max()
     if valid is not None:
         valid = _as_series(valid).reindex(series.index).fillna(0).astype(bool)
         series = series[valid]
@@ -870,24 +883,14 @@ def still_tag_tide_likelihood(
     _check_overlap(overlap)
     window_ns = _window_ns(window)
     positions = hourly.index.as_unit("ns").asi8
-    if window_ns is None and steps is None:
-        # the legacy windows: right-closed (T - time_step/2, T + time_step/2]
-        if time_step is None:
-            starts = pd.DatetimeIndex([record_start.floor("D")])
-            labels = np.zeros(len(hourly), dtype=int)
-        else:
-            # windows centred on their label T: (T - time_step/2, T + time_step/2],
-            # the convention of the temperature emission (cf_xarray time bounds)
-            first = _window_labels(record_start, time_step)
-            last = _window_labels(record_end, time_step)
-            starts = pd.date_range(first, last, freq=time_step)
-            labels = starts.get_indexer(_window_labels(hourly.index, time_step))
-        first_in = np.searchsorted(labels, np.arange(len(starts)), side="left")
-        last_in = np.searchsorted(labels, np.arange(len(starts)), side="right")
-        window_len = None if time_step is None else _step_ns(time_step).astype(np.int64)
-        temper = np.ones(len(starts))
+    if time_step is None and steps is None and window is None:
+        # one window for the whole record
+        starts = pd.DatetimeIndex([record_start.floor("D")])
+        first_in, last_in = np.array([0]), np.array([len(hourly)])
+        window_len = None
+        temper = np.ones(1)
     else:
-        starts, step_a, step_b = _output_steps(
+        steps, starts, step_a, step_b = _output_steps(
             steps, time_step, record_start, record_end
         )
         win_a, win_b = _window_bounds(step_a, step_b, window_ns)
@@ -982,14 +985,10 @@ def still_tag_tide_likelihood(
             "depth_reference": "water_column" if water_column is not None else "mean",
             "freq": freq,
             "time_step": (
-                "steps"
-                if steps is not None
-                else "segment" if time_step is None else time_step
+                "segment" if time_step is None and steps is None else time_step
             ),
             "window": "step" if window is None else str(window),
-            "overlap": (
-                overlap if (window_ns is not None or steps is not None) else "none"
-            ),
+            "overlap": overlap if window_ns is not None else "none",
             "detection_ratio": (
                 "none" if detection_ratio is None else float(detection_ratio)
             ),
@@ -1025,14 +1024,17 @@ def tide_windows(
     window_hours=25.0,
     time_step="1D",
     max_overlap_hours=1.0,
+    step_windows=None,
 ):
     """Tidal windows selected from the detection flags, with their daily labels.
 
     ``tide_found`` is the output of :func:`pangeo_fish.tide.detect_tide`: a flag at
     the CENTRE of every window of ``window_hours`` explained by a tide. A flagged
     centre ``c`` stands for the samples in ``[c - window_hours / 2, c + window_hours / 2)``.
-    The window belongs to the label ``T`` whose period ``(T - time_step / 2,
-    T + time_step / 2]`` contains ``c``.
+    The window belongs to the HMM step ``[T, T + time_step)`` that contains ``c``,
+    labelled by its start ``T`` (the steps of :func:`pangeo_fish.time_steps.hmm_time_steps`
+    with ``time_label="start"``); ``step_windows`` is the tuple ``(labels, a, b)``
+    of other steps (``int64`` ns, from :func:`_output_steps`).
 
     The windows of the whole record are taken in increasing ``rmse`` (best sine fit
     first, as ``td.tideBestfit`` in the MATLAB ``tidebehavextr.m``; time order when
@@ -1068,7 +1070,15 @@ def tide_windows(
     err = np.full(len(centres), np.nan)
     if rmse is not None:
         err = _as_series(rmse).reindex(centres).values
-    labels = _window_labels(centres, time_step) if len(centres) else centres
+    if step_windows is None:
+        labels = centres.floor(time_step) if len(centres) else centres
+    else:
+        names, edge_a, edge_b = step_windows
+        k = np.searchsorted(edge_a, centres.as_unit("ns").asi8, side="right") - 1
+        k = np.where(
+            (k >= 0) & (centres.as_unit("ns").asi8 < edge_b[np.maximum(k, 0)]), k, -1
+        )
+        labels = pd.DatetimeIndex([names[i] if i >= 0 else pd.NaT for i in k])
     if max_overlap_hours < 0:
         raise ValueError("max_overlap_hours must be >= 0")
     separation = max(float(window_hours) - float(max_overlap_hours), 0.0)
@@ -1079,7 +1089,7 @@ def tide_windows(
     taken_labels = set()
     taken = []
     for i in order:
-        if labels[i] in taken_labels:
+        if pd.isna(labels[i]) or labels[i] in taken_labels:
             continue
         k = bisect.bisect_left(taken_positions, positions[i])
         neighbours = taken_positions[max(k - 1, 0) : k + 1]
@@ -1286,8 +1296,9 @@ def pedersen_tide_likelihood(
     is ``mu = -sum(f A cos(w t + G - phase)) + db.depth``. ``S`` is the covariance of
     :func:`pedersen_covariance` and does not depend on the cell: one Cholesky factor
     per window serves all cells, and everything is computed in log space.
-    A daily label ``T`` uses at most one window, the best fit among those whose
-    centre lies in ``(T - 12 h, T + 12 h]`` (see :func:`tide_windows`). With
+    A daily label ``T`` (the start of the HMM step ``[T, T + 1 day)``) uses at most
+    one window, the best fit among those whose centre lies in ``[T, T + 1 day)``
+    (see :func:`tide_windows`). With
     ``window`` (per-step mode) every flagged step has its own window instead, see
     below.
 
@@ -1359,7 +1370,8 @@ def pedersen_tide_likelihood(
     window_hours : float, default 25
         Length of the window of one flag (``tideFL`` of ``detect_tide``).
     time_step : str, default "1D"
-        Label spacing; label ``T`` covers ``(T - time_step/2, T + time_step/2]``.
+        Output steps, as in :func:`still_tag_tide_likelihood`: label ``T`` is the
+        start of ``[T, T + time_step)``.
     window : str, optional
         **Per-step mode** (default None: off, the behaviour above). A window length
         (pandas offset such as ``"25h"``, replacing ``window_hours``): every output
@@ -1379,8 +1391,9 @@ def pedersen_tide_likelihood(
     steps : xarray.Dataset, optional
         The HMM steps (:func:`pangeo_fish.time_steps.hmm_time_steps`): the output
         ``time`` is then their labels and the windows are centred on the centre of
-        the half-open steps ``[start, end)``. Only used in per-step mode
-        (``window`` given); otherwise the labels are those of ``time_step``.
+        the half-open steps ``[start, end)``; without ``window`` the steps also define the
+        label of each tidal window (the step that contains its centre). Default: the
+        steps of ``time_step``.
     freq : str or None
         Average the depth record (and the predicted tide at the same times) over
         this period first. None (default, as the MATLAB): use the samples.
@@ -1422,7 +1435,7 @@ def pedersen_tide_likelihood(
         ``has_likelihood`` (1 when ``pdf`` carries evidence: a tidal window, or the
         bathymetry-only likelihood with ``non_tidal="bathymetry"``), ``ocean_mask``,
         plus ``n_windows`` and ``n_samples``, with ``cell_ids`` and
-        its grid attributes. ``time`` is the label ``T`` (centre of the window).
+        its grid attributes. ``time`` is the start ``T`` of each step (the HMM label), with ``time_bnds``.
     """
     if non_tidal not in {"bathymetry", "uniform"}:
         raise ValueError("non_tidal must be 'bathymetry' or 'uniform'")
@@ -1473,26 +1486,18 @@ def pedersen_tide_likelihood(
     _check_overlap(overlap)
     per_step = window is not None
     sample_pos = series.index.as_unit("ns").asi8
+    steps, starts, step_a, step_b = _output_steps(
+        steps, time_step, series.index.min(), series.index.max()
+    )
     if per_step:
         window_ns = _window_ns(window)
         window_hours = window_ns / 3.6e12
-        starts, step_a, step_b = _output_steps(
-            steps,
-            time_step,
-            series.index.min(),
-            series.index.max(),
-        )
         win_a, win_b = _window_bounds(step_a, step_b, window_ns)
         temper = _tempering(step_a, step_b, win_a, win_b, overlap)
-        # the step of each sample: [a, b) (steps are sorted and do not overlap)
-        k = np.searchsorted(step_a, sample_pos, side="right") - 1
-        inside = (k >= 0) & (sample_pos < step_b[np.maximum(k, 0)])
-        sample_labels = np.where(inside, k, -1)
-    else:
-        first = _window_labels(series.index.min(), time_step)
-        last = _window_labels(series.index.max(), time_step)
-        starts = pd.date_range(first, last, freq=time_step)
-        sample_labels = starts.get_indexer(_window_labels(series.index, time_step))
+    # the step of each sample: [a, b) (steps are sorted and do not overlap)
+    k = np.searchsorted(step_a, sample_pos, side="right") - 1
+    inside = (k >= 0) & (sample_pos < step_b[np.maximum(k, 0)])
+    sample_labels = np.where(inside, k, -1)
     n_win = len(starts)
 
     dt_hours = float(np.median(np.diff(series.index.as_unit("ns").asi8)) / 3.6e12)
@@ -1526,6 +1531,7 @@ def pedersen_tide_likelihood(
             window_hours=window_hours,
             time_step=time_step,
             max_overlap_hours=max_overlap_hours,
+            step_windows=(starts, step_a, step_b),
         )
 
     loglik_rows = {}
@@ -1639,15 +1645,14 @@ def pedersen_tide_likelihood(
             "window": "label" if not per_step else str(window),
             "overlap": overlap if per_step else "none",
             "missing_cells": missing_cells,
-            "time_step": "steps" if per_step and steps is not None else time_step,
+            "time_step": time_step,
             "white_noise_sd_m": float(white_noise_sd),
             "ar_decay_hours": float(ar_decay_hours),
             "depth_offset_sd_m": float(depth_offset_sd),
             "non_tidal": non_tidal,
         },
     )
-    if per_step and steps is not None:
-        out = carry_time_bounds(steps, out)
+    out = carry_time_bounds(steps, out)
     return out
 
 

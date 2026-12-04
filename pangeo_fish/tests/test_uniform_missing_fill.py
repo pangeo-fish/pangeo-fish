@@ -211,7 +211,7 @@ def _tide_setup(n_missing=(3,)):
     for i in n_missing:
         real[:, i] = np.nan
     const["tide_real"] = (const["tide_real"].dims, real)
-    times = pd.date_range("2023-08-01T12:10", periods=3 * 24 * 6, freq="10min")
+    times = pd.date_range("2023-08-01T00:10", periods=3 * 24 * 6, freq="10min")
     eta = th.predict_tide(const.isel(cells=[0]), times.values).values[:, 0]
     series = pd.Series(
         20.0 + eta + np.random.default_rng(3).normal(0, 0.05, times.size), index=times
@@ -294,7 +294,7 @@ def test_still_wet_fraction_weighting(synthetic_astronomy):
 def test_still_all_missing_step_is_untouched(synthetic_astronomy):
     cells, const, series = _tide_setup()
     ocean = np.ones(cells.size, bool)
-    valid = pd.Series(series.index <= pd.Timestamp("2023-08-02T12:00"), series.index)
+    valid = pd.Series(series.index <= pd.Timestamp("2023-08-02T00:00"), series.index)
     nan = _still(const, series, ocean, valid=valid, missing_cells="nan")
     out = _still(const, series, ocean, valid=valid)
     assert out["tide_found"].values.tolist()[-1] == 0
@@ -508,7 +508,7 @@ def test_one_level_leaf_tide_equals_uniform_with_gaps(
         uniform_const = uniform_const.chunk({"cells": 23})
         leaf_const = leaf_const.chunk({"cells": 23})
     source = int(np.flatnonzero(water)[10])
-    times_ = pd.date_range("2023-08-01T12:10", periods=3 * 24 * 6, freq="10min")
+    times_ = pd.date_range("2023-08-01T00:10", periods=3 * 24 * 6, freq="10min")
     eta = th.predict_tide(leaf_const.isel(cells=[source]), times_.values).values[:, 0]
     record = pd.Series(20.0 + eta, index=times_)
     wc = np.asarray(flat["depth_mean"].values, float)

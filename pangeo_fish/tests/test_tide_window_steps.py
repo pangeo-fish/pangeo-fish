@@ -98,16 +98,40 @@ def test_hourly_steps_with_a_25h_window_have_evidence(setup):
     assert lik.attrs["overlap"] == "temper"
 
 
-def test_window_none_is_the_earlier_function(setup):
-    """Daily steps without window / steps: the numbers of PRE_RELEASE 4a91c39."""
+def test_default_steps_are_the_hmm_steps_of_the_time_step(setup):
+    """No ``steps``: the steps ``[T, T + time_step)`` of ``hmm_time_steps``, labelled T."""
+    const, depth, steps, water = setup
     lik = still(setup)
+    days = pd.date_range(START, periods=DAYS, freq="1D")
+    hmm = time_steps.hmm_time_steps(days.values, time_label="start")
+    np.testing.assert_array_equal(lik["time"].values, hmm["time"].values)
+    np.testing.assert_array_equal(lik["time_bnds"].values, hmm["time_bnds"].values)
     assert lik.attrs["window"] == "step"
-    np.testing.assert_array_equal(lik["n_samples"].values, [13, 24, 24, 24, 12])
-    np.testing.assert_array_equal(lik["tide_found"].values, [1, 1, 1, 1, 1])
-    assert pd.DatetimeIndex(lik["time"].values)[0] == START
-    ll = lik["log_likelihood"].values
-    np.testing.assert_allclose(np.nansum(ll[:4]), GOLDEN_DAILY_LOGLIK_SUM, rtol=1e-9)
-    np.testing.assert_allclose(lik["rms"].values[0, 0], GOLDEN_DAILY_RMS00, rtol=1e-9)
+    # hourly means (bins closed on the right, at the mean time of their samples)
+    hourly = th._bin_average(depth, "1h")
+    n_expected = [
+        int(((hourly.index >= a) & (hourly.index < b)).sum())
+        for a, b in hmm["time_bnds"].values
+    ]
+    np.testing.assert_array_equal(lik["n_samples"].values, n_expected)
+    np.testing.assert_array_equal(lik["n_samples"].values, [25, 24, 24, 24])
+    np.testing.assert_array_equal(lik["tide_found"].values, [1, 1, 1, 1])
+
+    # independent computation of the likelihood of the first day, cell by cell
+    eta = th.predict_tide(const, depth.index.values)
+    eta = pd.DataFrame(eta.values, index=depth.index)
+    eta_h = eta.resample("1h", closed="right").mean()
+    d_h = depth.resample("1h", closed="right").mean()
+    mean_time = (
+        pd.Series(depth.index, index=depth.index).resample("1h", closed="right").mean()
+    )
+    day = (mean_time >= START) & (mean_time < START + pd.Timedelta("1D"))
+    r = d_h[day].values[:, None] - eta_h[day].values - 20.0
+    ll = -0.5 * day.sum() * (r**2).mean(axis=0) / 0.3**2
+    np.testing.assert_allclose(lik["log_likelihood"].values[0], ll, rtol=1e-9)
+    np.testing.assert_allclose(
+        lik["rms"].values[0], np.sqrt((r**2).mean(axis=0)), rtol=1e-9
+    )
 
 
 def test_window_equal_to_step_is_not_tempered(setup):
@@ -154,12 +178,23 @@ def test_labels_are_the_hmm_steps_and_window_is_centred(setup):
     assert expected in (24, 25)
 
 
-def test_time_step_alone_labels_are_centres_of_the_periods(setup):
-    """Without ``steps`` the labels are T, centres of the periods of ``time_step``."""
+def test_time_step_alone_labels_are_the_starts_of_the_steps(setup):
+    """Without ``steps`` the labels are the starts T of ``[T, T + time_step)``."""
     lik = still(setup, window="25h", time_step="1h")
     t = pd.DatetimeIndex(lik["time"].values)
-    assert (t == t.round("1h")).all()
-    assert "time_bnds" not in lik.variables
+    assert (t == t.floor("1h")).all()
+    bnds = lik["time_bnds"].values
+    np.testing.assert_array_equal(bnds[:, 1] - bnds[:, 0], np.timedelta64(1, "h"))
+    np.testing.assert_array_equal(bnds[:, 0], lik["time"].values)
+    # same labels as the HMM steps of a daily model cut in hours
+    _, _, steps, _ = setup
+    both = still(setup, window="25h", steps=steps)
+    common = np.intersect1d(lik["time"].values, both["time"].values)
+    assert common.size > 90
+    np.testing.assert_allclose(
+        lik["pdf"].sel(time=common).values,
+        both["pdf"].sel(time=common).values,
+    )
     with pytest.raises(ValueError, match="time_step"):
         still(setup, window="25h", time_step=None)
 
@@ -242,8 +277,3 @@ def test_compute_tide_likelihoods_passes_the_window_on(setup):
         np.testing.assert_array_equal(out[name]["time"].values, steps["time"].values)
         assert out[name].attrs["window"] == "25h"
     assert int(out["pedersen"]["has_likelihood"].sum()) > 40
-
-
-# numbers of the function before the change, ``still(setup)`` (time_step="1D", no window)
-GOLDEN_DAILY_LOGLIK_SUM = -4669.232501751347
-GOLDEN_DAILY_RMS00 = 0.02282448756331865

@@ -100,8 +100,11 @@ harmonic constants at the HMM cell centres by interpolation or by reading
 precomputed FES2022b constants. PyFES supplies the astronomical arguments and
 nodal corrections at the observation times. The observations and the tide
 predictions are averaged over the same sample times within each hour, and one
-likelihood per day is computed on the HMM grid. A day labelled ``T`` covers
-``(T - 12 h, T + 12 h]``, as in the temperature emission.
+likelihood per HMM step is computed on the HMM grid. The steps are those of the
+HMM (:doc:`time-steps`): a day labelled ``T`` (midnight) covers
+``[T, T + 1 day)``, the step of a daily model labelled by its start. Earlier
+versions used the centred ``(T - 12 h, T + 12 h]``, half a day off: daily runs
+made before this change shift by half a step and must be recomputed.
 
 The likelihood fits an unknown mean depth per cell and per day, so it uses the
 shape of the tide in the depth record and not the absolute depth. The demo
@@ -114,8 +117,7 @@ contribute; a day with fewer gets a uniform tide PDF.
 Hourly HMM steps. With ``time_step="1h"`` the window is the step, which holds one
 hourly mean (below ``tide_min_samples``): the tide term has no evidence. Use
 ``window="25h"`` (a window separate from the step, centred on it) and ``steps``
-(the HMM steps, so that the time labels and the half-open windows are those of the
-HMM). Overlapping windows count each sample in about ``window / step`` steps, so
+(the HMM steps; without it the steps are made from ``time_step`` the same way). Overlapping windows count each sample in about ``window / step`` steps, so
 ``overlap="temper"`` (default) multiplies the log-likelihood of each step by
 ``step / window``. See :doc:`time-steps`. ``tide.compute_tide_likelihoods`` and
 ``leaf_terms.tide_term`` pass ``window``, ``overlap`` and ``steps`` on to both
@@ -141,7 +143,7 @@ corrections of pyfes. The covariance does not depend on the cell: white noise
 (0.2 m), a correlated term with the rmse of the tide fit of the window and a
 memory of 6.67 h, and a constant 10 m standard deviation on the mean depth.
 A day labelled ``T`` uses the best-fitting tidal window whose centre lies in
-``(T - 12 h, T + 12 h]``. The windows are chosen over the whole record, best fit
+``[T, T + 1 day)``. The windows are chosen over the whole record, best fit
 first, among the windows with at least ``min_fraction`` of their samples, and
 two days share at most ``max_overlap_hours`` (1 h) of samples: with 25 h
 windows the centres are at least 24 h apart (the MATLAB takes the best 10 h
@@ -256,8 +258,9 @@ Limits of the detection:
 - **Results of earlier versions differ.** The detection window was 10 h
   (16 h for ``behav_found``) and flags were stored at the start of the window,
   and the tide PDF of day ``T`` used ``[T, T + 24 h)``. The window is now 25 h,
-  flags are centred, and the day is ``(T - 12 h, T + 12 h]`` like the
-  temperature emission, so a run made before this change is not reproduced.
+  flags are centred, and the day is the HMM step ``[T, T + 1 day)`` (it was
+  ``(T - 12 h, T + 12 h]`` in the versions between), so a run made before this
+  change is not reproduced.
 
 Comparing the outputs
 ---------------------
