@@ -14,8 +14,12 @@ import pytest
 import xarray as xr
 
 from pangeo_fish import helpers
+from pangeo_fish import leaf_terms as lt
 from pangeo_fish import tide_healpix as th
+from pangeo_fish.mixed import read_leaf_set
 from pangeo_fish.pdf import fill_missing_water_cells, normal
+from pangeo_fish.tests.test_leaf_terms import flat, random_constants  # noqa: F401
+from pangeo_fish.tests.test_tide_pedersen import flags as pedersen_flags
 
 ureg = pint_xarray.unit_registry
 
@@ -359,3 +363,125 @@ def test_unknown_policy_is_refused(synthetic_astronomy):
     cells, const, series = _tide_setup()
     with pytest.raises(ValueError, match="missing_cells"):
         _still(const, series, np.ones(cells.size, bool), missing_cells="drop_step")
+
+
+# --------------------------------------------------------------------------
+# dry cells, never-valid cells, drop_step, all-zero weights
+# --------------------------------------------------------------------------
+
+
+def _dry_ds():
+    ds = _diff_ds()
+    n = ds.sizes["cells"]
+    h0 = np.where(ds["ocean_mask"].values > 0, 5.0, np.nan)
+    xe = np.zeros((ds.sizes["time"], n))
+    xe[1, 2] = -6.0  # cell 2 dry at step 1 (diff is NaN there, as compute_diff does)
+    xe[3, 1:4] = -6.0  # three dry cells at step 3
+    ds = ds.assign(H0=("cells", h0), XE=(("time", "cells"), xe))
+    ds["diff"] = ds["diff"].assign_attrs(min_water_depth=0.0)
+    return ds
+
+
+def test_dry_pairs_are_not_filled():
+    ds = _dry_ds()
+    out = _emission(ds)
+    pdf = out["pdf"].values
+    assert np.isnan(pdf[1, 2]) and np.isnan(pdf[3, 1:4]).all()
+    assert out["filled_cells"].values.tolist() == [0, 0, 0, 0]
+    # a missing value that is not dry is still filled
+    ds2 = _dry_ds()
+    ds2["XE"] = ds2["XE"] * 0.0
+    out2 = _emission(ds2)
+    assert np.isfinite(out2["pdf"].values[1, 2])
+    assert out2["filled_cells"].values.tolist() == [0, 1, 0, 3]
+
+
+def test_dry_pairs_do_not_drop_the_step():
+    out = _emission(_dry_ds(), missing_cells="drop_step")
+    assert out["has_pdf_temperature"].values.tolist() == [1, 1, 0, 1]
+
+
+def test_never_valid_water_cells_are_recorded_and_warned():
+    ds = _diff_ds()
+    ds["diff"][:, 5] = np.nan
+    with pytest.warns(UserWarning, match="no model value at any time step"):
+        out = _emission(ds)
+    assert out.attrs["n_water_cells_never_valid"] == 1
+    assert np.isfinite(out["pdf"].values[0, 5])
+    assert (
+        _emission(ds, missing_cells="nan").attrs.get("n_water_cells_never_valid")
+        is None
+    )
+
+
+def test_all_zero_weights_are_not_counted():
+    ds = _diff_ds(wet=np.r_[np.ones(10)])
+    ds["wet_fraction"] = ("cells", np.where(np.arange(10) == 2, 1.0, 0.0))
+    out = _emission(ds)
+    # at step 1 only cell 2 is missing and every other water cell has weight 0
+    assert np.isnan(out["pdf"].values[1, 2])
+    assert out["filled_cells"].values[1] == 0
+
+
+# --------------------------------------------------------------------------
+# one-level leaf set against the uniform functions
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", ["still", "pedersen"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_one_level_leaf_tide_equals_uniform_with_gaps(
+    flat,  # noqa: F811
+    synthetic_astronomy,
+    method,
+    lazy,
+):
+    leaves = read_leaf_set(flat)
+    water = ~leaves.blocked
+    names = ["M2", "S2", "K1", "O1"]
+    values = random_constants(leaves)
+    gaps = np.flatnonzero(water)[[3, 8, 15]]
+    values[:, gaps] = np.nan + 1j * np.nan
+    leaf_const = th.harmonic_constants_dataset(
+        values, names, th.make_leaf_ids(leaves.zuniq, "WGS84")
+    )
+    nested = th.make_cell_ids(leaves.ids, int(leaves.levels[0]), "WGS84")
+    uniform_const = th.harmonic_constants_dataset(values, names, nested)
+    if lazy:
+        uniform_const = uniform_const.chunk({"cells": 23})
+        leaf_const = leaf_const.chunk({"cells": 23})
+    source = int(np.flatnonzero(water)[10])
+    times_ = pd.date_range("2023-08-01T12:10", periods=3 * 24 * 6, freq="10min")
+    eta = th.predict_tide(leaf_const.isel(cells=[source]), times_.values).values[:, 0]
+    record = pd.Series(20.0 + eta, index=times_)
+    wc = np.asarray(flat["depth_mean"].values, float)
+    wet = leaves.wet_fraction
+    if method == "still":
+        kw = {"sigma": 0.3}
+        ref = th.still_tag_tide_likelihood(
+            record,
+            uniform_const,
+            water_column=wc,
+            ocean_mask=water,
+            wet_fraction=wet,
+            **kw,
+        )
+    else:
+        kw = {"tide_found": pedersen_flags(record)}
+        ref = th.pedersen_tide_likelihood(
+            record, uniform_const, wc, ocean_mask=water, wet_fraction=wet, **kw
+        )
+    term = lt.tide_term(record, leaf_const, flat, method=method, **kw)
+    assert (ref["n_filled_cells"].values > 0).any()
+    np.testing.assert_allclose(term.values, ref["pdf"].values, rtol=1e-10, atol=1e-15)
+
+
+def test_tide_term_refuses_the_uniform_fill_option(flat):  # noqa: F811
+    leaves = read_leaf_set(flat)
+    const = th.harmonic_constants_dataset(
+        random_constants(leaves),
+        ["M2", "S2", "K1", "O1"],
+        th.make_leaf_ids(leaves.zuniq, "WGS84"),
+    )
+    with pytest.raises(ValueError, match="missing_cells"):
+        lt.tide_term(pd.Series([1.0]), const, flat, missing_cells="mean")

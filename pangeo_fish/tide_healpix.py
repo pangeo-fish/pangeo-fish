@@ -597,9 +597,9 @@ def _check_missing_cells(missing_cells):
 def _fill_missing_water(pdf, water, valid, used, weight):
     """Give the water cells without a likelihood the weighted mean of the others.
 
-    At the steps flagged in ``used``, the water cells that are not ``valid`` (no
-    tide constants, no depth, no finite likelihood) get the water-area-weighted mean
-    of the pdf of the valid cells, then the pdf is normalised again over the cells.
+    At the steps flagged in ``used``, the allowed water cells without usable tide
+    data (no constants or no depth) get the water-area-weighted mean of the pdf of
+    the evaluated cells, then the pdf is normalised again over the cells.
     The other steps and the cells that are valid are untouched. Returns the pdf and
     the number of cells filled at each step.
     """

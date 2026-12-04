@@ -71,6 +71,7 @@ from pangeo_fish.mixed import (
 from pangeo_fish.pdf import (
     DEFAULT_EXCLUDE,
     combine_emission_pdf,
+    count_never_valid,
     fill_missing_water_cells,
     normal,
 )
@@ -1847,6 +1848,21 @@ def estimate_refinement_costs(
     return table
 
 
+def _dry_pairs(diff_ds):
+    """Dry (cell, time) pairs of ``compute_diff``, or None when they are not known.
+
+    ``compute_diff`` sets ``diff`` to NaN where ``H0 + XE <= min_water_depth``
+    (``drycells``) and records the threshold in the attribute ``min_water_depth``
+    (of the dataset or of ``diff``). The static ``ocean_mask`` does not know them.
+    """
+    threshold = diff_ds.attrs.get("min_water_depth")
+    if threshold is None and "diff" in diff_ds:
+        threshold = diff_ds["diff"].attrs.get("min_water_depth")
+    if threshold is None or "H0" not in diff_ds or "XE" not in diff_ds:
+        return None
+    return (diff_ds["H0"] + diff_ds["XE"]) <= float(threshold)
+
+
 def compute_emission_pdf(
     *,
     diff_ds: xr.Dataset,
@@ -1905,6 +1921,8 @@ def compute_emission_pdf(
         Only used if ``save=True``
     check_positions : bool, default: True
         Whether to warn when the release (or recapture) distribution has almost
+        no mass on the ocean cells, i.e. the cells where ``ocean_mask`` is
+        positive (see :py:func:`pangeo_fish.diagnostics.check_event_position`).
     missing_cells : {"mean", "nan", "drop_step"}, default: "mean"
         What to do with a water cell (``ocean_mask`` positive) without model value at
         a step where other water cells have one. The same options as
@@ -1917,14 +1935,19 @@ def compute_emission_pdf(
         - ``"nan"``: the cell stays NaN, which removes it from the product at that
           step (the behaviour before the fill existed);
         - ``"drop_step"``: the step has no temperature evidence
-          (``has_pdf_temperature`` 0) as soon as one water cell is missing.
+          (``has_pdf_temperature`` 0) as soon as one water cell is missing. With
+          coastal NaN cells most steps can lose their evidence.
 
-        A step with no valid water cell has no evidence in every case.
-        The policy is stored in the attribute ``missing_cells``; with ``"mean"`` or
-        ``"drop_step"`` the coordinate ``filled_cells`` (on ``time``) counts the
-        cells given the mean.
-        no mass on the ocean cells, i.e. the cells where ``ocean_mask`` is
-        positive (see :py:func:`pangeo_fish.diagnostics.check_event_position`).
+        Dry (cell, time) pairs are not water at that step: when ``diff_ds`` has
+        ``H0``, ``XE`` and the ``min_water_depth`` attribute (set by
+        ``compute_diff``), the pairs with ``H0 + XE <= min_water_depth`` are never
+        filled and do not count as missing. A step with no valid water cell has no
+        evidence in every case. The policy is stored in the attribute
+        ``missing_cells``; with ``"mean"`` the coordinate ``filled_cells`` (on
+        ``time``) counts the cells given the mean, and the attribute
+        ``n_water_cells_never_valid`` counts the water cells without a value at any
+        step (a model coverage gap that the fill hides; a warning is given when it
+        is not zero).
 
     Returns
     -------
@@ -1990,9 +2013,12 @@ def compute_emission_pdf(
 
     pdf = normal(diff_ds["diff"], mean=0, std=differences_std, dims=dims)
     water = diff_ds["ocean_mask"].fillna(0) > 0
+    dry = _dry_pairs(diff_ds)
+    raw_pdf = pdf
     pdf, has_water_value, filled_cells = fill_missing_water_cells(
         pdf,
         water,
+        dry=dry,
         weight=diff_ds["wet_fraction"] if "wet_fraction" in diff_ds.variables else None,
         dims=dims,
         missing_cells=missing_cells,
@@ -2016,11 +2042,28 @@ def compute_emission_pdf(
     # one ocean cell (no tag sample or no model level gives NaN everywhere).
     has_evidence = has_water_value.astype(int)
     emission_pdf = emission_pdf.assign_coords(has_pdf_temperature=has_evidence)
-    if missing_cells != "nan":
+    if missing_cells == "mean":
         emission_pdf = emission_pdf.assign_coords(filled_cells=filled_cells)
+    never_valid = {}
+    if (
+        missing_cells == "mean"
+        and "time" in raw_pdf.dims
+        and bool(has_water_value.any())
+    ):
+        n_never = int(count_never_valid(raw_pdf, water, dry=dry, dims=dims))
+        never_valid = {"n_water_cells_never_valid": n_never}
+        if n_never:
+            warnings.warn(
+                f"{n_never} water cells have no model value at any time step: with"
+                ' missing_cells="mean" they carry the mean likelihood of the other'
+                " cells (a gap of the model coverage is hidden by the fill).",
+                UserWarning,
+                stacklevel=2,
+            )
     attrs = diff_ds.attrs.copy() | _get_package_versions()
     attrs.update(
-        {
+        never_valid
+        | {
             "missing_cells": missing_cells,
             "differences_std": differences_std,
             "initial_std": float(initial_std),

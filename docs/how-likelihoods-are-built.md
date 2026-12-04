@@ -50,10 +50,13 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
 - A water cell (`ocean_mask` positive) without model value at a step where other water cells have one is filled, `missing_cells="mean"` (default): it gets the water-area-weighted mean of `pdf` over the valid water cells of that step and is kept.
   The cells of one HEALPix level have the same area (also on WGS84), so the weight is the variable `wet_fraction` of `diff_ds` when it exists, else 1.
   Land stays NaN.
+  A dry (cell, time) pair of `compute_diff` ({doc}`dry-cells`) is not water at that step: it is never filled and is not a gap.
+  This needs `H0`, `XE` and the attribute `min_water_depth` (set by `compute_diff`) in `diff_ds`; without them dry pairs cannot be told from missing values.
   A step with no valid water cell is left as it is: `has_pdf_temperature` is 0 and `combine_emission_pdf(missing="neutral")` gives it the neutral factor.
   It is the rule of the mixed-level leaves (`temperature_term(missing_leaves=)`, same option values).
-  `missing_cells="nan"` keeps the cell NaN, which removes it from the product at that step (the behaviour before the fill, bit for bit); `"drop_step"` sets `has_pdf_temperature` to 0 as soon as one water cell is missing.
-  The policy is stored in the attribute `missing_cells`; the coordinate `filled_cells` (on `time`) counts the filled cells.
+  `missing_cells="nan"` keeps the cell NaN, which removes it from the product at that step (the behaviour before the fill, bit for bit); `"drop_step"` sets `has_pdf_temperature` to 0 as soon as one water cell is missing (with coastal NaN cells most steps can lose their evidence, and the 50 % check of the run then raises).
+  The policy is stored in the attribute `missing_cells`; with `"mean"` the coordinate `filled_cells` (on `time`) counts the filled cells.
+  A water cell without value at every step is a gap of the model coverage that the fill hides: the attribute `n_water_cells_never_valid` counts them and a warning is given.
 - `initial` is a Gaussian around the `release` position.
   Its width is `initial_std`, in km (a number, or a `pint` length; a bare number below 0.1 km is refused, as for `sigma`).
   It is a function of the geodesic distance, on the ellipsoid of the grid and in metres (`healpix_geo.nested.geodesic_distances`), between each cell centre and the centre of the cell that holds the position; no Earth radius is involved.
@@ -341,6 +344,10 @@ With `ocean_mask`, a water cell without tide constants, without depth (`water_co
 Without `ocean_mask` the water is not known and nothing is filled.
 Steps without evidence stay as they were.
 The result has the attribute `missing_cells`, and `n_filled_cells` (per step) with `"mean"`.
+
+The demo calls these functions without `ocean_mask`, so the water is not known there and nothing is filled by them.
+In the run pipeline, `merge_tide_with_total` already filled the cells of the daily tide store that are not covered (`ocean_mask` below 0.5) with the unweighted mean of the day's available cells.
+With `ocean_mask` given, the stored `ocean_mask` now marks the filled water cells as covered, so they keep the weighted fill of the likelihood function; cells outside `ocean_mask` still go through the unweighted mean of `merge_tide_with_total`.
 
 | Name               | Default                                   | Where                                                                    |
 | ------------------ | ----------------------------------------- | ------------------------------------------------------------------------ |

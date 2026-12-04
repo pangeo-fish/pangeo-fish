@@ -63,7 +63,9 @@ def normal(samples, mean, std, *, dims):
     return result.rename("pdf").drop_attrs(deep=False)
 
 
-def fill_missing_water_cells(pdf, water, *, weight=None, dims, missing_cells="mean"):
+def fill_missing_water_cells(
+    pdf, water, *, weight=None, dry=None, dims, missing_cells="mean"
+):
     """Fill the water cells without value with the weighted mean of the valid ones.
 
     The rule of the mixed-level leaves
@@ -81,6 +83,9 @@ def fill_missing_water_cells(pdf, water, *, weight=None, dims, missing_cells="me
         The water cells.
     weight : xarray.DataArray, optional
         Weight of the cells (wet fraction); default 1.
+    dry : xarray.DataArray of bool, optional
+        Dry (cell, time) pairs (``H0 + XE <= min_water_depth``). They are not water
+        at that step: never filled, and not a gap for ``"drop_step"``.
     dims : list of hashable
         The spatial dimensions.
     missing_cells : {"mean", "nan", "drop_step"}
@@ -95,25 +100,42 @@ def fill_missing_water_cells(pdf, water, *, weight=None, dims, missing_cells="me
         Evidence of each step (any valid water cell, and no gap with
         ``"drop_step"``), over the dimensions other than ``dims``.
     filled : xarray.DataArray of int
-        Number of cells filled at each step.
+        Number of cells filled at each step (0 unless ``"mean"``).
     """
     if missing_cells not in ("mean", "nan", "drop_step"):
         raise ValueError("missing_cells must be 'mean', 'nan' or 'drop_step'")
     valid = pdf.notnull() & water
     has = valid.any(dims)
     gap = water & pdf.isnull()
+    if dry is not None:
+        gap = gap & ~dry
     filled = xr.zeros_like(has, dtype=int)
     if missing_cells == "drop_step":
         has = has & ~gap.any(dims)
     elif missing_cells == "mean":
-        w = xr.ones_like(water, dtype=float) if weight is None else weight
-        w = w.fillna(0.0).where(valid, 0.0)
-        total = w.sum(dims)
-        mean = (pdf.where(valid, 0.0) * w).sum(dims) / total.where(total > 0)
-        partial = gap & has
+        if weight is None:
+            mean = pdf.where(valid).mean(dims)
+        else:
+            w = weight.fillna(0.0).where(valid, 0.0)
+            total = w.sum(dims)
+            mean = (pdf.where(valid, 0.0) * w).sum(dims) / total.where(total > 0)
+        partial = gap & has & mean.notnull()
         pdf = xr.where(partial, mean, pdf).transpose(*pdf.dims)
         filled = partial.sum(dims)
     return pdf, has, filled.astype(int)
+
+
+def count_never_valid(pdf, water, *, dry=None, dims, time="time"):
+    """Number of water cells without value at any step (dry pairs excluded).
+
+    Such a cell is a gap of the model coverage, not a missing step: the fill gives
+    it the mean at every step, which hides it.
+    """
+    seen = pdf.notnull().any(time)
+    never = water & ~seen
+    if dry is not None:
+        never = never & ~dry.all(time)
+    return never.sum(dims)
 
 
 # The evidence flag of a term is ``has_<term>``, except for two terms whose flag has
