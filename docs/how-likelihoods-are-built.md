@@ -47,6 +47,17 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
 
 - `pdf` is the normal density of `diff` with mean 0 and standard deviation `differences_std` (`scipy.stats.norm.pdf`).
   `differences_std` has the unit of `diff`, the model temperature unit.
+- A water cell (`ocean_mask` positive) without model value at a step where other water cells have one is filled, `missing_cells="mean"` (default): it gets the water-area-weighted mean of `pdf` over the valid water cells of that step and is kept.
+  The cells of one HEALPix level have the same area (also on WGS84), so the weight is the variable `wet_fraction` of `diff_ds` when it exists, else 1.
+  Land stays NaN.
+  A dry (cell, time) pair of `compute_diff` ({doc}`dry-cells`) is a water cell without value like the others and is filled too (`dry_cells="fill"`, default; the detection is a model estimate).
+  `dry_cells="exclude"` keeps the dry pairs NaN and out of the gaps; it needs `H0` and `XE` in `diff_ds` (it raises without them); without the attribute `min_water_depth` (set by `compute_diff` when it masked dry cells) there are no dry pairs and nothing is excluded.
+  The attribute `dry_cells` records the choice and `n_dry_pairs_filled` counts the dry pairs filled (they are in `filled_cells`).
+  A step with no valid water cell is left as it is: `has_pdf_temperature` is 0 and `combine_emission_pdf(missing="neutral")` gives it the neutral factor.
+  It is the rule of the mixed-level leaves (`temperature_term(missing_leaves=)`, same option values).
+  `missing_cells="nan"` keeps the cell NaN, which removes it from the product at that step (the behaviour before the fill, bit for bit); `"drop_step"` sets `has_pdf_temperature` to 0 as soon as one water cell is missing (with coastal NaN cells most steps can lose their evidence, and the 50 % check of the run then raises).
+  The policy is stored in the attribute `missing_cells`; with `"mean"` the coordinate `filled_cells` (on `time`) counts the filled cells.
+  A water cell without value at every step is a gap of the model coverage that the fill hides: the attribute `n_water_cells_never_valid` counts them and a warning is given.
 - `initial` is a Gaussian around the `release` position.
   Its width is `initial_std`, in km (a number, or a `pint` length; a bare number below 0.1 km is refused, as for `sigma`).
   It is a function of the geodesic distance, on the ellipsoid of the grid and in metres (`healpix_geo.nested.geodesic_distances`), between each cell centre and the centre of the cell that holds the position; no Earth radius is involved.
@@ -327,6 +338,17 @@ The `sigma` variable that earlier versions wrote with the states has no `units` 
 New states have `units: "km"` on `sigma` and `sigma_units` in their attributes.
 
 ### Tide likelihood
+
+`still_tag_tide_likelihood` and `pedersen_tide_likelihood` take `missing_cells="mean"` (default) and `wet_fraction=`.
+With `ocean_mask`, a water cell without tide constants, without depth (`water_column`), or without a finite likelihood, at a step that carries evidence, gets the water-area-weighted mean `pdf` of the evaluated cells (weight: `wet_fraction`, else the variable `wet_fraction` of `constants`, else 1), and the `pdf` is normalised again; the cell is kept.
+`"nan"` gives such a cell 0, as before.
+Without `ocean_mask` the water is not known and nothing is filled.
+Steps without evidence stay as they were.
+The result has the attribute `missing_cells`, and `n_filled_cells` (per step) with `"mean"`.
+
+The demo calls these functions without `ocean_mask`, so the water is not known there and nothing is filled by them.
+In the run pipeline, `merge_tide_with_total` already filled the cells of the daily tide store that are not covered (`ocean_mask` below 0.5) with the unweighted mean of the day's available cells.
+With `ocean_mask` given, the stored `ocean_mask` now marks the filled water cells as covered, so they keep the weighted fill of the likelihood function; cells outside `ocean_mask` still go through the unweighted mean of `merge_tide_with_total`.
 
 | Name               | Default                                   | Where                                                                    |
 | ------------------ | ----------------------------------------- | ------------------------------------------------------------------------ |

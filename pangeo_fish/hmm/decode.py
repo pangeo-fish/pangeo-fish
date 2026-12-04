@@ -728,7 +728,7 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     """
     Viterbi decoding on a mixed-level grid, with a sigma that may change per step.
 
-    The transitions are the rows of ``kernels.operator(sigma)``: the weight of
+    The transitions are the rows of ``kernels.csr_arrays(sigma)``: the weight of
     moving from leaf ``j`` to leaf ``i`` is ``A[i, j]``, as in the forward pass of
     the HMM, so the path that is returned is the most probable one of that model.
     A zero weight is not a transition. Nothing is built here: no neighbour search,
@@ -810,7 +810,7 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     unique_vals, sig_idx_u = np.unique(sigmas[sig_idx], return_inverse=True)
     transitions = []
     for sigma in unique_vals:
-        operator = kernels.operator(float(sigma))
+        operator = kernels.csr_arrays(float(sigma))
         if operator.n_columns != n or len(operator.row_offsets) != n + 1:
             raise ValueError("the operator does not have one row and column per leaf")
         with np.errstate(divide="ignore"):

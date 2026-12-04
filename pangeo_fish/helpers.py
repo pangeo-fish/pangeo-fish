@@ -9,6 +9,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import copernicusmarine
+import dask
 import fsspec
 import healpix_geo as hg
 import holoviews as hv
@@ -39,7 +40,7 @@ import pangeo_fish.distributions as distrib
 from pangeo_fish import runstore, storage
 from pangeo_fish.acoustic import emission_probability
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.dggs import resolve_ellipsoid, zuniq_ellipsoid
+from pangeo_fish.dggs import for_explore, resolve_ellipsoid, zuniq_ellipsoid
 from pangeo_fish.diff import diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
@@ -68,7 +69,13 @@ from pangeo_fish.mixed import (
     read_leaf_set,
     stuck_leaves,
 )
-from pangeo_fish.pdf import DEFAULT_EXCLUDE, combine_emission_pdf, normal
+from pangeo_fish.pdf import (
+    DEFAULT_EXCLUDE,
+    combine_emission_pdf,
+    count_never_valid,
+    fill_missing_water_cells,
+    normal,
+)
 from pangeo_fish.sigma import (
     DEFAULT_SIGMA_MIN_KM,
     SIGMA_UNITS,
@@ -963,6 +970,61 @@ def _mask_land_depth(static):
     return static.assign(deptho=static["deptho"].where(ocean))
 
 
+_RESERVED_MODEL_NAMES = frozenset(
+    {
+        "thetao",
+        "zos",
+        "deptho",
+        "mask",
+        "TEMP",
+        "XE",
+        "H0",
+        "dynamic_depth",
+        "dynamic_bathymetry",
+    }
+)
+
+
+def _check_extra_variables(variables, dropped=()) -> list[str]:
+    """Validate the ``variables`` argument of :func:`load_model`.
+
+    Returns the list of the additional variable names (without duplicates, in
+    the order given); ``None`` gives an empty list. ``dropped`` are further names
+    that the loader renames or drops (``land``, the keys of ``variable_names``).
+    """
+    if variables is None:
+        return []
+    if isinstance(variables, str):
+        variables = [variables]
+    try:
+        variables = list(variables)
+    except TypeError:
+        raise TypeError(
+            f"``variables`` must be a sequence of variable names, got {variables!r}."
+        ) from None
+    if not all(isinstance(v, str) and v for v in variables):
+        raise TypeError(
+            f"``variables`` must contain only (non-empty) strings, got {variables!r}."
+        )
+    reserved = sorted(set(variables) & (_RESERVED_MODEL_NAMES | set(dropped)))
+    if reserved:
+        raise ValueError(
+            f"The variables {reserved} are always loaded or computed by "
+            "``load_model``: ``variables`` only lists the additional ones "
+            "(e.g. ``['uo', 'vo']``)."
+        )
+    return list(dict.fromkeys(variables))
+
+
+def _require_variables(ds, variables, source) -> None:
+    missing = [v for v in variables if v not in ds.data_vars]
+    if missing:
+        raise ValueError(
+            f"{source} does not have the requested variables {missing}; "
+            f"available variables: {sorted(map(str, ds.data_vars))}."
+        )
+
+
 def _open_copernicus_model(
     copernicus_model_name: str,
     bbox: dict[str, tuple[float, float]],
@@ -970,6 +1032,7 @@ def _open_copernicus_model(
     tag_log: xr.Dataset = None,
     Username=None,
     Password=None,
+    variables: list[str] | None = None,
 ):
     """Open a Copernicus Marine dataset and merge it with its static fields.
 
@@ -995,12 +1058,21 @@ def _open_copernicus_model(
         ``None``, the full extent of ``tag_log`` is used.
     tag_log : xarray.Dataset, optional
         DST data; used as fallback when ``time_slice`` is ``None``.
+    variables : list of str, optional
+        Additional variables (e.g. ``["uo", "vo"]``) requested, with the temperature,
+        from the temperature ``dataset_id`` (the one given in ``copernicus_model_name``),
+        so the product must hold them: the IBI analysis/forecast hourly 3D
+        product does. Products whose currents are in a separate dataset
+        (e.g. North-West Shelf, IBI reanalysis) raise a ``ValueError``.
+        They keep their names and are selected with the others.
 
     Returns
     -------
     model : xarray.Dataset
-        Dataset with ``TEMP``, ``XE`` and ``H0`` (via :func:`prepare_dataset`).
+        Dataset with ``TEMP``, ``XE`` and ``H0`` (via :func:`prepare_dataset`),
+        and the additional ``variables``.
     """
+    extra = _check_extra_variables(variables)
     temperature_id, ssh_id, static_id, static_part = _resolve_copernicus_datasets(
         copernicus_model_name
     )
@@ -1020,9 +1092,19 @@ def _open_copernicus_model(
     temporal = dict(start_datetime=start_datetime, end_datetime=end_datetime)
 
     def open_fields(dataset_id, variables, **options):
-        ds = copernicusmarine.open_dataset(
-            dataset_id=dataset_id, variables=variables, **spatial, **options
-        )
+        try:
+            ds = copernicusmarine.open_dataset(
+                dataset_id=dataset_id, variables=variables, **spatial, **options
+            )
+        except copernicusmarine.VariableDoesNotExistInTheDataset as e:
+            if extra and set(extra) & set(variables):
+                raise ValueError(
+                    f"Copernicus dataset {dataset_id!r} does not have the "
+                    f"requested variables {extra}: {e} Products whose currents are "
+                    "in a separate dataset must be opened with "
+                    "``copernicusmarine.open_dataset`` on that dataset."
+                ) from e
+            raise
         missing = set(variables) - set(ds.data_vars)
         if missing:
             raise ValueError(
@@ -1033,7 +1115,9 @@ def _open_copernicus_model(
 
     split = temperature_id != ssh_id
     temperature = open_fields(
-        temperature_id, ["thetao"] if split else ["thetao", "zos"], **temporal
+        temperature_id,
+        (["thetao"] if split else ["thetao", "zos"]) + extra,
+        **temporal,
     )
     if split:
         if "time" not in temperature.coords:
@@ -1113,7 +1197,9 @@ def _open_parquet_model(parquet_url: str, remote_options=None):
     return reference_ds
 
 
-def _open_zarr_model(zarr_url: str, remote_options=None, variable_names=None):
+def _open_zarr_model(
+    zarr_url: str, remote_options=None, variable_names=None, variables=None
+):
     """Open a ``.zarr`` store holding a reference model on a regular lat/lon grid.
 
     Parameters
@@ -1126,11 +1212,15 @@ def _open_zarr_model(zarr_url: str, remote_options=None, variable_names=None):
         Maps the names used in the store to ``"TEMP"``, ``"XE"`` and ``"H0"``
         (see :func:`pangeo_fish.io.prepare_dataset`). By default, the store must use
         the Copernicus Marine names ``thetao``, ``zos`` and ``deptho``.
+    variables : list of str, optional
+        Additional variables (e.g. ``["uo", "vo"]``) that must be in the store;
+        a ``ValueError`` lists the available ones otherwise.
 
     Returns
     -------
     model : xarray.Dataset
-        The dataset, with the variables ``TEMP``, ``XE`` and ``H0``.
+        The dataset, with the variables ``TEMP``, ``XE`` and ``H0``. The other
+        variables of the store (including the requested ones) are kept as they are.
 
     Notes
     -----
@@ -1143,7 +1233,9 @@ def _open_zarr_model(zarr_url: str, remote_options=None, variable_names=None):
     ValueError
         If the store has no ``time`` coordinate.
     """
+    extra = _check_extra_variables(variables, dropped=["land", *(variable_names or {})])
     ds = xr.open_zarr(zarr_url, storage_options=remote_options or None)
+    _require_variables(ds, extra, f"The zarr store {zarr_url!r}")
     # the encoding of a zarr v3 store (serializer, ...) can make a later
     # ``to_zarr`` with another ``zarr_format`` fail
     ds = ds.drop_encoding()
@@ -1179,6 +1271,7 @@ def load_model(
     Username=None,
     Password=None,
     variable_names: dict[str, str] | None = None,
+    variables: list[str] | None = None,
 ) -> xr.Dataset:
     """Load and prepare a reference model.
 
@@ -1206,12 +1299,29 @@ def load_model(
         ``"H0"``, e.g. ``{"temp": "TEMP", "elev": "XE", "bathymetry": "H0"}``.
         By default, the store must use the Copernicus Marine names (``thetao``,
         ``zos`` and ``deptho``).
+    variables : list of str, optional
+        Additional variables to load next to ``TEMP``, ``XE`` and ``H0``, by their
+        name in the source, e.g. ``["uo", "vo"]`` (ocean currents, in m/s) to feed
+        :func:`pangeo_fish.currents.max_current_speed`. They keep their names, are
+        lazy, and get the same time, space and depth selection as the other
+        variables. By default (``None``) nothing is added and the output is unchanged.
+        Supported for Copernicus Marine (``uri=None``; the variables must be in the
+        temperature dataset of the product, e.g. the IBI hourly 3D analysis/forecast
+        ``cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m``), ``.zarr`` stores and
+        ``.parq`` references (the variable must be in the store or reference; these
+        already keep every variable of the store, so ``variables`` only validates).
+        Intake catalogs only have a fixed set of fields: a ``ValueError`` is raised.
+        A variable the source does not have raises a ``ValueError`` too. Products
+        whose currents are in a separate dataset (IBI reanalysis ``phy-temp``,
+        North-West Shelf ``-tem-``) do not have ``uo`` / ``vo`` here: open that
+        currents dataset with ``copernicusmarine.open_dataset`` instead.
 
     Returns
     -------
     model : xarray.Dataset
         The subset data
     """
+    extra = _check_extra_variables(variables)
 
     if uri is None:
         model = _open_copernicus_model(
@@ -1221,17 +1331,28 @@ def load_model(
             tag_log=tag_log,
             Username=Username,
             Password=Password,
+            variables=extra,
         )
     elif uri.endswith(".yaml"):
+        if extra:
+            raise ValueError(
+                "``variables`` is not supported for intake catalogs (they hold a "
+                "fixed set of fields); use Copernicus Marine (``uri=None``), a "
+                '".zarr" store or a ".parq" reference.'
+            )
         model = _open_intake_catalog(
             uri, chunks={"time": 8, "lat": -1, "lon": -1, "depth": -1}
         )
     elif uri.rstrip("/").endswith((".parq", ".parquet", ".json")):
         reference_ds = _open_parquet_model(uri, remote_options=remote_options)
+        _require_variables(reference_ds, extra, f"The reference {uri!r}")
         model = prepare_dataset(reference_ds)
     elif uri.rstrip("/").endswith(".zarr"):
         model = _open_zarr_model(
-            uri, remote_options=remote_options, variable_names=variable_names
+            uri,
+            remote_options=remote_options,
+            variable_names=variable_names,
+            variables=extra,
         )
     else:
         raise ValueError(
@@ -1842,6 +1963,25 @@ def estimate_refinement_costs(
     return table
 
 
+def _dry_pairs(diff_ds):
+    """Dry (cell, time) pairs of ``compute_diff``, or None without ``H0`` and ``XE``.
+
+    ``compute_diff`` sets ``diff`` to NaN where ``H0 + XE <= min_water_depth``
+    (``drycells``) and records the threshold in the attribute ``min_water_depth``
+    (of the dataset or of ``diff``). Without the attribute (the model has no dry
+    cell and nothing was masked) there are no dry pairs. The static ``ocean_mask``
+    does not know them.
+    """
+    if "H0" not in diff_ds or "XE" not in diff_ds:
+        return None
+    threshold = diff_ds.attrs.get("min_water_depth")
+    if threshold is None and "diff" in diff_ds:
+        threshold = diff_ds["diff"].attrs.get("min_water_depth")
+    if threshold is None:
+        return xr.zeros_like(diff_ds["H0"] + diff_ds["XE"], dtype=bool)
+    return (diff_ds["H0"] + diff_ds["XE"]) <= float(threshold)
+
+
 def compute_emission_pdf(
     *,
     diff_ds: xr.Dataset,
@@ -1856,6 +1996,8 @@ def compute_emission_pdf(
     target_root=".",
     storage_options: dict = None,
     check_positions: bool = True,
+    missing_cells: str = "mean",
+    dry_cells: str = "fill",
     **kwargs,
 ):
     """Compute the temporal emission matrices given a dataset and tagging events.
@@ -1901,6 +2043,42 @@ def compute_emission_pdf(
         Whether to warn when the release (or recapture) distribution has almost
         no mass on the ocean cells, i.e. the cells where ``ocean_mask`` is
         positive (see :py:func:`pangeo_fish.diagnostics.check_event_position`).
+    missing_cells : {"mean", "nan", "drop_step"}, default: "mean"
+        What to do with a water cell (``ocean_mask`` positive) without model value at
+        a step where other water cells have one. The same options as
+        ``missing_leaves`` of :py:func:`pangeo_fish.leaf_terms.temperature_term`:
+
+        - ``"mean"``: the cell is kept and gets the water-area-weighted mean pdf of the
+          valid water cells of that step (weight: the variable ``wet_fraction`` of
+          ``diff_ds`` if any, else 1: the cells of one level have the same area);
+          land stays NaN;
+        - ``"nan"``: the cell stays NaN, which removes it from the product at that
+          step (the behaviour before the fill existed);
+        - ``"drop_step"``: the step has no temperature evidence
+          (``has_pdf_temperature`` 0) as soon as one water cell is missing. With
+          coastal NaN cells most steps can lose their evidence.
+
+        A step with no valid water cell has no evidence in every case. The policy is stored in the attribute
+        ``missing_cells``; with ``"mean"`` the coordinate ``filled_cells`` (on
+        ``time``) counts the cells given the mean, and the attribute
+        ``n_water_cells_never_valid`` counts the water cells without a value at any
+        step (a model coverage gap that the fill hides; a warning is given when it
+        is not zero).
+    dry_cells : {"fill", "exclude"}, default: "fill"
+        What ``missing_cells`` does with the dry (cell, time) pairs of
+        ``compute_diff`` (``H0 + XE <= min_water_depth``, see ``docs/dry-cells.md``).
+        The detection is a model estimate, so by default (``"fill"``) a dry pair is a
+        water cell without value like any other: with ``missing_cells="mean"`` it is
+        filled, and counted in ``filled_cells``. ``"exclude"``: dry pairs are not
+        water at that step, they are never filled and are not a gap for
+        ``"drop_step"`` (they stay NaN, the earlier behaviour of the dry-cell
+        masking). ``"exclude"`` needs ``H0`` and ``XE`` in ``diff_ds`` (else it
+        raises); without the attribute ``min_water_depth`` (set by ``compute_diff``
+        when it masked dry cells) there are no dry pairs to exclude.
+        The choice is stored in the attribute ``dry_cells``; with ``"fill"`` and
+        ``"mean"`` the attribute ``n_dry_pairs_filled`` counts the dry pairs filled
+        (they are included in ``filled_cells``). To keep the model temperature on
+        dry cells, pass ``min_water_depth=None`` to ``compute_diff``.
 
     Returns
     -------
@@ -1964,8 +2142,27 @@ def compute_emission_pdf(
                 event_name="recapture",
             )
 
+    pdf = normal(diff_ds["diff"], mean=0, std=differences_std, dims=dims)
+    water = diff_ds["ocean_mask"].fillna(0) > 0
+    if dry_cells not in ("fill", "exclude"):
+        raise ValueError("dry_cells must be 'fill' or 'exclude'")
+    dry_known = _dry_pairs(diff_ds)
+    if dry_cells == "exclude" and dry_known is None:
+        raise ValueError(
+            'dry_cells="exclude" needs H0 and XE in diff_ds (compute_diff keeps them)'
+        )
+    dry = dry_known if dry_cells == "exclude" else None
+    raw_pdf = pdf
+    pdf, has_water_value, filled_cells = fill_missing_water_cells(
+        pdf,
+        water,
+        dry=dry,
+        weight=diff_ds["wet_fraction"] if "wet_fraction" in diff_ds.variables else None,
+        dims=dims,
+        missing_cells=missing_cells,
+    )
     emission_pdf = (
-        normal(diff_ds["diff"], mean=0, std=differences_std, dims=dims)
+        pdf.rename("pdf")
         .to_dataset(name="pdf")
         .assign(
             valfilter(
@@ -1981,15 +2178,37 @@ def compute_emission_pdf(
     # Evidence flag read by ``combine_emission_pdf(missing="neutral")``: a time
     # step carries temperature evidence when the difference is defined on at least
     # one ocean cell (no tag sample or no model level gives NaN everywhere).
-    has_evidence = (
-        (diff_ds["diff"].notnull() & (diff_ds["ocean_mask"].fillna(0) > 0))
-        .any(dim=dims)
-        .astype(int)
-    )
+    has_evidence = has_water_value.astype(int)
     emission_pdf = emission_pdf.assign_coords(has_pdf_temperature=has_evidence)
+    if missing_cells == "mean":
+        emission_pdf = emission_pdf.assign_coords(filled_cells=filled_cells)
+    never_valid = {"dry_cells": dry_cells}
+    if missing_cells == "mean":
+        # one pass over the data for the three counts (diff may be lazy, on S3)
+        lazy = {"has": has_water_value.any()}
+        if dry_cells == "fill" and dry_known is not None:
+            lazy["dry"] = (dry_known & water & raw_pdf.isnull() & has_water_value).sum()
+        if "time" in raw_pdf.dims:
+            lazy["never"] = count_never_valid(raw_pdf, water, dry=dry, dims=dims)
+        done = dict(zip(lazy, dask.compute(*lazy.values())))
+        if "dry" in done:
+            never_valid["n_dry_pairs_filled"] = int(done["dry"])
+        if "never" in done and bool(done["has"]):
+            n_never = int(done["never"])
+            never_valid["n_water_cells_never_valid"] = n_never
+            if n_never:
+                warnings.warn(
+                    f"{n_never} water cells have no model value at any time step: with"
+                    ' missing_cells="mean" they carry the mean likelihood of the other'
+                    " cells (a gap of the model coverage is hidden by the fill).",
+                    UserWarning,
+                    stacklevel=2,
+                )
     attrs = diff_ds.attrs.copy() | _get_package_versions()
     attrs.update(
-        {
+        never_valid
+        | {
+            "missing_cells": missing_cells,
             "differences_std": differences_std,
             "initial_std": float(initial_std),
             "initial_std_units": "km",
@@ -4325,7 +4544,7 @@ def multiplot_healpix(
     for ds, variables in datasets:
         ellipsoid = resolve_ellipsoid(ds["cell_ids"].attrs.get("ellipsoid"))
         for var_name in variables:
-            plot = (
+            decoded = (
                 ds[var_name]
                 .compute()
                 .dggs.decode(
@@ -4336,8 +4555,8 @@ def multiplot_healpix(
                         "ellipsoid": ellipsoid,
                     }
                 )
-                .dggs.explore(alpha=alpha)
             )
+            plot = for_explore(decoded).dggs.explore(alpha=alpha)
             plots.append(plot)
     return plots
 
