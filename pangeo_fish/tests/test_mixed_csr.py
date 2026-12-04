@@ -53,7 +53,7 @@ def test_forward_backward_and_loglikelihood_equal_the_gather(results, backend):
 
 
 def test_viterbi_on_every_backend_equals_the_gather_and_is_not_the_csr(leaves):
-    """Viterbi reads the operator tuple, not the CSR: it must not build one."""
+    """Viterbi reads the arrays of the forward CSR: no tuple kept, no transpose built."""
     pdf, initial = random_inputs(leaves, 5, seed=1)
     emission = emission_for(leaves, pdf, initial)
     ref = viterbi_mixed_healpix(
@@ -64,7 +64,8 @@ def test_viterbi_on_every_backend_equals_the_gather_and_is_not_the_csr(leaves):
         got = viterbi_mixed_healpix(emission, kernels, [SIGMA_KM])
         xr.testing.assert_identical(got, ref)
         entry = kernels._entry(SIGMA_KM)
-        assert entry.csr is None and entry.csr_transpose is None
+        assert entry.operator is None and entry.csr_transpose is None
+        assert entry.csr is not None
 
 
 @pytest.mark.parametrize("backend", ["torch", "scipy"])
@@ -170,3 +171,17 @@ def test_the_backend_is_recorded_in_the_run_parameters():
     assert (
         helpers._mixed_settings({"csr_backend": "scipy"}, 1)["csr_backend"] == "scipy"
     )
+
+
+@pytest.mark.parametrize("backend", ["torch", "scipy"])
+def test_the_operator_tuple_is_not_kept_and_equals_the_gather(leaves, backend):
+    """Fails if the tuple stays in the cache, or the arrays read back from the CSR differ."""
+    gather = MixedWaterKernels(leaves, csr_backend="gather")
+    kernels = MixedWaterKernels(leaves, csr_backend=backend)
+    got = kernels.csr_arrays(SIGMA_KM)
+    assert kernels._entry(SIGMA_KM).operator is None
+    expected = gather.operator(SIGMA_KM)
+    np.testing.assert_array_equal(got.row_offsets, expected.row_offsets)
+    np.testing.assert_array_equal(got.column_indices, expected.column_indices)
+    np.testing.assert_array_equal(got.weights, expected.weights)
+    assert got.n_columns == expected.n_columns
