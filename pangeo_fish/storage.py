@@ -167,7 +167,8 @@ def write_time_blocks(
             store, mode="r+", region={time_dim: slice(start, end)}, **kw
         )
     if static:
-        ds[static].to_zarr(store, mode="a", **kw)
+        # Dataset selection also carries coordinates whose dimensions still fit.
+        ds.drop_vars(temporal.variables).to_zarr(store, mode="a", **kw)
 
 
 def _with_dggs_attrs(ds):
@@ -362,7 +363,7 @@ def _chunk_variables(ds, chunks, time_chunk, target_chunk_bytes, spatial=None):
                     np.prod([s for k, s in var.sizes.items() if k != d])
                 )
                 limit = max(1, int(target_chunk_bytes // max(row, 1)))
-                n = -(-var.sizes[d] // limit)
+                n = max(1, -(-var.sizes[d] // limit))
                 c[d] = max(1, -(-var.sizes[d] // n))
         out[name] = var.chunk(c) if c else var
     new = ds.copy(deep=False)

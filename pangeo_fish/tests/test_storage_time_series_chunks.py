@@ -154,3 +154,45 @@ def test_runstore_model_grid_source(tmp_path):
     grid = tmp_path / "p.zarr" / "T" / "e" / "model_grid"
     assert _chunks(grid, "diff")[0] == 1
     assert _chunks(grid, "model_grid_time") == (N_TIME,)
+
+
+@pytest.mark.parametrize(
+    "writer", [storage.write_healpix_zarr, storage.write_plain_zarr]
+)
+def test_write_empty_time_series(tmp_path, writer):
+    path = tmp_path / "empty.zarr"
+    ds = _dataset().isel(time=slice(0, 0))
+    writer(ds, path)
+    with xr.open_zarr(path) as back:
+        xr.testing.assert_equal(back["filled_leaves"], ds["filled_leaves"])
+        xr.testing.assert_equal(back["time_bnds"], ds["time_bnds"])
+
+
+def test_time_blocks_evaluate_map_coordinates_once(tmp_path):
+    import dask.array as da
+    from dask import delayed
+
+    path = tmp_path / "b.zarr"
+    ds = storage.with_dggs_metadata(_dataset(n_time=4))
+    calls = []
+
+    @delayed
+    def read_row(i):
+        calls.append(i)
+        return np.full((1, ds.sizes["cells"]), i, dtype=float)
+
+    values = da.concatenate(
+        [
+            da.from_delayed(read_row(i), shape=(1, ds.sizes["cells"]), dtype=float)
+            for i in range(ds.sizes["time"])
+        ]
+    )
+    ds = ds.assign_coords(aux_map=(("time", "cells"), values))
+    storage.write_time_blocks(ds, path, step=1)
+    assert calls == list(range(4))
+    with xr.open_zarr(path, consolidated=False) as back:
+        assert "aux_map" in back.coords
+        np.testing.assert_array_equal(
+            back["aux_map"].isel(cells=0).values, np.arange(4)
+        )
+        np.testing.assert_array_equal(back["time_bnds"], ds["time_bnds"])
