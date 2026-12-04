@@ -46,20 +46,21 @@ class _Entry:
     csr_transpose: object = None
 
 
-def _operator_of(matrix):
-    """The ``FilterOperator`` fields of a ``FilterOperatorCSR``, as views (no copy)."""
-    inner = matrix._matrix
-    if matrix.backend == "scipy":
-        indptr, indices, data = inner.indptr, inner.indices, inner.data
-    else:
-        indptr = inner.crow_indices().numpy()
-        indices = inner.col_indices().numpy()
-        data = inner.values().numpy()
-    return healpix_analyse.FilterOperator(indptr, indices, data, matrix.shape[1])
+def _readonly(operator):
+    """The fields of a ``FilterOperator`` as read-only views (no copy)."""
+    views = []
+    for array in operator[:3]:
+        view = np.asarray(array).view()
+        view.flags.writeable = False
+        views.append(view)
+    return healpix_analyse.FilterOperator(*views, int(operator[3]))
 
 
 def _forward(entry):
-    return entry.operator if entry.operator is not None else _operator_of(entry.csr)
+    """The forward operator of an entry, read-only, from the tuple or the matrix."""
+    if entry.operator is not None:
+        return _readonly(entry.operator)
+    return entry.csr.to_filter_operator()  # read-only views of the matrix arrays
 
 
 def _positive(value, name):
@@ -121,7 +122,8 @@ class MixedWaterKernels:
     csr_backend : {None, "torch", "scipy", "gather"}, default: None
         How the predictor applies the operators. ``"torch"`` and ``"scipy"``:
         ``healpix_analyse.filter_operator_csr``, a CSR matrix built once per
-        operator (and once per transpose) and kept with it in the cache, applied
+        operator (and once per transpose) and kept in the cache (the operator tuple
+        is dropped once the matrix is built), applied
         by a sparse matrix-vector product (``"torch"`` is threaded). ``"gather"``:
         the previous path, ``apply_filter_operator`` at every step, kept for
         comparison. ``None``: ``"scipy"`` (one thread, safe everywhere). ``"torch"``
@@ -303,22 +305,23 @@ class MixedWaterKernels:
     def operator(self, sigma_km):
         """The forward operator for ``sigma_km`` (a ``healpix_analyse.FilterOperator``).
 
-        With a CSR backend the tuple is not kept in the cache: this is a view of the
-        arrays of the CSR matrix (canonical: columns sorted, duplicates summed), made
-        on every call without copying. Use :py:meth:`csr_arrays` in new code.
+        With a CSR backend the tuple is not kept in the cache: this is made on every
+        call from the arrays of the CSR matrix (canonical: columns sorted, duplicate
+        columns summed) as **read-only views**, without copying; the indices may be
+        ``int32``. Writing into them is refused, so the filter cannot be changed.
+        Use :py:meth:`csr_arrays` in new code.
         """
         with self._lock:
             entry = self._entry(sigma_km)
-            if entry.operator is not None:
-                return entry.operator
-            return _operator_of(entry.csr)
+            return _forward(entry)
 
     def csr_arrays(self, sigma_km):
         """``(row_offsets, column_indices, weights, n_columns)`` of the forward operator.
 
         Rows are targets and columns sources, as in :py:meth:`operator`. For the
-        CSR backends these are the arrays of the cached matrix (not copied; do not
-        modify them); for ``"gather"`` the cached tuple. Used by the Viterbi decoder
+        CSR backends these are read-only views of the arrays of the cached matrix
+        (not copied; the indices may be ``int32``); for ``"gather"`` read-only views
+        of the cached tuple. Used by the Viterbi decoder
         and by ``stuck_leaves``.
         """
         return self.operator(sigma_km)
@@ -341,8 +344,8 @@ class MixedWaterKernels:
     def matrix(self, sigma_km, *, transpose: bool = False):
         """What the predictor applies for ``sigma_km``.
 
-        A ``FilterOperatorCSR`` (built once, kept in the cache with the operator)
-        for the ``"torch"`` and ``"scipy"`` backends; the plain operator tuple for
+        A ``FilterOperatorCSR`` (built once, kept in the cache; the operator tuple
+        is not kept) for the ``"torch"`` and ``"scipy"`` backends; the plain operator tuple for
         ``"gather"``.
         """
         backend = self.csr_backend

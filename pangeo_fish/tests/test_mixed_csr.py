@@ -3,6 +3,9 @@
 The reference is the previous path, ``apply_filter_operator`` (``csr_backend="gather"``).
 """
 
+import gc
+import weakref
+
 import healpix_analyse
 import numpy as np
 import pytest
@@ -13,7 +16,7 @@ from pangeo_fish.hmm.decode import viterbi_mixed_healpix
 from pangeo_fish.hmm.filter import backward, forward, score
 from pangeo_fish.hmm.mixed import MixedWaterKernels
 from pangeo_fish.hmm.prediction import GaussianMixedHealpixAnalyse
-from pangeo_fish.mixed import read_leaf_set
+from pangeo_fish.mixed import read_leaf_set, stuck_leaves
 from pangeo_fish.tests.test_decode_mixed import emission_for, random_inputs
 from pangeo_fish.tests.test_mixed_kernels import SIGMA_KM, make_ds
 
@@ -185,3 +188,54 @@ def test_the_operator_tuple_is_not_kept_and_equals_the_gather(leaves, backend):
     np.testing.assert_array_equal(got.column_indices, expected.column_indices)
     np.testing.assert_array_equal(got.weights, expected.weights)
     assert got.n_columns == expected.n_columns
+
+
+@pytest.mark.parametrize("backend", ["torch", "scipy"])
+def test_the_built_tuple_is_freed_and_the_views_are_read_only(
+    monkeypatch, leaves, backend
+):
+    """Fails if the tuple of the library stays alive, or a user can edit the filter."""
+    kernels = MixedWaterKernels(leaves, csr_backend=backend)
+    refs = []
+    original = kernels._build
+
+    def spy(sigma_m):
+        operator = original(sigma_m)
+        refs.extend(weakref.ref(a) for a in operator[:3])
+        return operator
+
+    monkeypatch.setattr(kernels, "_build", spy)
+    operator = kernels.csr_arrays(SIGMA_KM)
+    gc.collect()
+    assert len(refs) == 3 and all(r() is None for r in refs)
+    for array in operator[:3]:
+        assert not array.flags.writeable
+        with pytest.raises(ValueError):
+            array[...] = 0
+    before = kernels.matrix(SIGMA_KM).apply(np.ones((1, len(leaves))))
+    with pytest.raises(ValueError):
+        kernels.operator(SIGMA_KM).weights[0] = 5.0
+    after = kernels.matrix(SIGMA_KM).apply(np.ones((1, len(leaves))))
+    np.testing.assert_array_equal(before, after)
+
+
+@pytest.mark.parametrize("max_step_km", [None, 300.0])
+@pytest.mark.parametrize("sigma_km", [2.0, 5.0, SIGMA_KM])
+@pytest.mark.parametrize("backend", ["torch", "scipy"])
+def test_viterbi_and_stuck_leaves_equal_the_gather(backend, sigma_km, max_step_km):
+    """Fails if reading the CSR arrays changes a path or a stuck count (also with zeros)."""
+    leaves = read_leaf_set(make_ds(wet=True))
+    pdf, initial = random_inputs(leaves, 5, seed=2)
+    emission = emission_for(leaves, pdf, initial)
+    ref_kernels = MixedWaterKernels(
+        leaves, csr_backend="gather", max_step_km=max_step_km
+    )
+    kernels = MixedWaterKernels(leaves, csr_backend=backend, max_step_km=max_step_km)
+    xr.testing.assert_identical(
+        viterbi_mixed_healpix(emission, kernels, [sigma_km]),
+        viterbi_mixed_healpix(emission, ref_kernels, [sigma_km]),
+    )
+    assert stuck_leaves(kernels, sigma_km=sigma_km) == stuck_leaves(
+        ref_kernels, sigma_km=sigma_km
+    )
+    assert kernels._entry(sigma_km).operator is None
