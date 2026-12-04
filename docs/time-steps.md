@@ -83,6 +83,14 @@ The windows are the coordinate `time_bnds` (with `model_time_bnds`, `model_time`
 - A step without record is NaN (no information).
 - Behaviour segments (`segments.step_intervals`) use the same windows, from the `time_bnds` of the dataset; a segment that starts exactly at the end of a window is not in it.
 
+## The tide term on the HMM steps
+
+The tide likelihoods (`still_tag_tide_likelihood`, `pedersen_tide_likelihood`, `leaf_terms.tide_term`, `tide.compute_tide_likelihoods`) take `steps=` (the HMM steps, `hmm_time_steps` or `steps_from_dataset` of a run). The output `time` is then exactly the labels of the HMM steps (a step without samples gets a uniform pdf; the term is matched to the HMM time by exact label), and the windows `time_bnds` are carried on the result. The window of a step is centred on the **centre** of the step `[start, end)`, `start + (end - start) / 2`.
+
+Without `steps` the tide labels are the centres `T` of the periods of `time_step`, with the right-closed window `(T - time_step/2, T + time_step/2]`. This is half a step before the HMM windows when the HMM labels its steps by their start (`time_label="start"`, which is the label of every step made with `hmm_time_step`): an hourly step `[s, s + 1 h)` is labelled `s` and centred on `s + 30 min`, but the tide label `s` stands for `(s - 30 min, s + 30 min]`, so the depth means in `[s + 30 min, s + 1 h)` go to the label `s + 1 h`. A daily model labelled 00:00 has the same offset, 12 h. Pass `steps=` for an HMM run (the default without `steps` is kept so that earlier runs can be reproduced).
+
+`window=` (`"25h"`) separates the window of the tide evidence from the step. An hourly step has one depth mean, below `min_samples` (12), so with `window=None` the tide term has no evidence at any hourly step; with `window="25h"` each step is evaluated on the 25 depth means centred on it. Neighbouring windows overlap, so every depth mean enters about 25 steps and the product over the steps would count the tide 25 times: `overlap="temper"` (default) multiplies each log-likelihood by `step / window` (1/25 here), so a sample counts once in total on average; `overlap="none"` does not. A window not longer than the step is never tempered.
+
 ## Use
 
 ```python

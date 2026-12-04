@@ -360,6 +360,46 @@ def test_tide_missing_water_leaf_gets_mean(
     np.testing.assert_allclose(term.sum("cells"), 1.0)
 
 
+@pytest.mark.parametrize("method", ["still", "pedersen"])
+def test_tide_window_on_the_hourly_hmm_steps(
+    flat,
+    synthetic_astronomy,  # noqa: F811
+    method,
+):
+    """Hourly HMM steps: a 25 h window gives evidence, on the labels of the steps."""
+    from pangeo_fish import time_steps
+
+    leaves = read_leaf_set(flat)
+    consts = random_constants(leaves)
+    leaf_const = th.harmonic_constants_dataset(
+        consts, ["M2", "S2", "K1", "O1"], th.make_leaf_ids(leaves.zuniq, "WGS84")
+    )
+    cell = int(np.flatnonzero(~leaves.blocked)[10])
+    record = _synthetic_record(leaf_const, cell, days=3)
+    days = pd.date_range(record.index[0].floor("D"), periods=4, freq="1D")
+    steps = time_steps.hmm_time_steps(
+        days.values, time_label="start", hmm_time_step="1h"
+    )
+    options = dict(window="25h", steps=steps, freq="1h")
+    if method == "still":
+        options["sigma"] = 0.3
+    else:
+        options["tide_found"] = th.still_tag_tide_likelihood(
+            record,
+            leaf_const,
+            sigma=0.3,
+            water_column=np.asarray(flat["depth_mean"].values, float),
+            window="25h",
+            steps=steps,
+        )["tide_found"]
+    term = lt.tide_term(
+        record, leaf_const.chunk({"cells": 41}), flat, method=method, **options
+    )
+    np.testing.assert_array_equal(term["time"].values, steps["time"].values)
+    assert int(term["has_pdf_tide"].sum()) > 20
+    np.testing.assert_allclose(term.sum("cells").values, 1.0)
+
+
 def test_tide_refuses_constants_on_other_leaves(grid, leaves):
     ids = th.make_leaf_ids(leaves.zuniq[::-1].copy(), "WGS84")
     const = th.harmonic_constants_dataset(

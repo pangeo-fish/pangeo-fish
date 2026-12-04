@@ -111,6 +111,16 @@ tide model, surge and sensor, not the variability of the depth within an hour).
 ``tide_min_samples`` sets the minimum number of valid hourly means for a day to
 contribute; a day with fewer gets a uniform tide PDF.
 
+Hourly HMM steps. With ``time_step="1h"`` the window is the step, which holds one
+hourly mean (below ``tide_min_samples``): the tide term has no evidence. Use
+``window="25h"`` (a window separate from the step, centred on it) and ``steps``
+(the HMM steps, so that the time labels and the half-open windows are those of the
+HMM). Overlapping windows count each sample in about ``window / step`` steps, so
+``overlap="temper"`` (default) multiplies the log-likelihood of each step by
+``step / window``. See :doc:`time-steps`. ``tide.compute_tide_likelihoods`` and
+``leaf_terms.tide_term`` pass ``window``, ``overlap`` and ``steps`` on to both
+methods.
+
 The ``pedersen`` likelihood
 ---------------------------
 
@@ -145,6 +155,15 @@ the bathymetry-only likelihood of the MATLAB, which then counts the bathymetry
 twice; ``merge_tide_with_total`` keeps it on those days (``has_pdf_tide``, stored by earlier versions as
 ``has_likelihood``). The other days stay NaN in the ``pdf_tide`` of the run and
 ``combine_emission_pdf`` makes them neutral, like for every other term.
+
+With ``window`` (``"25h"``; replaces ``window_hours``) and ``steps`` the
+likelihood has one output step per HMM step instead of one window per day label:
+every step that contains a ``tide_found`` flag (for example the ``tide_found`` of
+``still_tag_tide_likelihood`` on the same steps) is evaluated on the window
+centred on the centre of the step, if it holds at least ``min_fraction`` of the
+expected samples. Windows may overlap (``max_overlap_hours`` is not used) and each
+log-likelihood is multiplied by ``step / window`` (``overlap="temper"``, default;
+``"none"`` for no scaling). Without ``window`` the selection above is unchanged.
 
 The error parameters are those of the MATLAB code and have not been calibrated
 for this package:

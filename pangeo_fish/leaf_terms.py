@@ -466,6 +466,14 @@ def tide_term(
     a likelihood, not a mass; its normalisation over the leaves (sum 1) is a constant
     per time step.
 
+    ``window`` (a pandas offset such as ``"25h"``), ``overlap`` and ``steps`` (the
+    HMM steps) are passed on to both methods: with hourly HMM steps,
+    ``window="25h"`` gives each step the evidence of a 25 h window centred on it,
+    tempered by ``step / window`` (``overlap="temper"``, the default; see
+    :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`), and ``steps`` makes
+    the labels of ``pdf_tide`` those of the HMM (the HMM matches the labels
+    exactly).
+
     Computation uses one observation window per task in time and Dask chunks
     of ``cell_chunk`` cells (4096 by default) in space. Detection and normalisation
     reduce over the full cell axis. At the steps with evidence, allowed water leaves
