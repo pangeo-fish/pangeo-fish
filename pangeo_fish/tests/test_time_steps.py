@@ -134,3 +134,126 @@ def test_station_diff_follows_the_daily_convention():
     tag = _tag(["2020-01-01 00:00", "2020-01-01 18:00", "2020-01-02 06:00"])
     d = li.station_temperature_diff(field, tag, time_label="start")
     np.testing.assert_allclose(d.values[:, 0], [10.5, 12.0])
+
+
+# --- HMM steps finer than the model -----------------------------------------------
+
+
+def test_hourly_steps_on_a_daily_model():
+    t = pd.date_range("2020-01-01", periods=3, freq="D")
+    steps = hmm_time_steps(t.values, time_label="start", hmm_time_step="1h")
+    assert steps.sizes["time"] == 72
+    assert steps.attrs["hmm_time_step"] == "P0DT1H0M0S"
+    assert steps.attrs["model_time_step"] == "P1DT0H0M0S"
+    assert steps.attrs["time_label"] == "start"
+    a, b = steps["time_bnds"].values.T
+    np.testing.assert_array_equal(b - a, np.full(72, np.timedelta64(1, "h")))
+    np.testing.assert_array_equal(steps["model_index"].values, np.repeat([0, 1, 2], 24))
+    np.testing.assert_array_equal(
+        steps["model_time_bnds"].values[30],
+        [t[1].to_datetime64(), t[2].to_datetime64()],
+    )
+    assert steps["time"].values[24] == t[1].to_datetime64()
+    # the tag is aggregated per hour
+    tag = _tag(["2020-01-01 00:10", "2020-01-01 00:50", "2020-01-01 01:00"])
+    got = reshape_by_steps(tag, steps)["pressure"]
+    assert got.isel(time=0).count("obs").item() == 2
+    assert got.isel(time=1).count("obs").item() == 1
+    assert got.isel(time=2).count("obs").item() == 0
+
+
+def test_hmm_time_step_must_divide_and_not_exceed_the_model_step():
+    t = pd.date_range("2020-01-01", periods=3, freq="D").values
+    with pytest.raises(TimeStepError, match="divide"):
+        hmm_time_steps(t, time_label="start", hmm_time_step="5h")
+    with pytest.raises(TimeStepError, match="larger"):
+        hmm_time_steps(t, time_label="start", hmm_time_step="2D")
+    with pytest.raises(TimeStepError, match="legacy"):
+        hmm_time_steps(t, time_label="legacy", hmm_time_step="1h")
+    # None is unchanged, and the model step itself gives the model windows
+    same = hmm_time_steps(t, time_label="start")
+    twin = hmm_time_steps(t, time_label="start", hmm_time_step="1D")
+    np.testing.assert_array_equal(same["time_bnds"].values, twin["time_bnds"].values)
+    assert "model_index" not in same.coords
+
+
+def test_station_diff_with_hourly_steps_on_a_daily_field():
+    t = pd.date_range("2020-01-01", periods=2, freq="D")
+    field = xr.DataArray(
+        np.array([[1.0], [3.0]]).repeat(2, axis=1),
+        dims=("time", "cells"),
+        coords={"time": t.values},
+    )
+    tag = _tag(["2020-01-01 00:30", "2020-01-01 05:10", "2020-01-02 01:00"])
+    d = li.station_temperature_diff(field, tag, time_label="start", hmm_time_step="1h")
+    assert d.sizes["time"] == 48
+    # tag temperature = pressure + 10: 10, 11, 12
+    np.testing.assert_allclose(d.values[0, 0], 10.0 - 1.0)
+    np.testing.assert_allclose(d.values[5, 0], 11.0 - 1.0)
+    np.testing.assert_allclose(d.values[25, 0], 12.0 - 3.0)
+    assert np.isnan(d.values[1, 0])
+
+
+def test_segments_use_the_hmm_windows():
+    t = pd.date_range("2020-01-01", periods=2, freq="D").values
+    steps = hmm_time_steps(t, time_label="start", hmm_time_step="6h")
+    a, b = segments.step_intervals(steps["time"].values, steps["time_bnds"].values)
+    np.testing.assert_array_equal(a, steps["time_bnds"].values[:, 0])
+    assert (b - a == np.timedelta64(6, "h")).all()
+
+
+def test_compute_diff_hourly_steps_on_a_daily_model():
+    from pangeo_fish import helpers
+
+    t = pd.date_range("2020-01-01", periods=2, freq="D")
+    temp = np.zeros((2, 2, 1, 1))
+    temp[0], temp[1] = 10.0, 14.0  # the model value of day 0 and day 1
+    model = xr.Dataset(
+        {
+            "TEMP": (("time", "depth", "lat", "lon"), temp, {"units": "degC"}),
+            "H0": (("lat", "lon"), np.full((1, 1), 100.0)),
+            "XE": (("time", "lat", "lon"), np.zeros((2, 1, 1))),
+        },
+        coords={"time": t.values, "depth": [0.0, 5.0], "lat": [48.5], "lon": [-2.0]},
+    )
+    model["dynamic_depth"] = model["depth"] + model["XE"]
+    model["time"].attrs["standard_name"] = "time"
+    tag = _tag(
+        [
+            "2020-01-01 00:10",
+            "2020-01-01 00:40",
+            "2020-01-01 06:00",
+            "2020-01-02 03:00",
+        ],
+        pressure=np.array([1.0, 1.0, 1.0, 1.0]),
+    )
+    tag["temperature"] = ("time", np.array([12.0, 14.0, 11.0, 20.0]))
+    diff, _ = helpers.compute_diff(
+        reference_model=model,
+        tag_log=tag,
+        relative_depth_threshold=0,
+        chunk_time=24,
+        time_label="start",
+        hmm_time_step="1h",
+        min_water_depth=None,
+    )
+    diff = diff.compute()
+    assert diff.sizes["time"] == 48
+    assert diff.attrs["hmm_time_step"] == "P0DT1H0M0S"
+    assert "model_time_bnds" in diff.coords and "time_bnds" in diff.coords
+    d = diff["diff"].isel(lat=0, lon=0).values
+    # level nearest 1 dbar is the surface level (0 m); hour 0: mean(12, 14) - 10
+    np.testing.assert_allclose(d[0], 3.0)
+    np.testing.assert_allclose(d[6], 11.0 - 10.0)
+    np.testing.assert_allclose(d[24 + 3], 20.0 - 14.0)
+    assert np.isnan(d[1])
+    assert np.isnan(d[24])
+    # None: the model windows, as before
+    plain, _ = helpers.compute_diff(
+        reference_model=model,
+        tag_log=tag,
+        relative_depth_threshold=0,
+        time_label="start",
+        min_water_depth=None,
+    )
+    assert plain.sizes["time"] == 2 and "model_time_bnds" not in plain.coords

@@ -1120,7 +1120,9 @@ def river_leaf_mask(grid, polygons, *, min_fraction=0.5, refine=4):
     return ~leaves.blocked & (np.asarray(share) >= min_fraction)
 
 
-def station_temperature_diff(station_field, tag, *, time_label="auto"):
+def station_temperature_diff(
+    station_field, tag, *, time_label="auto", hmm_time_step=None
+):
     """Tag temperature minus the station-based temperature, as the model difference.
 
     ``compute_diff`` / ``diff_z`` give, per time step, the mean over the tag
@@ -1142,6 +1144,11 @@ def station_temperature_diff(station_field, tag, *, time_label="auto"):
     time_label : {"auto", "start", "center", "end", "legacy"}
         As :func:`pangeo_fish.helpers.compute_diff`; the ``time_bnds`` or attributes
         of ``station_field`` are used.
+    hmm_time_step : str or pandas.Timedelta, optional
+        Width of the HMM steps, as for :func:`pangeo_fish.helpers.compute_diff`: the
+        station value of the model window that contains a step is used for it, the
+        tag records are those of the step.  Default None: the steps are the windows
+        of ``station_field``.
 
     Returns
     -------
@@ -1153,10 +1160,14 @@ def station_temperature_diff(station_field, tag, *, time_label="auto"):
     step = station_field["time"].values
     if step.size < 2:
         raise ValueError("station_field needs at least two time steps")
-    from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
+    from pangeo_fish.time_steps import hmm_time_steps, model_on_steps, reshape_by_steps
 
     # the windows of compute_diff: [start, end), from time_bnds or the label convention
-    steps = hmm_time_steps(station_field, time_label=time_label)
+    steps = hmm_time_steps(
+        station_field, time_label=time_label, hmm_time_step=hmm_time_step
+    )
+    station_field = model_on_steps(station_field, steps)
+    step = steps["time"].values
     temp = tag["temperature"].astype("float64")
     log = xr.Dataset({"temperature": temp.where(np.isfinite(temp))})
     reshaped = reshape_by_steps(log, steps)

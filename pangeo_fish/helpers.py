@@ -90,7 +90,7 @@ from pangeo_fish.tags import (
     select_end_event,
     to_time_slice,
 )
-from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
+from pangeo_fish.time_steps import hmm_time_steps, model_on_steps, reshape_by_steps
 from pangeo_fish.utils import (
     authalic_radius,
     ellipsoid_radius,
@@ -1428,6 +1428,7 @@ def compute_diff(
     chunk_time=24,
     min_water_depth: float | str | None = "auto",
     time_label: str = "auto",
+    hmm_time_step=None,
     plot=False,
     save=False,
     target_root=".",
@@ -1470,6 +1471,12 @@ def compute_diff(
         cannot be determined; ``"legacy"`` gives the windows of earlier versions
         (edges halfway between the labels, right-closed), which put the tag records of
         a daily mean labelled 00:00 half a day off. See :doc:`time-steps`.
+    hmm_time_step : str or pandas.Timedelta, optional
+        Width of the HMM steps, independent of the model (for example ``"1h"`` with a
+        daily model). Default None: the steps are the model windows. Each step takes
+        the model value of the window that contains it and the tag records of its own
+        window ``[t, t + hmm_time_step)``; it must divide the model window. See
+        :doc:`time-steps`.
     plot : bool, default: False
         Whether to return a plot of the dataset
     save : bool, default: False
@@ -1489,8 +1496,13 @@ def compute_diff(
         The plot of `diff`, or None if plot=False
     """
 
-    steps = hmm_time_steps(reference_model, time_label=time_label)
+    steps = hmm_time_steps(
+        reference_model, time_label=time_label, hmm_time_step=hmm_time_step
+    )
     reshaped_tag = reshape_by_steps(tag_log, steps).chunk({"time": chunk_time})
+    reference_model = model_on_steps(reference_model, steps).chunk(
+        {"time": chunk_time}
+    )
     if relative_depth_threshold:
         warnings.warn(
             "relative_depth_threshold is no longer used by compute_diff and is"
@@ -1519,6 +1531,8 @@ def compute_diff(
         )
         .assign_coords(time_bnds=steps["time_bnds"])
     )  # type: xr.Dataset
+    if "model_time_bnds" in steps.coords:
+        diff = diff.assign_coords(model_time_bnds=steps["model_time_bnds"])
     diff = _apply_min_water_depth(diff, min_water_depth)
 
     if save:

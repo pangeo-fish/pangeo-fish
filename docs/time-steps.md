@@ -39,6 +39,23 @@ Before this change the windows were centred on the labels whatever the product: 
 - **Hourly and 6-hourly models whose labels are the centre of the window: the same steps** as before. Only an observation exactly on an edge (for instance at 00:30 for hourly labels) moves, to the later step, because the windows are now `[start, end)`.
 - To reproduce an old run, pass `time_label="legacy"`.
 
+## HMM steps finer than the model
+
+`hmm_time_step` sets the width of the HMM steps independently of the model (`hmm_time_steps`, `compute_diff` and `station_temperature_diff`; default `None`: the steps are the model windows). It is meant for a daily model used with an hourly HMM:
+
+```python
+diff, _ = compute_diff(
+    reference_model=model, tag_log=tag_log, relative_depth_threshold=0,
+    time_label="start", hmm_time_step="1h",
+)
+```
+
+- The HMM steps are the regular windows `[t, t + hmm_time_step)` that cut each model window from its start (00:00 for a daily model): 24 steps per day for `"1h"`.
+- Each step takes the model value of the model window that **contains** it, `[D, D+1)` for a daily model, so the daily value is applied to every hour of its day. The model is not interpolated.
+- Tag records and station values are aggregated over the HMM window, not over the model window; `segments.step_intervals` (with the `time_bnds` of the run) and `bathy_term` (with `reshape_by_steps(tag, steps)`) use the same windows.
+- `hmm_time_step` must divide every model window (else `ValueError`) and not exceed it: only finer steps are supported for now. It cannot be combined with `time_label="legacy"`.
+- The run records `hmm_time_step`, `model_time_step`, `model_time_label` and `time_label` in the attributes, the HMM windows in the coordinate `time_bnds` and the model window of each step in `model_time_bnds`.
+
 ## How each step is aggregated
 
 - Temperature: the tag records of the step are compared with the model at their depth, and the differences are averaged over the records of the step (`compute_diff`, `diff_z`).

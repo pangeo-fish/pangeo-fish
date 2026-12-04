@@ -138,7 +138,9 @@ def _iso(step):
     return pd.Timedelta(step).isoformat()
 
 
-def hmm_time_steps(model, time_bnds=None, *, time_label="auto", product=None):
+def hmm_time_steps(
+    model, time_bnds=None, *, time_label="auto", product=None, hmm_time_step=None
+):
     """Define the HMM steps from a model (or a time axis).
 
     Parameters
@@ -156,6 +158,16 @@ def hmm_time_steps(model, time_bnds=None, *, time_label="auto", product=None):
         ``(edge_i, edge_i+1]``.
     product : str, optional
         Dataset id, for ``"auto"``.
+    hmm_time_step : str or pandas.Timedelta, optional
+        Width of the HMM steps, independent of the model (default None: the steps
+        are the model windows).  The HMM steps are the regular windows
+        ``[t, t + hmm_time_step)`` that cut each model window from its start (00:00
+        for a daily model); each takes the value of the model window that contains
+        it.  It must divide every model window (``ValueError`` otherwise) and not
+        exceed it (finer steps only, for now).  The result then has the extra
+        coordinates ``model_time_bnds`` (the model window of each step) and
+        ``model_index`` (its position in the model time axis), and the attributes
+        ``model_time_step`` and ``time_label`` (the convention of the model).
 
     Returns
     -------
@@ -205,7 +217,70 @@ def hmm_time_steps(model, time_bnds=None, *, time_label="auto", product=None):
         },
     )
     out["time_bnds"].attrs["closed"] = closed
+    if hmm_time_step is not None:
+        out = _refine(out, hmm_time_step)
     return out
+
+
+def _refine(model_steps, hmm_time_step):
+    """HMM steps of width ``hmm_time_step`` inside the windows of ``model_steps``."""
+    if model_steps["time_bnds"].attrs.get("closed") == "right":
+        raise TimeStepError("hmm_time_step cannot be used with time_label='legacy'")
+    delta = pd.Timedelta(hmm_time_step)
+    if delta <= pd.Timedelta(0):
+        raise TimeStepError("hmm_time_step must be positive")
+    delta = np.timedelta64(delta.value, "ns")
+    a, b = model_steps["time_bnds"].values.T
+    width = b - a
+    if (width < delta).any():
+        raise TimeStepError(
+            "hmm_time_step is larger than the model step: only finer HMM steps are"
+            " supported"
+        )
+    if (width % delta != np.timedelta64(0, "ns")).any():
+        raise TimeStepError(
+            f"hmm_time_step ({pd.Timedelta(delta)}) must divide the model window"
+            f" ({pd.Timedelta(width[0])})"
+        )
+    count = width // delta
+    index = np.repeat(np.arange(a.size), count)
+    offset = np.concatenate([np.arange(n) for n in count]) * delta
+    start = a[index] + offset
+    attrs = dict(model_steps.attrs)
+    out = xr.Dataset(
+        {"time_bnds": (("time", "bounds"), np.stack([start, start + delta], axis=1))},
+        coords={
+            "time": start,
+            "model_time_bnds": (
+                ("time", "bounds"),
+                model_steps["time_bnds"].values[index],
+            ),
+            "model_index": ("time", index),
+        },
+        attrs=attrs
+        | {
+            "hmm_time_step": pd.Timedelta(delta).isoformat(),
+            "model_time_step": attrs["hmm_time_step"],
+            "model_time_label": attrs["time_label"],
+            "time_label": "start",
+        },
+    )
+    out["time_bnds"].attrs["closed"] = "left"
+    return out
+
+
+def model_on_steps(data, steps):
+    """``data`` (with a model ``time`` axis) repeated on the HMM steps.
+
+    Each HMM step takes the value of the model window that contains it. A no-op
+    when ``steps`` are the model windows.
+    """
+    if "model_index" not in steps.coords:
+        return data
+    data = data.drop_vars(["time_bnds", "time_bounds"], errors="ignore")
+    return data.isel(time=steps["model_index"].values).assign_coords(
+        time=steps["time"].values
+    )
 
 
 def step_bins(steps):
