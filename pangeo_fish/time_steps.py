@@ -17,7 +17,8 @@ LABELS = ("start", "center", "end")
 
 #: Label convention of the Copernicus Marine datasets whose served time labels were
 #: checked against the actual coordinates (``copernicusmarine.open_dataset``,
-#: 2026-12-04), by exact dataset id: ``{id: (time_label, what was checked)}``.
+#: 2026-12-04), by exact dataset id: ``{id: (time_label, what was checked, step, phase)}``; an entry applies only to
+#: an axis with that step and labels at that phase after 00:00 (as checked).
 #: The suffix of an id (``P1D-m``) gives the averaging period and type, not where
 #: the label sits in it: the product manuals describe midnight-to-midnight daily
 #: means, which a service can label at 00:00 or at 12:00. Another dataset, or another
@@ -26,18 +27,26 @@ VERIFIED_PRODUCTS = {
     "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m": (
         "start",
         "daily mean served at 00:00 (PUM: midnight-to-midnight mean)",
+        "1D",
+        "0h",
     ),
     "cmems_mod_glo_phy_my_0.083deg_P1D-m": (
         "start",
         "daily mean served at 00:00 (PUM: midnight-to-midnight mean)",
+        "1D",
+        "0h",
     ),
     "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i": (
         "center",
         "hourly instants served on the hour (window centred on the instant)",
+        "1h",
+        "0h",
     ),
     "cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i": (
         "center",
         "6-hourly instants served on the hour (window centred on the instant)",
+        "6h",
+        "0h",
     ),
 }
 
@@ -53,10 +62,28 @@ def _utc_ns(values):
     return index.to_numpy().astype("datetime64[ns]")
 
 
-def product_time_label(name):
-    """The label convention checked for a Copernicus Marine dataset id, or None."""
+def product_time_label(name, time=None):
+    """The label convention checked for a Copernicus Marine dataset id, or None.
+
+    Each entry of :data:`VERIFIED_PRODUCTS` records the step and the phase of the
+    labels that were checked (``(step, phase)``: labels at ``phase`` after each
+    multiple of ``step`` counted from 00:00). With ``time`` given, the entry is used
+    only if the actual labels have that step and phase; a product served with
+    another phase (daily means at 12:00, say) gets None.
+    """
     entry = VERIFIED_PRODUCTS.get(str(name))
-    return None if entry is None else entry[0]
+    if entry is None:
+        return None
+    if time is not None:
+        t = _utc_ns(time)
+        step, phase = pd.Timedelta(entry[2]), pd.Timedelta(entry[3])
+        steps = np.diff(t)
+        if t.size < 2 or not (steps == np.timedelta64(step.value, "ns")).all():
+            return None
+        day = t - t.astype("datetime64[D]").astype("datetime64[ns]")
+        if not (day % np.timedelta64(step.value, "ns") == phase.to_timedelta64()).all():
+            return None
+    return entry[0]
 
 
 def step_bounds(time, time_bnds=None, time_label="start", *, allow_irregular=True):
@@ -123,18 +150,18 @@ def _find_bounds(ds):
     return None
 
 
-def _auto_label(attrs, product):
+def _auto_label(attrs, product, time):
     recorded = attrs.get("time_label")
     if recorded in LABELS:
         return recorded, "run attrs"
     product = product or attrs.get("copernicus_model_name")
     if product is not None:
-        label = product_time_label(product)
+        label = product_time_label(product, time)
         if label is not None:
-            return label, f"product {product}"
+            return label, f"product {product} (labels as verified)"
     raise TimeStepError(
         "the label convention of the time axis cannot be determined (no time_bnds,"
-        " no recorded time_label, no dataset id with a verified convention): pass"
+        " no recorded time_label, no dataset id whose verified label phase matches the axis): pass"
         " time_label='start', 'center' or 'end' (or time_bnds) -- see the docs page"
         " 'Time steps'"
     )
@@ -204,7 +231,7 @@ def hmm_time_steps(
         if legacy:
             label, source = "center", "legacy (right-closed windows)"
         elif time_label == "auto":
-            label, source = _auto_label(attrs, product)
+            label, source = _auto_label(attrs, product, time)
         else:
             label, source = time_label, "explicit"
         used = label

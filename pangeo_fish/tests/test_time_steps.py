@@ -101,7 +101,12 @@ def test_auto_never_guesses():
     ibi = "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m"
     ds = xr.Dataset(coords={"time": t}, attrs={"copernicus_model_name": ibi})
     assert hmm_time_steps(ds).attrs["time_label"] == "start"
-    ds.attrs["copernicus_model_name"] = "cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i"
+    ds = xr.Dataset(
+        coords={"time": pd.date_range("2020-01-01", periods=4, freq="6h").values},
+        attrs={
+            "copernicus_model_name": "cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i"
+        },
+    )
     assert hmm_time_steps(ds).attrs["time_label"] == "center"
     # the suffix alone says the averaging period, not where the label sits
     for name in ("cmems_mod_other_P1D-m", "cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m"):
@@ -360,3 +365,31 @@ def test_station_diff_aggregate_median_and_mean():
     assert median.attrs["aggregate"] == "median"
     np.testing.assert_allclose(median.values[0, 0], 10.0)
     np.testing.assert_allclose(mean.values[0, 0], 20.0)
+
+
+def test_known_id_is_used_only_on_the_axis_phase_that_was_checked():
+    ibi = "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m"
+    days = pd.date_range("2020-01-01", periods=3, freq="D")
+    midnight = xr.Dataset(
+        coords={"time": days.values}, attrs={"copernicus_model_name": ibi}
+    )
+    steps = hmm_time_steps(midnight)
+    assert steps.attrs["time_label"] == "start"
+    assert steps["time_bnds"].values[0, 0] == np.datetime64("2020-01-01T00:00", "ns")
+    noon = xr.Dataset(
+        coords={"time": (days + pd.Timedelta("12h")).values},
+        attrs={"copernicus_model_name": ibi},
+    )
+    with pytest.raises(TimeStepError, match="time_label"):
+        hmm_time_steps(noon)
+    # explicit choices still work on the noon axis
+    assert hmm_time_steps(noon, time_label="center").time_bnds.values[
+        0, 0
+    ] == np.datetime64("2020-01-01T00:00", "ns")
+    # another step is refused too
+    two = xr.Dataset(
+        coords={"time": pd.date_range("2020-01-01", periods=3, freq="2D").values},
+        attrs={"copernicus_model_name": ibi},
+    )
+    with pytest.raises(TimeStepError):
+        hmm_time_steps(two)
