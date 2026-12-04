@@ -407,3 +407,32 @@ def test_tide_terms_are_refused_after_the_combined_step(tmp_path):
             {"still": _likelihood(0)}, run, tide_method="still", behav_found=[1] * 4
         )
     assert "pdf_combined" in runstore.open_run(run)
+
+
+def test_a_failed_writer_does_not_delete_a_concurrent_writers_results(
+    tmp_path, monkeypatch
+):
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    _emission(run)
+    likelihoods = {"still": _likelihood(0), "pedersen": _likelihood(1)}
+    kw = dict(tide_method="still", tide_methods=("still", "pedersen"))
+    real = runstore.check_tide_writable
+    done = []
+
+    def preflight_then_other_writer(target_root, **options):
+        real(target_root, **options)  # writer A passes its check ...
+        if not done:  # ... then writer B completes before A's first write
+            done.append(True)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                tide.write_tide_terms(likelihoods, run, behav_found=[1] * 4, **kw)
+
+    monkeypatch.setattr(runstore, "check_tide_writable", preflight_then_other_writer)
+    with pytest.raises(runstore.RunExistsError):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tide.write_tide_terms(likelihoods, run, behav_found=[1] * 4, **kw)
+    back = runstore.open_run(run)
+    assert "pdf_tide" in back and "pdf_tide_pedersen" in back
+    assert list(back.attrs["tide_methods_stored"]) == ["still", "pedersen"]
+    assert runstore.open_source(run, "sources/tide") is not None

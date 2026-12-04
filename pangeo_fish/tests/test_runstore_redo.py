@@ -622,14 +622,16 @@ def test_a_process_killed_during_the_deletion(tmp_path):
     from pathlib import Path
 
     project, run = _full_run(tmp_path)
-    code = textwrap.dedent(f"""
+    code = textwrap.dedent(
+        f"""
         import os
         from pangeo_fish import runstore
         def die(*args, **kwargs):
             os._exit(9)
         runstore._delete_arrays = die
         runstore.delete_from_step({run!r}, "parameters")
-        """)
+        """
+    )
     script = tmp_path / "child.py"
     script.write_text(code)
     env = dict(os.environ)

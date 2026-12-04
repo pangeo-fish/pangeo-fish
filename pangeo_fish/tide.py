@@ -1311,7 +1311,11 @@ def write_tide_terms(
             raise ValueError(f"the tide method {m!r} cannot be merged: {err}") from err
     runstore.check_tide_writable(target_root, storage_options=storage_options)
     # 2. written; a failure takes back what this call wrote, so the call can be
-    # repeated (the run had no tide, and nothing that depends on it)
+    # repeated. The daily store is written first and a run only takes it once (a
+    # second writer is refused), so it is the mark of this call: if that write is
+    # refused or fails, nothing of this call is there and nothing is deleted (a
+    # concurrent writer that finished in between keeps its results).
+    owns_run_tide = False
     try:
         tide_healpix.write_tide_pdf_healpix(
             likelihoods[tide_method],
@@ -1320,6 +1324,7 @@ def write_tide_terms(
             step=step,
             storage_options=storage_options,
         )
+        owns_run_tide = True
         merge_tide_with_total(
             target_root,
             storage_options=storage_options,
@@ -1340,8 +1345,9 @@ def write_tide_terms(
             )
             written.append(f"pdf_tide_{method}")
     except BaseException:
-        runstore.delete_from_step(
-            target_root, "tide_source", storage_options=storage_options
-        )
+        if owns_run_tide:
+            runstore.delete_from_step(
+                target_root, "tide_source", storage_options=storage_options
+            )
         raise
     return written
