@@ -22,8 +22,8 @@ import dask.array as da
 import numpy as np
 import xarray as xr
 
+# 1 m/s is 86.4 km per day.
 M_PER_S_TO_KM_PER_DAY = 86.4
-"""1 m/s is 86.4 km per day."""
 
 _DEPTH_NAMES = ("depth", "lev", "z")
 _TIME_NAMES = ("time",)
