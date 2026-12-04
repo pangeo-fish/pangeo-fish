@@ -89,7 +89,9 @@ class _Grid:
         if self.kind == "zuniq":
             area = healpix_analyse.leaf_area(self.levels(), ellipsoid=self.ellipsoid)
             return np.asarray(area, dtype="float64") / 1.0e6
-        area = healpix_analyse.leaf_area(np.array([self.level]), ellipsoid=self.ellipsoid)
+        area = healpix_analyse.leaf_area(
+            np.array([self.level]), ellipsoid=self.ellipsoid
+        )
         return float(np.asarray(area, dtype="float64")[0]) / 1.0e6
 
     def vertices(self, index):
@@ -98,7 +100,9 @@ class _Grid:
         if self.kind == "zuniq":
             import healpix_geo.zuniq
 
-            lon, lat = healpix_geo.zuniq.vertices(self.zuniq[index], ellipsoid=self.ellipsoid)
+            lon, lat = healpix_geo.zuniq.vertices(
+                self.zuniq[index], ellipsoid=self.ellipsoid
+            )
         else:
             lon, lat = self._module().vertices(
                 self.ids[index], self.level, ellipsoid=self.ellipsoid
@@ -132,7 +136,9 @@ class _Grid:
                 ids = healpix_geo.nested.lonlat_to_healpix(
                     lon[ok], lat[ok], int(level), ellipsoid=self.ellipsoid
                 )
-                zu = healpix_geo.nested.to_zuniq(np.asarray(ids, dtype="uint64"), int(level))
+                zu = healpix_geo.nested.to_zuniq(
+                    np.asarray(ids, dtype="uint64"), int(level)
+                )
                 pos = np.clip(np.searchsorted(keys, zu), 0, keys.size - 1)
                 hit = keys[pos] == zu
                 sub[hit] = order[pos[hit]]
@@ -162,25 +168,29 @@ def _grid_info(ds):
         level = attrs.get("level")
     if level is None:
         raise ValueError("cell_ids has no 'level' attribute: the grid level is unknown")
-    scheme = getattr(info, "indexing_scheme", None) or attrs.get("indexing_scheme", "nested")
+    scheme = getattr(info, "indexing_scheme", None) or attrs.get(
+        "indexing_scheme", "nested"
+    )
     ellipsoid = getattr(info, "ellipsoid", None)
     if ellipsoid is None:
         ellipsoid = attrs.get("ellipsoid")
     return {"level": int(level), "indexing_scheme": scheme, "ellipsoid": ellipsoid}
 
 
-def cell_areas_km2(ds, *, water=False):
+def cell_areas_km2(ds, *, water=True):
     """Area of the cells of a dataset in km2.
 
     Parameters
     ----------
     ds : xarray.Dataset
         A grid, see the module documentation.
-    water : bool, default: False
-        ``False``: the area of the whole cell, from ``healpix_analyse.leaf_area`` on
-        the ellipsoid of the grid. This is the area of ``states_density``
-        (:py:func:`pangeo_fish.helpers.compute_states`). ``True``: multiplied by the
-        variable ``wet_fraction`` of the dataset (1 where it is absent).
+    water : bool, default: True
+        ``True`` (default): the water area, the area of the whole cell multiplied by
+        the variable ``wet_fraction`` of the dataset (1 where it is absent), so that
+        a leaf that is partly land is not favoured. ``False``: the area of the whole
+        cell, from ``healpix_analyse.leaf_area`` on the ellipsoid of the grid (the
+        area that ``states_density`` of :py:func:`pangeo_fish.helpers.compute_states`
+        uses today).
 
     Returns
     -------
@@ -221,10 +231,11 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
         Area of each cell (km2): one value per cell, or one number for equal areas.
         Without it the cells are taken to have equal areas and are ordered by
         probability (the case of a one-level grid). The areas must be positive and
-        finite. Use the **same area as** ``states_density``: the area of the whole
-        cell (:py:func:`cell_areas_km2`, the default of
-        :py:func:`pangeo_fish.helpers.compute_states`). To measure the region on the
-        water of cells that are partly land pass ``cell_areas_km2(ds, water=True)``.
+        finite (zero is allowed for a cell without water and without probability).
+        Use the **water area**, :py:func:`cell_areas_km2` (default
+        ``water=True``): the cells are then ordered by probability per km2 of water.
+        ``cell_areas_km2(ds, water=False)`` gives the whole cell area, the area of
+        ``states_density`` today.
     dim : str, default: "cells"
         Name of the cell dimension of a DataArray.
 
@@ -269,9 +280,17 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
     area_arr = None
     if area is not None:
         area_arr = np.broadcast_to(np.asarray(area, dtype="float64"), (nc,))
-        if not (np.isfinite(area_arr).all() and (area_arr > 0).all()):
-            raise ValueError("area must be positive and finite")
-    density = values if area_arr is None else values / area_arr
+        if not (np.isfinite(area_arr).all() and (area_arr >= 0).all()):
+            raise ValueError("area must be non-negative and finite")
+        if ((area_arr == 0) & (values > 0).any(axis=0)).any():
+            raise ValueError("a cell of zero area has probability")
+    if area_arr is None:
+        density = values
+    else:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            density = np.where(
+                area_arr > 0, values / np.where(area_arr > 0, area_arr, 1.0), 0.0
+            )
 
     region = np.zeros((nt, nc), dtype=bool)
     reached = np.full(nt, np.nan)
@@ -301,7 +320,9 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
         "long_name": f"smallest-area region holding {mass:.0%} of the probability"
     }
     out.attrs["requested_mass"] = float(mass)
-    return out.assign_coords({k: v for k, v in coords.items() if set(v.dims) <= {tdim, dim}})
+    return out.assign_coords(
+        {k: v for k, v in coords.items() if set(v.dims) <= {tdim, dim}}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -440,7 +461,9 @@ def credible_region_table(ds, region, track, *, area=None):
 
 
 def _region_mask(ds, region, grid):
-    mask = np.asarray(region["region"].values if hasattr(region, "data_vars") else region)
+    mask = np.asarray(
+        region["region"].values if hasattr(region, "data_vars") else region
+    )
     if mask.shape != (len(_times(ds)), grid.size):
         raise ValueError(
             f"region has shape {mask.shape}, the dataset has"
@@ -643,7 +666,9 @@ def plot_credible_track(
     first = _time_index(times, start, "left")
     last = _time_index(times, end, "right")
     if not 0 <= first <= last < n:
-        raise ValueError(f"the period shown is empty (positions {first} to {last} of {n})")
+        raise ValueError(
+            f"the period shown is empty (positions {first} to {last} of {n})"
+        )
     cfrom = None if colour_from is None else _time_index(times, colour_from, "left")
     colour = _colours(n, first, cfrom, last)
     shown = sorted(set(range(first, last + 1, every)) | {last})
@@ -667,17 +692,22 @@ def plot_credible_track(
     else:
         margin = 0.1
         xs = np.concatenate(
-            [[s.bounds[0], s.bounds[2]] for s in shapes.values()] + [lon[first : last + 1]]
+            [[s.bounds[0], s.bounds[2]] for s in shapes.values()]
+            + [lon[first : last + 1]]
         )
         ys = np.concatenate(
-            [[s.bounds[1], s.bounds[3]] for s in shapes.values()] + [lat[first : last + 1]]
+            [[s.bounds[1], s.bounds[3]] for s in shapes.values()]
+            + [lat[first : last + 1]]
         )
     ex0, ex1 = np.nanmin(xs) - margin, np.nanmax(xs) + margin
     ey0, ey1 = np.nanmin(ys) - margin, np.nanmax(ys) + margin
     aspect = 1 / np.cos(np.deg2rad((ey0 + ey1) / 2))
 
     fig, ax = plt.subplots(
-        figsize=(figsize_width, figsize_width * (ey1 - ey0) * aspect / (ex1 - ex0) + 1.2),
+        figsize=(
+            figsize_width,
+            figsize_width * (ey1 - ey0) * aspect / (ex1 - ex0) + 1.2,
+        ),
         dpi=dpi,
     )
     _draw_coast(ax, coastline, grid, ds)
@@ -715,7 +745,9 @@ def plot_credible_track(
     )
     _markers(ax, release, recapture)
 
-    ax.set_xlim(ex0, ex1)  # the extent must be final before the label boxes are measured
+    ax.set_xlim(
+        ex0, ex1
+    )  # the extent must be final before the label boxes are measured
     ax.set_ylim(ey0, ey1)
     ax.set_aspect(aspect)
     ax.set_xlabel("longitude (°E)")
@@ -738,7 +770,12 @@ def plot_credible_track(
         t = group[0]
         for u in group:
             ax.scatter(
-                *pts[u], s=60, facecolors="none", edgecolors=colour[u], linewidths=1.8, zorder=6
+                *pts[u],
+                s=60,
+                facecolors="none",
+                edgecolors=colour[u],
+                linewidths=1.8,
+                zorder=6,
             )
         text = _day_label(times, group)
         for dx, dy, ha in spots:
@@ -768,7 +805,8 @@ def plot_credible_track(
     mass = region.attrs.get("requested_mass") if hasattr(region, "attrs") else None
     pct = f"{mass:.0%} " if mass else ""
     ax.set_title(
-        title or f"Track (line; one dot per day), date and {pct}region every {every} days",
+        title
+        or f"Track (line; one dot per day), date and {pct}region every {every} days",
         fontsize=10,
     )
     fig.tight_layout()
@@ -827,7 +865,9 @@ def plot_credible_sheet(
     x0, x1 = allv[:, 0].min() - 0.25, allv[:, 0].max() + 0.25
     y0, y1 = allv[:, 1].min() - 0.25, allv[:, 1].max() + 0.25
     nrow = int(np.ceil(len(days) / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(ncol * 2.9, nrow * 2.0), dpi=dpi, squeeze=False)
+    fig, axes = plt.subplots(
+        nrow, ncol, figsize=(ncol * 2.9, nrow * 2.0), dpi=dpi, squeeze=False
+    )
     aspect = 1 / np.cos(np.deg2rad((y0 + y1) / 2))
     areas = region["area_km2"].values if "area_km2" in region else None
     for k, ax in enumerate(axes.flat):
@@ -839,11 +879,16 @@ def plot_credible_sheet(
         idx = np.where(mask[t])[0]
         ax.add_collection(
             PolyCollection(
-                [polys[i] for i in idx], facecolors=_PANEL_BLUE, edgecolors="none", alpha=0.85
+                [polys[i] for i in idx],
+                facecolors=_PANEL_BLUE,
+                edgecolors="none",
+                alpha=0.85,
             )
         )
         ax.plot(lon[t], lat[t], "o", ms=3.5, color=NAVY, mec="white", mew=0.4, zorder=5)
-        _markers(ax, release, recapture, size_scale=0.4, edge="white", width=0.3, zorder=4)
+        _markers(
+            ax, release, recapture, size_scale=0.4, edge="white", width=0.3, zorder=4
+        )
         ax.set_xlim(x0, x1)
         ax.set_ylim(y0, y1)
         ax.set_aspect(aspect)

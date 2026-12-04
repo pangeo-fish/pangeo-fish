@@ -6,7 +6,7 @@
 
 The cells (leaves) are taken in decreasing order of probability **per unit area** and their probability is added until it reaches `mass` (default 0.95). The result is the region of least area with that probability. It is not the set of cells with the largest probability: on a mixed-level grid a large leaf holds more probability than a small one only because it is large. On a one-level grid all cells have the same area and the order is the order of the probabilities.
 
-The area is the **whole area of the cell** (`healpix_analyse.leaf_area` on the ellipsoid of the grid, `cell_areas_km2(ds)`). This is the area that `states_density` uses (`compute_states`), so the order of the cells is the order of `states_density`. To count the area of the region as water only, pass `area=cell_areas_km2(ds, water=True)` (multiplied by `wet_fraction`); the cells are then ordered by probability per km2 of water.
+The area is the **water area of the cell** (`cell_areas_km2(ds)`: `healpix_analyse.leaf_area` on the ellipsoid of the grid, multiplied by `wet_fraction` when the dataset has it), so the cells are ordered by probability per km2 of water and a leaf that is partly land is not favoured (maintainer's choice, 2026-12-04). `states_density` (`compute_states`) divides by the whole leaf area today, so on partly-land leaves the order can differ from that of `states_density`; `cell_areas_km2(ds, water=False)` gives the whole area.
 
 ```python
 from pangeo_fish import helpers
