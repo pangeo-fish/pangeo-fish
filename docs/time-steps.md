@@ -9,8 +9,8 @@ One function defines the windows, {py:func}`pangeo_fish.time_steps.hmm_time_step
 1. If the model has bounds (`time_bnds`, or the variable named by `time:bounds`), the windows are those bounds.
 2. Else the windows come from the convention of the time labels, `time_label`:
 
-   | `time_label` | the label is...      | window of the label `t` (step `dt`) |
-   | ------------ | -------------------- | ----------------------------------- |
+   | `time_label` | the label is...       | window of the label `t` (step `dt`) |
+   | ------------ | --------------------- | ----------------------------------- |
    | `"start"`    | the start of the step | `[t, t + dt)`                       |
    | `"center"`   | the middle            | `[t - dt/2, t + dt/2)`              |
    | `"end"`      | the end of the step   | `[t - dt, t)`                       |
@@ -22,11 +22,11 @@ The run records `hmm_time_step` (ISO 8601 duration, or `"irregular"`), `time_lab
 
 ## Conventions of the Copernicus Marine products
 
-| Product (end of the dataset id) | `time_label` | Source                                                                                       |
-| ------------------------------- | ------------ | -------------------------------------------------------------------------------------------- |
+| Product (end of the dataset id) | `time_label` | Source                                                                                                                                                                                                                                   |
+| ------------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `P1D-m` (daily mean)            | `start`      | labels read on 2026-12-04 with `copernicusmarine.open_dataset`: 00:00, no `time_bnds`, no time `cell_methods`; `field_type: mean` for IBI. The day that starts at the label is assumed. **To be confirmed against the product manuals.** |
-| `PT1H-m`, `PT6H-m`              | `center`     | labels on the hour; the window centred on the label as before. **Not confirmed against the manuals.** |
-| `-i` (instantaneous)            | `center`     | an instant has no coverage: the tag records around it are used.                              |
+| `PT1H-m`, `PT6H-m`              | `center`     | labels on the hour; the window centred on the label as before. **Not confirmed against the manuals.**                                                                                                                                    |
+| `-i` (instantaneous)            | `center`     | an instant has no coverage: the tag records around it are used.                                                                                                                                                                          |
 
 The datasets do not carry the information themselves, which is why the convention is a table of the library and recorded in the run.
 
@@ -70,6 +70,6 @@ diff, _ = compute_diff(
 from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
 
 steps = hmm_time_steps(reference_model, time_label="auto")
-per_step_tag = reshape_by_steps(tag_log, steps)       # time x obs
+per_step_tag = reshape_by_steps(tag_log, steps)  # time x obs
 deepest = per_step_tag["pressure"].max("obs")
 ```
