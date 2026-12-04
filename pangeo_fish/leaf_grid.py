@@ -87,13 +87,46 @@ def _read_geometry(study_area):
     return geometry
 
 
-class _Area:
-    """The study polygon as the set of HEALPix cells of ``cover_level`` that touch it.
+def _merge(lo, hi):
+    """Sorted, disjoint half-open intervals that hold the union of ``[lo, hi)``."""
+    if lo.size == 0:
+        return lo, hi
+    order = np.argsort(lo, kind="stable")
+    lo, hi = lo[order], hi[order]
+    reach = np.maximum.accumulate(hi)
+    new = np.concatenate([[True], lo[1:] > reach[:-1]])
+    first = np.flatnonzero(new)
+    last = np.concatenate([first[1:], [lo.size]]) - 1
+    return lo[first], reach[last]
 
-    A cell of any coarser level touches the polygon when one of its descendants of
-    ``cover_level`` does (the ancestors of the cover). Holes: the cells wholly inside
-    a hole are taken out of the cover. Candidate for healpix-analyse: restricting
-    a refinement domain to the cells of a polygon (a ``touching`` predicate).
+
+def _inside(lo, hi, points):
+    """Which ``points`` lie in the sorted disjoint intervals ``[lo, hi)``."""
+    at = np.searchsorted(lo, points, side="right") - 1
+    return (at >= 0) & (points < hi[np.maximum(at, 0)])
+
+
+def _subtract(lo, hi, cut_lo, cut_hi):
+    """The intervals ``[lo, hi)`` without the intervals ``[cut_lo, cut_hi)``."""
+    if cut_lo.size == 0 or lo.size == 0:
+        return lo, hi
+    edges = np.unique(np.concatenate([lo, hi, cut_lo, cut_hi]))
+    start, stop = edges[:-1], edges[1:]
+    keep = _inside(lo, hi, start) & ~_inside(cut_lo, cut_hi, start)
+    return _merge(start[keep], stop[keep])
+
+
+class _Area:
+    """The study polygon as sorted NESTED intervals at ``cover_level``.
+
+    ``healpix_geo`` ``polygon_coverage(flat=False)`` gives the cells that touch the
+    polygon at mixed levels (coarse inside, fine along the edge): a cell of level
+    ``l`` is the interval ``[id, id + 1) * 4**(cover_level - l)`` of cells of
+    ``cover_level``, so the cover stays as small as the boundary needs, whatever the
+    gap between ``min_level`` and ``cover_level``. A cell of any level touches the
+    polygon when its interval meets one of them. Holes: the cells wholly inside a hole
+    are subtracted. Candidate for healpix-analyse: restricting a refinement domain to
+    the cells of a polygon (a ``touching`` predicate).
     """
 
     def __init__(self, study_area, cover_level, ellipsoid):
@@ -103,6 +136,8 @@ class _Area:
         self.geometry = _read_geometry(study_area)
         self.cover_level = int(cover_level)
         self.ellipsoid = ellipsoid
+        # a polygon east of 180 is given in [0, 360), any other in [-180, 180]
+        self.east_of_180 = self.geometry.bounds[2] > 180.0
         polygons = (
             [self.geometry]
             if self.geometry.geom_type == "Polygon"
@@ -111,41 +146,55 @@ class _Area:
 
         def cover(ring):
             vertices = np.asarray(ring.coords, dtype="float64")[:-1]
-            return healpix_geo.nested.polygon_coverage(
-                vertices, self.cover_level, ellipsoid=ellipsoid
+            ids, depths, full = healpix_geo.nested.polygon_coverage(
+                vertices, self.cover_level, ellipsoid=ellipsoid, flat=False
             )
+            width = np.int64(1) << (2 * (self.cover_level - depths.astype("int64")))
+            lo = np.asarray(ids, dtype="int64") * width
+            return lo, lo + width, np.asarray(full, dtype=bool)
 
-        cells = []
+        lows, highs = [], []
         for polygon in polygons:
-            ids, _, _ = cover(polygon.exterior)
-            ids = np.asarray(ids, dtype="int64")
+            lo, hi, _ = cover(polygon.exterior)
+            lo, hi = _merge(lo, hi)
             for hole in polygon.interiors:
-                hole_ids, _, full = cover(hole)
-                ids = np.setdiff1d(ids, np.asarray(hole_ids, dtype="int64")[full])
-            cells.append(ids)
-        self.ids = np.unique(np.concatenate(cells))
+                cut_lo, cut_hi, full = cover(hole)
+                lo, hi = _subtract(lo, hi, *_merge(cut_lo[full], cut_hi[full]))
+            lows.append(lo)
+            highs.append(hi)
+        self.lo, self.hi = _merge(np.concatenate(lows), np.concatenate(highs))
         self.wkt = shapely.to_wkt(self.geometry)
 
-    def _up(self, level):
-        return self.ids >> (2 * (self.cover_level - level))
-
     def start_cells(self, level):
-        return np.unique(self._up(level)).astype("uint64")
+        shift = 2 * (self.cover_level - level)
+        first, last = self.lo >> shift, (self.hi - 1) >> shift
+        count = last - first + 1
+        run = np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)
+        return np.unique(np.repeat(first, count) + run).astype("uint64")
 
     def touching(self, levels, ids):
         """True for the cells that touch the polygon (any levels, one array each)."""
-        levels = np.asarray(levels)
+        levels = np.asarray(levels, dtype="int64")
         ids = np.asarray(ids, dtype="int64")
-        out = np.zeros(ids.size, dtype=bool)
-        for level in np.unique(levels):
-            at = levels == level
-            out[at] = np.isin(ids[at], np.unique(self._up(int(level))))
-        return out
+        shift = 2 * (self.cover_level - levels)
+        low, high = ids << shift, (ids + 1) << shift
+        # the last interval that starts before the cell ends meets it if it ends after
+        at = np.searchsorted(self.lo, high, side="left") - 1
+        return (at >= 0) & (self.hi[np.maximum(at, 0)] > low)
 
     def inside_points(self, lon, lat):
-        """Points on or inside the polygon (planar, in lon/lat degrees)."""
+        """Points on or inside the polygon (planar, in lon/lat degrees).
+
+        ``healpix_geo`` and rasters may give the longitude in [0, 360) where the
+        polygon uses [-180, 180]: the points are put in the polygon's convention.
+        """
         import shapely
 
+        lon = np.asarray(lon, dtype="float64")
+        if self.east_of_180:
+            lon = np.mod(lon, 360.0)
+        else:
+            lon = np.mod(lon + 180.0, 360.0) - 180.0
         shapely.prepare(self.geometry)
         return shapely.intersects_xy(self.geometry, lon, lat)
 

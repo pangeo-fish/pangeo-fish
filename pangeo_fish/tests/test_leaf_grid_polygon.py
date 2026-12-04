@@ -232,3 +232,114 @@ def test_inputs_are_checked():
     with pytest.raises(ValueError, match="not a valid polygon"):
         bow = shapely.Polygon([(3.1, 51.2), (3.5, 51.4), (3.5, 51.2), (3.1, 51.4)])
         build_leaf_set(study_area=bow, depth=depth, **OPTIONS)
+
+
+WEST = shapely.box(-6.5, 50.0, -6.0, 50.5)
+
+
+def west_depth_values(lon, lat):
+    signed = np.where(lon > 180, lon - 360, lon)
+    return 20 + 3000 * np.abs(signed + 6.25) + 40 * np.sin(50 * lat)
+
+
+def test_a_western_polygon_keeps_its_depth_samples():
+    """Fails if the polygon test sees longitudes of [0, 360) (healpix_to_lonlat, a
+    0-360 raster) against a signed polygon: no depth sample, no water leaf."""
+    level = 12
+    ids, _, _ = healpix_geo.nested.polygon_coverage(
+        np.asarray(WEST.exterior.coords)[:-1], level, ellipsoid="WGS84"
+    )
+    lon, lat = healpix_geo.nested.healpix_to_lonlat(ids, level, ellipsoid="WGS84")
+    assert lon.max() > 180  # the library gives 354 where the polygon says -6
+    cells = xr.DataArray(
+        west_depth_values(lon, lat),
+        dims="cells",
+        coords={"cell_ids": ("cells", ids.astype("int64"), {"level": level})},
+    )
+    options = dict(study_area=WEST, min_level=8, max_level=12, penalty=1.0)
+    results = {"healpix": build_leaf_set(depth=cells, **options)}
+    axis_lon = np.arange(-6.6, -5.9, 0.004)
+    axis_lat = np.arange(49.9, 50.6, 0.004)
+    for name, shift in (("signed", 0.0), ("0-360", 360.0)):
+        x = axis_lon + shift
+        grid_lon, grid_lat = np.meshgrid(x, axis_lat)
+        raster = xr.DataArray(
+            west_depth_values(grid_lon, grid_lat),
+            dims=("latitude", "longitude"),
+            coords={"latitude": axis_lat, "longitude": x},
+        )
+        results[name] = build_leaf_set(depth=raster, **options)
+    for ds in results.values():
+        assert int(ds["mask"].sum()) > 0
+        assert int((ds["depth_count"].values > 0).sum()) > 0
+    np.testing.assert_array_equal(
+        results["signed"]["zuniq"].values, results["0-360"]["zuniq"].values
+    )
+    np.testing.assert_array_equal(
+        results["signed"]["mask"].values, results["0-360"]["mask"].values
+    )
+    np.testing.assert_array_equal(
+        results["signed"]["depth_count"].values, results["0-360"]["depth_count"].values
+    )
+
+
+def flat_cover(area, level):
+    """The flat cover at ``level`` without the cells wholly inside a hole."""
+    cells = []
+    for polygon in [area] if area.geom_type == "Polygon" else list(area.geoms):
+        ids, _, _ = healpix_geo.nested.polygon_coverage(
+            np.asarray(polygon.exterior.coords)[:-1], level, ellipsoid="WGS84"
+        )
+        ids = ids.astype("int64")
+        for hole in polygon.interiors:
+            hole_ids, _, full = healpix_geo.nested.polygon_coverage(
+                np.asarray(hole.coords)[:-1], level, ellipsoid="WGS84"
+            )
+            ids = np.setdiff1d(ids, hole_ids.astype("int64")[full])
+        cells.append(ids)
+    return np.unique(np.concatenate(cells))
+
+
+def test_the_hierarchical_cover_equals_the_flat_one_with_a_hole():
+    """Fails if the mixed-level cover answers differently from the flat cover, at any
+    level, for cells in, around and in the hole of a polygon."""
+    from pangeo_fish.leaf_grid import _Area
+
+    area = shapely.Polygon(
+        shapely.box(3.1, 51.2, 3.7, 51.4).exterior.coords,
+        [shapely.box(3.3, 51.27, 3.5, 51.33).exterior.coords],
+    )
+    cover_level = 12
+    cover = _Area(area, cover_level, "WGS84")
+    flat = flat_cover(area, cover_level)
+    assert (cover.hi - cover.lo).max() > 1  # coarse cells are kept coarse
+    for level in range(6, cover_level + 1):
+        inside = np.unique(flat >> (2 * (cover_level - level)))
+        near = np.unique(
+            healpix_geo.nested.neighbours(inside.astype("uint64"), level).ravel()
+        )
+        probe = np.union1d(inside, near[near >= 0]).astype("int64")
+        got = cover.touching(np.full(probe.size, level), probe)
+        np.testing.assert_array_equal(got, np.isin(probe, inside))
+    np.testing.assert_array_equal(
+        cover.start_cells(8), np.unique(flat >> (2 * (cover_level - 8)))
+    )
+
+
+def test_a_wide_polygon_with_a_large_level_gap_stays_small():
+    """Fails if the cover is expanded to ``max_level`` cells: a 6 x 6 degree polygon
+    at level 20 would be about 10**10 ids."""
+    from pangeo_fish.leaf_grid import _Area
+
+    wide = shapely.box(0.0, 45.0, 6.0, 51.0)
+    cover = _Area(wide, 20, "WGS84")
+    assert cover.lo.size < 500_000
+    start = cover.start_cells(6)
+    reference = flat_cover(wide, 6)
+    assert np.setxor1d(start, reference).size <= 0.05 * reference.size
+    ds = build_leaf_set(
+        study_area=wide, polygons=[wide], min_level=6, max_level=20, penalty=1.0
+    )
+    levels, _ = leaves_of(ds)
+    assert levels.min() == 6 and ds["mask"].values.any()
+    healpix_analyse.validate_leaves(zuniq=ds["zuniq"].values)
