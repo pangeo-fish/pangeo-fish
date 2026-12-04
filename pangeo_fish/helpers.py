@@ -963,6 +963,60 @@ def _mask_land_depth(static):
     return static.assign(deptho=static["deptho"].where(ocean))
 
 
+_RESERVED_MODEL_NAMES = frozenset(
+    {
+        "thetao",
+        "zos",
+        "deptho",
+        "mask",
+        "TEMP",
+        "XE",
+        "H0",
+        "dynamic_depth",
+        "dynamic_bathymetry",
+    }
+)
+
+
+def _check_extra_variables(variables) -> list[str]:
+    """Validate the ``variables`` argument of :func:`load_model`.
+
+    Returns the list of the additional variable names (without duplicates, in
+    the order given); ``None`` gives an empty list.
+    """
+    if variables is None:
+        return []
+    if isinstance(variables, str):
+        variables = [variables]
+    try:
+        variables = list(variables)
+    except TypeError:
+        raise TypeError(
+            f"``variables`` must be a sequence of variable names, got {variables!r}."
+        ) from None
+    if not all(isinstance(v, str) and v for v in variables):
+        raise TypeError(
+            f"``variables`` must contain only (non-empty) strings, got {variables!r}."
+        )
+    reserved = sorted(set(variables) & _RESERVED_MODEL_NAMES)
+    if reserved:
+        raise ValueError(
+            f"The variables {reserved} are always loaded or computed by "
+            "``load_model``: ``variables`` only lists the additional ones "
+            "(e.g. ``['uo', 'vo']``)."
+        )
+    return list(dict.fromkeys(variables))
+
+
+def _require_variables(ds, variables, source) -> None:
+    missing = [v for v in variables if v not in ds.variables]
+    if missing:
+        raise ValueError(
+            f"{source} does not have the requested variables {missing}; "
+            f"available variables: {sorted(map(str, ds.data_vars))}."
+        )
+
+
 def _open_copernicus_model(
     copernicus_model_name: str,
     bbox: dict[str, tuple[float, float]],
@@ -970,6 +1024,7 @@ def _open_copernicus_model(
     tag_log: xr.Dataset = None,
     Username=None,
     Password=None,
+    variables: list[str] | None = None,
 ):
     """Open a Copernicus Marine dataset and merge it with its static fields.
 
@@ -995,12 +1050,21 @@ def _open_copernicus_model(
         ``None``, the full extent of ``tag_log`` is used.
     tag_log : xarray.Dataset, optional
         DST data; used as fallback when ``time_slice`` is ``None``.
+    variables : list of str, optional
+        Additional variables (e.g. ``["uo", "vo"]``) requested, with the temperature,
+        from the temperature ``dataset_id`` (the one given in ``copernicus_model_name``),
+        so the product must hold them: the IBI analysis/forecast hourly 3D
+        product does. Products whose currents are in a separate dataset
+        (e.g. North-West Shelf, IBI reanalysis) raise a ``ValueError``.
+        They keep their names and are selected with the others.
 
     Returns
     -------
     model : xarray.Dataset
-        Dataset with ``TEMP``, ``XE`` and ``H0`` (via :func:`prepare_dataset`).
+        Dataset with ``TEMP``, ``XE`` and ``H0`` (via :func:`prepare_dataset`),
+        and the additional ``variables``.
     """
+    extra = _check_extra_variables(variables)
     temperature_id, ssh_id, static_id, static_part = _resolve_copernicus_datasets(
         copernicus_model_name
     )
@@ -1020,9 +1084,17 @@ def _open_copernicus_model(
     temporal = dict(start_datetime=start_datetime, end_datetime=end_datetime)
 
     def open_fields(dataset_id, variables, **options):
-        ds = copernicusmarine.open_dataset(
-            dataset_id=dataset_id, variables=variables, **spatial, **options
-        )
+        try:
+            ds = copernicusmarine.open_dataset(
+                dataset_id=dataset_id, variables=variables, **spatial, **options
+            )
+        except Exception as e:
+            if extra and set(extra) & set(variables):
+                raise ValueError(
+                    f"Copernicus dataset {dataset_id!r} could not be opened with the "
+                    f"additional variables {extra}: {e}"
+                ) from e
+            raise
         missing = set(variables) - set(ds.data_vars)
         if missing:
             raise ValueError(
@@ -1033,7 +1105,9 @@ def _open_copernicus_model(
 
     split = temperature_id != ssh_id
     temperature = open_fields(
-        temperature_id, ["thetao"] if split else ["thetao", "zos"], **temporal
+        temperature_id,
+        (["thetao"] if split else ["thetao", "zos"]) + extra,
+        **temporal,
     )
     if split:
         if "time" not in temperature.coords:
@@ -1113,7 +1187,9 @@ def _open_parquet_model(parquet_url: str, remote_options=None):
     return reference_ds
 
 
-def _open_zarr_model(zarr_url: str, remote_options=None, variable_names=None):
+def _open_zarr_model(
+    zarr_url: str, remote_options=None, variable_names=None, variables=None
+):
     """Open a ``.zarr`` store holding a reference model on a regular lat/lon grid.
 
     Parameters
@@ -1126,11 +1202,15 @@ def _open_zarr_model(zarr_url: str, remote_options=None, variable_names=None):
         Maps the names used in the store to ``"TEMP"``, ``"XE"`` and ``"H0"``
         (see :func:`pangeo_fish.io.prepare_dataset`). By default, the store must use
         the Copernicus Marine names ``thetao``, ``zos`` and ``deptho``.
+    variables : list of str, optional
+        Additional variables (e.g. ``["uo", "vo"]``) that must be in the store;
+        a ``ValueError`` lists the available ones otherwise.
 
     Returns
     -------
     model : xarray.Dataset
-        The dataset, with the variables ``TEMP``, ``XE`` and ``H0``.
+        The dataset, with the variables ``TEMP``, ``XE`` and ``H0``. The other
+        variables of the store (including the requested ones) are kept as they are.
 
     Notes
     -----
@@ -1143,7 +1223,9 @@ def _open_zarr_model(zarr_url: str, remote_options=None, variable_names=None):
     ValueError
         If the store has no ``time`` coordinate.
     """
+    extra = _check_extra_variables(variables)
     ds = xr.open_zarr(zarr_url, storage_options=remote_options or None)
+    _require_variables(ds, extra, f"The zarr store {zarr_url!r}")
     # the encoding of a zarr v3 store (serializer, ...) can make a later
     # ``to_zarr`` with another ``zarr_format`` fail
     ds = ds.drop_encoding()
@@ -1179,6 +1261,7 @@ def load_model(
     Username=None,
     Password=None,
     variable_names: dict[str, str] | None = None,
+    variables: list[str] | None = None,
 ) -> xr.Dataset:
     """Load and prepare a reference model.
 
@@ -1206,12 +1289,25 @@ def load_model(
         ``"H0"``, e.g. ``{"temp": "TEMP", "elev": "XE", "bathymetry": "H0"}``.
         By default, the store must use the Copernicus Marine names (``thetao``,
         ``zos`` and ``deptho``).
+    variables : list of str, optional
+        Additional variables to load next to ``TEMP``, ``XE`` and ``H0``, by their
+        name in the source, e.g. ``["uo", "vo"]`` (ocean currents, in m/s) to feed
+        :func:`pangeo_fish.currents.max_current_speed`. They keep their names, are
+        lazy, and get the same time, space and depth selection as the other
+        variables. By default (``None``) nothing is added and the output is unchanged.
+        Supported for Copernicus Marine (``uri=None``; the variables must be in the
+        temperature dataset of the product, e.g. the IBI hourly 3D analysis/forecast
+        ``cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m``), ``.zarr`` stores and
+        ``.parq`` references (the variable must be in the store or reference). Intake
+        catalogs only have a fixed set of fields: a ``ValueError`` is raised.
+        A variable the source does not have raises a ``ValueError`` too.
 
     Returns
     -------
     model : xarray.Dataset
         The subset data
     """
+    extra = _check_extra_variables(variables)
 
     if uri is None:
         model = _open_copernicus_model(
@@ -1221,17 +1317,28 @@ def load_model(
             tag_log=tag_log,
             Username=Username,
             Password=Password,
+            variables=extra,
         )
     elif uri.endswith(".yaml"):
+        if extra:
+            raise ValueError(
+                "``variables`` is not supported for intake catalogs (they hold a "
+                "fixed set of fields); use Copernicus Marine (``uri=None``), a "
+                '".zarr" store or a ".parq" reference.'
+            )
         model = _open_intake_catalog(
             uri, chunks={"time": 8, "lat": -1, "lon": -1, "depth": -1}
         )
     elif uri.rstrip("/").endswith((".parq", ".parquet", ".json")):
         reference_ds = _open_parquet_model(uri, remote_options=remote_options)
+        _require_variables(reference_ds, extra, f"The reference {uri!r}")
         model = prepare_dataset(reference_ds)
     elif uri.rstrip("/").endswith(".zarr"):
         model = _open_zarr_model(
-            uri, remote_options=remote_options, variable_names=variable_names
+            uri,
+            remote_options=remote_options,
+            variable_names=variable_names,
+            variables=extra,
         )
     else:
         raise ValueError(

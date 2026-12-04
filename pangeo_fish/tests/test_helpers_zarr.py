@@ -137,3 +137,37 @@ def test_load_model_zarr_trailing_slash(tmp_path):
 def test_load_model_unsupported_uri():
     with pytest.raises(ValueError, match='".zarr" stores'):
         _load("model.nc")
+
+
+def test_load_model_zarr_variables(tmp_path):
+    uri = str(tmp_path / "model.zarr")
+    ds = _model(("thetao", "zos", "deptho")).drop_vars("land")
+    shape = ds["thetao"].shape
+    ds["uo"] = (ds["thetao"].dims, np.full(shape, 0.5))
+    ds["vo"] = (ds["thetao"].dims, np.full(shape, -0.25))
+    ds.to_zarr(uri)
+
+    model = _load(uri, variables=["uo", "vo"])
+
+    assert {"uo", "vo", "TEMP", "XE", "H0"} <= set(model.variables)
+    assert model["uo"].dims == ("time", "depth", "lat", "lon")
+    assert model["uo"].chunks is not None
+    assert model["uo"].sizes == model["TEMP"].sizes
+    assert float(model["vo"].max()) == -0.25
+
+
+def test_load_model_zarr_variables_missing(tmp_path):
+    uri = str(tmp_path / "model.zarr")
+    _model(("thetao", "zos", "deptho")).drop_vars("land").to_zarr(uri)
+
+    with pytest.raises(ValueError, match=r"does not have the requested variables.*uo"):
+        _load(uri, variables=["uo"])
+
+
+def test_load_model_zarr_default_has_no_extra_variables(tmp_path):
+    uri = str(tmp_path / "model.zarr")
+    _model(("thetao", "zos", "deptho")).drop_vars("land").to_zarr(uri)
+
+    a = _load(uri)
+    b = _load(uri, variables=None)
+    xr.testing.assert_identical(a, b)

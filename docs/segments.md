@@ -90,23 +90,20 @@ The `use_*` variables are not stored in the run: they are a function of the tabl
 
 A passive behaviour (`drift`, `carcass_drift`: carried by the water) cannot move faster than the water. `pangeo_fish.currents.max_current_speed` gives the maximum current speed of the study area in km per day (1 m/s is 86.4 km per day), and `drift_bounds` turns it into the values of `max_speed_km_per_day`. Decided by the maintainer on 2026-12-03: `drift` and `carcass_drift` get the maximum current speed; `weakened` gets this plus one third of the bound of `alive`.
 
-The currents are the `uo` and `vo` of the same Copernicus Marine datasets as `load_model` (which only keeps `thetao`, `zos` and the bathymetry, so open `uo` and `vo` yourself, lazily). The source is chosen by the caller: the IBI hourly 3D analysis/forecast `cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m` contains the tides, but the Copernicus hourly 3D products are deleted on a rolling window of about two years, so an older period needs the reanalysis (multi-year) product of the region instead (hourly where it exists; a daily mean lacks the tidal currents and gives a lower bound).
+The currents are the `uo` and `vo` of the same Copernicus Marine datasets as `load_model`, which loads them lazily next to the temperature when asked: `load_model(..., variables=["uo", "vo"])` (they keep their names and get the same time, space and depth selection; without `variables` the output is unchanged). The variables must be in the temperature dataset of the product, and a source that does not have them raises an error. The source is chosen by the caller: the IBI hourly 3D analysis/forecast `cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m` contains the tides, but the Copernicus hourly 3D products are deleted on a rolling window of about two years, so an older period needs the reanalysis (multi-year) product of the region instead (hourly where it exists; a daily mean lacks the tidal currents and gives a lower bound). `.zarr` stores and `.parq` references work too when they hold `uo` and `vo`.
 
 ```python
-import copernicusmarine as cm
+from pangeo_fish.helpers import load_model
 from pangeo_fish.currents import max_current_speed, drift_bounds
 
-currents = cm.open_dataset(
-    dataset_id="cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m",
+model = load_model(
+    tag_log=tag_log,
+    time_slice=slice("2025-06-01", "2025-06-30"),
+    bbox={"longitude": (-10, 2), "latitude": (44, 52), "max_depth": 100},
+    copernicus_model_name="cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m",
     variables=["uo", "vo"],
-    minimum_longitude=-10,
-    maximum_longitude=2,
-    minimum_latitude=44,
-    maximum_latitude=52,
-    start_datetime="2025-06-01",
-    end_datetime="2025-06-30",
 )
-r = max_current_speed(currents, depth_range=(0, 100))
+r = max_current_speed(model[["uo", "vo"]], depth_range=(0, 100))
 bounds = drift_bounds(r["max_km_per_day"], alive_max_km_per_day=60.0)
 # {"drift": v, "carcass_drift": v, "weakened": v + 20.0}
 ```
