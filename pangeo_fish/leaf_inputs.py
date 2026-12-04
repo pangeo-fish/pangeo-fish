@@ -32,9 +32,7 @@ from pangeo_fish.dggs import canonical_ellipsoid
 from pangeo_fish.mixed import LeafSet, read_leaf_set
 
 CELLS = "cells"
-GEBCO_URL = (
-    "https://data.grid4earth.eu/converted/gebco-2024/p2026-12-01"
-)
+GEBCO_URL = "https://data.grid4earth.eu/converted/gebco-2024/p2026-12-01"
 _DEPTH_STATS = ("count", "mean", "std", "min", "max")
 
 
