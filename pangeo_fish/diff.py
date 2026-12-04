@@ -1,5 +1,7 @@
 """Implements diff operations between tags and reference data."""
 
+from functools import partial
+
 import numba
 import numpy as np
 import xarray as xr
@@ -84,16 +86,16 @@ _diff_z_signatures = [
 ]
 
 
-@numba.guvectorize(_diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True)
-def _diff_z(model_temp, model_depth, tag_temp, tag_depth, result):
+@numba.njit(cache=False)
+def _record_differences(model_temp, model_depth, tag_temp, tag_depth):
+    """Tag minus nearest model level, per record (NaN: no record or no level)."""
     diff_temp = np.full_like(tag_depth, fill_value=np.nan)
     mask = ~np.isnan(model_depth) & ~np.isnan(model_temp)
     # levels above the instantaneous surface (dynamic_depth < 0, low tide) are
     # treated as being at the surface instead of being mirrored below it
     model_depth_ = np.maximum(model_depth[mask], 0.0)
     if model_depth_.size == 0:
-        result[0] = np.nan
-        return
+        return diff_temp
 
     model_temp_ = model_temp[mask]
 
@@ -104,25 +106,52 @@ def _diff_z(model_temp, model_depth, tag_temp, tag_depth, result):
             idx = np.argmin(diff_depth)
 
             diff_temp[index] = tag_temp[index] - model_temp_[idx]
+    return diff_temp
 
-    result[0] = np.mean(diff_temp[~np.isnan(diff_temp)])
+
+@numba.guvectorize(_diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True)
+def _diff_z(model_temp, model_depth, tag_temp, tag_depth, result):
+    diff_temp = _record_differences(model_temp, model_depth, tag_temp, tag_depth)
+    valid = diff_temp[~np.isnan(diff_temp)]
+    result[0] = np.mean(valid) if valid.size else np.nan
 
 
-def diff_z_numba(model_temp, model_depth, tag_temp, tag_depth):
+@numba.guvectorize(_diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True)
+def _diff_z_median(model_temp, model_depth, tag_temp, tag_depth, result):
+    diff_temp = _record_differences(model_temp, model_depth, tag_temp, tag_depth)
+    valid = diff_temp[~np.isnan(diff_temp)]
+    result[0] = np.median(valid) if valid.size else np.nan
+
+
+def diff_z_numba(model_temp, model_depth, tag_temp, tag_depth, aggregate="mean"):
+    function = _diff_z_median if aggregate == "median" else _diff_z
     with np.errstate(all="ignore"):
         # TODO: figure out why the "invalid value encountered" warning is raised
-        return _diff_z(model_temp, model_depth, tag_temp, tag_depth)
+        return function(model_temp, model_depth, tag_temp, tag_depth)
 
 
-def diff_z(model, tag, depth_threshold=None):
+AGGREGATES = ("median", "mean")
+
+
+def check_aggregate(aggregate):
+    if aggregate not in AGGREGATES:
+        raise ValueError(f"aggregate must be one of {AGGREGATES}, got {aggregate!r}")
+    return aggregate
+
+
+def diff_z(model, tag, depth_threshold=None, aggregate="median"):
     """Temperature difference between the tag and the nearest model level.
 
     ``depth_threshold`` is accepted for backward compatibility and ignored.
     Model levels above the instantaneous surface (``dynamic_depth < 0``) are
     treated as being at the surface.
+
+    ``aggregate`` is how the differences of the records of a time step are combined:
+    ``"median"`` (default) or ``"mean"`` (the results of earlier versions).
     """
+    check_aggregate(aggregate)
     diff = xr.apply_ufunc(
-        diff_z_numba,
+        partial(diff_z_numba, aggregate=aggregate),
         model["TEMP"],
         model["dynamic_depth"],
         tag["temperature"],
@@ -136,7 +165,9 @@ def diff_z(model, tag, depth_threshold=None):
     )
     original_units = model["TEMP"].attrs["units"]
 
-    return diff.assign_attrs({"units": original_units}).to_dataset(name="diff")
+    return diff.assign_attrs(
+        {"units": original_units, "aggregate": aggregate}
+    ).to_dataset(name="diff")
 
 
 def interp_var_at_depth(var_depth, var_values, tag_depth):

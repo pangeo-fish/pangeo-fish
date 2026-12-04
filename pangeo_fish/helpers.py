@@ -39,9 +39,8 @@ from xhealpixify import HealpyGridInfo, HealpyRegridder
 import pangeo_fish.distributions as distrib
 from pangeo_fish import runstore, storage
 from pangeo_fish.acoustic import emission_probability
-from pangeo_fish.cf import bounds_to_bins
 from pangeo_fish.dggs import for_explore, resolve_ellipsoid, zuniq_ellipsoid
-from pangeo_fish.diff import diff_z
+from pangeo_fish.diff import check_aggregate, diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
 from pangeo_fish.hmm.estimator import EagerEstimator
@@ -88,9 +87,18 @@ from pangeo_fish.sigma import (
 from pangeo_fish.storage import _with_dggs_attrs
 from pangeo_fish.tags import (
     adapt_model_time,
-    reshape_by_bins,
     select_end_event,
     to_time_slice,
+)
+from pangeo_fish.time_steps import (
+    BOUNDS_COORDS,
+    TimeStepError,
+    carry_time_bounds,
+    clip_steps,
+    hmm_time_steps,
+    model_on_steps,
+    reshape_by_steps,
+    select_model_windows,
 )
 from pangeo_fish.utils import (
     authalic_radius,
@@ -1316,6 +1324,7 @@ def load_model(
     Password=None,
     variable_names: dict[str, str] | None = None,
     variables: list[str] | None = None,
+    time_label: str = "auto",
 ) -> xr.Dataset:
     """Load and prepare a reference model.
 
@@ -1359,6 +1368,14 @@ def load_model(
         whose currents are in a separate dataset (IBI reanalysis ``phy-temp``,
         North-West Shelf ``-tem-``) do not have ``uo`` / ``vo`` here: open that
         currents dataset with ``copernicusmarine.open_dataset`` instead.
+
+    time_label : {"auto", "start", "center", "end"}, default: "auto"
+        Where the labels of the model time axis sit in their window (see
+        :doc:`time-steps`). The model keeps every window that meets the period,
+        so the window that contains the start of the tag (a daily mean labelled 00:00
+        for a tag released at 11:07) is not dropped. When the convention cannot be
+        determined (``"auto"`` without bounds or verified dataset id) the labels are
+        cut as in earlier versions (within 30 minutes of the period).
 
     Returns
     -------
@@ -1406,7 +1423,21 @@ def load_model(
     # Sub-daily Copernicus data are already bounded by the requested timestamps.
     # Applying adapt_model_time here would cut a date-only stop back to midnight.
     if uri is not None or not _copernicus_is_subdaily(copernicus_model_name):
-        model = model.sel(time=adapt_model_time(time_slice))
+        try:
+            # the windows that meet the period, the one containing the start included
+            model = select_model_windows(
+                model.assign_attrs(
+                    {"copernicus_model_name": copernicus_model_name}
+                    if uri is None
+                    else {}
+                ),
+                time_slice.start,
+                time_slice.stop,
+                time_label=time_label,
+            )
+        except TimeStepError:
+            # the label convention is unknown: the earlier selection on the labels
+            model = model.sel(time=adapt_model_time(time_slice))
     reference_model = (
         model.sel(lat=slice(*bbox["latitude"]), lon=slice(*bbox["longitude"])).pipe(
             lambda ds: ds.sel(
@@ -1414,6 +1445,10 @@ def load_model(
             )
         )
     ).chunk({"time": chunk_time, "lat": -1, "lon": -1, "depth": -1})
+    if uri is None:
+        reference_model = reference_model.assign_attrs(
+            copernicus_model_name=copernicus_model_name
+        )
     return reference_model
 
 
@@ -1424,6 +1459,9 @@ def compute_diff(
     relative_depth_threshold: float,
     chunk_time=24,
     min_water_depth: float | str | None = "auto",
+    time_label: str = "auto",
+    hmm_time_step=None,
+    aggregate: str = "median",
     plot=False,
     save=False,
     target_root=".",
@@ -1458,6 +1496,27 @@ def compute_diff(
         reports them; without dry cells the dataset is returned unchanged.
         If None, the values are unchanged and a warning reports the dry pairs, if any.
         See :doc:`dry-cells`.
+    time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
+        The HMM steps are the windows ``[start, end)`` of
+        :func:`pangeo_fish.time_steps.hmm_time_steps`: the ``time_bnds`` of the model
+        when it has them, else the position of its time labels in their step.
+        ``"auto"`` uses the convention documented for the product and raises when it
+        cannot be determined; ``"legacy"`` gives the windows of earlier versions
+        (edges halfway between the labels, right-closed), which put the tag records of
+        a daily mean labelled 00:00 half a day off. See :doc:`time-steps`.
+    hmm_time_step : str or pandas.Timedelta, optional
+        Width of the HMM steps, independent of the model (for example ``"1h"`` with a
+        daily model). Default None: the steps are the model windows. Each step takes
+        the model value of the window that contains it and the tag records of its own
+        window ``[t, t + hmm_time_step)``; it must divide the model window. The steps are
+        cut to the period of the tag (the window of its first record to that of its
+        last), so there are no empty steps around it. See :doc:`time-steps`.
+    aggregate : {"median", "mean"}, default: "median"
+        How the differences ``tag - model`` of the records of a step are combined.
+        The median is robust to the few records that meet the wrong model level (a
+        fish crossing the thermocline, a jump of the depth); ``"mean"`` weights every
+        record equally and gives the results of earlier versions. Recorded in the
+        attributes. See :doc:`time-steps`.
     plot : bool, default: False
         Whether to return a plot of the dataset
     save : bool, default: False
@@ -1477,16 +1536,17 @@ def compute_diff(
         The plot of `diff`, or None if plot=False
     """
 
-    reshaped_tag = reshape_by_bins(
-        tag_log,
-        dim="time",
-        bins=(
-            reference_model.cf.add_bounds(["time"], output_dim="bounds")
-            .pipe(bounds_to_bins, bounds_dim="bounds")
-            .get("time_bins")
-        ),
-        other_dim="obs",
-    ).chunk({"time": chunk_time})
+    check_aggregate(aggregate)
+    steps = hmm_time_steps(
+        reference_model, time_label=time_label, hmm_time_step=hmm_time_step
+    )
+    if hmm_time_step is not None:
+        # no empty steps before the first and after the last record of the tag
+        steps = clip_steps(
+            steps, tag_log["time"].min().values, tag_log["time"].max().values
+        )
+    reshaped_tag = reshape_by_steps(tag_log, steps).chunk({"time": chunk_time})
+    reference_model = model_on_steps(reference_model, steps).chunk({"time": chunk_time})
     if relative_depth_threshold:
         warnings.warn(
             "relative_depth_threshold is no longer used by compute_diff and is"
@@ -1500,10 +1560,17 @@ def compute_diff(
         | {
             "relative_depth_threshold": relative_depth_threshold,
             "history": reference_model.attrs,
+            "aggregate": aggregate,
         }
+        | steps.attrs
     )
     diff = (
-        diff_z(reference_model, reshaped_tag, depth_threshold=relative_depth_threshold)
+        diff_z(
+            reference_model,
+            reshaped_tag,
+            depth_threshold=relative_depth_threshold,
+            aggregate=aggregate,
+        )
         .assign_attrs(attrs)
         .assign(
             {
@@ -1513,6 +1580,7 @@ def compute_diff(
             }
         )
     )  # type: xr.Dataset
+    diff = carry_time_bounds(steps, diff)
     diff = _apply_min_water_depth(diff, min_water_depth)
 
     if save:
@@ -1742,8 +1810,9 @@ def regrid_dataset_hpresample(
     )
 
     for name, da in ds.data_vars.items():
-        # Keep the target ocean mask and coordinates created above.
-        if name in new_ds.variables:
+        # Keep the target ocean mask and coordinates created above; the windows of
+        # the time steps are carried as coordinates (carry_time_bounds).
+        if name in new_ds.variables or name in BOUNDS_COORDS:
             continue
         print(name, da.dims)
 
@@ -1765,6 +1834,7 @@ def regrid_dataset_hpresample(
                 to_full(resampler_ct.resample(variable).cell_data, variable),
             )
 
+    new_ds = carry_time_bounds(ds, new_ds)
     new_ds["cell_ids"].attrs.update(
         indexing_scheme="nested",
         grid_name="healpix",
@@ -2263,7 +2333,7 @@ def compute_emission_pdf(
             else {}
         )
     )
-    emission_pdf = emission_pdf.assign_attrs(attrs)
+    emission_pdf = carry_time_bounds(diff_ds, emission_pdf.assign_attrs(attrs))
     if "cell_ids" in diff_ds.coords and "cell_ids" in emission_pdf.coords:
         emission_pdf["cell_ids"].attrs.update(diff_ds["cell_ids"].attrs)
     emission_pdf = _with_dggs_attrs(emission_pdf)
@@ -2456,6 +2526,7 @@ def combine_pdfs(
     combined = merged.pipe(
         combine_emission_pdf, missing=missing, on_contradiction=on_contradiction
     ).chunk(chunks)
+    combined = carry_time_bounds(emission_ds, combined)
 
     # optional spatial transposition
     if (dims is not None) and ("cells" not in dims):
