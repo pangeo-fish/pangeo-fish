@@ -80,8 +80,15 @@ jobs:
 
       - name: Install pangeo-fish
         run: |
-          # CPU-only torch first: pip would otherwise download the CUDA build (~3 GB)
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu ${{ matrix.constraints }}
+          if [ '${{ runner.os }}' = macOS ]; then
+            # conda-forge pytorch shares conda's llvm-openmp: one OpenMP runtime.
+            # The pip wheel brings its own libomp, and importing torch next to
+            # conda numpy then aborts or segfaults.
+            micromamba install -y -n pangeo-fish-tests -c conda-forge pytorch
+          else
+            # CPU-only torch first: pip would otherwise download the CUDA build (~3 GB)
+            python -m pip install torch --index-url https://download.pytorch.org/whl/cpu ${{ matrix.constraints }}
+          fi
           python -m pip install -e . ${{ matrix.constraints }}
           python -m pip check
 
@@ -103,11 +110,7 @@ jobs:
             # The unchanged release also crashes in native PyTorch after
             # earlier test modules on macOS. Isolate native library state while
             # retaining every test and accumulating coverage across processes.
-            # The pip torch wheel brings its own libomp next to conda's
-            # llvm-openmp: importing torch then aborts ("Abort trap: 6").
-            # Allow the duplicate runtime (as in local test runs) and fail the
-            # job if ANY test file fails, not only the last one.
-            export KMP_DUPLICATE_LIB_OK=TRUE
+            # Fail the job if ANY test file fails or aborts, not only the last one.
             python -m coverage erase
             failed=""
             for test_file in pangeo_fish/tests/test_*.py; do
