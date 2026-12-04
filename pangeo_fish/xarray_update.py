@@ -1,6 +1,6 @@
 import xarray as xr
 
-from pangeo_fish.dggs import resolve_ellipsoid
+from pangeo_fish.dggs import for_explore, resolve_ellipsoid
 
 
 @xr.register_dataset_accessor("healpix")
@@ -40,7 +40,7 @@ class Accessor:
         if ellipsoid is None:
             ellipsoid = resolve_ellipsoid(attrs.get("ellipsoid"))
 
-        plot = (
+        decoded = (
             self._obj[var]
             .compute()
             .dggs.decode(
@@ -51,6 +51,5 @@ class Accessor:
                     "ellipsoid": ellipsoid,
                 }
             )
-            .dggs.explore(alpha=alpha, cmap="viridis")
         )
-        return plot
+        return for_explore(decoded).dggs.explore(alpha=alpha, cmap="viridis")

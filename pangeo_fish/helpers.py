@@ -39,7 +39,7 @@ import pangeo_fish.distributions as distrib
 from pangeo_fish import runstore, storage
 from pangeo_fish.acoustic import emission_probability
 from pangeo_fish.cf import bounds_to_bins
-from pangeo_fish.dggs import resolve_ellipsoid, zuniq_ellipsoid
+from pangeo_fish.dggs import for_explore, resolve_ellipsoid, zuniq_ellipsoid
 from pangeo_fish.diff import diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
@@ -4325,7 +4325,7 @@ def multiplot_healpix(
     for ds, variables in datasets:
         ellipsoid = resolve_ellipsoid(ds["cell_ids"].attrs.get("ellipsoid"))
         for var_name in variables:
-            plot = (
+            decoded = (
                 ds[var_name]
                 .compute()
                 .dggs.decode(
@@ -4336,8 +4336,8 @@ def multiplot_healpix(
                         "ellipsoid": ellipsoid,
                     }
                 )
-                .dggs.explore(alpha=alpha)
             )
+            plot = for_explore(decoded).dggs.explore(alpha=alpha)
             plots.append(plot)
     return plots
 
