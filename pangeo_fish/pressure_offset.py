@@ -336,9 +336,9 @@ def correct_pressure_offset(tag_log, offset, *, variable="pressure"):
             [name for name in offset_.coords if name != "time"]
         ).assign_coords(time=ds["time"].values)
         attrs["pressure_offset"] = float(offset_.mean())
-        attrs[
-            "pressure_offset_method"
-        ] = "time-varying offset interpolated between in-air periods"
+        attrs["pressure_offset_method"] = (
+            "time-varying offset interpolated between in-air periods"
+        )
     else:
         offset_ = float(offset)
         attrs["pressure_offset"] = offset_
