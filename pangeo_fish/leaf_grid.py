@@ -199,6 +199,14 @@ def build_leaf_set(
 ) -> xr.Dataset:
     """Build a balanced mixed-level leaf set, with its water and depth description.
 
+    Planned: ``depth`` will also be readable from the global HEALPix GEBCO icechunk
+    (``pangeo_fish.leaf_inputs.open_gebco_depth``), so that one GEBCO gives both the
+    grid and the depth; for now open it with that function and pass the result.
+
+    Planned: ``depth`` will also be read from the same tiled HEALPix GEBCO
+    (``pangeo_fish.leaf_inputs.open_gebco_depth``), so that one GEBCO gives both the
+    grid and the depth; for now open it with that function and pass the result.
+
     Steps (each one a ``healpix_analyse`` call, see the module docstring): the cells
     of ``region`` at ``min_level`` (``healpix_geo`` ``zone_coverage``); the optimal
     quad-tree on the extensive depth cost (``optimal_leaves``) when ``depth`` is

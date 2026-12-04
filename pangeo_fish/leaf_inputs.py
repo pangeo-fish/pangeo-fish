@@ -32,9 +32,7 @@ from pangeo_fish.dggs import canonical_ellipsoid
 from pangeo_fish.mixed import LeafSet, read_leaf_set
 
 CELLS = "cells"
-GEBCO_URL = (
-    "https://data.grid4earth.eu/trials/p2026-12-01-rc1/converted/gebco-2024/p2026-12-01"
-)
+GEBCO_URL = "https://data.grid4earth.eu/converted/gebco-2024/p2026-12-01"
 _DEPTH_STATS = ("count", "mean", "std", "min", "max")
 
 
@@ -349,6 +347,11 @@ def _open_group(url, group, storage_options):
     return ds
 
 
+def gebco_tile_url(base_url, tile, tile_level=3):
+    """URL of one tile under the root URI ``base_url`` (``https://``, ``s3://``, path)."""
+    return f"{str(base_url).rstrip('/')}/gebco-2024_L{tile_level}_C{tile}.zarr"
+
+
 def open_gebco_depth(
     grid,
     *,
@@ -363,8 +366,12 @@ def open_gebco_depth(
 
     Opens lazily only the level-``tile_level`` tiles that cover the leaves
     (``gebco-2024_L3_C<cell>.zarr``, group ``gebco/<source_level>``) and keeps
-    only the cells :func:`gebco_tiles` lists.  ``base_url`` may be a local
-    directory with the same layout.  Not used by the tests with the real server.
+    only the cells :func:`gebco_tiles` lists.  ``base_url`` is the root URI of the
+    tiled HEALPix GEBCO (``https://``, ``s3://`` or a local directory with the same
+    layout; default :data:`GEBCO_URL`): a study anywhere sets this one path, and
+    ``storage_options`` is passed to fsspec (for S3 ``{"anon": True,
+    "client_kwargs": {"endpoint_url": ...}}``; no endpoint is assumed).  Not used
+    by the tests with the real server.
 
     Parameters
     ----------
@@ -392,7 +399,7 @@ def open_gebco_depth(
     for tile, ids in gebco_tiles(
         grid, source_level=source_level, tile_level=tile_level
     ).items():
-        url = f"{base_url}/gebco-2024_L{tile_level}_C{tile}.zarr"
+        url = gebco_tile_url(base_url, tile, tile_level)
         try:
             ds = _open_group(url, f"gebco/{source_level}", storage_options)
         except _MISSING_TILE as err:
