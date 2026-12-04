@@ -47,7 +47,9 @@ class TestDiagnoseDepthVsBathymetry:
     def test_shares(self):
         diag = diagnose_depth_vs_bathymetry(
             time_label="center",
-            tag_log=_tag_log(), bathymetry=_model_depth(), time=MODEL_TIME
+            tag_log=_tag_log(),
+            bathymetry=_model_depth(),
+            time=MODEL_TIME,
         )
 
         assert isinstance(diag, xr.Dataset)
@@ -82,7 +84,7 @@ class TestDiagnoseDepthVsBathymetry:
 
         with pytest.warns(UserWarning, match="2 of 3 time steps") as record:
             diag = diagnose_depth_vs_bathymetry(
-            time_label="center",
+                time_label="center",
                 tag_log=_tag_log(),
                 bathymetry=shallow,
                 time=MODEL_TIME,
@@ -128,8 +130,9 @@ class TestDiagnoseDepthVsBathymetry:
     def test_time_dependent_and_healpix(self):
         with pytest.warns(UserWarning, match="1 of 3 time steps"):
             diag = diagnose_depth_vs_bathymetry(
-            time_label="center",
-                tag_log=_tag_log(), bathymetry=_time_dependent_depth()
+                time_label="center",
+                tag_log=_tag_log(),
+                bathymetry=_time_dependent_depth(),
             )
 
         np.testing.assert_array_equal(diag["time"], MODEL_TIME)
@@ -140,7 +143,7 @@ class TestDiagnoseDepthVsBathymetry:
     def test_rejects_time_with_time_dependent_bathymetry(self):
         with pytest.raises(ValueError, match="do not pass `time`"):
             diagnose_depth_vs_bathymetry(
-            time_label="center",
+                time_label="center",
                 tag_log=_tag_log(),
                 bathymetry=_time_dependent_depth(),
                 time=MODEL_TIME + pd.Timedelta("1D"),
