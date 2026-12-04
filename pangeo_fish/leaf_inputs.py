@@ -33,7 +33,7 @@ from pangeo_fish.mixed import LeafSet, read_leaf_set
 
 CELLS = "cells"
 GEBCO_URL = (
-    "https://data.grid4earth.eu/trials/p2026-12-01-rc1/converted/gebco-2024/p2026-12-01"
+    "https://data.grid4earth.eu/converted/gebco-2024/p2026-12-01"
 )
 _DEPTH_STATS = ("count", "mean", "std", "min", "max")
 
