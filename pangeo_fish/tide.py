@@ -939,7 +939,16 @@ def tide_to_healpix(
     return ds, tide_found_resampled, behav_found_resampled
 
 
-def merge_tide_with_total(target_root, storage_options=None, save=False):
+def merge_tide_with_total(
+    target_root,
+    storage_options=None,
+    save=False,
+    *,
+    daily=None,
+    method=None,
+    tide_method=None,
+    tide_methods_stored=None,
+):
     """Merge the daily tide likelihood into the total emission, keeping all its cells and days.
 
     The result has exactly the cells and days of the emission terms of the run
@@ -972,6 +981,16 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
         Options passed to ``xarray.open_dataset`` for remote storage.
     save : bool, default: False
         Write ``pdf_tide`` and the daily flags to the run (step ``"tide"``).
+    daily : xarray.Dataset, optional
+        The daily tide dataset to merge (:func:`pangeo_fish.tide_healpix.daily_tide_dataset`)
+        instead of the child group ``sources/tide``.
+    method : str, optional
+        With ``save``, store the result as ``pdf_tide_<method>`` that the HMM does
+        not use (step ``"tide_variants"``,
+        :py:func:`pangeo_fish.runstore.write_tide_variant`) instead of ``pdf_tide``.
+    tide_method, tide_methods_stored : optional
+        Recorded as attributes of the run and of ``pdf_tide`` by the step ``"tide"``
+        (the method the HMM uses, and every method stored in the run).
 
     Returns
     -------
@@ -998,12 +1017,13 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
     if total is None:
         raise FileNotFoundError(f"{target_root} has no emission terms")
     total = total.drop_vars(["pdf_tide", "has_pdf_tide"], errors="ignore").load()
-    daily = runstore.open_source(
-        target_root,
-        "sources/tide",
-        storage_options=storage_options,
-        legacy="tide_pdf_healpix.zarr",
-    )
+    if daily is None:
+        daily = runstore.open_source(
+            target_root,
+            "sources/tide",
+            storage_options=storage_options,
+            legacy="tide_pdf_healpix.zarr",
+        )
     if daily is None:
         raise FileNotFoundError(f"{target_root} has no daily tide store (sources/tide)")
     for name in ("grid_name", "level", "indexing_scheme", "ellipsoid"):
@@ -1123,8 +1143,18 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
 
     tide_mask = merged["tide_found"].broadcast_like(merged["pdf_tide"])
     behav_mask = merged["behav_found"].broadcast_like(merged["pdf_tide"])
-    if save:
-        tide_step = merged[["pdf_tide", "tide_found", "behav_found"]]
+    if save and method is not None:
+        runstore.write_tide_variant(
+            merged[["pdf_tide"]], target_root, method, storage_options=storage_options
+        )
+    elif save:
+        tide_step = merged[["pdf_tide", "tide_found", "behav_found"]].copy()
+        if tide_method is not None:
+            tide_step.attrs["tide_method"] = str(tide_method)
+        if tide_methods_stored is not None:
+            tide_step.attrs["tide_methods_stored"] = [
+                str(m) for m in tide_methods_stored
+            ]
         runstore.write_step(
             tide_step, target_root, "tide", storage_options=storage_options
         )
@@ -1142,3 +1172,135 @@ def merge_tide_with_total(target_root, storage_options=None, save=False):
         var.encoding.pop("chunks", None)
     merged.attrs["sources"] = list(set(total.attrs.get("sources", [])) | {"pdf_tide"})
     return merged, tide_mask, behav_mask
+
+
+STORABLE_TIDE_METHODS = ("still", "pedersen")
+
+
+def compute_tide_likelihoods(
+    depth, constants, tide_methods, *, still_kwargs=None, pedersen_kwargs=None
+):
+    """Compute the daily tide likelihood of each method in ``tide_methods``.
+
+    ``"still"`` is :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`
+    (``still_kwargs``, which must give ``sigma``) and ``"pedersen"`` is
+    :func:`pangeo_fish.tide_healpix.pedersen_tide_likelihood` (``pedersen_kwargs``).
+    The Pedersen likelihood needs the ``tide_found`` of the still-tag computation,
+    so the still-tag likelihood is computed first, also when ``"still"`` is not
+    requested (it is then used for ``tide_found`` and not returned); a
+    ``tide_found`` in ``pedersen_kwargs`` is used instead.
+
+    Returns
+    -------
+    dict
+        ``{method: likelihood dataset}`` for the requested methods, in order.
+    """
+    from pangeo_fish import tide_healpix
+
+    methods = _check_tide_methods(tide_methods)
+    still_kwargs = dict(still_kwargs or {})
+    pedersen_kwargs = dict(pedersen_kwargs or {})
+    out = {}
+    still = None
+    needs_still = "still" in methods or (
+        "pedersen" in methods and "tide_found" not in pedersen_kwargs
+    )
+    if needs_still:
+        still = tide_healpix.still_tag_tide_likelihood(depth, constants, **still_kwargs)
+    if "pedersen" in methods and "tide_found" not in pedersen_kwargs:
+        pedersen_kwargs["tide_found"] = still["tide_found"]
+    for method in methods:
+        if method == "still":
+            out[method] = still
+        else:
+            out[method] = tide_healpix.pedersen_tide_likelihood(
+                depth, constants, **pedersen_kwargs
+            )
+    return out
+
+
+def _check_tide_methods(tide_methods):
+    methods = (tide_methods,) if isinstance(tide_methods, str) else tuple(tide_methods)
+    bad = [m for m in methods if m not in STORABLE_TIDE_METHODS]
+    if bad or not methods or len(set(methods)) != len(methods):
+        raise ValueError(
+            f"tide_methods must be distinct names among {STORABLE_TIDE_METHODS},"
+            f" got {tide_methods!r}"
+        )
+    return methods
+
+
+def write_tide_terms(
+    likelihoods,
+    target_root,
+    *,
+    tide_method,
+    tide_methods=None,
+    behav_found,
+    step=200,
+    storage_options=None,
+):
+    """Write the tide term of the HMM and the other stored methods to the run.
+
+    ``tide_methods`` (default: only ``tide_method``) are the methods stored;
+    ``tide_method`` is the one the HMM uses and must be among them (else
+    :class:`ValueError`). The used one is written as ``pdf_tide`` (step ``tide``,
+    with the attributes ``tide_method`` and ``tide_methods_stored`` on the run and
+    on the variable) and its daily store ``sources/tide``; each other method is
+    stored as ``pdf_tide_<method>`` (step ``tide_variants``): never multiplied by
+    :func:`pangeo_fish.pdf.combine_emission_pdf`, not in ``sources``.
+
+    Parameters
+    ----------
+    likelihoods : mapping
+        ``{method: likelihood}`` as returned by :func:`compute_tide_likelihoods`
+        (it must have every method of ``tide_methods``).
+    target_root : str
+        The run, with its emission terms (on the run's time and cells).
+    behav_found, step, storage_options
+        As in :func:`pangeo_fish.tide_healpix.write_tide_pdf_healpix`.
+
+    Returns
+    -------
+    list of str
+        The names of the tide variables written, the used one first.
+    """
+    from pangeo_fish import tide_healpix
+
+    methods = _check_tide_methods(tide_methods if tide_methods else (tide_method,))
+    if tide_method not in methods:
+        raise ValueError(
+            f"tide_method {tide_method!r} (the one the HMM uses) must be one of"
+            f" tide_methods {methods}"
+        )
+    missing = [m for m in methods if m not in likelihoods]
+    if missing:
+        raise ValueError(f"no likelihood given for the tide methods {missing}")
+    tide_healpix.write_tide_pdf_healpix(
+        likelihoods[tide_method],
+        target_root,
+        behav_found,
+        step=step,
+        storage_options=storage_options,
+    )
+    merge_tide_with_total(
+        target_root,
+        storage_options=storage_options,
+        save=True,
+        tide_method=tide_method,
+        tide_methods_stored=methods,
+    )
+    written = ["pdf_tide"]
+    for method in methods:
+        if method == tide_method:
+            continue
+        daily = tide_healpix.daily_tide_dataset(likelihoods[method], behav_found)
+        merge_tide_with_total(
+            target_root,
+            storage_options=storage_options,
+            save=True,
+            daily=daily,
+            method=method,
+        )
+        written.append(f"pdf_tide_{method}")
+    return written

@@ -57,6 +57,7 @@ import pandas as pd
 import xarray as xr
 
 from pangeo_fish import storage
+from pangeo_fish.pdf import is_stored_only
 
 #: The variables of a mixed-level leaf set that go with its ``zuniq`` coordinate
 #: (:py:func:`pangeo_fish.mixed.read_leaf_set`): the share of each leaf that is
@@ -67,6 +68,12 @@ _LEAF_SET_VARIABLES = {
     "water_contact_from": "water_contact_from",
     "water_contact_to": "water_contact_to",
 }
+
+#: The variables of the tag's own record in a run (:py:func:`write_tag_record`).
+TAG_RECORD_VARIABLES = ("tag_time", "tag_temperature", "tag_depth")
+
+#: Steps without a grid: their variables are not on the run's time and cells.
+GRIDLESS_STEPS = ("tag_record",)
 
 #: Variable names in the run group, per step: ``{working name: name in the store}``.
 STEPS = {
@@ -96,6 +103,12 @@ STEPS = {
         **_LEAF_SET_VARIABLES,
     },
     "states": {"states": "states", "states_density": "states_density"},
+    # the tag's own record, on its own dimension ``tag_time`` (no grid):
+    # :py:func:`write_tag_record`
+    "tag_record": {name: name for name in TAG_RECORD_VARIABLES},
+    # other tide methods stored next to ``pdf_tide``, ``pdf_tide_<method>`` (their
+    # names are not fixed): :py:func:`write_tide_variant`
+    "tide_variants": {},
 }
 
 #: Store of each step in the layout of earlier versions (one store per step).
@@ -281,6 +294,8 @@ PRIMARY = {
     "tide": "pdf_tide",
     "combined": "pdf_combined",
     "states": "states",
+    "tag_record": "tag_temperature",
+    "tide_variants": None,  # the names of its variables are not fixed
 }
 
 #: The evidence flag a step writes for its own term (working names, read by
@@ -407,6 +422,9 @@ def _evidence_flags(ds):
 def _step_flags(ds, step):
     """Keep only the evidence flag of the step's own term."""
     own = STEP_FLAGS.get(step)
+    if step == "tide_variants":  # the flag of each variant, ``has_pdf_tide_<method>``
+        keep = {f"has_{n}" for n in ds.variables}
+        return ds.drop_vars([n for n in _evidence_flags(ds) if n not in keep])
     return ds.drop_vars([n for n in _evidence_flags(ds) if n != own])
 
 
@@ -621,7 +639,18 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
         ds = ds.assign_attrs(
             sources=[store_names.get(str(n), str(n)) for n in ds.attrs["sources"]]
         )
-    _check_step_coords(ds, target_root)
+    gridless = step in GRIDLESS_STEPS
+    if not gridless:
+        _check_step_coords(ds, target_root)
+    if step == "tide" and "tide_method" in ds.attrs and "pdf_tide" in ds:
+        # the method of the term the HMM uses, on the variable
+        ds = ds.copy(deep=False)
+        found = {
+            k: ds.attrs[k]
+            for k in ("tide_method", "tide_methods_stored")
+            if k in ds.attrs
+        }
+        ds["pdf_tide"].attrs = found | dict(ds["pdf_tide"].attrs)
     ds = _provenance_on_variables(ds)
     step_vars = list(ds.data_vars)
     loc = run_location(target_root)
@@ -670,7 +699,10 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     keep = [n for n in same if n in _GRID_COORDS or n in ds.dims]
     to_write = ds.drop_vars([n for n in same if n not in keep])
     created = [n for n in to_write.variables if n not in keep]
-    prepared = storage.prepare_dggs_zarr(to_write, time_chunk=time_chunk)
+    if gridless:
+        prepared = _prepare_gridless(to_write)
+    else:
+        prepared = storage.prepare_dggs_zarr(to_write, time_chunk=time_chunk)
     stored_attrs = _run_attrs(loc, group, storage_options) if exists else {}
     added = _step_attrs(
         prepared.attrs,
@@ -720,6 +752,181 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     )
     consolidate_run(target_root, storage_options=storage_options)
     return open_run(target_root, storage_options=storage_options)[step_vars]
+
+
+def write_tag_record(
+    tag_log,
+    target_root,
+    *,
+    temperature="temperature",
+    depth="pressure",
+    source=None,
+    segments=None,
+    storage_options=None,
+):
+    """Write the tag's own record (temperature and depth) to the run, as the step ``tag_record``.
+
+    The record is written as it was logged: on its own dimension ``tag_time`` (the
+    times of the tag log, not the time steps of the HMM), not resampled and not cut
+    to the period of the run. The variables are ``tag_time``, ``tag_temperature``
+    (degC) and ``tag_depth`` (m, positive down), with the CF attributes of
+    :py:data:`pangeo_fish.dggs.CF_ATTRS`. The step has no grid, so it may be the
+    first or the last one of the run, and it does not change the run's ``time`` or
+    cells. Like every step it is only added to (a second call is refused with
+    :py:class:`RunExistsError`); delete it with
+    ``delete_from_step(target_root, "tag_record")``, or with the run.
+
+    **Publication.** pangeo-fish writes where it is told to: the project decides
+    whether the tag record of a run is public. A project that may not publish the
+    tag record writes it only to a run of its private tree (a store with the same
+    paths, see "Where to write" in the output layout), never to the public one.
+
+    Parameters
+    ----------
+    tag_log : xarray.Dataset
+        The tag log with the dimension ``time``, as in ``open_tag(...)["dst"]``.
+    target_root : str
+        The run (see :py:func:`run_location`).
+    temperature : str, default: "temperature"
+        Variable of the log with the temperature (degC).
+    depth : str, default: "pressure"
+        Variable of the log with the depth. The pressure of the log is used as
+        metres (as the bathymetry and tide terms do); give the name of a depth
+        variable (m, positive down) if the log has one.
+    source : str, optional
+        Where the record comes from (the file, the archive, the processing), written
+        as the attribute ``source`` of the two variables.
+    segments : xarray.DataTree, xarray.Dataset or pandas.DataFrame, optional
+        The behaviour segments of the tag (``open_tag(...)["segments"]``). They are
+        written to the child group ``segments`` of the run with
+        :py:func:`pangeo_fish.segments.write_segments`, after the tag record, so a
+        viewer finds the segment periods (``start``, ``end``, ``kind``,
+        ``evidence``, ``max_speed_km_per_day``, ``fixed_sigma_km_per_day``,
+        ``reason``, ``source``; UTC times without zone, like ``tag_time``) next to
+        the record. Without it nothing is written for the segments: a run that
+        already has a ``segments`` node is refused as always (append-only), so call
+        this once with the table, or leave it out when ``write_segments`` was called.
+    storage_options : dict, optional
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables as stored (lazy).
+    """
+    if isinstance(tag_log, xr.DataTree):
+        raise TypeError("pass the tag log (open_tag(...)['dst']), not the whole tag")
+    for name in (temperature, depth):
+        if name not in tag_log.variables:
+            raise RunStoreError(
+                f"the tag log has no variable {name!r} (it has"
+                f" {sorted(map(str, tag_log.data_vars))})"
+            )
+    if "time" not in tag_log.dims:
+        raise RunStoreError("the tag log needs a dimension 'time'")
+    times = pd.DatetimeIndex(tag_log["time"].values)
+    if times.tz is not None:
+        times = times.tz_convert("UTC").tz_localize(None)
+    if not times.is_monotonic_increasing or not times.is_unique:
+        raise RunStoreError(
+            "the times of the tag log must increase strictly: sort it and drop"
+            " the duplicated times"
+        )
+    extra = {} if source is None else {"source": str(source)}
+    record = xr.Dataset(
+        {
+            "tag_temperature": (
+                "tag_time",
+                np.asarray(tag_log[temperature], "float32"),
+            ),
+            "tag_depth": ("tag_time", np.asarray(tag_log[depth], "float32")),
+        },
+        coords={"tag_time": times.to_numpy()},
+    )
+    record["tag_time"].attrs.update(
+        standard_name="time", long_name="time of the tag record (UTC)"
+    )
+    record["tag_temperature"].attrs.update(units="degC", **extra)
+    record["tag_depth"].attrs.update(units="m", **extra)
+    if (times.astype("int64") % 1_000_000_000 == 0).all():  # whole seconds
+        record["tag_time"].encoding = {
+            "units": "seconds since 1970-01-01 00:00:00",
+            "calendar": "proleptic_gregorian",
+            "dtype": "int64",
+        }
+    if segments is not None:  # refuse before anything is written
+        from pangeo_fish import segments as _segments
+
+        segments = _segments.read_segments(segments)
+        loc = run_location(target_root)
+        if _group_exists(loc, _group(loc, "segments"), storage_options):
+            raise RunExistsError(
+                _exists_message("the child group 'segments'", target_root, ())
+            )
+    stored = write_step(
+        record, target_root, "tag_record", storage_options=storage_options
+    )
+    if segments is not None:
+        _segments.write_segments(target_root, segments, storage_options=storage_options)
+    return stored
+
+
+def write_tide_variant(
+    ds, target_root, method, *, storage_options=None, time_chunk=None
+):
+    """Store another tide method next to the ``pdf_tide`` the HMM uses.
+
+    A run keeps one tide term that the HMM multiplies (``pdf_tide``, written by the
+    step ``tide``, with its method in the attribute ``tide_method``), and may keep
+    the result of other methods as ``pdf_tide_<method>`` (e.g.
+    ``pdf_tide_pedersen``) with their own flag ``has_pdf_tide_<method>``. Each
+    variant is written as the step ``tide_variants`` (it comes after ``tide``:
+    ``delete_from_step(target_root, "tide")`` deletes it too, and
+    ``delete_from_step(target_root, "tide_variants")`` deletes all the variants
+    without touching ``pdf_tide``). Their variable attributes ``tide_method`` and
+    ``stored_only`` mark them as stored only: they are never combined
+    (:py:func:`pangeo_fish.pdf.combine_emission_pdf` and :py:func:`open_terms`
+    leave out every ``pdf_tide_*`` variable and anything with ``stored_only``),
+    and they are not listed under ``sources``. Compute the term the HMM uses first:
+    ``pedersen_tide_likelihood`` needs the ``tide_found`` of the still-tag tide.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        The result of the method on the run's time and cells: ``pdf_tide`` and
+        optionally ``has_pdf_tide`` (other variables are ignored).
+    target_root : str
+        The run.
+    method : str
+        Name of the method (``"pedersen"``, ``"healpix"``, ...); a name the run
+        already holds is refused.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variant as stored (store names, lazy).
+    """
+    if not _ID_PART.match(str(method)):
+        raise RunStoreError(f"method {method!r}: use letters, digits, '.', '_' or '-'")
+    if "pdf_tide" not in ds.variables:
+        raise RunStoreError("the dataset needs the variable 'pdf_tide'")
+    name = f"pdf_tide_{method}"
+    renames = {"pdf_tide": name}
+    if "has_pdf_tide" in ds.variables:
+        renames["has_pdf_tide"] = f"has_{name}"
+    variant = ds[list(renames)].rename(renames)
+    variant.attrs = {}
+    variant[name].attrs = dict(variant[name].attrs) | {
+        "tide_method": str(method),
+        "stored_only": 1,
+        "long_name": f"tide emission probability by the {method} method (stored only)",
+    }
+    return write_step(
+        variant,
+        target_root,
+        "tide_variants",
+        storage_options=storage_options,
+        time_chunk=time_chunk,
+    )
 
 
 #: Group attribute of a run: what each step wrote, ``{step: {"arrays": [...],
@@ -892,6 +1099,16 @@ def _check_step_coords(ds, target_root):
         )
 
 
+def _prepare_gridless(ds):
+    """CF attributes and one chunk per variable, for a step without a grid."""
+    from pangeo_fish.dggs import with_cf_attrs
+
+    ds = with_cf_attrs(ds)
+    for name in ds.variables:
+        ds[name].encoding = {}
+    return ds.chunk({dim: -1 for dim in ds.dims})
+
+
 def _write_arrays(loc, group, prepared, skip, storage_options):
     """Write the variables of ``prepared`` but ``skip`` as new arrays, each marked incomplete.
 
@@ -984,7 +1201,11 @@ def open_terms(target_root, *, storage_options=None, chunks=None):
         run = _open_run_group(loc, group, storage_options, chunks, target_root)
         names = {k: v for k, v in TERMS.items() if k in run.data_vars}
         for name in run.data_vars:  # terms of a study (e.g. pdf_wave)
-            if str(name).startswith("pdf_") and name != "pdf_combined":
+            if (
+                str(name).startswith("pdf_")
+                and name != "pdf_combined"
+                and not is_stored_only(name, run[name])  # other tide methods
+            ):
                 names.setdefault(name, name)
         if any(k.startswith("pdf_") for k in names):
             terms = run[list(names)].rename({k: v for k, v in names.items() if k != v})
@@ -1879,6 +2100,18 @@ REDO_DEPENDENCIES = {
         "attributes": (),
         "groups": ("sources/tide",),
     },
+    "tag_record": {
+        "after": (),
+        "variables": TAG_RECORD_VARIABLES,
+        "attributes": (),
+        "groups": (),
+    },
+    "tide_variants": {
+        "after": ("tide",),
+        "variables": (),
+        "attributes": (),
+        "groups": (),
+    },
     "tide": {
         "after": ("emission", "tide_source"),
         "variables": (
@@ -1888,7 +2121,7 @@ REDO_DEPENDENCIES = {
             "tide_has_likelihood",
             "tide_behav_found",
         ),
-        "attributes": ("tide_method", "tide_model"),
+        "attributes": ("tide_method", "tide_model", "tide_methods_stored"),
         "groups": (),
     },
     "combined": {
@@ -2028,7 +2261,11 @@ def _redo_plan(nodes, arrays, attrs, groups, record=None):
     if "emission" in nodes:
         gone += [a for a in arrays if _is_term_of_a_study(a) and a not in gone]
     # the grid goes with the last array of the run
-    rest = [a for a in arrays if a not in gone and a not in _GRID_COORDS]
+    rest = [
+        a
+        for a in arrays
+        if a not in gone and a not in _GRID_COORDS and a not in TAG_RECORD_VARIABLES
+    ]
     drop_grid = bool(gone) and not rest
     if drop_grid:
         gone += [a for a in arrays if a in _GRID_COORDS]

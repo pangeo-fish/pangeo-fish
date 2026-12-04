@@ -17,16 +17,40 @@ groups of the same store, which opens as one {py:class}`xarray.DataTree`.
         ├── pdf_bathy                           bathymetry term
         ├── pdf_acoustic                        acoustic term
         ├── pdf_light                           light term
-        ├── pdf_tide, has_pdf_tide, tide_found, tide_behav_found
+        ├── pdf_tide, has_pdf_tide, tide_found, tide_behav_found   the tide term the HMM uses
+        ├── pdf_tide_<method>, has_pdf_tide_<method>   other tide methods, stored only (never combined)
         ├── pdf_combined                        normalised product of the terms used
         ├── initial, final, mask                release, end event, ocean mask (cells)
         ├── states, states_density              state probabilities (time, cells); the density in km-2 (mixed grids)
         ├── tracks/<track mode>/                longitude, latitude (time)
+        ├── tag_time, tag_temperature, tag_depth   the tag's own record, on its own dimension (tag_time)
+        ├── segments/                           behaviour segments on the dimension `segment`: start, end, kind,
+        │                                       evidence, max_speed_km_per_day, fixed_sigma_km_per_day, reason, source
         ├── model_grid/                         diff, XE, H0, ocean_mask on the model grid
         └── sources/tide/                       daily tide store on its own cells and days
 <project>-files/<tag>/<experiment>/   tags.html, trajectories.html, videos
 ```
 
+- **Tag record** (`tag_time`, `tag_temperature` in degC, `tag_depth` in m positive down):
+  {py:func}`~pangeo_fish.runstore.write_tag_record` writes the log of the tag as
+  it was recorded (`open_tag(...)["dst"]`, not resampled, not cut to the run), step
+  `tag_record` (no grid; `delete_from_step(run, "tag_record")` removes it). With
+  `segments=open_tag(...)["segments"]` the same call also writes the child group
+  `segments` ({py:func}`pangeo_fish.segments.write_segments`), so that a viewer can
+  draw the segment periods over the tag series: `start`/`end` are UTC times without
+  time zone, like `tag_time` (`kind`, `evidence`, `reason`, `source` and the sigma
+  limits are the other columns). **Publication:** the project decides where a run
+  goes. A project that may not publish the tag record writes it only to the run of
+  its private tree (a store with the same paths), never to the public one;
+  pangeo-fish has no public/private switch.
+- **Tide methods.** `pdf_tide` is the term the HMM uses; its method is in the
+  attributes `tide_method` and `tide_methods_stored` (of the run and of the
+  variable). Other methods are stored as `pdf_tide_<method>` (with
+  `has_pdf_tide_<method>`, attribute `stored_only`) by
+  {py:func}`pangeo_fish.tide.write_tide_terms` (`tide_methods` = the methods
+  stored, `tide_method` = the one used, which must be among them). They are never
+  multiplied by `combine_emission_pdf` or listed by `open_terms` / under
+  `sources`; step `tide_variants` (after `tide`).
 - `final` is written only when the end event of the tag (`fish_death` or
   `recapture`) has a position.
 - `tracks/` has one group per decoded track, named by its mode
@@ -131,7 +155,7 @@ target_root = runstore.prepare_run(
 
 `overwrite=True` and `redo_from` together are an error. The steps are
 `model_grid`, `diff`, `emission`, `bathy`, `acoustic`, `light`, `tide_source`
-(the child group `sources/tide`), `tide`, `combined`, `parameters`, `states` and
+(the child group `sources/tide`), `tide`, `tide_variants`, `tag_record`, `combined`, `parameters`, `states` and
 `tracks`. Each owns variables, attributes, child groups or tracks of the run, and
 comes after the steps it is computed from:
 
@@ -145,6 +169,8 @@ comes after the steps it is computed from:
 | `light`       | `pdf_light`, `has_pdf_light`                                                                                                                             | `emission`                                       |
 | `tide_source` | child group `sources/tide`                                                                                                                               | `diff`                                           |
 | `tide`        | `pdf_tide`, `has_pdf_tide` (`tide_has_likelihood` in runs of earlier versions), `tide_found`, `tide_behav_found`, attributes `tide_method`, `tide_model` | `emission`, `tide_source`                        |
+| `tide_variants` | `pdf_tide_<method>`, `has_pdf_tide_<method>` (from the step record)                                                                                  | `tide`                                           |
+| `tag_record`  | `tag_time`, `tag_temperature`, `tag_depth`                                                                                                               |                                                  |
 | `combined`    | `pdf_combined`, `predictor_index`, `initial`, `final`, `mask`, attributes `sources`, `sigma_bounds`                                                      | `emission`, `bathy`, `acoustic`, `light`, `tide` |
 | `parameters`  | attribute `parameters`                                                                                                                                   | `combined`                                       |
 | `states`      | `states`, `states_density`                                                                                                                               | `combined`, `parameters`                         |
