@@ -482,6 +482,13 @@ def tide_term(
     mask = xr.DataArray(
         ~leaves.blocked, dims=CELLS, coords={"zuniq": constants["zuniq"]}
     )
+    # the fill below weights by leaf area: the uniform fill of tide_healpix must be off
+    if kwargs.pop("missing_cells", "nan") != "nan":
+        raise ValueError(
+            "tide_term fills the missing leaves itself (area-weighted); "
+            "missing_cells is not an option here"
+        )
+    kwargs["missing_cells"] = "nan"
     supplied_mask = kwargs.pop("ocean_mask", None)
     if supplied_mask is not None:
         mask = mask & th._per_cell(supplied_mask, constants, "ocean_mask", bool)

@@ -38,10 +38,29 @@ SHORTEST_PATH = ("scipy", "builtin")
 
 @dataclass
 class _Entry:
-    operator: object
+    # the forward tuple is kept for the "gather" backend only: with a CSR backend it
+    # is dropped once the matrix is built and read back from the matrix on demand
+    operator: object = None
     transpose: object = None
     csr: object = None
     csr_transpose: object = None
+
+
+def _readonly(operator):
+    """The fields of a ``FilterOperator`` as read-only views (no copy)."""
+    views = []
+    for array in operator[:3]:
+        view = np.asarray(array).view()
+        view.flags.writeable = False
+        views.append(view)
+    return healpix_analyse.FilterOperator(*views, int(operator[3]))
+
+
+def _forward(entry):
+    """The forward operator of an entry, read-only, from the tuple or the matrix."""
+    if entry.operator is not None:
+        return _readonly(entry.operator)
+    return entry.csr.to_filter_operator()  # read-only views of the matrix arrays
 
 
 def _positive(value, name):
@@ -103,7 +122,8 @@ class MixedWaterKernels:
     csr_backend : {None, "torch", "scipy", "gather"}, default: None
         How the predictor applies the operators. ``"torch"`` and ``"scipy"``:
         ``healpix_analyse.filter_operator_csr``, a CSR matrix built once per
-        operator (and once per transpose) and kept with it in the cache, applied
+        operator (and once per transpose) and kept in the cache (the operator tuple
+        is dropped once the matrix is built), applied
         by a sparse matrix-vector product (``"torch"`` is threaded). ``"gather"``:
         the previous path, ``apply_filter_operator`` at every step, kept for
         comparison. ``None``: ``"scipy"`` (one thread, safe everywhere). ``"torch"``
@@ -115,10 +135,13 @@ class MixedWaterKernels:
 
     Notes
     -----
-    What is kept: for each of the last ``maxsize`` sigmas, the operator, and its
-    transpose tuple once :py:meth:`transpose` or the ``"gather"`` backward pass
-    asked for it; with a CSR backend, also the CSR matrix of each direction
-    (built from the operator, the backward one without a transpose tuple). With ``max_step_km`` the distances (one pair per leaf pair within
+    What is kept: for each of the last ``maxsize`` sigmas, with a CSR backend the
+    CSR matrix of the forward operator (the operator tuple is dropped once the
+    matrix is built; :py:meth:`operator` and :py:meth:`csr_arrays` return views of
+    its arrays), the CSR matrix of the backward direction once the backward pass
+    asked for it (built without a transpose tuple), and the transpose tuple only
+    if :py:meth:`transpose` was called. With ``"gather"``, the operator tuple and
+    its transpose tuple. With ``max_step_km`` the distances (one pair per leaf pair within
     the radius) are kept as long as the object lives; they are not counted in
     ``maxsize``. Nothing else is cached. The cache is guarded by a lock.
     """
@@ -251,6 +274,15 @@ class MixedWaterKernels:
             normalization="source",
         )
 
+    def _new_entry(self, sigma_m: float) -> _Entry:
+        operator = self._build(sigma_m)
+        if self.csr_backend == "gather":
+            return _Entry(operator)
+        # the tuple (about 16 bytes per non-zero) is not kept next to the matrix
+        return _Entry(
+            csr=healpix_analyse.filter_operator_csr(operator, backend=self.csr_backend)
+        )
+
     def _entry(self, sigma_km) -> _Entry:
         sigma_km = float(length_to_km(sigma_km, "sigma"))
         if self.max_step_km is not None and sigma_km > self.max_step_km:
@@ -262,7 +294,7 @@ class MixedWaterKernels:
         sigma_m = sigma_km * 1000.0
         entry = self._entries.get(sigma_m)
         if entry is None:
-            entry = _Entry(self._build(sigma_m))
+            entry = self._new_entry(sigma_m)
             self._entries[sigma_m] = entry
             while len(self._entries) > self.maxsize:
                 self._entries.popitem(last=False)
@@ -271,9 +303,28 @@ class MixedWaterKernels:
         return entry
 
     def operator(self, sigma_km):
-        """The forward operator for ``sigma_km`` (a ``healpix_analyse.FilterOperator``)."""
+        """The forward operator for ``sigma_km`` (a ``healpix_analyse.FilterOperator``).
+
+        With a CSR backend the tuple is not kept in the cache: this is made on every
+        call from the arrays of the CSR matrix (canonical: columns sorted, duplicate
+        columns summed) as **read-only views**, without copying; the indices may be
+        ``int32``. Writing into them is refused, so the filter cannot be changed.
+        Use :py:meth:`csr_arrays` in new code.
+        """
         with self._lock:
-            return self._entry(sigma_km).operator
+            entry = self._entry(sigma_km)
+            return _forward(entry)
+
+    def csr_arrays(self, sigma_km):
+        """``(row_offsets, column_indices, weights, n_columns)`` of the forward operator.
+
+        Rows are targets and columns sources, as in :py:meth:`operator`. For the
+        CSR backends these are read-only views of the arrays of the cached matrix
+        (not copied; the indices may be ``int32``); for ``"gather"`` read-only views
+        of the cached tuple. Used by the Viterbi decoder
+        and by ``stuck_leaves``.
+        """
+        return self.operator(sigma_km)
 
     def transpose(self, sigma_km):
         """The transpose of :py:meth:`operator`, for the backward pass."""
@@ -281,7 +332,7 @@ class MixedWaterKernels:
             entry = self._entry(sigma_km)
             if entry.transpose is None:
                 entry.transpose = healpix_analyse.transpose_filter_operator(
-                    entry.operator
+                    _forward(entry)
                 )
             return entry.transpose
 
@@ -293,8 +344,8 @@ class MixedWaterKernels:
     def matrix(self, sigma_km, *, transpose: bool = False):
         """What the predictor applies for ``sigma_km``.
 
-        A ``FilterOperatorCSR`` (built once, kept in the cache with the operator)
-        for the ``"torch"`` and ``"scipy"`` backends; the plain operator tuple for
+        A ``FilterOperatorCSR`` (built once, kept in the cache; the operator tuple
+        is not kept) for the ``"torch"`` and ``"scipy"`` backends; the plain operator tuple for
         ``"gather"``.
         """
         backend = self.csr_backend
@@ -309,10 +360,10 @@ class MixedWaterKernels:
             attr = "csr_transpose" if transpose else "csr"
             matrix = getattr(entry, attr)
             if matrix is None:
-                # the transposed matrix is built straight from the operator: no
-                # transpose tuple is made and kept
+                # the transposed matrix is built straight from the arrays of the
+                # forward matrix: no transpose tuple is made and kept
                 matrix = healpix_analyse.filter_operator_csr(
-                    entry.operator, backend=backend, transpose=transpose
+                    _forward(entry), backend=backend, transpose=transpose
                 )
                 setattr(entry, attr, matrix)
             return matrix

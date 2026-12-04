@@ -393,7 +393,15 @@ def _nearest_histogram_cells(cell_ids, histogram_ids, grid, sea):
     )
     index[fill] = nearest
     result["index"] = index
-    result["max_distance_km"] = float(2 * np.arcsin(np.max(distance) / 2) * 6371.0)
+    # geodesic distance on the grid's ellipsoid (no hand-written Earth radius)
+    del distance
+    metres = hpg_n.geodesic_distances(
+        np.asarray(cell_ids[fill], dtype="uint64"),
+        np.asarray(histogram_ids[nearest], dtype="uint64"),
+        grid["level"],
+        ellipsoid=grid["ellipsoid"],
+    )
+    result["max_distance_km"] = float(np.max(metres)) / 1000.0
     return result
 
 

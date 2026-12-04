@@ -137,3 +137,60 @@ def test_load_model_zarr_trailing_slash(tmp_path):
 def test_load_model_unsupported_uri():
     with pytest.raises(ValueError, match='".zarr" stores'):
         _load("model.nc")
+
+
+def test_load_model_zarr_variables(tmp_path):
+    uri = str(tmp_path / "model.zarr")
+    ds = _model(("thetao", "zos", "deptho")).drop_vars("land")
+    shape = ds["thetao"].shape
+    ds["uo"] = (ds["thetao"].dims, np.full(shape, 0.5))
+    ds["vo"] = (ds["thetao"].dims, np.full(shape, -0.25))
+    ds.to_zarr(uri)
+
+    model = _load(uri, variables=["uo", "vo"])
+
+    assert {"uo", "vo", "TEMP", "XE", "H0"} <= set(model.variables)
+    assert model["uo"].dims == ("time", "depth", "lat", "lon")
+    assert model["uo"].chunks is not None
+    assert model["uo"].sizes == model["TEMP"].sizes
+    assert float(model["vo"].max()) == -0.25
+
+
+def test_load_model_zarr_variables_missing(tmp_path):
+    uri = str(tmp_path / "model.zarr")
+    _model(("thetao", "zos", "deptho")).drop_vars("land").to_zarr(uri)
+
+    with pytest.raises(ValueError, match=r"does not have the requested variables.*uo"):
+        _load(uri, variables=["uo"])
+
+
+def test_load_model_zarr_default_has_no_extra_variables(tmp_path):
+    uri = str(tmp_path / "model.zarr")
+    _model(("thetao", "zos", "deptho")).drop_vars("land").to_zarr(uri)
+
+    a = _load(uri)
+    b = _load(uri, variables=None)
+    xr.testing.assert_identical(a, b)
+
+
+def test_load_model_zarr_variables_reject_renamed_or_dropped(tmp_path):
+    uri = str(tmp_path / "model.zarr")
+    _model(("temp", "elev", "bathymetry")).to_zarr(uri)
+    names = {"temp": "TEMP", "elev": "XE", "bathymetry": "H0"}
+
+    for name in ["land", "temp", "bathymetry"]:
+        with pytest.raises(ValueError, match="always loaded"):
+            _load(uri, variable_names=names, variables=[name])
+
+
+def test_load_model_parquet_variables(monkeypatch):
+    ref = _model(("thetao", "zos", "deptho")).drop_vars("land")
+    ref["uo"] = (ref["thetao"].dims, np.full(ref["thetao"].shape, 0.5))
+    monkeypatch.setattr(helpers, "_open_parquet_model", lambda uri, **kw: ref)
+
+    model = _load("model.parq", variables=["uo"])
+
+    assert model["uo"].dims == ("time", "depth", "lat", "lon")
+    assert model["uo"].sizes == model["TEMP"].sizes
+    with pytest.raises(ValueError, match=r"does not have the requested.*vo"):
+        _load("model.parq", variables=["vo"])

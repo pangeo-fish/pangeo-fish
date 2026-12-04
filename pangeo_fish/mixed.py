@@ -458,11 +458,11 @@ def stuck_leaves(
         largest level with a stuck leaf, ``None`` if none).
     """
     threshold = STUCK_LEAVING_MASS if threshold is None else float(threshold)
-    if hasattr(operator, "operator"):
+    if hasattr(operator, "csr_arrays"):
         if sigma_km is None:
             raise ValueError("sigma_km is required when the kernels are given")
         leaves = operator.leaf_set if leaves is None else leaves
-        operator = operator.operator(sigma_km)
+        operator = operator.csr_arrays(sigma_km)
     if leaves is None:
         raise ValueError("leaves is required when an operator is given")
     left = leaving_mass(operator)
