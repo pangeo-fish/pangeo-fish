@@ -17,7 +17,63 @@ from pangeo_fish import track_bounds
 
 
 def filter_by_states(ds):
-    return ds.where(ds["states"].sum(dim="time", skipna=True).compute() > 0, drop=True)
+    return ds.where(
+        states_to_plot(ds)[1].sum(dim="time", skipna=True).compute() > 0, drop=True
+    )
+
+
+#: Attribute set by ``open_distributions`` on a dataset regridded to 2D from a
+#: mixed-level grid (the ``zuniq`` coordinate does not survive the regridding).
+MIXED_GRID_ATTR = "mixed_grid"
+
+
+def _leaf_area_km2_from_zuniq(ds):
+    """Area (km2) of every leaf of ``ds["zuniq"]``, on the ellipsoid recorded on it."""
+    import healpix_analyse
+    import healpix_geo.zuniq
+
+    from pangeo_fish.dggs import zuniq_ellipsoid
+
+    _, levels = healpix_geo.zuniq.to_nested(np.asarray(ds["zuniq"].values, "uint64"))
+    ellipsoid = zuniq_ellipsoid(ds)
+    return (
+        np.asarray(
+            healpix_analyse.leaf_area(np.asarray(levels), ellipsoid=ellipsoid),
+            dtype="float64",
+        )
+        / 1.0e6
+    )
+
+
+def states_to_plot(ds):
+    """Choose the ``states`` variable to draw on a map: ``(name, array)``.
+
+    On a mixed-level grid (a ``zuniq`` coordinate, or a 2D dataset regridded from
+    one by ``open_distributions``) ``states`` is the probability mass per leaf and
+    cannot be compared between leaves of different sizes: the density
+    ``states_density`` (km-2) is drawn. On a one-level grid ``states`` is drawn.
+
+    A mixed dataset with ``zuniq`` but without ``states_density`` gets it from the
+    mass and the leaf area (``healpix_analyse.leaf_area`` on the ellipsoid recorded
+    on ``zuniq``). A regridded mixed dataset without ``states_density`` cannot be
+    corrected: a ``ValueError`` asks for it.
+    """
+    mixed = "zuniq" in ds.coords or bool(ds.attrs.get(MIXED_GRID_ATTR, False))
+    if not mixed:
+        return "states", ds["states"]
+    if "states_density" in ds:
+        return "states_density", ds["states_density"]
+    if "zuniq" not in ds.coords:
+        raise ValueError(
+            "the dataset comes from a mixed-level grid but has no states_density:"
+            " the mass per leaf cannot be drawn on a map. Compute the states with"
+            " compute_states (it adds states_density on mixed grids)."
+        )
+    area = xr.DataArray(_leaf_area_km2_from_zuniq(ds), dims="cells")
+    density = (ds["states"] / area).assign_attrs(
+        units="km-2", long_name="probability per km2"
+    )
+    return "states_density", density
 
 
 def create_single_frame(ds: xr.Dataset, figure, **kwargs):
@@ -35,6 +91,12 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
         The latitude interval to plot
     vmax : mapping of str to float, optional
         Mapping of the maximum values for coloring the plots, indexed by "emission" and "states"
+        ("states" also sets the maximum of ``states_density`` on a mixed grid)
+
+    Notes
+    -----
+    On a mixed-level grid the density ``states_density`` is drawn instead of the
+    mass ``states`` (see :py:func:`states_to_plot`).
 
     Returns
     -------
@@ -64,8 +126,12 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
 
     default_xlim = [ds_["longitude"].min(), ds_["longitude"].max()]
     default_ylim = [ds_["latitude"].min(), ds_["latitude"].max()]
+    states_name, states_da = states_to_plot(ds_)
+    states_label = (
+        "State Probability" if states_name == "states" else "State Density (km$^{-2}$)"
+    )
     default_vmax = {
-        "states": ds_["states"].max().to_numpy().item(),
+        "states": states_da.max().to_numpy().item(),
         "emission": ds_["emission"].max().to_numpy().item(),
     }
 
@@ -109,12 +175,12 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
         sharey=True,
     )
 
-    ds_["states"].plot(
+    states_da.plot(
         **(
             plot_kwargs
             | {
                 "ax": ax1,
-                "cbar_kwargs": cbar_kwargs | {"label": "State Probability"},
+                "cbar_kwargs": cbar_kwargs | {"label": states_label},
                 "vmax": default_vmax["states"],
             }
         )

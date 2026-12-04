@@ -91,7 +91,13 @@ from pangeo_fish.utils import (
     haversine_distance,
     temporal_resolution,
 )
-from pangeo_fish.visualization import filter_by_states, plot_map, render_frame
+from pangeo_fish.visualization import (
+    MIXED_GRID_ATTR,
+    filter_by_states,
+    plot_map,
+    render_frame,
+    states_to_plot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -4078,6 +4084,7 @@ def open_distributions(
     states = stored_states.pipe(_rechunk_existing, chunks).where(emission["mask"])
 
     data_hp = xr.merge([states, emission.drop_vars(["mask"])])
+    mixed_grid = _is_mixed_grid(data_hp)
 
     # if the data is 1D indexed, regrid it to 2D
     # since this function is expected to be used for plotting and rendering tasks
@@ -4103,6 +4110,10 @@ def open_distributions(
 
     data = data.assign_coords(longitude=center_longitude(data["longitude"], center=0))
     data = data.chunk({d: -1 if d != "time" else chunk_time for d in data.dims})
+    if mixed_grid:
+        # the regridded data no longer has zuniq: plot_distributions and
+        # render_frames read this to draw states_density, not the mass
+        data.attrs[MIXED_GRID_ATTR] = True
 
     return data
 
@@ -4120,7 +4131,10 @@ def plot_distributions(*, data: xr.Dataset, bbox=None, **kwargs):
     Returns
     -------
     plot : holoviews.Layout
-        Interactive plot of the ``states`` and ``emission`` distributions
+        Interactive plot of the ``states`` and ``emission`` distributions. On a
+        mixed-level grid the density ``states_density`` (km-2) is drawn instead of
+        the mass ``states``, which cannot be compared between leaves of different
+        sizes (see :py:func:`pangeo_fish.visualization.states_to_plot`).
 
     See Also
     --------
@@ -4128,7 +4142,12 @@ def plot_distributions(*, data: xr.Dataset, bbox=None, **kwargs):
     """
 
     # TODO: adding coastlines reverts the xlim / ylim arguments
-    plot1 = plot_map(data["states"], bbox)
+    name, states = states_to_plot(data)
+    plot1 = plot_map(
+        states,
+        bbox,
+        clabel="State Probability" if name == "states" else "State density (km-2)",
+    )
     plot2 = plot_map(data["emission"], bbox)
     plot = hv.Layout([plot1, plot2]).cols(2)
 
