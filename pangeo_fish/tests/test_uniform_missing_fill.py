@@ -382,23 +382,42 @@ def _dry_ds():
     return ds
 
 
-def test_dry_pairs_are_not_filled():
+def test_dry_pairs_are_filled_by_default():
+    out = _emission(_dry_ds())
+    pdf = out["pdf"].values
+    assert np.isfinite(pdf[1, 2]) and np.isfinite(pdf[3, 1:4]).all()
+    assert out["filled_cells"].values.tolist() == [0, 1, 0, 3]
+    assert out.attrs["dry_cells"] == "fill"
+    assert out.attrs["n_dry_pairs_filled"] == 4
+
+
+def test_dry_pairs_are_not_filled_when_excluded():
     ds = _dry_ds()
-    out = _emission(ds)
+    out = _emission(ds, dry_cells="exclude")
     pdf = out["pdf"].values
     assert np.isnan(pdf[1, 2]) and np.isnan(pdf[3, 1:4]).all()
     assert out["filled_cells"].values.tolist() == [0, 0, 0, 0]
+    assert out.attrs["dry_cells"] == "exclude"
     # a missing value that is not dry is still filled
     ds2 = _dry_ds()
     ds2["XE"] = ds2["XE"] * 0.0
-    out2 = _emission(ds2)
+    out2 = _emission(ds2, dry_cells="exclude")
     assert np.isfinite(out2["pdf"].values[1, 2])
     assert out2["filled_cells"].values.tolist() == [0, 1, 0, 3]
 
 
+def test_dry_cells_option_is_checked():
+    with pytest.raises(ValueError, match="dry_cells"):
+        _emission(_dry_ds(), dry_cells="drop")
+    with pytest.raises(ValueError, match="min_water_depth"):
+        _emission(_diff_ds(), dry_cells="exclude")
+
+
 def test_dry_pairs_do_not_drop_the_step():
-    out = _emission(_dry_ds(), missing_cells="drop_step")
+    out = _emission(_dry_ds(), missing_cells="drop_step", dry_cells="exclude")
     assert out["has_pdf_temperature"].values.tolist() == [1, 1, 0, 1]
+    out = _emission(_dry_ds(), missing_cells="drop_step")
+    assert out["has_pdf_temperature"].values.tolist() == [1, 0, 0, 0]
 
 
 def test_never_valid_water_cells_are_recorded_and_warned():

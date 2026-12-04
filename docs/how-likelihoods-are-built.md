@@ -50,8 +50,9 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
 - A water cell (`ocean_mask` positive) without model value at a step where other water cells have one is filled, `missing_cells="mean"` (default): it gets the water-area-weighted mean of `pdf` over the valid water cells of that step and is kept.
   The cells of one HEALPix level have the same area (also on WGS84), so the weight is the variable `wet_fraction` of `diff_ds` when it exists, else 1.
   Land stays NaN.
-  A dry (cell, time) pair of `compute_diff` ({doc}`dry-cells`) is not water at that step: it is never filled and is not a gap.
-  This needs `H0`, `XE` and the attribute `min_water_depth` (set by `compute_diff`) in `diff_ds`; without them dry pairs cannot be told from missing values.
+  A dry (cell, time) pair of `compute_diff` ({doc}`dry-cells`) is a water cell without value like the others and is filled too (`dry_cells="fill"`, default; the detection is a model estimate).
+  `dry_cells="exclude"` keeps the dry pairs NaN and out of the gaps; it needs `H0`, `XE` and the attribute `min_water_depth` (set by `compute_diff`) in `diff_ds`.
+  The attribute `dry_cells` records the choice and `n_dry_pairs_filled` counts the dry pairs filled (they are in `filled_cells`).
   A step with no valid water cell is left as it is: `has_pdf_temperature` is 0 and `combine_emission_pdf(missing="neutral")` gives it the neutral factor.
   It is the rule of the mixed-level leaves (`temperature_term(missing_leaves=)`, same option values).
   `missing_cells="nan"` keeps the cell NaN, which removes it from the product at that step (the behaviour before the fill, bit for bit); `"drop_step"` sets `has_pdf_temperature` to 0 as soon as one water cell is missing (with coastal NaN cells most steps can lose their evidence, and the 50 % check of the run then raises).

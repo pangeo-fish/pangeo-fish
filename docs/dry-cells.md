@@ -56,6 +56,41 @@ Older pangeo-fish versions ignore the argument silently; the warning and the
 
 With daily products and IBI this is a no-op (no dry cells).
 
+## Dry cells in the likelihood
+
+`compute_diff` turns the `diff` of a dry pair into NaN. The emission step
+(`compute_emission_pdf`) then sees a water cell without a value. With the default
+`missing_cells="mean"` it gives that cell the water-area-weighted mean likelihood of
+the valid water cells of the step, like any other water cell without a value
+(see {doc}`how-likelihoods-are-built`), and counts it in `filled_cells`; the
+attribute `n_dry_pairs_filled` counts the dry pairs among them.
+
+**Why the default fills them.** The dry-cell detection is an estimate, not an
+observation:
+
+- the NWS model has no wetting and drying (10 m minimum depth), so `H0 + XE` is
+  computed from a depth the model does not use;
+- `H0` is the mean depth of a 1.5 km cell, which says little about a tidal flat
+  inside it;
+- the vertical datum of `H0` against `XE` is not checked;
+- the regridding spreads NaN by about one ring of cells around the dry area.
+
+Excluding such a cell removes it from the product at that step, which can remove
+the real position of the fish; filling it keeps it supported by the other terms.
+
+**Options.**
+
+- `compute_emission_pdf(..., dry_cells="exclude")`: dry pairs are not water at
+  that step, they are never filled and stay NaN (this needs `H0`, `XE` and the
+  `min_water_depth` attribute of `compute_diff`; it raises without them).
+  `attrs["dry_cells"]` records `"fill"` or `"exclude"`.
+- `compute_diff(..., min_water_depth=None)`: the model temperature is kept on
+  dry cells, so nothing is missing (the warning still reports them).
+- `missing_cells="nan"` keeps every missing cell NaN, dry or not.
+
+On leaf sets the leaf temperature term fills dry pairs like other missing values;
+`dry_cells="exclude"` is not available there yet.
+
 ## Things to know
 
 - The check reads `H0` and `XE` for the whole period once inside `compute_diff`

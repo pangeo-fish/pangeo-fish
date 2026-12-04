@@ -1875,9 +1875,10 @@ def compute_emission_pdf(
     plot=False,
     save=False,
     target_root=".",
-    missing_cells: str = "mean",
     storage_options: dict = None,
     check_positions: bool = True,
+    missing_cells: str = "mean",
+    dry_cells: str = "fill",
     **kwargs,
 ):
     """Compute the temporal emission matrices given a dataset and tagging events.
@@ -1938,16 +1939,26 @@ def compute_emission_pdf(
           (``has_pdf_temperature`` 0) as soon as one water cell is missing. With
           coastal NaN cells most steps can lose their evidence.
 
-        Dry (cell, time) pairs are not water at that step: when ``diff_ds`` has
-        ``H0``, ``XE`` and the ``min_water_depth`` attribute (set by
-        ``compute_diff``), the pairs with ``H0 + XE <= min_water_depth`` are never
-        filled and do not count as missing. A step with no valid water cell has no
-        evidence in every case. The policy is stored in the attribute
+        A step with no valid water cell has no evidence in every case. The policy is stored in the attribute
         ``missing_cells``; with ``"mean"`` the coordinate ``filled_cells`` (on
         ``time``) counts the cells given the mean, and the attribute
         ``n_water_cells_never_valid`` counts the water cells without a value at any
         step (a model coverage gap that the fill hides; a warning is given when it
         is not zero).
+    dry_cells : {"fill", "exclude"}, default: "fill"
+        What ``missing_cells`` does with the dry (cell, time) pairs of
+        ``compute_diff`` (``H0 + XE <= min_water_depth``, see ``docs/dry-cells.md``).
+        The detection is a model estimate, so by default (``"fill"``) a dry pair is a
+        water cell without value like any other: with ``missing_cells="mean"`` it is
+        filled, and counted in ``filled_cells``. ``"exclude"``: dry pairs are not
+        water at that step, they are never filled and are not a gap for
+        ``"drop_step"`` (they stay NaN, the earlier behaviour of the dry-cell
+        masking). ``"exclude"`` needs ``H0``, ``XE`` and the attribute
+        ``min_water_depth`` (set by ``compute_diff``) in ``diff_ds``, else it raises.
+        The choice is stored in the attribute ``dry_cells``; with ``"fill"`` and
+        ``"mean"`` the attribute ``n_dry_pairs_filled`` counts the dry pairs filled
+        (they are included in ``filled_cells``). To keep the model temperature on
+        dry cells, pass ``min_water_depth=None`` to ``compute_diff``.
 
     Returns
     -------
@@ -2013,7 +2024,15 @@ def compute_emission_pdf(
 
     pdf = normal(diff_ds["diff"], mean=0, std=differences_std, dims=dims)
     water = diff_ds["ocean_mask"].fillna(0) > 0
-    dry = _dry_pairs(diff_ds)
+    if dry_cells not in ("fill", "exclude"):
+        raise ValueError("dry_cells must be 'fill' or 'exclude'")
+    dry_known = _dry_pairs(diff_ds)
+    if dry_cells == "exclude" and dry_known is None:
+        raise ValueError(
+            'dry_cells="exclude" needs H0, XE and the attribute min_water_depth in'
+            " diff_ds (compute_diff sets it)"
+        )
+    dry = dry_known if dry_cells == "exclude" else None
     raw_pdf = pdf
     pdf, has_water_value, filled_cells = fill_missing_water_cells(
         pdf,
@@ -2044,14 +2063,17 @@ def compute_emission_pdf(
     emission_pdf = emission_pdf.assign_coords(has_pdf_temperature=has_evidence)
     if missing_cells == "mean":
         emission_pdf = emission_pdf.assign_coords(filled_cells=filled_cells)
-    never_valid = {}
+    never_valid = {"dry_cells": dry_cells}
+    if missing_cells == "mean" and dry_cells == "fill" and dry_known is not None:
+        was_filled = dry_known & water & raw_pdf.isnull() & has_water_value
+        never_valid["n_dry_pairs_filled"] = int(was_filled.sum())
     if (
         missing_cells == "mean"
         and "time" in raw_pdf.dims
         and bool(has_water_value.any())
     ):
         n_never = int(count_never_valid(raw_pdf, water, dry=dry, dims=dims))
-        never_valid = {"n_water_cells_never_valid": n_never}
+        never_valid["n_water_cells_never_valid"] = n_never
         if n_never:
             warnings.warn(
                 f"{n_never} water cells have no model value at any time step: with"
