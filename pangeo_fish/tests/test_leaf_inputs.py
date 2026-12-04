@@ -270,6 +270,33 @@ def test_gebco_tiles_read_only_needed_cells(tmp_path, depth, grid, leaves, monke
             )
 
 
+@pytest.mark.parametrize(
+    "root",
+    ["https://host/a/gebco", "https://host/a/gebco/", "s3://bucket/a/gebco"],
+)
+def test_gebco_root_uri_and_storage_options_reach_the_reader(grid, monkeypatch, root):
+    seen = []
+
+    def fake(url, group, storage_options):
+        seen.append((url, group, storage_options))
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr(li, "_open_group", fake)
+    options = {"anon": True, "client_kwargs": {"endpoint_url": "https://s3.example"}}
+    with pytest.raises(FileNotFoundError):
+        li.open_gebco_depth(
+            grid,
+            source_level=SOURCE_LEVEL,
+            base_url=root,
+            storage_options=options,
+            missing="raise",
+        )
+    url, group, got = seen[0]
+    assert url.startswith(root.rstrip("/") + "/gebco-2024_L3_C")
+    assert url.endswith(".zarr") and "//gebco-2024" not in url
+    assert group == f"gebco/{SOURCE_LEVEL}" and got is options
+
+
 # ----------------------------------------------------------------------------
 # model temperature difference
 # ----------------------------------------------------------------------------
