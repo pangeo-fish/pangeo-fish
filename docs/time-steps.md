@@ -45,8 +45,11 @@ Before this change the windows were centred on the labels whatever the product: 
 
 ```python
 diff, _ = compute_diff(
-    reference_model=model, tag_log=tag_log, relative_depth_threshold=0,
-    time_label="start", hmm_time_step="1h",
+    reference_model=model,
+    tag_log=tag_log,
+    relative_depth_threshold=0,
+    time_label="start",
+    hmm_time_step="1h",
 )
 ```
 

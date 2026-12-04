@@ -1500,9 +1500,7 @@ def compute_diff(
         reference_model, time_label=time_label, hmm_time_step=hmm_time_step
     )
     reshaped_tag = reshape_by_steps(tag_log, steps).chunk({"time": chunk_time})
-    reference_model = model_on_steps(reference_model, steps).chunk(
-        {"time": chunk_time}
-    )
+    reference_model = model_on_steps(reference_model, steps).chunk({"time": chunk_time})
     if relative_depth_threshold:
         warnings.warn(
             "relative_depth_threshold is no longer used by compute_diff and is"
