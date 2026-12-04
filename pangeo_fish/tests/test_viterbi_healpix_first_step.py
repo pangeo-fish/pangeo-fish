@@ -4,6 +4,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 import xdggs  # noqa: F401
 
@@ -89,3 +90,19 @@ def test_round_off_negatives_give_neither_nan_nor_warning():
     )
     np.testing.assert_array_equal(actual.cell_ids, expected.cell_ids)
     assert reference.cell_ids.values[0] == CELLS[7]
+
+
+@pytest.mark.parametrize("name", ["pdf", "initial"])
+def test_clearly_negative_values_raise(name):
+    """Fails if a real negative probability is silently turned into zero."""
+    n = len(CELLS)
+    pdf = np.ones((3, n))
+    initial = np.zeros(n)
+    initial[7] = 1
+    if name == "pdf":
+        pdf[1, 3] = -0.01
+    else:
+        initial[3] = -0.01
+    emission = make_emission(pdf, initial, np.ones(n, dtype=bool))
+    with pytest.raises(ValueError, match=f"{name} has negative values.*-0.01"):
+        viterbi_healpix(emission, [SIGMA])

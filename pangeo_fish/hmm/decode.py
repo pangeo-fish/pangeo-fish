@@ -538,9 +538,10 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     Same convention as the forward filter (:py:func:`pangeo_fish.hmm.filter.forward`)
     and as :py:func:`viterbi_mixed_healpix`: step 0 is ``initial`` as given. It is
     neither multiplied by ``pdf[0]`` nor masked by ``mask``; ``mask`` applies from
-    step 1 on (the filter masks what it predicts). NaN and non-positive values
-    (convolution round-off can leave tiny negatives) count as zero before the log,
-    so that their log is ``-inf`` without NaN or warning.
+    step 1 on (the filter masks what it predicts). NaN counts as zero. Values in
+    ``[-tol, 0)`` with ``tol = 1e-12 * max(|finite values|)`` of the array
+    (convolution round-off) count as zero, so their log is ``-inf`` without NaN or
+    warning; a value below ``-tol`` raises ``ValueError`` naming the array.
     """
     if ellipsoid is None:
         ellipsoid = _grid_ellipsoid(emission)
@@ -559,14 +560,23 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     sig_idx = _transition_sigma_indices(predictor_index, len(sigmas))
 
     # emissions in log space; the first step uses the initial distribution.
-    # NaN and round-off negatives count as zero (log 0 = -inf, no warning).
-    def _log_clipped(values):
-        values = np.clip(np.nan_to_num(values, nan=0.0), 0.0, None)
+    # NaN (land) counts as zero; round-off negatives within 1e-12 of the largest
+    # value count as zero; anything more negative is an error.
+    def _log_clipped(values, what, rtol=1e-12):
+        values = np.nan_to_num(np.asarray(values, dtype=np.float64), nan=0.0)
+        finite = values[np.isfinite(values)]
+        tol = rtol * (np.abs(finite).max() if finite.size else 0.0)
+        low = values.min() if values.size else 0.0
+        if low < -tol:
+            raise ValueError(
+                f"{what} has negative values (minimum {low:g}): probabilities are >= 0"
+            )
+        values = np.clip(values, 0.0, None)
         with np.errstate(divide="ignore"):
             return np.log(values)
 
-    logE = _log_clipped(pdf)
-    logE[0] = _log_clipped(initial)
+    logE = _log_clipped(pdf, "pdf")
+    logE[0] = _log_clipped(initial, "initial")
     # sigmas arrondis pour éviter les doublons dus au flottant
     sigmas_r = np.array([float(f"{s:.10g}") for s in sigmas])
 
