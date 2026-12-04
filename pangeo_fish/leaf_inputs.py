@@ -372,7 +372,8 @@ def open_gebco_depth(
     tiled HEALPix GEBCO (``https://``, ``s3://`` or a local directory with the same
     layout; default :data:`GEBCO_URL`): a study anywhere sets this one path, and
     ``storage_options`` is passed to fsspec (for S3 ``{"anon": True,
-    "client_kwargs": {"endpoint_url": ...}}``; no endpoint is assumed).  Not used by the tests with the real server.
+    "client_kwargs": {"endpoint_url": ...}}``; no endpoint is assumed).  Not used
+    by the tests with the real server.
 
     Parameters
     ----------
