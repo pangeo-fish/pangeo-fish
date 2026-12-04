@@ -17,6 +17,7 @@ ellipsoid is passed explicitly to every call and is always ``"WGS84"``.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Mapping
 
 import numpy as np
@@ -50,6 +51,206 @@ def _shapely():
         ) from error
 
 
+def _read_geometry(study_area):
+    """A shapely (Multi)Polygon from a geometry, a GeoJSON mapping or a GeoJSON file."""
+    _shapely()
+    import shapely
+    from shapely.geometry import shape
+
+    if hasattr(study_area, "geom_type"):
+        geometry = study_area
+    else:
+        if isinstance(study_area, (str, os.PathLike)):
+            with open(study_area) as stream:
+                study_area = json.load(stream)
+        if not isinstance(study_area, Mapping):
+            raise ValueError(
+                "study_area must be a shapely polygon, a GeoJSON mapping or a GeoJSON path"
+            )
+        kind = study_area.get("type")
+        if kind == "FeatureCollection":
+            parts = [shape(f["geometry"]) for f in study_area["features"]]
+        elif kind == "Feature":
+            parts = [shape(study_area["geometry"])]
+        else:
+            parts = [shape(study_area)]
+        geometry = shapely.union_all(parts)
+    if geometry.geom_type not in ("Polygon", "MultiPolygon") or geometry.is_empty:
+        raise ValueError(
+            f"study_area must be a non-empty Polygon or MultiPolygon, got {geometry.geom_type}"
+        )
+    if not shapely.is_valid(geometry):
+        raise ValueError(
+            "study_area is not a valid polygon (self-intersection?): "
+            + shapely.is_valid_reason(geometry)
+        )
+    return geometry
+
+
+def _merge(lo, hi):
+    """Sorted, disjoint half-open intervals that hold the union of ``[lo, hi)``."""
+    if lo.size == 0:
+        return lo, hi
+    order = np.argsort(lo, kind="stable")
+    lo, hi = lo[order], hi[order]
+    reach = np.maximum.accumulate(hi)
+    new = np.concatenate([[True], lo[1:] > reach[:-1]])
+    first = np.flatnonzero(new)
+    last = np.concatenate([first[1:], [lo.size]]) - 1
+    return lo[first], reach[last]
+
+
+def _inside(lo, hi, points):
+    """Which ``points`` lie in the sorted disjoint intervals ``[lo, hi)``."""
+    at = np.searchsorted(lo, points, side="right") - 1
+    return (at >= 0) & (points < hi[np.maximum(at, 0)])
+
+
+def _subtract(lo, hi, cut_lo, cut_hi):
+    """The intervals ``[lo, hi)`` without the intervals ``[cut_lo, cut_hi)``."""
+    if cut_lo.size == 0 or lo.size == 0:
+        return lo, hi
+    edges = np.unique(np.concatenate([lo, hi, cut_lo, cut_hi]))
+    start, stop = edges[:-1], edges[1:]
+    keep = _inside(lo, hi, start) & ~_inside(cut_lo, cut_hi, start)
+    return _merge(start[keep], stop[keep])
+
+
+class _Area:
+    """The study polygon as sorted NESTED intervals at ``cover_level``.
+
+    ``healpix_geo`` ``polygon_coverage(flat=False)`` gives the cells that touch the
+    polygon at mixed levels (coarse inside, fine along the edge): a cell of level
+    ``l`` is the interval ``[id, id + 1) * 4**(cover_level - l)`` of cells of
+    ``cover_level``, so the cover stays as small as the boundary needs, whatever the
+    gap between ``min_level`` and ``cover_level``. A cell of any level touches the
+    polygon when its interval meets one of them. Holes: the cells wholly inside a hole
+    are subtracted. Candidate for healpix-analyse: restricting a refinement domain to
+    the cells of a polygon (a ``touching`` predicate).
+    """
+
+    def __init__(self, study_area, cover_level, ellipsoid):
+        import healpix_geo.nested
+        import shapely
+
+        self.geometry = _read_geometry(study_area)
+        self.cover_level = int(cover_level)
+        self.ellipsoid = ellipsoid
+        # a polygon east of 180 is given in [0, 360), any other in [-180, 180]
+        self.east_of_180 = self.geometry.bounds[2] > 180.0
+        polygons = (
+            [self.geometry]
+            if self.geometry.geom_type == "Polygon"
+            else list(self.geometry.geoms)
+        )
+
+        def cover(ring):
+            vertices = np.asarray(ring.coords, dtype="float64")[:-1]
+            ids, depths, full = healpix_geo.nested.polygon_coverage(
+                vertices, self.cover_level, ellipsoid=ellipsoid, flat=False
+            )
+            width = np.int64(1) << (2 * (self.cover_level - depths.astype("int64")))
+            lo = np.asarray(ids, dtype="int64") * width
+            return lo, lo + width, np.asarray(full, dtype=bool)
+
+        lows, highs = [], []
+        for polygon in polygons:
+            lo, hi, _ = cover(polygon.exterior)
+            lo, hi = _merge(lo, hi)
+            for hole in polygon.interiors:
+                cut_lo, cut_hi, full = cover(hole)
+                lo, hi = _subtract(lo, hi, *_merge(cut_lo[full], cut_hi[full]))
+            lows.append(lo)
+            highs.append(hi)
+        self.lo, self.hi = _merge(np.concatenate(lows), np.concatenate(highs))
+        self.wkt = shapely.to_wkt(self.geometry)
+
+    def start_cells(self, level):
+        shift = 2 * (self.cover_level - level)
+        first, last = self.lo >> shift, (self.hi - 1) >> shift
+        count = last - first + 1
+        run = np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)
+        return np.unique(np.repeat(first, count) + run).astype("uint64")
+
+    def touching(self, levels, ids):
+        """True for the cells that touch the polygon (any levels, one array each)."""
+        levels = np.asarray(levels, dtype="int64")
+        ids = np.asarray(ids, dtype="int64")
+        shift = 2 * (self.cover_level - levels)
+        low, high = ids << shift, (ids + 1) << shift
+        # the last interval that starts before the cell ends meets it if it ends after
+        at = np.searchsorted(self.lo, high, side="left") - 1
+        return (at >= 0) & (self.hi[np.maximum(at, 0)] > low)
+
+    def inside_points(self, lon, lat):
+        """Points on or inside the polygon (planar, in lon/lat degrees).
+
+        ``healpix_geo`` and rasters may give the longitude in [0, 360) where the
+        polygon uses [-180, 180]: the points are put in the polygon's convention.
+        """
+        import shapely
+
+        lon = np.asarray(lon, dtype="float64")
+        if self.east_of_180:
+            lon = np.mod(lon, 360.0)
+        else:
+            lon = np.mod(lon + 180.0, 360.0) - 180.0
+        shapely.prepare(self.geometry)
+        return shapely.intersects_xy(self.geometry, lon, lat)
+
+
+def _overlap(levels, ids, level, cells):
+    """Which ``cells`` of ``level`` lie within a leaf, and which hold finer leaves."""
+    covered = np.zeros(cells.size, dtype=bool)
+    partial = np.zeros(cells.size, dtype=bool)
+    for leaf_level in np.unique(levels):
+        leaves = ids[levels == leaf_level]
+        if leaf_level <= level:
+            covered |= np.isin(cells >> (2 * (level - leaf_level)), leaves)
+        else:
+            partial |= np.isin(cells, np.unique(leaves >> (2 * (leaf_level - level))))
+    return covered, partial & ~covered
+
+
+def _wall(levels, ids, min_level, max_level):
+    """One ring of leaves around ``levels, ids``: every neighbour (edge or vertex) of
+    a leaf that is not already covered, at the level of the leaf it touches.
+
+    A neighbour that holds finer leaves is split until its parts are free or covered.
+    Candidate for healpix-analyse (a leaf-set "pad by one ring" function).
+    """
+    import healpix_geo.nested
+
+    pending = {}
+    for level in np.unique(levels):
+        around = healpix_geo.nested.neighbours(
+            ids[levels == level].astype("uint64"), int(level), connectivity="all"
+        ).ravel()
+        pending[int(level)] = np.unique(around[around >= 0]).astype("int64")
+    wall_levels, wall_ids = [], []
+    all_levels, all_ids = levels, ids
+    for level in range(min_level, max_level + 1):
+        cells = pending.pop(level, np.empty(0, dtype="int64"))
+        if cells.size == 0:
+            continue
+        covered, partial = _overlap(all_levels, all_ids, level, cells)
+        free = cells[~covered & ~partial]
+        if free.size:
+            wall_levels.append(np.full(free.size, level, dtype="int64"))
+            wall_ids.append(free)
+            all_levels = np.concatenate([all_levels, wall_levels[-1]])
+            all_ids = np.concatenate([all_ids, free])
+        split = cells[partial]
+        if split.size:
+            children = (split[:, None] * 4 + np.arange(4)).ravel()
+            pending[level + 1] = np.union1d(
+                pending.get(level + 1, np.empty(0, dtype="int64")), children
+            )
+    if not wall_ids:
+        return np.empty(0, dtype="int64"), np.empty(0, dtype="int64")
+    return np.concatenate(wall_levels), np.concatenate(wall_ids)
+
+
 def _zuniq(levels, ids):
     import healpix_geo.nested
 
@@ -60,7 +261,9 @@ def _zuniq(levels, ids):
 
 def _region_cells(region, region_cells, min_level, ellipsoid):
     if (region is None) == (region_cells is None):
-        raise ValueError("give exactly one of region= (lon/lat box) and region_cells=")
+        raise ValueError(
+            "give exactly one of region= (lon/lat box), region_cells= and study_area="
+        )
     if region_cells is not None:
         cells = np.asarray(region_cells)
         if cells.ndim != 1 or cells.dtype.kind not in "iu" or cells.size == 0:
@@ -140,6 +343,28 @@ class _Depth:
                 "depth must be 1-d (HEALPix cells) or 2-d (lat/lon raster)"
             )
 
+    def restrict(self, area):
+        """Keep only the source cells inside the study polygon (centre in the polygon).
+
+        Outside it the depth is neither water nor data for the cost: it cannot
+        split a leaf, and no leaf there gets a depth statistic from it.
+        """
+        if self.kind == "healpix":
+            import healpix_geo.nested
+
+            lon, lat = healpix_geo.nested.healpix_to_lonlat(
+                self.ids.astype("uint64"), self.level, ellipsoid=self.ellipsoid
+            )
+        else:
+            lon, lat = self.lon, self.lat
+            if lon.ndim == 1:
+                lon, lat = np.meshgrid(lon, lat)
+        self.inside = area.inside_points(lon, lat)
+        self.valid = self.valid & self.inside
+        self.values = np.where(self.valid, self.values, np.nan)
+
+    inside = None
+
     def _call(self, values, levels, ids, **kwargs):
         if self.kind == "healpix":
             return self.ha.aggregate_to_leaves(
@@ -157,7 +382,8 @@ class _Depth:
 
     def cost(self, levels, ids):
         """Extensive depth SSE of keeping a cell whole: variance times sub-cells."""
-        out = self._call(self.filled, levels, ids, stats=("count", "std"))
+        extra = {} if self.inside is None else {"valid": self.inside}
+        out = self._call(self.filled, levels, ids, stats=("count", "std"), **extra)
         return np.nan_to_num(out["std"]) ** 2 * out["count"]
 
     def stats(self, levels, ids, thresholds):
@@ -181,6 +407,7 @@ def build_leaf_set(
     *,
     region=None,
     region_cells=None,
+    study_area=None,
     min_level: int,
     max_level: int,
     ellipsoid: str = "WGS84",
@@ -218,9 +445,27 @@ def build_leaf_set(
     ----------
     region : (lon_min, lat_min, lon_max, lat_max), optional
         Box in degrees. The leaves are the cells of ``min_level`` that cover the box
-        (so they extend a little beyond it). Give ``region`` or ``region_cells``.
+        (so they extend a little beyond it). Give ``region``, ``region_cells`` or
+        ``study_area``.
     region_cells : array of int, optional
         NESTED ids of the starting cells, all of level ``min_level``.
+    study_area : shapely Polygon / MultiPolygon, GeoJSON mapping or GeoJSON path, optional
+        The study area as a polygon in lon/lat degrees (holes are honoured; a
+        FeatureCollection is merged). Instead of ``region`` and ``region_cells``
+        (give exactly one of the three). The start cells are those of ``min_level``
+        that touch the polygon (``healpix_geo`` ``polygon_coverage``, ``max_level``
+        cells, WGS84). Leaves are kept only where they touch the polygon, then one
+        ring of **blocked** leaves (``mask`` False, ``wet_fraction`` 1) is added
+        around them, so that the movement cannot leave the area: the edge and vertex
+        neighbours of every kept leaf, at the level of that leaf (2:1 balance may
+        split them). Depth outside the polygon (source cell centre outside) is
+        neither water nor data: it does not enter the cost, the water share or the
+        depth statistics, so it cannot split a leaf. Inside, land leaves are kept
+        or dropped by ``drop_land`` as without a polygon (with ``drop_land=True`` the
+        wall is dropped too). The polygon is planar in lon/lat (as shapely), the
+        cover geodesic on the ellipsoid: leaves that straddle the edge are kept
+        whole. Polygons across the antimeridian are not supported. The WKT and the
+        number of wall leaves are in the ``leaf_grid`` attribute.
     min_level, max_level : int
         Coarsest and finest level of the leaves.
     ellipsoid : "WGS84"
@@ -324,10 +569,21 @@ def build_leaf_set(
     if coast_level is not None and not min_level <= int(coast_level) <= max_level:
         raise ValueError("coast_level must lie between min_level and max_level")
 
-    start = _region_cells(region, region_cells, min_level, ellipsoid)
+    study = None
+    if study_area is not None:
+        if region is not None or region_cells is not None:
+            raise ValueError(
+                "give exactly one of region= (lon/lat box), region_cells= and study_area="
+            )
+        study = _Area(study_area, max_level, ellipsoid)
+        start = study.start_cells(min_level)
+    else:
+        start = _region_cells(region, region_cells, min_level, ellipsoid)
     source = (
         None if depth is None else _Depth(depth, depth_level, land_depth, ellipsoid)
     )
+    if source is not None and study is not None:
+        source.restrict(study)
 
     # 1. leaves: optimal tree, rules, balance
     if source is not None:
@@ -370,7 +626,25 @@ def build_leaf_set(
         levels, ids = ha.refine_leaves(
             levels, ids, split=coast, max_level=int(coast_level), balance=False
         )
+    n_wall = 0
+    if study is not None:
+        # only leaves that touch the polygon stay (the optimal tree and the rules may
+        # have made children beyond it), then one ring of blocked leaves around them
+        inner = study.touching(levels, ids)
+        levels, ids = levels[inner], ids[inner]
+        wall_levels, wall_ids = _wall(levels, ids, min_level, max_level)
+        levels = np.concatenate([levels, wall_levels])
+        ids = np.concatenate([ids, wall_ids])
     levels, ids = ha.balance_leaves(levels, ids)
+    if study is not None:
+        # balance may have split a wall leaf into parts that no longer touch the
+        # polygon's leaves: only the ring stays (pruning cannot break the 2:1 rule)
+        inner = study.touching(levels, ids)
+        first, second, _ = ha.leaf_adjacency(levels, ids)
+        ring = inner.copy()
+        ring[second[inner[first]]] = True
+        ring[first[inner[second]]] = True
+        levels, ids = levels[ring], ids[ring]
     ha.validate_leaves(levels, ids)
     zuniq = _zuniq(levels, ids)
     order = np.argsort(zuniq)
@@ -378,6 +652,12 @@ def build_leaf_set(
 
     # 2. water
     wet = np.asarray(wet_of(levels, ids), dtype="float64")
+    outside = np.zeros(len(ids), dtype=bool)
+    if study is not None:
+        outside = ~study.touching(levels, ids)
+        n_wall = int(outside.sum())
+        # the wall is blocked, whatever the water layer says
+        wet = np.where(outside, 0.0, wet)
     water = wet > 0.0
     contacts = None
     if polygons is not None:
@@ -478,6 +758,22 @@ def build_leaf_set(
         "min_level": min_level,
         "max_level": max_level,
         "region": None if region is None else [float(v) for v in region],
+        "study_area": (
+            None
+            if study is None
+            else {
+                "wkt": study.wkt,
+                "cover_level": study.cover_level,
+                "wall": (
+                    "leaves that do not touch the polygon are blocked (mask False); "
+                    "they are one ring: the edge and vertex neighbours of the "
+                    "leaves that touch it, at the level of the leaf they touch "
+                    "(balance may split them); depth outside the polygon is neither "
+                    "water nor data and never splits a leaf; no wall with drop_land"
+                ),
+                "n_wall_leaves": n_wall,
+            }
+        ),
         "n_region_cells": int(start.size),
         "depth": (
             None

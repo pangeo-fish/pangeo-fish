@@ -46,6 +46,29 @@ leaves = read_leaf_set(storage.open_healpix_zarr("grid.zarr"))
 3. `force=(cells, cell_level, level)`, `split=rule` and `coast_level` refine further (for example along a river).
 4. The set is balanced 2:1, so that it is valid for the movement operator.
 
+## A polygon as the study area
+
+`study_area=` takes the study area as a polygon instead of a box: a shapely `Polygon` or `MultiPolygon` (holes are honoured), a GeoJSON mapping or the path of a GeoJSON file (a `FeatureCollection` is merged). Give exactly one of `region`, `region_cells` and `study_area`; the box path is unchanged.
+
+```python
+grid = build_leaf_set(
+    study_area="shad_domain.geojson",
+    min_level=11,
+    max_level=15,
+    depth=depth,
+    penalty=15.0,
+    polygons=water,
+)
+```
+
+- **Start.** The cells of `min_level` that touch the polygon (`healpix_geo.nested.polygon_coverage`, at `max_level`, WGS84; the cells wholly inside a hole are taken out).
+- **Inside only.** The depth cost, the water share and the depth statistics use the source cells whose centre is inside the polygon: depth outside never splits a leaf and is neither water nor data. Leaves that do not touch the polygon are dropped (the optimal tree may have made them as children).
+- **Wall.** One ring of blocked leaves (`mask` False, `wet_fraction` 1) is added around the leaves that touch the polygon: every edge or vertex neighbour of such a leaf that no leaf covers yet, at the level of that leaf; a neighbour that holds finer leaves is split until its parts are free. The 2:1 balance is then applied, and balance parts of the wall that no longer touch a leaf of the polygon are removed, so the wall stays one leaf thick. The movement operator reads the wall as land: it cannot leak out of the area. Land leaves inside the polygon stay as blocked leaves between rivers (`drop_land` as before; with `drop_land=True` the wall goes with the other land leaves).
+- **Edge.** The polygon is planar in lon/lat (shapely tests the source cells), the cover geodesic on the ellipsoid. A leaf that straddles the edge is kept whole, so a leaf may extend past the polygon by up to its size: choose `min_level` accordingly, or add `polygons=` for the true water edge. Polygons across the antimeridian are not supported.
+- **Record.** The attribute `leaf_grid` holds `study_area` with the polygon as WKT, the cover level, the wall rule and `n_wall_leaves`.
+
+On the Scheldt shad domain (levels 11 to 15, `penalty=15`, GEBCO 2024, `drop_land=False`) the box gives 43,212 leaves and the polygon 24,350 (of which 553 are wall leaves); the water area is the same to 0.1 km² (the Scheldt and North Sea polygons, `keep_component_at` the release).
+
 ## The result
 
 A dataset on `cells`, with `zuniq` ascending (`ellipsoid="WGS84"`) and:
