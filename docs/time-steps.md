@@ -24,12 +24,12 @@ The run records `hmm_time_step` (ISO 8601 duration, or `"irregular"`), `time_lab
 
 The suffix of a dataset id (`P1D-m`) gives the averaging period and type, not where the label sits in it. The product manuals (GLORYS12 and IBI reanalysis PUMs) describe midnight-to-midnight daily means centred at noon: a service can serve them labelled 00:00 or 12:00. So `auto` only knows the datasets whose served labels were **checked against the actual coordinates** (`copernicusmarine.open_dataset`, 2026-12-04; the datasets carry no `time_bnds` and no time `cell_methods`):
 
-| Dataset id | `time_label` | Checked |
-| --- | --- | --- |
-| `cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m` | `start` | daily mean served at 00:00 |
-| `cmems_mod_glo_phy_my_0.083deg_P1D-m` | `start` | daily mean served at 00:00 |
-| `cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i` | `center` | hourly instants on the hour (window centred on the instant) |
-| `cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i` | `center` | 6-hourly instants on the hour (window centred on the instant) |
+| Dataset id                                      | `time_label` | Checked                                                       |
+| ----------------------------------------------- | ------------ | ------------------------------------------------------------- |
+| `cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m`      | `start`      | daily mean served at 00:00                                    |
+| `cmems_mod_glo_phy_my_0.083deg_P1D-m`           | `start`      | daily mean served at 00:00                                    |
+| `cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i`    | `center`     | hourly instants on the hour (window centred on the instant)   |
+| `cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i` | `center`     | 6-hourly instants on the hour (window centred on the instant) |
 
 Any other dataset (the IBI analysis/forecast hourly means, whose PUM describes half-hour-centred hourly means and 25-hour daily fields; the global analysis daily means; another access path) needs an explicit `time_label`. A noon-labelled daily mean needs `time_label="center"`: it gives the same windows `[D, D+1)` as the midnight-labelled one with `"start"`.
 

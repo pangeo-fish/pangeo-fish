@@ -1542,7 +1542,9 @@ def compute_diff(
     )
     if hmm_time_step is not None:
         # no empty steps before the first and after the last record of the tag
-        steps = clip_steps(steps, tag_log["time"].min().values, tag_log["time"].max().values)
+        steps = clip_steps(
+            steps, tag_log["time"].min().values, tag_log["time"].max().values
+        )
     reshaped_tag = reshape_by_steps(tag_log, steps).chunk({"time": chunk_time})
     reference_model = model_on_steps(reference_model, steps).chunk({"time": chunk_time})
     if relative_depth_threshold:

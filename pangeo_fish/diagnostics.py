@@ -306,10 +306,12 @@ def diagnose_depth_vs_bathymetry(
     else:
         time = xr.DataArray(np.asarray(time), dims="time", name="time")
         time = time.assign_coords(time=time)
-    base = bathymetry if "time" in bathymetry.dims else xr.Dataset(coords={"time": time.values})
-    steps = resolve_steps(
-        base, steps=steps, time_bnds=time_bnds, time_label=time_label
+    base = (
+        bathymetry
+        if "time" in bathymetry.dims
+        else xr.Dataset(coords={"time": time.values})
     )
+    steps = resolve_steps(base, steps=steps, time_bnds=time_bnds, time_label=time_label)
     max_depth = _tag_max_depth(tag_log, steps).compute()
     threshold = relative_depth_threshold * max_depth
 
