@@ -53,7 +53,7 @@ def uniform_ds(n=12, level=4):
     )
 
 
-def check_minimal(states, density, region, mass):
+def check_density_prefix(states, density, region, mass):
     for t in range(states.shape[0]):
         member = np.where(region[t])[0]
         assert states[t, member].sum() >= mass - 1e-12
@@ -67,13 +67,13 @@ def check_minimal(states, density, region, mass):
 
 
 @pytest.mark.parametrize("mass", [0.5, 0.8, 0.95, 1.0])
-def test_mixed_region_is_minimal(mass):
+def test_mixed_region_reaches_mass_in_density_order(mass):
     ds, _ = mixed_ds()
     area = cr.cell_areas_km2(ds)
     assert area.shape == (7,) and area.max() / area.min() == pytest.approx(4, rel=0.05)
     out = cr.credible_region(ds["states"], mass=mass, area=area)
     s = ds["states"].values
-    check_minimal(s, s / area, out["region"].values, mass)
+    check_density_prefix(s, s / area, out["region"].values, mass)
     assert (out["mass"].values >= mass - 1e-12).all()
     assert (out["n_cells"].values == out["region"].values.sum(axis=1)).all()
     np.testing.assert_allclose(
@@ -107,7 +107,7 @@ def test_uniform_grid_orders_by_probability():
     ds = uniform_ds()
     out = cr.credible_region(ds["states"], mass=0.7)
     s = ds["states"].values
-    check_minimal(s, s, out["region"].values, 0.7)
+    check_density_prefix(s, s, out["region"].values, 0.7)
     area = cr.cell_areas_km2(ds)
     assert isinstance(area, float) and area > 0
     same = cr.credible_region(ds["states"], mass=0.7, area=area)
@@ -181,8 +181,9 @@ def test_label_groups_merge_consecutive_days_at_one_point():
         "06/04-06/05",
         "06/06",
     ]
-    # every other day: neighbours in the shown days
+    # Intervening positions agree in the first case and break the run in the second.
     assert cr._label_groups(lon, lat, [0, 2, 4]) == [[0, 2], [4]]
+    assert cr._label_groups(lon, lat, [0, 2, 5]) == [[0, 2], [5]]
 
 
 def track_cells(ds, cells):
@@ -304,3 +305,72 @@ def test_colours_follow_dates():
     assert zoom[4] == pytest.approx(to_rgba(cr.NAVY))
     assert zoom[9] == pytest.approx(to_rgba(cr.ORANGE))
     assert overview[0] == pytest.approx(to_rgba(cr.LIGHT_BLUE))
+
+
+def test_table_keeps_missing_track_dates():
+    ds = uniform_ds(n=1)
+    region = cr.credible_region(ds["states"])
+    lon, lat = cr._Grid(ds).centres()
+    frame = pd.DataFrame({"longitude": lon, "latitude": lat}, index=TIMES[1:2])
+    table = cr.credible_region_table(ds, region, frame)
+    assert table["longitude"].notna().tolist() == [
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert table["track_in_region"].tolist() == [
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+
+
+def test_track_map_keeps_hole_in_credible_region():
+    import matplotlib.pyplot as plt
+    from shapely.geometry import LinearRing
+
+    level = 8
+    cell = healpix_geo.nested.lonlat_to_healpix(3, 50, level, ellipsoid="WGS84")
+    neighbours = healpix_geo.nested.neighbours(cell, level)[0].astype("uint64")
+    ds = xr.Dataset(
+        coords={
+            "time": TIMES[:1],
+            "cell_ids": (
+                "cells",
+                np.concatenate([cell, neighbours]),
+                {"level": level, "indexing_scheme": "nested", "ellipsoid": "WGS84"},
+            ),
+        }
+    )
+    mask = np.array([[False] + [True] * 8])
+    track = healpix_geo.nested.healpix_to_lonlat(cell, level, ellipsoid="WGS84")
+    fig = cr.plot_credible_track(ds, mask, track)
+    try:
+        (patch,) = fig.axes[0].patches
+        exterior, interior = patch.get_path().to_polygons()
+        assert LinearRing(exterior).is_ccw
+        assert not LinearRing(interior).is_ccw
+    finally:
+        plt.close(fig)
+
+
+def test_credible_sheet_includes_track_outside_region():
+    import matplotlib.pyplot as plt
+
+    ds = uniform_ds(n=1)
+    region = cr.credible_region(ds["states"])
+    lon, lat = cr._Grid(ds).centres()
+    track = (np.full(len(TIMES), lon.item() + 10), np.full(len(TIMES), lat.item() + 5))
+    fig = cr.plot_credible_sheet(ds, region, track)
+    try:
+        for index, ax in enumerate(fig.axes[: len(TIMES)]):
+            assert ax.get_xlim()[0] < track[0][index] < ax.get_xlim()[1]
+            assert ax.get_ylim()[0] < track[1][index] < ax.get_ylim()[1]
+    finally:
+        plt.close(fig)

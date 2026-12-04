@@ -1,6 +1,6 @@
 """Credible regions of the daily position and their maps.
 
-The region of a day is the smallest-area set of cells (or leaves) that holds a share
+The region of a day is the set of highest-density cells (or leaves) that holds a share
 ``mass`` (default 95 %) of the probability: a highest posterior density (HPD) region.
 :py:func:`credible_region` computes it on any grid (one level, or the mixed-level
 leaves of a ``zuniq`` grid); :py:func:`plot_credible_track` draws the decoded track
@@ -210,14 +210,12 @@ def cell_areas_km2(ds, *, water=True):
 
 
 def credible_region(states, *, mass=0.95, area=None, dim="cells"):
-    """Smallest-area region that holds a share ``mass`` of the probability, per time step.
+    """Highest-posterior-density region reaching probability ``mass`` at each step.
 
-    For each time step the cells are taken in decreasing order of their probability
-    **per unit area** (``states / area``) and their probability is added until it
-    reaches ``mass``. This is the highest posterior density region: the region of
-    least area with that probability. On a mixed-level grid it is not the region
-    of the cells with the largest probability: a large leaf holds more mass than a
-    small one only because it is large.
+    The cells are ranked by probability **per unit area** (``states / area``) and
+    included in that order until their cumulative probability reaches ``mass``.
+    The final cell is included whole. With unequal cell areas, minimising total
+    area over arbitrary subsets of whole cells is a different optimisation problem.
 
     Parameters
     ----------
@@ -317,7 +315,7 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
     elif area_arr is not None:
         out["area_km2"] = (tdim, region.sum(axis=1) * float(area_arr[0]))
     out["region"].attrs = {
-        "long_name": f"smallest-area region holding {mass:.0%} of the probability"
+        "long_name": f"highest-density region holding at least {mass:.0%} of the probability"
     }
     out.attrs["requested_mass"] = float(mass)
     return out.assign_coords(
@@ -384,7 +382,7 @@ def _track_positions(ds, grid, track):
         df = df[~df.index.duplicated()]
         if df.index.tz is not None:
             df = df.tz_convert(None)
-        df = df.reindex(times, method="nearest")
+        df = df.reindex(times)
         lon = df[cx].to_numpy(dtype="float64")
         lat = df[cy].to_numpy(dtype="float64")
         return lon, lat, grid.locate(lon, lat)
@@ -397,19 +395,18 @@ def _track_positions(ds, grid, track):
 def _label_groups(lon, lat, shown, decimals=2):
     """Group the shown days into runs of consecutive days at the same point.
 
-    ``shown`` is a sorted list of time positions. Two shown days are in one group
-    when they are neighbours in ``shown`` and their positions agree to ``decimals``
-    decimal places (a fish that stays on one cell).
+    Positions must agree to ``decimals`` decimal places on all intervening days,
+    including days without a label. Missing positions break a group.
     """
+    positions = np.round(np.column_stack([lon, lat]), decimals=decimals)
     groups = []
-    last = None
     for t in shown:
-        key = (round(float(lon[t]), decimals), round(float(lat[t]), decimals))
-        if groups and key == last:
+        if not np.isfinite(positions[t]).all():
+            continue
+        if groups and np.all(positions[groups[-1][-1] : t + 1] == positions[t]):
             groups[-1].append(t)
         else:
             groups.append([t])
-        last = key
     return groups
 
 
@@ -635,6 +632,8 @@ def plot_credible_track(
         ``viterbi_track`` of a run), a ``(lon, lat)`` pair of arrays, or a dataset, data
         frame or ``movingpandas`` trajectory with ``longitude`` and ``latitude`` on ``time``
         (the tracks of :py:func:`pangeo_fish.runstore.read_tracks`).
+        Dated tracks are aligned to the grid by exact time, with missing positions
+        left empty.
     every : int, default: 10
         One label and one region every ``every`` days of the period shown.
     start, end : timestamp-like or int, optional
@@ -656,8 +655,11 @@ def plot_credible_track(
     """
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
+    from matplotlib.patches import PathPatch
+    from matplotlib.path import Path
     from matplotlib.patheffects import withStroke
     from shapely.geometry import Polygon
+    from shapely.geometry.polygon import orient
     from shapely.ops import unary_union
 
     grid, mask, lon, lat, _ = _check_inputs(ds, region, track)
@@ -714,15 +716,20 @@ def plot_credible_track(
     alpha = max(0.08, min(0.22, 4 / len(shapes))) if shapes else 0.22
     for t, shape in shapes.items():  # regions first, under the line
         for part in getattr(shape, "geoms", [shape]):
-            px, py = part.exterior.xy
-            ax.fill(
-                px,
-                py,
-                facecolor=colour[t],
-                alpha=alpha,
-                edgecolor=colour[t],
-                linewidth=1.2 if alpha > 0.15 else 0.7,
-                zorder=2,
+            part = orient(part)
+            rings = [part.exterior, *part.interiors]
+            path = Path.make_compound_path(
+                *(Path(np.asarray(ring.coords), closed=True) for ring in rings)
+            )
+            ax.add_patch(
+                PathPatch(
+                    path,
+                    facecolor=colour[t],
+                    alpha=alpha,
+                    edgecolor=colour[t],
+                    linewidth=1.2 if alpha > 0.15 else 0.7,
+                    zorder=2,
+                )
             )
     pts = np.column_stack([lon, lat])
     if last > first:
@@ -862,8 +869,10 @@ def plot_credible_sheet(
         raise ValueError("the regions are empty")
     polys = dict(zip(keep, grid.vertices(keep)))
     allv = np.concatenate([polys[i] for i in keep])
-    x0, x1 = allv[:, 0].min() - 0.25, allv[:, 0].max() + 0.25
-    y0, y1 = allv[:, 1].min() - 0.25, allv[:, 1].max() + 0.25
+    points = np.column_stack([lon[days], lat[days]])
+    extent = np.concatenate([allv, points[np.isfinite(points).all(axis=1)]])
+    x0, y0 = extent.min(axis=0) - 0.25
+    x1, y1 = extent.max(axis=0) + 0.25
     nrow = int(np.ceil(len(days) / ncol))
     fig, axes = plt.subplots(
         nrow, ncol, figsize=(ncol * 2.9, nrow * 2.0), dpi=dpi, squeeze=False

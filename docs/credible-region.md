@@ -1,10 +1,10 @@
 # Credible region of the daily position
 
-`credible_region` gives, for each time step, the smallest area that holds 95 % of the probability of the position (a highest posterior density region). Two maps show it with the decoded track.
+`credible_region` gives, for each time step, a highest posterior density (HPD) region that holds at least 95 % of the probability of the position. Two maps show it with the decoded track.
 
 ## Which cells
 
-The cells (leaves) are taken in decreasing order of probability **per unit area** and their probability is added until it reaches `mass` (default 0.95). The result is the region of least area with that probability. It is not the set of cells with the largest probability: on a mixed-level grid a large leaf holds more probability than a small one only because it is large. On a one-level grid all cells have the same area and the order is the order of the probabilities.
+The cells (leaves) are taken in decreasing order of probability **per unit area** and their probability is added until it reaches `mass` (default 0.95). The final cell is included whole. With unequal cell areas, an arbitrary subset of whole cells can sometimes reach the same probability with a smaller total area. When all cell areas are equal, the density order is the order of the probabilities.
 
 The area is the **water area of the cell** (`cell_areas_km2(ds)`: `healpix_analyse.leaf_area` on the ellipsoid of the grid, multiplied by `wet_fraction` when the dataset has it), so the cells are ordered by probability per km2 of water and a leaf that is partly land is not favoured (maintainer's choice, 2026-12-04). `states_density` (`compute_states`) divides by the whole leaf area today, so on partly-land leaves the order can differ from that of `states_density`; `cell_areas_km2(ds, water=False)` gives the whole area.
 
