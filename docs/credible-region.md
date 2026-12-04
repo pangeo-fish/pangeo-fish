@@ -11,10 +11,12 @@ The area is the **water area of the cell** (`cell_areas_km2(ds)`: `healpix_analy
 ```python
 from pangeo_fish import helpers
 
-ds = ...  # one grid on "cells" (coordinate zuniq, or cell_ids with level/indexing_scheme/ellipsoid), with "states" and "time"
+ds = (
+    ...
+)  # one grid on "cells" (coordinate zuniq, or cell_ids with level/indexing_scheme/ellipsoid), with "states" and "time"
 area = helpers.cell_areas_km2(ds)
 region = helpers.credible_region(ds["states"], mass=0.95, area=area)
-region["n_cells"], region["area_km2"], region["mass"]   # per time step
+region["n_cells"], region["area_km2"], region["mass"]  # per time step
 ```
 
 `region["region"]` is a boolean `(time, cells)` array. `region["mass"]` is the probability reached, at least `mass`.
@@ -22,14 +24,19 @@ region["n_cells"], region["area_km2"], region["mass"]   # per time step
 ## Maps
 
 ```python
-track = ds["viterbi_track"]  # one cell per time step; or (lon, lat), or a table / trajectory with longitude and latitude on time
+track = ds[
+    "viterbi_track"
+]  # one cell per time step; or (lon, lat), or a table / trajectory with longitude and latitude on time
 kw = dict(release=(lon0, lat0), recapture=(lon1, lat1))
 
-fig = helpers.plot_credible_track(ds, region, track, every=10, **kw)                    # overview
-fig = helpers.plot_credible_track(ds, region, track, every=2, start="2020-06-20",       # zoom
-                                  **kw)
-fig = helpers.plot_credible_sheet(ds, region, track, **kw)                              # one panel per day
-table = helpers.credible_region_table(ds, region, track)  # n_cells, area, mass, track point, track_in_region
+fig = helpers.plot_credible_track(ds, region, track, every=10, **kw)  # overview
+fig = helpers.plot_credible_track(
+    ds, region, track, every=2, start="2020-06-20", **kw  # zoom
+)
+fig = helpers.plot_credible_sheet(ds, region, track, **kw)  # one panel per day
+table = helpers.credible_region_table(
+    ds, region, track
+)  # n_cells, area, mass, track point, track_in_region
 ```
 
 - Navy, pink, orange run over the period of the zoom. For an overview that uses the same colour for the same date, pass `colour_from=` the first day of the zoom: the earlier days go from light blue to navy.
