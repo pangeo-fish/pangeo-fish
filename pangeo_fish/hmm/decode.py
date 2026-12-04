@@ -18,17 +18,23 @@ logger = logging.getLogger(__name__)
 
 def mean_track(X, coords=["latitude", "longitude"]):
     probabilities = X["states"]
-    dims = list(set(itertools.chain.from_iterable(probabilities[name].dims for name in coords)))
+    dims = list(
+        set(itertools.chain.from_iterable(probabilities[name].dims for name in coords))
+    )
     grid = probabilities.reset_coords(coords).get(coords)
     return grid.weighted(probabilities).mean(dim=dims)
 
 
 def modal_track(X, coords=["latitude", "longitude"]):
     probabilities = X["states"].drop_vars("cell_ids")
-    dims = list(set(itertools.chain.from_iterable(probabilities[name].dims for name in coords)))
+    dims = list(
+        set(itertools.chain.from_iterable(probabilities[name].dims for name in coords))
+    )
     (indices,) = dask.compute(probabilities.argmax(dim=dims))
 
-    return xr.Dataset({name: probabilities[name][indices] for name in coords}).reset_coords(coords)
+    return xr.Dataset(
+        {name: probabilities[name][indices] for name in coords}
+    ).reset_coords(coords)
 
 
 @numba.njit
@@ -70,7 +76,9 @@ def kernel_state_metric(previous_state_metric, previous_positions, pdf, kernel):
             (ax, ay), (kx, ky) = kernel_overlap((x, y), pdf.shape, kernel.shape)
 
             # current branch metric
-            branch_metric = pdf[ax[0] : ax[1], ay[0] : ay[1]] + kernel[kx[0] : kx[1], ky[0] : ky[1]]
+            branch_metric = (
+                pdf[ax[0] : ax[1], ay[0] : ay[1]] + kernel[kx[0] : kx[1], ky[0] : ky[1]]
+            )
 
             # current state metric
             new_state_metric = branch_metric + previous_state_metric[x, y]
@@ -80,7 +88,9 @@ def kernel_state_metric(previous_state_metric, previous_positions, pdf, kernel):
 
             mask = new_state_metric > region
 
-            state_metric[ax[0] : ax[1], ay[0] : ay[1]] = np.where(mask, new_state_metric, region)
+            state_metric[ax[0] : ax[1], ay[0] : ay[1]] = np.where(
+                mask, new_state_metric, region
+            )
             positions[ax[0] : ax[1], ay[0] : ay[1]] = np.where(
                 mask, x * ny + y, positions[ax[0] : ax[1], ay[0] : ay[1]]
             )
@@ -107,7 +117,9 @@ def viterbi(emission, sigma):
         TODO: translate this to label space without computing
     """
 
-    def apply_kernel_state_metric(pdf, previous_state_metric, previous_branches, kernel):
+    def apply_kernel_state_metric(
+        pdf, previous_state_metric, previous_branches, kernel
+    ):
         if isinstance(pdf, da.Array):
             return da.apply_gufunc(
                 kernel_state_metric,
@@ -119,7 +131,9 @@ def viterbi(emission, sigma):
                 output_dtypes=[float, int],
             )
         else:
-            return kernel_state_metric(previous_state_metric, previous_branches, pdf, kernel)
+            return kernel_state_metric(
+                previous_state_metric, previous_branches, pdf, kernel
+            )
 
     def decode_most_probable_track(pdf, sigma, ocean_mask):
         kernel = gaussian_kernel(np.full(shape=(2,), fill_value=sigma))
@@ -213,9 +227,15 @@ def _propagate_timestep(M, kernel, emission, Tprevx, Tprevy):
 
             update = Msub > Mupdate
 
-            Mtemp[mminlat : mmaxlat + 1, mminlong : mmaxlong + 1] = np.where(update, Msub, Mupdate)
-            Ttempx[mminlat : mmaxlat + 1, mminlong : mmaxlong + 1] = np.where(update, x, Txupdate)
-            Ttempy[mminlat : mmaxlat + 1, mminlong : mmaxlong + 1] = np.where(update, y, Tyupdate)
+            Mtemp[mminlat : mmaxlat + 1, mminlong : mmaxlong + 1] = np.where(
+                update, Msub, Mupdate
+            )
+            Ttempx[mminlat : mmaxlat + 1, mminlong : mmaxlong + 1] = np.where(
+                update, x, Txupdate
+            )
+            Ttempy[mminlat : mmaxlat + 1, mminlong : mmaxlong + 1] = np.where(
+                update, y, Tyupdate
+            )
 
     return Mtemp, Ttempx, Ttempy
 
@@ -291,7 +311,9 @@ def viterbi2(emission, sigma):
         dask="allowed",
     )
 
-    return emission[["time", "latitude", "longitude"]].isel(x=x, y=y).drop_vars("cell_ids")
+    return (
+        emission[["time", "latitude", "longitude"]].isel(x=x, y=y).drop_vars("cell_ids")
+    )
 
 
 ### Healpix viterbi try ###
@@ -333,7 +355,9 @@ def _geodesic_distances(cell_ids, disk, level, ellipsoid="WGS84"):
 def _smallest_step_m(cell_ids, level, ellipsoid):
     """The smallest geodesic distance (m) between a cell centre and a neighbour."""
     ring = np.asarray(
-        hgn.kth_neighbourhood(np.asarray(cell_ids, dtype=np.uint64), level, 1, num_threads=0),
+        hgn.kth_neighbourhood(
+            np.asarray(cell_ids, dtype=np.uint64), level, 1, num_threads=0
+        ),
         dtype=np.int64,
     )
     d = _geodesic_distances(cell_ids, ring, level, ellipsoid)
@@ -505,6 +529,50 @@ def _grid_ellipsoid(emission):
     return resolve_ellipsoid(ellipsoid, stacklevel=3)
 
 
+def _log_probability(values, what, out=None, rtol=1e-12):
+    """Log of probabilities: NaN is zero, round-off negatives are zero, no warning.
+
+    NaN counts as zero (land cells are NaN in the emissions). A value in
+    ``[-tol, 0)``, with ``tol = rtol * max(|values|)`` of the array, is round-off
+    (of a convolution, say) and counts as zero. Its log is ``-inf``, without
+    warning.
+
+    Parameters
+    ----------
+    values : array-like
+        The probabilities.
+    what : str
+        Name of the array, for the error message.
+    out : numpy.ndarray of float64, optional
+        Array of the shape of ``values`` that receives the result (it may be a view).
+        Without it, a new array.
+    rtol : float, default 1e-12
+        Relative tolerance of the round-off.
+
+    Raises
+    ------
+    ValueError
+        If a value is infinite or below ``-tol``.
+    """
+    v = np.array(values, dtype=np.float64) if out is None else out
+    if out is not None:
+        np.copyto(v, values)
+    if v.size == 0:
+        return v
+    np.nan_to_num(v, copy=False, nan=0.0, posinf=np.inf, neginf=-np.inf)
+    high, low = v.max(), v.min()
+    if np.isinf(high) or np.isinf(low):
+        raise ValueError(f"{what} has infinite values")
+    if low < -rtol * max(high, -low):
+        raise ValueError(
+            f"{what} has negative values (minimum {low:g}): probabilities are >= 0"
+        )
+    np.maximum(v, 0.0, out=v)
+    with np.errstate(divide="ignore"):
+        np.log(v, out=v)
+    return v
+
+
 def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     """
     Viterbi decoding on a HEALPix grid, with a sigma that may change per time step.
@@ -533,15 +601,24 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     xarray.Dataset
         Most probable track, with 'cell_ids', 'longitude' and 'latitude' on time.
 
+    Raises
+    ------
+    ValueError
+        If ``initial`` or ``pdf[1:]`` has an infinite value or a negative one beyond
+        round-off (see Notes), or if every path has zero probability.
+
     Notes
     -----
     Same convention as the forward filter (:py:func:`pangeo_fish.hmm.filter.forward`)
     and as :py:func:`viterbi_mixed_healpix`: step 0 is ``initial`` as given. It is
-    neither multiplied by ``pdf[0]`` nor masked by ``mask``; ``mask`` applies from
-    step 1 on (the filter masks what it predicts). NaN counts as zero. Values in
-    ``[-tol, 0)`` with ``tol = 1e-12 * max(|finite values|)`` of the array
-    (convolution round-off) count as zero, so their log is ``-inf`` without NaN or
-    warning; a value below ``-tol`` raises ``ValueError`` naming the array.
+    neither multiplied by ``pdf[0]`` (which is not used) nor masked by ``mask``;
+    ``mask`` applies from step 1 on (the filter masks what it predicts). NaN in
+    ``mask`` counts as not water.
+
+    NaN in ``initial`` and ``pdf`` counts as zero. A value in ``[-tol, 0)`` with
+    ``tol = 1e-12 * max(|values|)`` of the array (convolution round-off) counts as
+    zero, so its log is ``-inf`` without warning; a value below ``-tol`` raises
+    ``ValueError`` naming the array.
     """
     if ellipsoid is None:
         ellipsoid = _grid_ellipsoid(emission)
@@ -553,30 +630,18 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
 
     pdf = emission["pdf"].transpose("time", "cells").values
     initial = emission["initial"].transpose("cells").values
-    ocean = np.asarray(emission["mask"].transpose("cells").values, dtype=bool)
+    # as in the filter: NaN is not water
+    ocean = np.nan_to_num(emission["mask"].transpose("cells").values, nan=0) > 0
     predictor_index = np.asarray(emission["predictor_index"].values, dtype=int)
 
     T, n = pdf.shape
     sig_idx = _transition_sigma_indices(predictor_index, len(sigmas))
 
-    # emissions in log space; the first step uses the initial distribution.
-    # NaN (land) counts as zero; round-off negatives within 1e-12 of the largest
-    # value count as zero; anything more negative is an error.
-    def _log_clipped(values, what, rtol=1e-12):
-        values = np.nan_to_num(np.asarray(values, dtype=np.float64), nan=0.0)
-        finite = values[np.isfinite(values)]
-        tol = rtol * (np.abs(finite).max() if finite.size else 0.0)
-        low = values.min() if values.size else 0.0
-        if low < -tol:
-            raise ValueError(
-                f"{what} has negative values (minimum {low:g}): probabilities are >= 0"
-            )
-        values = np.clip(values, 0.0, None)
-        with np.errstate(divide="ignore"):
-            return np.log(values)
-
-    logE = _log_clipped(pdf, "pdf")
-    logE[0] = _log_clipped(initial, "initial")
+    # emissions in log space; the first step uses the initial distribution
+    # (pdf[0] is not used, so it is not checked)
+    logE = np.empty(pdf.shape, dtype=np.float64)
+    _log_probability(pdf[1:], "pdf", out=logE[1:])
+    _log_probability(initial, "initial", out=logE[0])
     # sigmas arrondis pour éviter les doublons dus au flottant
     sigmas_r = np.array([float(f"{s:.10g}") for s in sigmas])
 
@@ -592,7 +657,7 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
     rows = np.arange(n)
     # float64 like the work buffers: np.take(..., out=buf) refuses to cast
     # step 0 is the initial distribution as given, not masked (as in the filter)
-    M = logE[0].astype(np.float64, copy=False)
+    M = logE[0].copy()
     back = np.zeros((T, n), dtype=np.int32)
 
     bufs = [np.empty(nb.shape, dtype=np.float64) for nb in neighbors]
@@ -708,8 +773,10 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     predictor built and no new build happens. The back-pointers take the smallest
     unsigned integer type that holds a leaf position (``numpy.min_scalar_type``:
     2 bytes for fewer than 65536 leaves), for ``(T - 1) * n_leaves`` entries.
-    A negative ``pdf`` or ``initial`` raises ``ValueError``; NaN counts as zero,
-    as in :py:func:`viterbi_healpix`. The first step is not masked by ``mask``, as
+    NaN counts as zero and round-off negatives count as zero, with the same rule as
+    :py:func:`viterbi_healpix` (``tol = 1e-12 * max(|values|)``, here of ``initial``
+    and of each step of ``pdf``); a value below ``-tol`` raises ``ValueError``. NaN
+    in ``mask`` counts as not water. The first step is not masked by ``mask``, as
     in the forward filter, only the blocked leaves are excluded from it.
     """
     from pangeo_fish.mixed import check_same_leaves
@@ -726,7 +793,8 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     blocked = np.asarray(leaf_set.blocked, dtype=bool)
     ocean = ~blocked
     if "mask" in emission:
-        ocean = ocean & np.asarray(emission["mask"].transpose("cells").values, bool)
+        mask_values = emission["mask"].transpose("cells").values
+        ocean = ocean & (np.nan_to_num(mask_values, nan=0) > 0)
 
     if "predictor_index" in emission:
         predictor_index = np.asarray(emission["predictor_index"].values, dtype=int)
@@ -750,11 +818,7 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
         transitions.append((operator.row_offsets, operator.column_indices, log_weights))
 
     def log_of(values, what):
-        values = np.nan_to_num(np.asarray(values, dtype=np.float64), nan=0.0)
-        if (values < 0).any():
-            raise ValueError(f"{what} has negative values: probabilities are >= 0")
-        with np.errstate(divide="ignore"):
-            return np.log(values)
+        return _log_probability(values, what)
 
     # the first step uses the initial distribution; as in the forward filter it is
     # not masked by ``mask`` (the filter masks what it predicts), only blocked

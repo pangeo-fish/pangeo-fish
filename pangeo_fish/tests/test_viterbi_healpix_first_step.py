@@ -70,26 +70,83 @@ def test_round_off_negatives_give_neither_nan_nor_warning():
     initial = np.zeros(n)
     initial[7] = 1
     mask = np.ones(n, dtype=bool)
-    reference = viterbi_healpix(make_emission(pdf.copy(), initial, mask), [SIGMA])
 
     pdf_noisy = pdf.copy()
     pdf_noisy[1:, ::3] = np.where(pdf_noisy[1:, ::3] < 0.15, -1e-17, pdf[1:, ::3])
     pdf_noisy[2, 0] = -1e-17
     initial_noisy = initial.copy()
     initial_noisy[::2] = np.where(initial[::2] == 0, -1e-17, initial[::2])
-    pdf_noisy[2, 0] = -1e-17
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         actual = viterbi_healpix(make_emission(pdf_noisy, initial_noisy, mask), [SIGMA])
     assert np.isfinite(actual.longitude).all()
     assert actual.cell_ids.values[0] == CELLS[7]
-    # same path wherever the noisy values were not the best ones
+    # the same path as with the round-off set to zero
     expected = viterbi_healpix(
-        make_emission(np.clip(pdf_noisy, 0, None), np.clip(initial_noisy, 0, None), mask),
+        make_emission(
+            np.clip(pdf_noisy, 0, None), np.clip(initial_noisy, 0, None), mask
+        ),
         [SIGMA],
     )
     np.testing.assert_array_equal(actual.cell_ids, expected.cell_ids)
-    assert reference.cell_ids.values[0] == CELLS[7]
+
+
+def test_nan_is_zero_without_warning():
+    """Fails if NaN (land) in pdf / initial warns or changes the path."""
+    n = len(CELLS)
+    rng = np.random.default_rng(1)
+    pdf = rng.uniform(0.1, 1, (4, n))
+    pdf[:, :5] = np.nan
+    initial = np.full(n, np.nan)
+    initial[7] = 1
+    mask = np.ones(n, dtype=bool)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        actual = viterbi_healpix(make_emission(pdf, initial, mask), [SIGMA])
+    expected = viterbi_healpix(
+        make_emission(np.nan_to_num(pdf), np.nan_to_num(initial), mask), [SIGMA]
+    )
+    np.testing.assert_array_equal(actual.cell_ids, expected.cell_ids)
+    assert actual.cell_ids.values[0] == CELLS[7]
+    assert not np.isin(actual.cell_ids.values[1:], CELLS[:5]).any()
+
+
+def test_nan_in_mask_is_not_water():
+    """Fails if NaN in the mask counts as water."""
+    n = len(CELLS)
+    pdf = np.ones((3, n))
+    pdf[:, 3] = 100  # the favourite cell, but NaN in the mask
+    initial = np.zeros(n)
+    initial[7] = 1
+    mask = np.ones(n)
+    mask[3] = np.nan
+    path = viterbi_healpix(make_emission(pdf, initial, mask), [SIGMA])
+    assert not np.isin(CELLS[3], path.cell_ids.values[1:])
+
+
+def test_tolerance_boundary():
+    """Exactly -tol passes, slightly below raises (tol = 1e-12 * max)."""
+    n = len(CELLS)
+    initial = np.zeros(n)
+    initial[7] = 1
+    mask = np.ones(n, dtype=bool)
+    pdf = np.ones((3, n))  # the maximum is 1, so tol = 1e-12
+    pdf[1, 3] = -1e-12
+    viterbi_healpix(make_emission(pdf, initial, mask), [SIGMA])
+    pdf[1, 3] = -1.001e-12
+    with pytest.raises(ValueError, match="pdf has negative values"):
+        viterbi_healpix(make_emission(pdf, initial, mask), [SIGMA])
+
+
+def test_infinite_values_raise():
+    """Fails if an infinite probability is accepted."""
+    n = len(CELLS)
+    initial = np.zeros(n)
+    initial[7] = 1
+    pdf = np.ones((3, n))
+    pdf[2, 0] = np.inf
+    with pytest.raises(ValueError, match="pdf has infinite"):
+        viterbi_healpix(make_emission(pdf, initial, np.ones(n, dtype=bool)), [SIGMA])
 
 
 @pytest.mark.parametrize("name", ["pdf", "initial"])
