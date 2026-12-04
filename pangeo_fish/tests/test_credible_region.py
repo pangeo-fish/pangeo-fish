@@ -76,7 +76,9 @@ def test_mixed_region_is_minimal(mass):
     check_minimal(s, s / area, out["region"].values, mass)
     assert (out["mass"].values >= mass - 1e-12).all()
     assert (out["n_cells"].values == out["region"].values.sum(axis=1)).all()
-    np.testing.assert_allclose(out["area_km2"].values, (out["region"].values * area).sum(axis=1))
+    np.testing.assert_allclose(
+        out["area_km2"].values, (out["region"].values * area).sum(axis=1)
+    )
 
 
 def test_order_is_by_density_not_by_mass():
@@ -206,7 +208,9 @@ def test_table_counts_track_inside_region(grid):
     cells = np.asarray(cells)
     by_position = helpers.credible_region_table(ds, region, (clon[cells], clat[cells]))
     assert by_position["track_in_region"].tolist() == table["track_in_region"].tolist()
-    frame = pd.DataFrame({"longitude": clon[cells], "latitude": clat[cells]}, index=TIMES)
+    frame = pd.DataFrame(
+        {"longitude": clon[cells], "latitude": clat[cells]}, index=TIMES
+    )
     by_frame = cr.credible_region_table(ds, region, frame)
     assert by_frame["track_in_region"].sum() == 3
 
@@ -239,8 +243,12 @@ def test_plots_smoke(grid):
     kw = dict(release=(lon[0], lat[0]), recapture=(lon[-1], lat[-1]))
     figs = [
         helpers.plot_credible_track(ds, region, track, every=2, **kw),
-        helpers.plot_credible_track(ds, region, track, every=1, start="2020-06-03", end=5, **kw),
-        helpers.plot_credible_track(ds, region, track, every=3, colour_from="2020-06-04"),
+        helpers.plot_credible_track(
+            ds, region, track, every=1, start="2020-06-03", end=5, **kw
+        ),
+        helpers.plot_credible_track(
+            ds, region, track, every=3, colour_from="2020-06-04"
+        ),
         helpers.plot_credible_sheet(ds, region, track, ncol=3, **kw),
     ]
     assert all(len(f.axes) >= 1 for f in figs)
@@ -259,7 +267,12 @@ def test_coastline_argument_and_land_leaves():
     track = track_cells(ds, np.zeros(len(TIMES), dtype=int))
     lon, lat = cr._Grid(ds).centres()
     land = box(lon.min(), lat.min(), lon.mean(), lat.mean())
-    for coast in (None, land, [land, LineString([(0, 0), (1, 1)])], [np.array([[0, 0], [1, 1.0]])]):
+    for coast in (
+        None,
+        land,
+        [land, LineString([(0, 0), (1, 1)])],
+        [np.array([[0, 0], [1, 1.0]])],
+    ):
         fig = cr.plot_credible_track(ds, region, track, coastline=coast)
         plt.close(fig)
 
