@@ -1121,14 +1121,23 @@ def river_leaf_mask(grid, polygons, *, min_fraction=0.5, refine=4):
 
 
 def station_temperature_diff(
-    station_field, tag, *, time_label="auto", hmm_time_step=None
+    station_field,
+    tag,
+    *,
+    time_label="auto",
+    hmm_time_step=None,
+    steps=None,
+    time_bnds=None,
+    aggregate="median",
 ):
     """Tag temperature minus the station-based temperature, as the model difference.
 
-    ``compute_diff`` / ``diff_z`` give, per time step, the mean over the tag
+    ``compute_diff`` / ``diff_z`` give, per time step, the aggregate (``aggregate``, median by default) over the tag
     observations of that step of ``tag temperature - model temperature`` at the model
     level nearest the tag depth.  This does the same with the station field of
-    :func:`station_values_on_leaves` (a temperature on leaves, with ``time``): the
+    :func:`station_values_on_leaves` (a temperature on leaves, with ``time``; the
+    station field carries no label convention, so pass ``time_label`` (hourly values on
+    the hour: ``"center"``), ``time_bnds`` or the ``steps`` of the run): the
     observations are grouped as ``compute_diff`` does (the windows ``[start, end)`` of
     :func:`pangeo_fish.time_steps.hmm_time_steps`), and a step without observation is NaN.  A river gauge measures one
     temperature (near the surface): **the tag depth is ignored**, i.e. the river is
@@ -1149,6 +1158,17 @@ def station_temperature_diff(
         station value of the model window that contains a step is used for it, the
         tag records are those of the step.  Default None: the steps are the windows
         of ``station_field``.
+    steps : xarray.Dataset, optional
+        The HMM steps of the run (:func:`pangeo_fish.time_steps.hmm_time_steps`, or
+        the ``time_bnds`` coordinate of ``compute_diff``), used as they are, so that
+        the river and the sea use the very same windows, gaps and shortened windows
+        included.  Aligned with ``station_field`` (``ValueError`` otherwise).
+    time_bnds : array-like (n, 2), optional
+        Explicit windows ``[start, end)`` of the steps of ``station_field``.
+    aggregate : {"median", "mean"}, default: "median"
+        How the tag temperatures of a step are combined, as for
+        :func:`pangeo_fish.helpers.compute_diff` (the station value is one per step,
+        so this is the aggregate of the tag minus the station).
 
     Returns
     -------
@@ -1160,24 +1180,31 @@ def station_temperature_diff(
     step = station_field["time"].values
     if step.size < 2:
         raise ValueError("station_field needs at least two time steps")
-    from pangeo_fish.time_steps import hmm_time_steps, model_on_steps, reshape_by_steps
+    from pangeo_fish.diff import check_aggregate
+    from pangeo_fish.time_steps import model_on_steps, reshape_by_steps, resolve_steps
 
     # the windows of compute_diff: [start, end), from time_bnds or the label convention
-    steps = hmm_time_steps(
-        station_field, time_label=time_label, hmm_time_step=hmm_time_step
+    steps = resolve_steps(
+        station_field,
+        steps=steps,
+        time_bnds=time_bnds,
+        time_label=time_label,
+        hmm_time_step=hmm_time_step,
     )
     station_field = model_on_steps(station_field, steps)
     step = steps["time"].values
     temp = tag["temperature"].astype("float64")
     log = xr.Dataset({"temperature": temp.where(np.isfinite(temp))})
     reshaped = reshape_by_steps(log, steps)
-    tag_mean = reshaped["temperature"].mean("obs", skipna=True)
+    check_aggregate(aggregate)
+    tag_mean = getattr(reshaped["temperature"], aggregate)("obs", skipna=True)
     tag_mean = xr.DataArray(tag_mean.values, dims="time", coords={"time": step})
     out = (tag_mean - station_field.drop_vars("n_stations", errors="ignore")).rename(
         "diff"
     )
     return out.transpose(*station_field.dims).assign_attrs(
-        station_field.attrs | {"diff_convention": "tag minus station (as diff_z)"}
+        station_field.attrs
+        | {"diff_convention": "tag minus station (as diff_z)", "aggregate": aggregate}
     )
 
 

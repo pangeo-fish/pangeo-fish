@@ -12,7 +12,7 @@ import xarray as xr
 
 from pangeo_fish.distributions.healpix import _geodesic_distances
 from pangeo_fish.lengths import length_to_km
-from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
+from pangeo_fish.time_steps import reshape_by_steps, resolve_steps
 
 __all__ = [
     "check_event_position",
@@ -222,6 +222,8 @@ def diagnose_depth_vs_bathymetry(
     relative_depth_threshold: float = 1.0,
     warn: bool = True,
     time_label: str = "auto",
+    steps: xr.Dataset | None = None,
+    time_bnds=None,
 ) -> xr.Dataset:
     """Compare the depths reached by the tag with the model bathymetry.
 
@@ -272,6 +274,13 @@ def diagnose_depth_vs_bathymetry(
         The HMM steps in which the tag depth is maximised, as for
         :func:`pangeo_fish.helpers.compute_diff` (``time_bnds`` of ``bathymetry``
         when present).
+    steps : xarray.Dataset, optional
+        The HMM steps of the run (:func:`pangeo_fish.time_steps.hmm_time_steps` or
+        :func:`pangeo_fish.time_steps.steps_from_dataset`), used as they are: the
+        tag depth is maximised in the very windows of the temperature term. Must be
+        aligned with the time labels (``ValueError`` otherwise).
+    time_bnds : array-like (n, 2), optional
+        Explicit windows ``[start, end)`` of the time steps.
 
     Returns
     -------
@@ -297,10 +306,10 @@ def diagnose_depth_vs_bathymetry(
     else:
         time = xr.DataArray(np.asarray(time), dims="time", name="time")
         time = time.assign_coords(time=time)
-    if "time" in bathymetry.dims:
-        steps = hmm_time_steps(bathymetry, time_label=time_label)
-    else:
-        steps = hmm_time_steps(time.values, time_label=time_label)
+    base = bathymetry if "time" in bathymetry.dims else xr.Dataset(coords={"time": time.values})
+    steps = resolve_steps(
+        base, steps=steps, time_bnds=time_bnds, time_label=time_label
+    )
     max_depth = _tag_max_depth(tag_log, steps).compute()
     threshold = relative_depth_threshold * max_depth
 

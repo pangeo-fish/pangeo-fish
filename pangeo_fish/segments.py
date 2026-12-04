@@ -345,8 +345,16 @@ def step_intervals(time, time_bnds=None, step_label="start"):
 
 
 def _bounds_of(ds, time_bnds):
-    if time_bnds is None and ds is not None and "time_bnds" in ds.variables:
-        return ds["time_bnds"].transpose("time", ...).values
+    if time_bnds is None and ds is not None:
+        if "time_bnds" in ds.variables:
+            return ds["time_bnds"].transpose("time", ...).values
+        if "hmm_time_step" in ds.attrs:
+            raise SegmentsError(
+                "the dataset records its HMM time steps (hmm_time_step) but has lost"
+                " their windows (time_bnds): the intervals would be guessed from the"
+                " labels. Carry the windows (pangeo_fish.time_steps.carry_time_bounds)"
+                " or pass time_bnds"
+            )
     return time_bnds
 
 

@@ -9,30 +9,37 @@ segments all use these windows, so an observation is in the same step everywhere
 See :doc:`time-steps`.
 """
 
-import re
-
 import numpy as np
 import pandas as pd
 import xarray as xr
 
 LABELS = ("start", "center", "end")
 
-#: label convention of the Copernicus Marine products, by the end of the dataset id
-#: (``..._P1D-m``).  ``-i`` products are instants: the step is the window centred on
-#: the instant (a choice, not a coverage).  Daily means are labelled 00:00 and cover
-#: the day that starts at the label (checked on the labels of the datasets on
-#: 2026-12-04: no ``time_bnds``, no time ``cell_methods``).  Hourly means (``PT1H-m``):
-#: labels on the hour; the legacy window centred on the label is kept (not confirmed
-#: against the product manuals).
-_PRODUCT_RULES = (
-    (re.compile(r"[_-]P\d+D-m$"), "start", "daily mean labelled at 00:00"),
-    (
-        re.compile(r"[_-]PT\d+[HM]-m$"),
-        "center",
-        "sub-daily mean, window centred (legacy)",
+#: Label convention of the Copernicus Marine datasets whose served time labels were
+#: checked against the actual coordinates (``copernicusmarine.open_dataset``,
+#: 2026-12-04), by exact dataset id: ``{id: (time_label, what was checked)}``.
+#: The suffix of an id (``P1D-m``) gives the averaging period and type, not where
+#: the label sits in it: the product manuals describe midnight-to-midnight daily
+#: means, which a service can label at 00:00 or at 12:00. Another dataset, or another
+#: access path, needs ``time_label`` (or ``time_bnds``): nothing is inferred from the id.
+VERIFIED_PRODUCTS = {
+    "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m": (
+        "start",
+        "daily mean served at 00:00 (PUM: midnight-to-midnight mean)",
     ),
-    (re.compile(r"[_-]P(T)?\d+[DHM]-i$"), "center", "instantaneous, window centred"),
-)
+    "cmems_mod_glo_phy_my_0.083deg_P1D-m": (
+        "start",
+        "daily mean served at 00:00 (PUM: midnight-to-midnight mean)",
+    ),
+    "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i": (
+        "center",
+        "hourly instants served on the hour (window centred on the instant)",
+    ),
+    "cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i": (
+        "center",
+        "6-hourly instants served on the hour (window centred on the instant)",
+    ),
+}
 
 
 class TimeStepError(ValueError):
@@ -47,11 +54,9 @@ def _utc_ns(values):
 
 
 def product_time_label(name):
-    """The label convention documented for a Copernicus Marine dataset id, or None."""
-    for pattern, label, _ in _PRODUCT_RULES:
-        if pattern.search(str(name)):
-            return label
-    return None
+    """The label convention checked for a Copernicus Marine dataset id, or None."""
+    entry = VERIFIED_PRODUCTS.get(str(name))
+    return None if entry is None else entry[0]
 
 
 def step_bounds(time, time_bnds=None, time_label="start", *, allow_irregular=True):
@@ -129,8 +134,9 @@ def _auto_label(attrs, product):
             return label, f"product {product}"
     raise TimeStepError(
         "the label convention of the time axis cannot be determined (no time_bnds,"
-        " no recorded time_label, no known product): pass time_label='start',"
-        " 'center' or 'end' -- see the docs page 'Time steps'"
+        " no recorded time_label, no dataset id with a verified convention): pass"
+        " time_label='start', 'center' or 'end' (or time_bnds) -- see the docs page"
+        " 'Time steps'"
     )
 
 
@@ -151,8 +157,8 @@ def hmm_time_steps(
         Bounds of the steps; default: those of ``model`` when it has them.
     time_label : {"auto", "start", "center", "end", "legacy"}
         Without bounds, where the label sits in its step. ``"auto"``: ``time_bnds``,
-        else a ``time_label`` recorded in the attributes, else the documented
-        convention of the product (``product`` or ``attrs["copernicus_model_name"]``),
+        else a ``time_label`` recorded in the attributes, else the verified
+        convention of the dataset id (``product`` or ``attrs["copernicus_model_name"]``),
         else :class:`TimeStepError` (nothing is guessed).  ``"legacy"``: the
         windows of earlier versions, edges halfway between the labels, right-closed
         ``(edge_i, edge_i+1]``.
@@ -256,6 +262,7 @@ def _refine(model_steps, hmm_time_step):
                 model_steps["time_bnds"].values[index],
             ),
             "model_index": ("time", index),
+            "model_time": ("time", model_steps["time"].values[index]),
         },
         attrs=attrs
         | {
@@ -272,15 +279,44 @@ def _refine(model_steps, hmm_time_step):
 def model_on_steps(data, steps):
     """``data`` (with a model ``time`` axis) repeated on the HMM steps.
 
-    Each HMM step takes the value of the model window that contains it. A no-op
-    when ``steps`` are the model windows.
+    Each HMM step takes the value of the model window that contains it, selected by
+    the model time label (``ValueError`` if ``data`` lacks one). A no-op when
+    ``steps`` are the model windows.
     """
-    if "model_index" not in steps.coords:
+    if "model_time" not in steps.coords:
         return data
     data = data.drop_vars(["time_bnds", "time_bounds"], errors="ignore")
-    return data.isel(time=steps["model_index"].values).assign_coords(
-        time=steps["time"].values
-    )
+    labels = steps["model_time"].values
+    have = np.asarray(data["time"].values)
+    if not np.isin(labels, have).all():
+        raise ValueError(
+            "the time labels of the data do not match the model windows of the HMM"
+            " steps"
+        )
+    return data.sel(time=labels).assign_coords(time=steps["time"].values)
+
+
+def resolve_steps(data, *, steps=None, time_bnds=None, time_label="auto", **kwargs):
+    """The HMM steps of ``data``: ``steps`` as given, else made by ``hmm_time_steps``.
+
+    A given ``steps`` Dataset must be aligned with ``data``: its time labels are
+    those of ``data`` (the model windows) or, with ``hmm_time_step``, repeat the
+    model windows of ``data`` (``ValueError`` otherwise). ``time_bnds`` (n, 2) are
+    explicit windows for ``data``.
+    """
+    if steps is None:
+        return hmm_time_steps(data, time_bnds, time_label=time_label, **kwargs)
+    if time_bnds is not None or kwargs.get("hmm_time_step") is not None:
+        raise ValueError("give steps, or time_bnds / hmm_time_step, not both")
+    have = np.asarray(data["time"].values)
+    ref = steps["model_time"].values if "model_time" in steps.coords else None
+    ref = np.asarray(steps["time"].values if ref is None else np.unique(ref))
+    if ref.size != have.size or not np.array_equal(ref, have):
+        raise ValueError(
+            "steps is not aligned with the time labels of the data (it must be made"
+            " from the same model time axis)"
+        )
+    return steps
 
 
 def step_bins(steps):
@@ -301,3 +337,101 @@ def reshape_by_steps(ds, steps, *, dim="time", other_dim="obs"):
     from pangeo_fish.tags import reshape_by_bins
 
     return reshape_by_bins(ds, dim=dim, bins=step_bins(steps), other_dim=other_dim)
+
+
+BOUNDS_COORDS = ("time_bnds", "model_time_bnds", "model_time", "model_index")
+_STEP_ATTRS = (
+    "hmm_time_step",
+    "model_time_step",
+    "model_time_label",
+    "time_label",
+    "time_label_source",
+    "time_window",
+)
+
+
+def carry_time_bounds(src, dst):
+    """Copy the windows of the HMM steps (and their record) from ``src`` to ``dst``.
+
+    The windows are coordinates ``time_bnds`` (and, with ``hmm_time_step``,
+    ``model_time_bnds``, ``model_time`` and ``model_index``) on ``time``
+    and ``bounds``; a function that builds a new dataset from single arrays loses
+    them, so every step of the pipeline calls this. ``dst`` must have the same time
+    labels as ``src`` (``TimeStepError`` otherwise). Nothing is done when ``src`` has
+    no windows.
+    """
+    out = dst
+    for name in BOUNDS_COORDS:
+        if name not in src.variables:
+            continue
+        values = src[name]
+        if "time" not in dst.dims or not np.array_equal(
+            np.asarray(src["time"].values), np.asarray(dst["time"].values)
+        ):
+            raise TimeStepError(
+                f"cannot carry {name}: the time labels differ between the datasets"
+            )
+        out = out.assign_coords(
+            {name: (values.dims, np.asarray(values.values), dict(values.attrs))}
+        )
+    carried = {k: src.attrs[k] for k in _STEP_ATTRS if k in src.attrs}
+    if carried:
+        out = out.assign_attrs(carried | dict(out.attrs))
+    return out
+
+
+def time_bounds_of(ds):
+    """The ``(n, 2)`` windows of ``ds`` (coordinate or variable ``time_bnds``), or None."""
+    if "time_bnds" in ds.variables:
+        return ds["time_bnds"].transpose("time", ...).values
+    return None
+
+
+def steps_from_dataset(ds):
+    """The HMM steps recorded in a run dataset (``compute_diff``, emission, ...).
+
+    The inverse of :func:`carry_time_bounds`: a Dataset like the output of
+    :func:`hmm_time_steps`, to pass as ``steps`` to the consumers of the windows.
+    """
+    if "time_bnds" not in ds.variables:
+        raise TimeStepError("the dataset has no time_bnds (the windows of its steps)")
+    out = xr.Dataset(coords={"time": ds["time"].values})
+    for name in BOUNDS_COORDS:
+        if name in ds.variables:
+            v = ds[name]
+            out = out.assign_coords({name: (v.dims, np.asarray(v.values), v.attrs)})
+    out["time_bnds"].attrs.setdefault("closed", "left")
+    return out.assign_attrs({k: ds.attrs[k] for k in _STEP_ATTRS if k in ds.attrs})
+
+
+def clip_steps(steps, start, stop):
+    """The steps whose window meets the period ``[start, stop]`` (both included).
+
+    A window ``[a, b)`` meets it when ``a <= stop`` and ``b > start``: the step that
+    contains ``start`` and the one that contains ``stop`` are kept, the empty steps
+    around the period are cut.
+    """
+    a, b = steps["time_bnds"].values.T
+    start, stop = _utc_ns([start])[0], _utc_ns([stop])[0]
+    keep = (a <= stop) & (b > start)
+    if not keep.any():
+        raise TimeStepError("no time step meets the period")
+    return steps.isel(time=np.flatnonzero(keep))
+
+
+def select_model_windows(model, start, stop, *, time_label="auto"):
+    """``model`` restricted to the windows that meet ``[start, stop]``.
+
+    Unlike a ``sel`` on the labels, it keeps the window that contains ``start``
+    (a daily mean labelled 00:00 for a tag released at 11:07) and the one that
+    contains ``stop``. ``start`` and ``stop`` are datetimes; a ``stop`` given as a
+    date stands for the end of that day.
+    """
+    stop = np.datetime64(stop)
+    if np.datetime_data(stop.dtype)[0] == "D":
+        stop = stop + np.timedelta64(1, "D") - np.timedelta64(1, "ns")
+    steps = hmm_time_steps(model, time_label=time_label)
+    kept = clip_steps(steps, np.datetime64(start), stop)
+    return model.sel(
+        time=model["time"].values[np.isin(steps["time"].values, kept["time"].values)]
+    )

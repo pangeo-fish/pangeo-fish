@@ -927,6 +927,18 @@ def _array_names(loc, group, storage_options):
         return list(root.array_keys())
 
 
+def _with_time_bounds(selected, run):
+    """``selected`` (variables of ``run``) with the windows of the time steps.
+
+    Selecting variables leaves out the coordinates ``time_bnds`` (they have the
+    dimension ``bounds``); they describe the time axis of every step.
+    """
+    from pangeo_fish.time_steps import BOUNDS_COORDS
+
+    wanted = {n: run[n].variable for n in BOUNDS_COORDS if n in run.variables}
+    return selected.assign_coords(wanted) if wanted else selected
+
+
 def open_step(target_root, step, *, storage_options=None, chunks=None):
     """Open the variables of one step of a run, with their working names.
 
@@ -943,7 +955,10 @@ def open_step(target_root, step, *, storage_options=None, chunks=None):
         run = _open_run_group(loc, group, storage_options, chunks, target_root)
         wanted = {v: k for k, v in STEPS[step].items() if v in run.data_vars}
         if PRIMARY[step] in run.data_vars:
-            return run[list(wanted)].rename({v: k for v, k in wanted.items() if v != k})
+            step_ds = run[list(wanted)].rename(
+                {v: k for v, k in wanted.items() if v != k}
+            )
+            return _with_time_bounds(step_ds, run)
     legacy = LEGACY_STORES.get(step)
     if legacy is not None and _group_exists(
         RunLocation(f"{loc.path}/{legacy}", None), None, storage_options
@@ -987,7 +1002,10 @@ def open_terms(target_root, *, storage_options=None, chunks=None):
             if str(name).startswith("pdf_") and name != "pdf_combined":
                 names.setdefault(name, name)
         if any(k.startswith("pdf_") for k in names):
-            terms = run[list(names)].rename({k: v for k, v in names.items() if k != v})
+            terms = _with_time_bounds(
+                run[list(names)].rename({k: v for k, v in names.items() if k != v}),
+                run,
+            )
             terms.attrs["sources"] = [
                 v for k, v in names.items() if k.startswith("pdf_")
             ]

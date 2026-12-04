@@ -130,7 +130,9 @@ rivers = li.river_leaf_mask(grid, river_polygons, min_fraction=0.05)
 temp = li.station_values_on_leaves(
     values, stations, grid, max_distance_m=1_000, region=rivers
 )  # (time, cells)
-diff_river = li.station_temperature_diff(temp, tag_log)
+# the station field has no label convention: say where the hourly labels sit
+# ("center"), or pass the steps of the run: steps=steps_from_dataset(diff)
+diff_river = li.station_temperature_diff(temp, tag_log, time_label="center")
 diff_all = li.combine_station_and_model(diff_river, diff_leaves, rivers)
 
 gauges = li.tide_constants_with_gauges(
