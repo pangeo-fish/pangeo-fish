@@ -1592,6 +1592,51 @@ def write_harmonic_constants(
     return store
 
 
+def daily_tide_dataset(likelihood, behav_found):
+    """The daily tide dataset of :func:`write_tide_pdf_healpix` (what ``sources/tide`` holds).
+
+    ``pdf``, ``ocean_mask``, ``tide_found``, ``has_likelihood`` and ``behav_found``
+    with the HEALPix attributes; see :func:`write_tide_pdf_healpix` for the
+    arguments.
+    """
+    from pangeo_fish.storage import _with_dggs_attrs
+
+    absent = [n for n in ("pdf", "ocean_mask", "tide_found") if n not in likelihood]
+    if absent:
+        raise ValueError(f"the tide likelihood has no variable {absent}")
+    ds = likelihood[["pdf", "ocean_mask", "tide_found"]].copy()
+    if "has_likelihood" in likelihood:
+        ds["has_likelihood"] = likelihood["has_likelihood"].astype(float)
+    else:  # still_tag_tide_likelihood: only tidal windows carry evidence
+        ds["has_likelihood"] = (ds["tide_found"] > 0).astype(float)
+    if isinstance(behav_found, xr.DataArray) and "time" in behav_found.coords:
+        if behav_found.dims != ("time",):
+            raise ValueError("behav_found must have only the time dimension")
+        behav_found = behav_found.to_series()
+    if isinstance(behav_found, pd.Series) and isinstance(
+        behav_found.index, pd.DatetimeIndex
+    ):
+        flags_by_time = _as_series(behav_found)
+        times = ds.time.to_index()
+        if (
+            not flags_by_time.index.is_unique
+            or not times.isin(flags_by_time.index).all()
+        ):
+            raise ValueError(
+                "behav_found must have a unique flag for each likelihood time"
+            )
+        behav_found = flags_by_time.reindex(times)
+    flags = np.asarray(getattr(behav_found, "values", behav_found), dtype=float)
+    if flags.shape != (ds.sizes["time"],):
+        raise ValueError(
+            f"behav_found has shape {flags.shape}, expected ({ds.sizes['time']},)"
+        )
+    ds["behav_found"] = ("time", flags)
+    ds["tide_found"] = ds["tide_found"].astype(float)
+    ds = _with_dggs_attrs(ds)
+    return ds
+
+
 def write_tide_pdf_healpix(
     likelihood, target_root, behav_found, step=200, storage_options=None
 ):
@@ -1632,38 +1677,7 @@ def write_tide_pdf_healpix(
     ``has_likelihood == 0`` NaN: ``combine_emission_pdf`` (``missing="neutral"``)
     gives them the neutral factor, like for every other term.
     """
-    from pangeo_fish.storage import _with_dggs_attrs
-
-    ds = likelihood[["pdf", "ocean_mask", "tide_found"]].copy()
-    if "has_likelihood" in likelihood:
-        ds["has_likelihood"] = likelihood["has_likelihood"].astype(float)
-    else:  # still_tag_tide_likelihood: only tidal windows carry evidence
-        ds["has_likelihood"] = (ds["tide_found"] > 0).astype(float)
-    if isinstance(behav_found, xr.DataArray) and "time" in behav_found.coords:
-        if behav_found.dims != ("time",):
-            raise ValueError("behav_found must have only the time dimension")
-        behav_found = behav_found.to_series()
-    if isinstance(behav_found, pd.Series) and isinstance(
-        behav_found.index, pd.DatetimeIndex
-    ):
-        flags_by_time = _as_series(behav_found)
-        times = ds.time.to_index()
-        if (
-            not flags_by_time.index.is_unique
-            or not times.isin(flags_by_time.index).all()
-        ):
-            raise ValueError(
-                "behav_found must have a unique flag for each likelihood time"
-            )
-        behav_found = flags_by_time.reindex(times)
-    flags = np.asarray(getattr(behav_found, "values", behav_found), dtype=float)
-    if flags.shape != (ds.sizes["time"],):
-        raise ValueError(
-            f"behav_found has shape {flags.shape}, expected ({ds.sizes['time']},)"
-        )
-    ds["behav_found"] = ("time", flags)
-    ds["tide_found"] = ds["tide_found"].astype(float)
-    ds = _with_dggs_attrs(ds)
+    ds = daily_tide_dataset(likelihood, behav_found)
     # the daily tide store keeps its own cells and days: a source of the run
     from pangeo_fish import runstore
 

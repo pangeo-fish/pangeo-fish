@@ -160,6 +160,25 @@ def _is_flag(name):
     return str(name).startswith(("has_", "use_"))
 
 
+#: The names of the terms of a run: never stored only, whatever their attributes.
+_TERM_NAMES = frozenset(
+    ("pdf", "acoustic", "pdf_temperature", "pdf_bathy", "pdf_acoustic")
+    + ("pdf_light", "pdf_tide")
+)
+
+
+def is_stored_only(name, term=None):
+    """Whether the variable ``name`` (``term``) is stored next to the terms but never combined.
+
+    Decided by the attribute ``stored_only`` (set by
+    :py:func:`pangeo_fish.runstore.write_tide_variant` on ``pdf_tide_<method>``),
+    never for the names of the terms themselves.
+    """
+    if str(name) in _TERM_NAMES:
+        return False
+    return term is not None and bool(term.attrs.get("stored_only", False))
+
+
 def _usable_mask(raw, term, mask_var):
     """Boolean ocean mask of ``term`` (cells where a value is expected).
 
@@ -278,7 +297,12 @@ def neutralize_missing_terms(
     info = {}
     for name in list(raw.data_vars):
         term = raw[name]
-        if name in exclude or _is_flag(name) or "time" not in term.dims:
+        if (
+            name in exclude
+            or _is_flag(name)
+            or is_stored_only(name, term)
+            or "time" not in term.dims
+        ):
             continue
 
         flag_name = _flag_name(name)
@@ -498,7 +522,11 @@ def combine_emission_pdf(
             stacklevel=2,
         )
     to_combine = [
-        name for name in raw.data_vars if name not in exclude and not _is_flag(name)
+        name
+        for name in raw.data_vars
+        if name not in exclude
+        and not _is_flag(name)
+        and not is_stored_only(name, raw[name])
     ]
     if len(to_combine) == 1:
         pdf = raw[first(to_combine)].rename("pdf")

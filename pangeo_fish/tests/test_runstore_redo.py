@@ -93,6 +93,9 @@ UNOWNED_ATTRS = ("experiment",)
 UNOWNED_GROUPS = ("sources/other",)
 
 #: the steps that go with each step (written by hand)
+#: steps of the table the synthetic run never writes (nothing to delete for them)
+UNWRITTEN = {"tide_variants"}
+
 GOES = {
     "model_grid": set(ORDER) - {"segments"},
     "segments": {"segments", "combined", "parameters", "states", "tracks"},
@@ -109,6 +112,8 @@ GOES = {
     "states": {"states", "tracks"},
     "tracks": {"tracks"},
 }
+for _step in ("model_grid", "diff", "emission", "tide_source", "tide"):
+    GOES[_step] = GOES[_step] | UNWRITTEN
 
 
 def _track(times):
@@ -241,13 +246,24 @@ def _snapshot(run):
 
 def test_the_table_agrees_with_the_writers():
     table = runstore.REDO_DEPENDENCIES
-    assert set(table) == set(ORDER)
+    # the steps whose variables are not fixed or have no grid are not in ORDER
+    ALL = ["tag_record", *ORDER]
+    ALL.insert(ALL.index("tide") + 1, "tide_variants")
+    owns = OWNS | {
+        # written by write_tide_terms only
+        "tide": (
+            OWNS["tide"][0],
+            (*OWNS["tide"][1], "tide_methods_stored"),
+            OWNS["tide"][2],
+        ),
+        "tag_record": (("tag_time", "tag_temperature", "tag_depth"), (), ()),
+        "tide_variants": ((), (), ()),
+    }
+    assert set(table) == set(ALL)
     for name, node in table.items():
         assert set(node["after"]) <= set(table) - {name}
-        assert ORDER.index(name) > max(
-            [ORDER.index(a) for a in node["after"]], default=-1
-        )
-        variables, attrs, groups = OWNS[name]
+        assert ALL.index(name) > max([ALL.index(a) for a in node["after"]], default=-1)
+        variables, attrs, groups = owns[name]
         # the steps that write the shared variables own those of a leaf set too
         shared = (
             (*SHARED, "wet_fraction", "water_contact_from", "water_contact_to")
@@ -264,7 +280,7 @@ def test_the_table_agrees_with_the_writers():
         if step in flags:
             assert flags[step] in table[step]["variables"]
     for step, primary in runstore.PRIMARY.items():
-        assert primary in table[step]["variables"]
+        assert primary is None or primary in table[step]["variables"]
     assert runstore.PARAMETERS_ATTR in table["parameters"]["attributes"]
     assert runstore.RESAMPLING_ATTR in table["diff"]["attributes"]
     # what the run store keeps for itself is never owned
