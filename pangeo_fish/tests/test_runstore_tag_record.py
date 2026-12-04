@@ -205,24 +205,121 @@ def test_pedersen_gets_tide_found_from_still(tmp_path, monkeypatch):
     monkeypatch.setattr(th, "still_tag_tide_likelihood", still)
     monkeypatch.setattr(th, "pedersen_tide_likelihood", pedersen)
     out = tide.compute_tide_likelihoods(
-        None, None, ("pedersen",), still_kwargs={"sigma": 1.0}
+        None, None, ("pedersen",), still_kwargs={"sigma": 1.0, "water_column": 3}
     )
     assert list(out) == ["pedersen"]
     assert seen["tide_found"].values.tolist() == [1.0, 0.0, 1.0, 0.0]
 
 
-@pytest.mark.parametrize("marked", [True, False])
-def test_combine_never_multiplies_a_stored_tide_variant(marked):
+def test_combine_never_multiplies_a_stored_tide_variant():
     ds = _likelihood(0)[["pdf"]]
     ds = ds.assign(pdf_tide=ds["pdf"] * 2, mask=("cells", np.ones(3, bool)))
     ds = ds.assign_coords(
         latitude=("cells", [0.0, 1.0, 2.0]), longitude=("cells", [0.0, 1.0, 2.0])
     )
     with_variant = ds.assign(pdf_tide_pedersen=ds["pdf"] ** 3)
-    if marked:
-        with_variant["pdf_tide_pedersen"].attrs["stored_only"] = 1
+    with_variant["pdf_tide_pedersen"].attrs["stored_only"] = 1
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         a = pdf.combine_emission_pdf(with_variant)
         b = pdf.combine_emission_pdf(ds)
     xr.testing.assert_identical(a, b)
+
+
+def test_a_real_term_is_never_stored_only():
+    ds = _likelihood(0)[["pdf"]]
+    ds = ds.assign(pdf_tide=ds["pdf"] * 2, mask=("cells", np.ones(3, bool)))
+    ds["pdf_tide"].attrs["stored_only"] = 1  # e.g. a variant renamed to pdf_tide
+    assert not pdf.is_stored_only("pdf_tide", ds["pdf_tide"])
+    assert pdf.is_stored_only("pdf_tide_x", ds["pdf_tide"])
+
+
+def test_step_tide_drops_stored_only_and_study_terms_stay(tmp_path):
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    _emission(run)
+    cells = th.make_cell_ids([1, 2, 3], 2, "WGS84")
+    ds = xr.Dataset(
+        {
+            "pdf_tide": (("time", "cells"), np.full((4, 3), 1 / 3.0)),
+            "pdf_tide_gauge": (("time", "cells"), np.full((4, 3), 1 / 3.0)),
+        },
+        coords={"time": TIMES, "cell_ids": cells},
+    )
+    ds["pdf_tide"].attrs["stored_only"] = 1
+    runstore.write_step(ds, run, "tide")
+    assert "stored_only" not in runstore.open_run(run)["pdf_tide"].attrs
+    terms = runstore.open_terms(run)
+    assert "pdf_tide" in terms and "pdf_tide_gauge" in terms
+    assert set(terms.attrs["sources"]) == {"pdf", "pdf_tide", "pdf_tide_gauge"}
+
+
+def test_tag_record_units_and_attrs(tmp_path):
+    log = _tag_log()
+    log["pressure"].attrs.update(units="dbar", pressure_offset_m=1.5)
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    runstore.write_tag_record(log, run)
+    attrs = runstore.open_run(run)["tag_depth"].attrs
+    assert attrs["units"] == "m" and attrs["original_units"] == "dbar"
+    assert attrs["pressure_offset_m"] == 1.5
+    bad = _tag_log()
+    bad["pressure"].attrs["units"] = "Pa"
+    with pytest.raises(ValueError):
+        runstore.write_tag_record(bad, str(tmp_path / "p.zarr" / "T2" / "e"))
+    huge = _tag_log()
+    huge["pressure"] = huge["pressure"] * 1e4
+    with pytest.raises(ValueError):
+        runstore.write_tag_record(huge, str(tmp_path / "p.zarr" / "T3" / "e"))
+
+
+@pytest.mark.parametrize("unit", ["us", "s"])
+def test_tag_time_encoding_is_kept(tmp_path, unit):
+    log = _tag_log()
+    log = log.assign_coords(time=log["time"].values.astype(f"datetime64[{unit}]"))
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    runstore.write_tag_record(log, run)
+    import zarr
+
+    t = zarr.open_group(str(tmp_path / "p.zarr" / "T1" / "e"), mode="r")["tag_time"]
+    assert t.dtype == np.int64
+    assert t.attrs["units"].startswith("seconds since")
+    back = runstore.open_run(run)
+    np.testing.assert_array_equal(
+        back["tag_time"].values.astype("datetime64[ns]"),
+        log["time"].values.astype("datetime64[ns]"),
+    )
+
+
+def test_emission_then_tag_record_and_delete_keeps_conventions(tmp_path):
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    _emission(run)
+    runstore.write_tag_record(_tag_log(), run)
+    assert "tag_depth" in runstore.open_run(run)
+    runstore.delete_from_step(run, "emission")
+    back = runstore.open_run(run)
+    assert "tag_depth" in back and "pdf_temperature" not in back
+    assert back.attrs.get("Conventions")
+
+
+def test_pedersen_gets_the_time_step_and_water_column_of_still(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(
+        th, "still_tag_tide_likelihood", lambda d, c, **kw: _likelihood(0)
+    )
+
+    def pedersen(depth, constants, **kw):
+        seen.update(kw)
+        return _likelihood(1)
+
+    monkeypatch.setattr(th, "pedersen_tide_likelihood", pedersen)
+    tide.compute_tide_likelihoods(
+        None,
+        None,
+        ("still", "pedersen"),
+        still_kwargs={"sigma": 1.0, "time_step": "1D", "freq": "1h", "water_column": 5},
+    )
+    assert seen["time_step"] == "1D" and seen["freq"] == "1h"
+    assert seen["water_column"] == 5
+    with pytest.raises(ValueError, match="water_column"):
+        tide.compute_tide_likelihoods(
+            None, None, ("pedersen",), still_kwargs={"sigma": 1.0}
+        )

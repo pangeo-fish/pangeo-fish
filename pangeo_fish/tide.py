@@ -1200,6 +1200,18 @@ def compute_tide_likelihoods(
     methods = _check_tide_methods(tide_methods)
     still_kwargs = dict(still_kwargs or {})
     pedersen_kwargs = dict(pedersen_kwargs or {})
+    if "pedersen" in methods:
+        # the same time labels and water column as the still-tag likelihood, so that
+        # the two methods describe the same days (set them in pedersen_kwargs to
+        # use others)
+        for key in ("time_step", "freq", "water_column"):
+            if key in still_kwargs and key not in pedersen_kwargs:
+                pedersen_kwargs[key] = still_kwargs[key]
+        if pedersen_kwargs.get("water_column") is None:
+            raise ValueError(
+                "the Pedersen likelihood needs a water_column (in pedersen_kwargs,"
+                " or in still_kwargs)"
+            )
     out = {}
     still = None
     needs_still = "still" in methods or (
@@ -1244,7 +1256,9 @@ def write_tide_terms(
 
     ``tide_methods`` (default: only ``tide_method``) are the methods stored;
     ``tide_method`` is the one the HMM uses and must be among them (else
-    :class:`ValueError`). The used one is written as ``pdf_tide`` (step ``tide``,
+    :class:`ValueError`). To change the methods of a run, delete
+    ``tide_source`` first (``delete_from_step(run, "tide_source")`` also deletes
+    ``tide``, ``tide_variants`` and what depends on them). The used one is written as ``pdf_tide`` (step ``tide``,
     with the attributes ``tide_method`` and ``tide_methods_stored`` on the run and
     on the variable) and its daily store ``sources/tide``; each other method is
     stored as ``pdf_tide_<method>`` (step ``tide_variants``): never multiplied by

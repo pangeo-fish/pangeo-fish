@@ -159,7 +159,7 @@ The demos use it.
 1. Every data variable except `initial`, `final` and `mask` (and except those in `excluded_pdf`) is a term.
    Typical terms are `pdf`, `acoustic`, `pdf_bathy` and `pdf_tide`.
    A data variable whose name starts with `has_` (for example `has_pdf_tide`) is a flag, not a term: it is never multiplied in.
-   A tide method stored next to the one the HMM uses (`pdf_tide_pedersen`, any `pdf_tide_<method>`, or a variable with the attribute `stored_only`) is never a term either.
+   A tide method stored next to the one the HMM uses (`pdf_tide_pedersen`: a variable with the attribute `stored_only`; a term the study names `pdf_tide_gauge` is a normal term) is never a term either.
 2. Time steps without evidence for a term are made neutral first (see below; the default).
    Then the terms are multiplied with `skipna=False`: a `NaN` that is left in one term (for example on land) makes the product `NaN` in that cell and time step.
 3. `final` is multiplied into the last time step.

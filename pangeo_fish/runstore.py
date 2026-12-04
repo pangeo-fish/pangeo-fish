@@ -642,7 +642,7 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     gridless = step in GRIDLESS_STEPS
     if not gridless:
         _check_step_coords(ds, target_root)
-    if step == "tide" and "tide_method" in ds.attrs and "pdf_tide" in ds:
+    if step == "tide" and "pdf_tide" in ds:
         # the method of the term the HMM uses, on the variable
         ds = ds.copy(deep=False)
         found = {
@@ -650,7 +650,9 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
             for k in ("tide_method", "tide_methods_stored")
             if k in ds.attrs
         }
-        ds["pdf_tide"].attrs = found | dict(ds["pdf_tide"].attrs)
+        attrs = found | dict(ds["pdf_tide"].attrs)
+        attrs.pop("stored_only", None)  # the term the HMM uses is never stored only
+        ds["pdf_tide"].attrs = attrs
     ds = _provenance_on_variables(ds)
     step_vars = list(ds.data_vars)
     loc = run_location(target_root)
@@ -826,6 +828,15 @@ def write_tag_record(
     times = pd.DatetimeIndex(tag_log["time"].values)
     if times.tz is not None:
         times = times.tz_convert("UTC").tz_localize(None)
+    times = pd.DatetimeIndex(times.to_numpy().astype("datetime64[ns]"))
+    from pangeo_fish.tide import check_pressure_units
+
+    depth_attrs = dict(tag_log[depth].attrs)
+    if depth == "pressure" or "units" in depth_attrs:
+        # a record in Pa or hPa would be stored as thousands of metres
+        check_pressure_units(
+            np.asarray(tag_log[depth].values), depth_attrs.get("units"), name=depth
+        )
     if not times.is_monotonic_increasing or not times.is_unique:
         raise RunStoreError(
             "the times of the tag log must increase strictly: sort it and drop"
@@ -836,9 +847,9 @@ def write_tag_record(
         {
             "tag_temperature": (
                 "tag_time",
-                np.asarray(tag_log[temperature], "float32"),
+                tag_log[temperature].astype("float32").data,
             ),
-            "tag_depth": ("tag_time", np.asarray(tag_log[depth], "float32")),
+            "tag_depth": ("tag_time", tag_log[depth].astype("float32").data),
         },
         coords={"tag_time": times.to_numpy()},
     )
@@ -847,6 +858,12 @@ def write_tag_record(
     )
     record["tag_temperature"].attrs.update(units="degC", **extra)
     record["tag_depth"].attrs.update(units="m", **extra)
+    # what the log says about its depth: the original units and the surface offset
+    if "units" in depth_attrs:
+        record["tag_depth"].attrs["original_units"] = str(depth_attrs["units"])
+    record["tag_depth"].attrs.update(
+        {k: v for k, v in depth_attrs.items() if str(k).startswith("pressure_offset")}
+    )
     if (times.astype("int64") % 1_000_000_000 == 0).all():  # whole seconds
         record["tag_time"].encoding = {
             "units": "seconds since 1970-01-01 00:00:00",
@@ -885,7 +902,7 @@ def write_tide_variant(
     without touching ``pdf_tide``). Their variable attributes ``tide_method`` and
     ``stored_only`` mark them as stored only: they are never combined
     (:py:func:`pangeo_fish.pdf.combine_emission_pdf` and :py:func:`open_terms`
-    leave out every ``pdf_tide_*`` variable and anything with ``stored_only``),
+    leave out every variable with the attribute ``stored_only``),
     and they are not listed under ``sources``. Compute the term the HMM uses first:
     ``pedersen_tide_likelihood`` needs the ``tide_found`` of the still-tag tide.
 
@@ -1099,14 +1116,20 @@ def _check_step_coords(ds, target_root):
         )
 
 
+#: Samples per storage chunk of the tag record.
+_TAG_CHUNK = 1_000_000
+
+
 def _prepare_gridless(ds):
     """CF attributes and one chunk per variable, for a step without a grid."""
     from pangeo_fish.dggs import with_cf_attrs
 
     ds = with_cf_attrs(ds)
     for name in ds.variables:
-        ds[name].encoding = {}
-    return ds.chunk({dim: -1 for dim in ds.dims})
+        # the time encoding of the tag record (whole seconds) is kept
+        keep = ("units", "calendar", "dtype") if name == "tag_time" else ()
+        ds[name].encoding = {k: v for k, v in ds[name].encoding.items() if k in keep}
+    return ds.chunk({dim: _TAG_CHUNK for dim in ds.dims})
 
 
 def _write_arrays(loc, group, prepared, skip, storage_options):
@@ -2271,7 +2294,12 @@ def _redo_plan(nodes, arrays, attrs, groups, record=None):
         gone += [a for a in arrays if a in _GRID_COORDS]
     attributes = [a for n in nodes for a in owns(n, "attributes") if a in attrs]
     if drop_grid:
-        attributes += [a for a in _GRID_ATTRS if a in attrs]
+        tag_remains = any(a in arrays and a not in gone for a in TAG_RECORD_VARIABLES)
+        attributes += [
+            a
+            for a in _GRID_ATTRS
+            if a in attrs and not (a == "Conventions" and tag_remains)
+        ]
     wanted = [g for n in nodes for g in REDO_DEPENDENCIES[n]["groups"]]
     return gone, sorted(set(attributes)), [g for g in wanted if g in groups]
 
