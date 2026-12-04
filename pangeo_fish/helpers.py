@@ -39,7 +39,6 @@ from xhealpixify import HealpyGridInfo, HealpyRegridder
 import pangeo_fish.distributions as distrib
 from pangeo_fish import runstore, storage
 from pangeo_fish.acoustic import emission_probability
-from pangeo_fish.cf import bounds_to_bins
 from pangeo_fish.dggs import for_explore, resolve_ellipsoid, zuniq_ellipsoid
 from pangeo_fish.diff import diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
@@ -88,10 +87,10 @@ from pangeo_fish.sigma import (
 from pangeo_fish.storage import _with_dggs_attrs
 from pangeo_fish.tags import (
     adapt_model_time,
-    reshape_by_bins,
     select_end_event,
     to_time_slice,
 )
+from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
 from pangeo_fish.utils import (
     authalic_radius,
     ellipsoid_radius,
@@ -1414,6 +1413,10 @@ def load_model(
             )
         )
     ).chunk({"time": chunk_time, "lat": -1, "lon": -1, "depth": -1})
+    if uri is None:
+        reference_model = reference_model.assign_attrs(
+            copernicus_model_name=copernicus_model_name
+        )
     return reference_model
 
 
@@ -1424,6 +1427,7 @@ def compute_diff(
     relative_depth_threshold: float,
     chunk_time=24,
     min_water_depth: float | str | None = "auto",
+    time_label: str = "auto",
     plot=False,
     save=False,
     target_root=".",
@@ -1458,6 +1462,14 @@ def compute_diff(
         reports them; without dry cells the dataset is returned unchanged.
         If None, the values are unchanged and a warning reports the dry pairs, if any.
         See :doc:`dry-cells`.
+    time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
+        The HMM steps are the windows ``[start, end)`` of
+        :func:`pangeo_fish.time_steps.hmm_time_steps`: the ``time_bnds`` of the model
+        when it has them, else the position of its time labels in their step.
+        ``"auto"`` uses the convention documented for the product and raises when it
+        cannot be determined; ``"legacy"`` gives the windows of earlier versions
+        (edges halfway between the labels, right-closed), which put the tag records of
+        a daily mean labelled 00:00 half a day off. See :doc:`time-steps`.
     plot : bool, default: False
         Whether to return a plot of the dataset
     save : bool, default: False
@@ -1477,16 +1489,8 @@ def compute_diff(
         The plot of `diff`, or None if plot=False
     """
 
-    reshaped_tag = reshape_by_bins(
-        tag_log,
-        dim="time",
-        bins=(
-            reference_model.cf.add_bounds(["time"], output_dim="bounds")
-            .pipe(bounds_to_bins, bounds_dim="bounds")
-            .get("time_bins")
-        ),
-        other_dim="obs",
-    ).chunk({"time": chunk_time})
+    steps = hmm_time_steps(reference_model, time_label=time_label)
+    reshaped_tag = reshape_by_steps(tag_log, steps).chunk({"time": chunk_time})
     if relative_depth_threshold:
         warnings.warn(
             "relative_depth_threshold is no longer used by compute_diff and is"
@@ -1501,6 +1505,7 @@ def compute_diff(
             "relative_depth_threshold": relative_depth_threshold,
             "history": reference_model.attrs,
         }
+        | steps.attrs
     )
     diff = (
         diff_z(reference_model, reshaped_tag, depth_threshold=relative_depth_threshold)
@@ -1512,6 +1517,7 @@ def compute_diff(
                 "ocean_mask": reference_model["H0"].notnull(),
             }
         )
+        .assign_coords(time_bnds=steps["time_bnds"])
     )  # type: xr.Dataset
     diff = _apply_min_water_depth(diff, min_water_depth)
 

@@ -15,8 +15,7 @@ The temperature term is built in three steps: `compute_diff`, then `regrid_datas
 
 ### `compute_diff`
 
-1. The tag log is cut into the time bins of the reference model.
-   The bins come from the bounds of the model `time` coordinate (`reshape_by_bins`).
+1. The tag log is cut into the time steps of the reference model, the windows `[start, end)` of `hmm_time_steps` (see [Time steps](time-steps.md)): the `time_bnds` of the model, else the convention of its time labels (`time_label`).
    Every tag record that falls in a bin belongs to that bin.
 2. In each bin and each model cell, levels with a missing temperature or depth are dropped.
 3. The depth of a level is `dynamic_depth`, the depth below the instantaneous sea surface.

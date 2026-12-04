@@ -1120,15 +1120,15 @@ def river_leaf_mask(grid, polygons, *, min_fraction=0.5, refine=4):
     return ~leaves.blocked & (np.asarray(share) >= min_fraction)
 
 
-def station_temperature_diff(station_field, tag):
+def station_temperature_diff(station_field, tag, *, time_label="auto"):
     """Tag temperature minus the station-based temperature, as the model difference.
 
     ``compute_diff`` / ``diff_z`` give, per time step, the mean over the tag
     observations of that step of ``tag temperature - model temperature`` at the model
     level nearest the tag depth.  This does the same with the station field of
     :func:`station_values_on_leaves` (a temperature on leaves, with ``time``): the
-    observations are grouped as ``compute_diff`` does (windows halfway between the
-    steps, right-closed: ``(edge_i, edge_i+1]``), and a step without observation is NaN.  A river gauge measures one
+    observations are grouped as ``compute_diff`` does (the windows ``[start, end)`` of
+    :func:`pangeo_fish.time_steps.hmm_time_steps`), and a step without observation is NaN.  A river gauge measures one
     temperature (near the surface): **the tag depth is ignored**, i.e. the river is
     assumed mixed over the depth a tag can reach there.  The sign is the one of
     ``diff_z`` (tag minus model), so the result can replace the model diff on river leaves.
@@ -1139,6 +1139,9 @@ def station_temperature_diff(station_field, tag):
         Dimensions ``time`` and ``cells``.
     tag : xarray.Dataset
         The DST log: ``temperature`` on a ``time`` dimension (degrees, as the field).
+    time_label : {"auto", "start", "center", "end", "legacy"}
+        As :func:`pangeo_fish.helpers.compute_diff`; the ``time_bnds`` or attributes
+        of ``station_field`` are used.
 
     Returns
     -------
@@ -1150,20 +1153,13 @@ def station_temperature_diff(station_field, tag):
     step = station_field["time"].values
     if step.size < 2:
         raise ValueError("station_field needs at least two time steps")
-    from pangeo_fish.cf import bounds_to_bins
-    from pangeo_fish.tags import reshape_by_bins
+    from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
 
-    # the windows and the grouping of compute_diff: cf bounds halfway between the
-    # steps, intervals (edge_i, edge_i+1], the first one including its lower edge
-    bins = (
-        xr.Dataset(coords={"time": step})
-        .cf.add_bounds(["time"], output_dim="bounds")
-        .pipe(bounds_to_bins, bounds_dim="bounds")
-        .get("time_bins")
-    )
+    # the windows of compute_diff: [start, end), from time_bnds or the label convention
+    steps = hmm_time_steps(station_field, time_label=time_label)
     temp = tag["temperature"].astype("float64")
     log = xr.Dataset({"temperature": temp.where(np.isfinite(temp))})
-    reshaped = reshape_by_bins(log, dim="time", bins=bins, other_dim="obs")
+    reshaped = reshape_by_steps(log, steps)
     tag_mean = reshaped["temperature"].mean("obs", skipna=True)
     tag_mean = xr.DataArray(tag_mean.values, dims="time", coords={"time": step})
     out = (tag_mean - station_field.drop_vars("n_stations", errors="ignore")).rename(

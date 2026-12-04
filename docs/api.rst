@@ -73,6 +73,20 @@ I/O
    tz_convert
 
 
+Time steps
+----------
+
+.. currentmodule:: pangeo_fish.time_steps
+.. autosummary::
+   :toctree: generated
+
+   hmm_time_steps
+   step_bounds
+   step_bins
+   reshape_by_steps
+   product_time_label
+
+
 Behaviour Segments
 ------------------
 

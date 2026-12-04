@@ -186,6 +186,30 @@ def test_bathy_uses_the_depth_range_of_the_leaf_not_only_its_mean(grid, leaves):
     assert z > mean[k]
 
 
+def test_bathy_accepts_the_tag_reshaped_by_steps(grid, leaves):
+    from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
+
+    t = times(3)
+    steps = hmm_time_steps(t.values, time_label="center")
+    tag_t = pd.to_datetime(t[0]) + pd.to_timedelta([0, 1, 2, 24, 25, 48], unit="h")
+    tag = xr.Dataset(
+        {"pressure": ("time", [10.0, 30.0, 5.0, 80.0, np.nan, 20.0])},
+        coords={"time": tag_t},
+    )
+    reshaped = reshape_by_steps(tag, steps)
+    deepest = reshaped["pressure"].max("obs")
+    expected = lt.bathy_term(deepest, grid, filled_depth_std_m=10)
+    for given in (reshaped, reshaped["pressure"]):
+        out = lt.bathy_term(given, grid, filled_depth_std_m=10)
+        np.testing.assert_array_equal(out.values, expected.values)
+        np.testing.assert_array_equal(
+            out["has_pdf_bathy"].values, expected["has_pdf_bathy"].values
+        )
+    # the plain max-depth input still works; a step without record is neutral
+    plain = lt.bathy_term(fish([30.0, 80.0, 20.0]), grid, filled_depth_std_m=10)
+    np.testing.assert_array_equal(plain.values, expected.values)
+
+
 def test_bathy_without_record_is_one_and_land_is_nan(grid, leaves):
     out = lt.bathy_term(fish([np.nan, 50.0]), grid, filled_depth_std_m=10)
     assert out["has_pdf_bathy"].values.tolist() == [0, 1]

@@ -46,6 +46,7 @@ def _time_dependent_depth():
 class TestDiagnoseDepthVsBathymetry:
     def test_shares(self):
         diag = diagnose_depth_vs_bathymetry(
+            time_label="center",
             tag_log=_tag_log(), bathymetry=_model_depth(), time=MODEL_TIME
         )
 
@@ -62,6 +63,7 @@ class TestDiagnoseDepthVsBathymetry:
     def test_threshold_and_mask(self):
         mask = _model_depth() < 50
         diag = diagnose_depth_vs_bathymetry(
+            time_label="center",
             tag_log=_tag_log(),
             bathymetry=_model_depth(),
             time=MODEL_TIME,
@@ -80,6 +82,7 @@ class TestDiagnoseDepthVsBathymetry:
 
         with pytest.warns(UserWarning, match="2 of 3 time steps") as record:
             diag = diagnose_depth_vs_bathymetry(
+            time_label="center",
                 tag_log=_tag_log(),
                 bathymetry=shallow,
                 time=MODEL_TIME,
@@ -108,6 +111,7 @@ class TestDiagnoseDepthVsBathymetry:
         reference = _model_depth().where(_model_depth() != 60)  # 20, 40 m
 
         diag = diagnose_depth_vs_bathymetry(
+            time_label="center",
             tag_log=_tag_log(),
             bathymetry=_model_depth() / 4,  # 5, 10, 15 m
             time=MODEL_TIME,
@@ -124,6 +128,7 @@ class TestDiagnoseDepthVsBathymetry:
     def test_time_dependent_and_healpix(self):
         with pytest.warns(UserWarning, match="1 of 3 time steps"):
             diag = diagnose_depth_vs_bathymetry(
+            time_label="center",
                 tag_log=_tag_log(), bathymetry=_time_dependent_depth()
             )
 
@@ -135,6 +140,7 @@ class TestDiagnoseDepthVsBathymetry:
     def test_rejects_time_with_time_dependent_bathymetry(self):
         with pytest.raises(ValueError, match="do not pass `time`"):
             diagnose_depth_vs_bathymetry(
+            time_label="center",
                 tag_log=_tag_log(),
                 bathymetry=_time_dependent_depth(),
                 time=MODEL_TIME + pd.Timedelta("1D"),
@@ -142,7 +148,9 @@ class TestDiagnoseDepthVsBathymetry:
 
     def test_requires_time(self):
         with pytest.raises(ValueError, match="`time` is required"):
-            diagnose_depth_vs_bathymetry(tag_log=_tag_log(), bathymetry=_model_depth())
+            diagnose_depth_vs_bathymetry(
+                tag_log=_tag_log(), bathymetry=_model_depth(), time_label="center"
+            )
 
 
 def _gebco():

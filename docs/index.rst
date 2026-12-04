@@ -9,6 +9,7 @@ Welcome to pangeo-fish's documentation!
     format
     segments
     how-likelihoods-are-built
+    time-steps
     ellipsoid
     output-layout
     copernicus-models

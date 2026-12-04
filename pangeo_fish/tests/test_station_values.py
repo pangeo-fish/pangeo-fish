@@ -209,7 +209,7 @@ def test_station_temperature_diff_follows_the_diff_z_convention(grid, leaves, ri
     tag = xr.Dataset(
         {"temperature": ("time", [14.0, 16.0, 11.0, np.nan])}, coords={"time": tag_t}
     )
-    d = li.station_temperature_diff(field, tag)
+    d = li.station_temperature_diff(field, tag, time_label="center")
     # tag minus station: step 0 = mean(14, 16) - 12, step 2 = 11 - 12, no observation -> NaN
     assert d.dims == ("time", "cells")
     np.testing.assert_allclose(d.values[0], 3.0)
@@ -366,8 +366,7 @@ def test_all_stations_dropped_gives_nan_not_an_error(grid, leaves, river):
 
 def test_station_diff_uses_the_windows_of_compute_diff(grid, leaves):
     """Samples on the edges (:30) and on the steps (:00) fall in the same steps as the model's."""
-    from pangeo_fish.cf import bounds_to_bins
-    from pangeo_fish.tags import reshape_by_bins
+    from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
 
     t = pd.date_range("2024-01-01", periods=4, freq="h")
     field = xr.DataArray(
@@ -375,7 +374,7 @@ def test_station_diff_uses_the_windows_of_compute_diff(grid, leaves):
     )
     tag_t = pd.to_datetime(
         [
-            "2024-01-01 00:30",  # on the edge: the step 0 window is (-0:30, 0:30]
+            "2024-01-01 00:30",  # on the edge: the step 0 window is [-0:30, 0:30)
             "2024-01-01 01:00",
             "2024-01-01 01:30",  # on the edge: the step 1 window
             "2024-01-01 02:00",
@@ -385,22 +384,20 @@ def test_station_diff_uses_the_windows_of_compute_diff(grid, leaves):
     tag = xr.Dataset(
         {"temperature": ("time", [1.0, 2.0, 4.0, 8.0, 16.0])}, coords={"time": tag_t}
     )
-    got = li.station_temperature_diff(field, tag).values[:, 0]
-    # what compute_diff makes of the same steps and samples (right-closed windows)
-    bins = (
-        xr.Dataset(coords={"time": t})
-        .cf.add_bounds(["time"], output_dim="bounds")
-        .pipe(bounds_to_bins, bounds_dim="bounds")
-        .get("time_bins")
-    )
-    ref = reshape_by_bins(tag, dim="time", bins=bins, other_dim="obs")[
-        "temperature"
-    ].mean("obs")
+    got = li.station_temperature_diff(field, tag, time_label="center").values[:, 0]
+    steps = hmm_time_steps(t.values, time_label="center")
+    ref = reshape_by_steps(tag, steps)["temperature"].mean("obs")
     np.testing.assert_array_equal(got, ref.values)
-    np.testing.assert_array_equal(got, [1.0, 3.0, 12.0, np.nan])
+    # [start, end): an observation on the edge is in the later step
+    np.testing.assert_array_equal(got, [np.nan, 1.5, 6.0, 16.0])
+    # the windows of earlier versions: (edge_i, edge_i+1]
+    old = li.station_temperature_diff(field, tag, time_label="legacy").values[:, 0]
+    np.testing.assert_array_equal(old, [1.0, 3.0, 12.0, np.nan])
     # a river (stations) and a sea (model) diff of the same tag use the same steps
-    model_like = li.station_temperature_diff(field + 5.0, tag).values[:, 0]
-    np.testing.assert_array_equal(np.isfinite(model_like), np.isfinite(got))
+    model_like = li.station_temperature_diff(field + 5.0, tag, time_label="center")
+    np.testing.assert_array_equal(
+        np.isfinite(model_like.values[:, 0]), np.isfinite(got)
+    )
 
 
 def test_station_columns_are_reordered_to_the_station_table(grid, leaves, river):

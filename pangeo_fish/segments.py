@@ -316,6 +316,9 @@ def _naive(values):
 def step_intervals(time, time_bnds=None, step_label="start"):
     """The intervals ``[a, b)`` covered by the time steps.
 
+    The windows are those of :func:`pangeo_fish.time_steps.hmm_time_steps`, which
+    the likelihood terms use too (see :doc:`time-steps`).
+
     Parameters
     ----------
     time : array-like of datetime
@@ -331,34 +334,14 @@ def step_intervals(time, time_bnds=None, step_label="start"):
     -------
     a, b : numpy.ndarray of datetime64[ns]
     """
-    if step_label not in ("start", "center", "end"):
+    from pangeo_fish.time_steps import LABELS, TimeStepError, step_bounds
+
+    if step_label not in LABELS:
         raise SegmentsError("step_label must be 'start', 'center' or 'end'")
-    t = _naive(time)
-    if time_bnds is not None:
-        bnds = np.asarray(time_bnds)
-        if bnds.shape != (t.size, 2):
-            raise SegmentsError(
-                f"time_bnds must have shape ({t.size}, 2), got {bnds.shape}"
-            )
-        a, b = _naive(bnds[:, 0]), _naive(bnds[:, 1])
-        if (a >= b).any():
-            raise SegmentsError("time_bnds: each step must start before it ends")
-        return a, b
-    if t.size < 2:
-        raise SegmentsError(
-            "the time step cannot be inferred from a single time: give time_bnds"
-        )
-    steps = np.diff(t)
-    if (steps != steps[0]).any() or steps[0] <= np.timedelta64(0, "ns"):
-        raise SegmentsError(
-            "the time axis is not regular and increasing: give time_bnds"
-        )
-    dt = steps[0]
-    if step_label == "start":
-        return t, t + dt
-    if step_label == "end":
-        return t - dt, t
-    return t - dt // 2, t + (dt - dt // 2)
+    try:
+        return step_bounds(time, time_bnds, step_label, allow_irregular=False)
+    except TimeStepError as error:
+        raise SegmentsError(str(error)) from error
 
 
 def _bounds_of(ds, time_bnds):

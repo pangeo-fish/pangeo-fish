@@ -258,9 +258,12 @@ def bathy_term(
 
     Parameters
     ----------
-    fish_depth : xarray.DataArray
+    fish_depth : xarray.DataArray or xarray.Dataset
         Deepest depth of the fish (m, positive down) per time step, dimension
-        ``time``; NaN when the step has no record.
+        ``time``; NaN when the step has no record.  Or the tag grouped in the HMM steps
+        (:func:`pangeo_fish.time_steps.reshape_by_steps`, as ``compute_diff`` uses it):
+        a Dataset with ``pressure`` or a DataArray with dimensions ``time`` and ``obs``;
+        the maximum over ``obs`` (NaN ignored) is taken here, as the uniform path does.
     grid : xarray.Dataset or LeafSet
         The leaf set with the coordinates ``depth_mean/std/min/max`` and
         ``depth_filled`` (or ``depth_count``) (:func:`pangeo_fish.leaf_inputs.depth_on_leaves`).
@@ -348,6 +351,19 @@ def bathy_term(
         )
         share_table.append(xr.DataArray(table, dims=(CELLS, "depth_threshold")))
 
+    if isinstance(fish_depth, xr.Dataset):
+        if "pressure" not in fish_depth:
+            raise ValueError("a Dataset fish_depth needs the variable 'pressure'")
+        fish_depth = fish_depth["pressure"]
+    if "obs" in fish_depth.dims:
+        # the tag per step (time x obs): all-NaN steps stay NaN, without a warning
+        values = np.asarray(fish_depth.transpose("time", "obs").values, dtype=float)
+        deepest_values = np.full(values.shape[0], np.nan)
+        has_value = np.isfinite(values).any(axis=1)
+        deepest_values[has_value] = np.nanmax(values[has_value], axis=1)
+        fish_depth = xr.DataArray(
+            deepest_values, dims="time", coords={"time": fish_depth["time"].values}
+        )
     time = fish_depth["time"]
     deepest = xr.DataArray(fish_depth.data, dims="time", coords={"time": time.values})
     deepest = deepest.astype(float).chunk({"time": time_chunk})
