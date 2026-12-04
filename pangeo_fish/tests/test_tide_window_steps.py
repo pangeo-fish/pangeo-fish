@@ -277,3 +277,28 @@ def test_compute_tide_likelihoods_passes_the_window_on(setup):
         np.testing.assert_array_equal(out[name]["time"].values, steps["time"].values)
         assert out[name].attrs["window"] == "25h"
     assert int(out["pedersen"]["has_likelihood"].sum()) > 40
+
+
+def test_pedersen_matches_end_labels_to_their_own_step(setup):
+    times = pd.date_range(START + pd.Timedelta("1h"), periods=3, freq="1h")
+    steps = time_steps.hmm_time_steps(times.values, time_label="end")
+    found = pd.Series([1, 0, 0], index=times)
+    out = pedersen(setup, found, window="1h", steps=steps)
+    np.testing.assert_array_equal(out["tide_found"].values, [1, 0, 0])
+
+
+def test_pedersen_bathymetry_skips_steps_without_local_samples(setup):
+    const, depth, _, water = setup
+    times = pd.date_range(START, periods=4, freq="1h")
+    steps = time_steps.hmm_time_steps(times.values, time_label="start")
+    depth = depth[depth.index < times[2]]
+    found = pd.Series(0, index=times)
+    out = pedersen(
+        (const, depth, steps, water),
+        found,
+        window="5h",
+        steps=steps,
+        non_tidal="bathymetry",
+    )
+    assert out["n_samples"].values[2] > 0
+    np.testing.assert_array_equal(out["has_likelihood"].values, [1, 1, 0, 0])

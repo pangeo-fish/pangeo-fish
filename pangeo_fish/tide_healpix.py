@@ -1116,14 +1116,17 @@ def _step_windows(
 ):
     """One candidate window per flagged step (per-step mode of Pedersen's likelihood).
 
-    A step is flagged when a flag of ``flags`` (a series of the flagged times) falls
-    in its ``[a, b)``. Its window, of ``window_hours``, is centred on its ``centre``,
+    Flags matching a step label are assigned to that step. Other flags are assigned
+    to the step whose ``[a, b)`` contains their time. Each window is centred on
     the centre of the step. Steps whose window has fewer than ``max(2, min_fraction * expected)``
     samples (or bins) are dropped. Same columns as :func:`tide_windows`.
     """
     times = flags.index.as_unit("ns").asi8
     k = np.searchsorted(step_a, times, side="right") - 1
-    inside = (k >= 0) & (times < step_b[np.maximum(k, 0)])
+    k = np.where((k >= 0) & (times < step_b[np.maximum(k, 0)]), k, -1)
+    exact = labels.get_indexer(flags.index)
+    k = np.where(exact >= 0, exact, k)
+    inside = k >= 0
     err = np.full(len(flags), np.nan)
     if rmse is not None and len(flags):
         err = _as_series(rmse).reindex(flags.index).values
@@ -1536,12 +1539,13 @@ def pedersen_tide_likelihood(
 
     loglik_rows = {}
     n_windows = np.zeros(n_win, dtype=int)
+    step_counts = np.bincount(sample_labels[sample_labels >= 0], minlength=n_win)
     if per_step:
         n_samples = np.searchsorted(sample_pos, win_b, side="left") - np.searchsorted(
             sample_pos, win_a, side="left"
         )
     else:
-        n_samples = np.bincount(sample_labels[sample_labels >= 0], minlength=n_win)
+        n_samples = step_counts
 
     for row in windows.itertuples(index=False):
         w = starts.get_loc(row.label)
@@ -1593,7 +1597,7 @@ def pedersen_tide_likelihood(
 
     tidal = n_windows > 0
     if non_tidal == "bathymetry":
-        for w in np.flatnonzero(~tidal & (n_samples > 0)):
+        for w in np.flatnonzero(~tidal & (step_counts > 0)):
             sel = series[sample_labels == w]
             t_deep = sel.idxmax()
             eta = eta_at(pd.DatetimeIndex([t_deep])).isel(time=0, drop=True)
