@@ -1601,6 +1601,9 @@ def daily_tide_dataset(likelihood, behav_found):
     """
     from pangeo_fish.storage import _with_dggs_attrs
 
+    absent = [n for n in ("pdf", "ocean_mask", "tide_found") if n not in likelihood]
+    if absent:
+        raise ValueError(f"the tide likelihood has no variable {absent}")
     ds = likelihood[["pdf", "ocean_mask", "tide_found"]].copy()
     if "has_likelihood" in likelihood:
         ds["has_likelihood"] = likelihood["has_likelihood"].astype(float)

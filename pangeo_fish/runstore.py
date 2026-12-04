@@ -887,6 +887,74 @@ def write_tag_record(
     return stored
 
 
+def check_tide_writable(target_root, *, storage_options=None):
+    """Refuse to write the tide terms to a run that has a tide or what depends on it.
+
+    The tide terms are written before the combined step: a run with ``pdf_tide``,
+    the daily tide store, or ``pdf_combined`` is refused
+    (:py:class:`RunExistsError`), so that nothing a failed write takes back is
+    something else's.
+    """
+    loc = run_location(target_root)
+    group = _group(loc)
+    if not _group_exists(loc, group, storage_options):
+        return
+    arrays = set(_array_names(loc, group, storage_options))
+    taken = sorted(arrays & {"pdf_tide", "pdf_combined", "states"})
+    if _group_exists(loc, _group(loc, "sources/tide"), storage_options):
+        taken.append("sources/tide")
+    if taken:
+        raise RunExistsError(
+            _exists_message(
+                f"{taken} (the tide terms are written before the combined step)",
+                target_root,
+                _owners(
+                    "variables",
+                    taken,
+                    _step_record(loc, group, storage_options),
+                    arrays,
+                ),
+            )
+        )
+
+
+def _sync_tide_methods(target_root, storage_options=None):
+    """Make ``tide_methods_stored`` list the methods whose arrays are complete.
+
+    The used method (``tide_method``) first, then the stored variants in the order
+    they were listed, then new ones. Written to the run and to ``pdf_tide``.
+    """
+    loc = run_location(target_root)
+    group = _group(loc)
+    attrs = _run_attrs(loc, group, storage_options)
+    used = attrs.get("tide_method")
+    if used is None or "tide_methods_stored" not in attrs:
+        return
+    complete = set(_array_names(loc, group, storage_options)) - set(
+        _incomplete_arrays(loc, group, storage_options)
+    )
+    with _quiet_zarr():
+        root = _open_zarr_group(loc, group, storage_options, mode="r")
+        variants = [
+            n[len("pdf_tide_") :]
+            for n in sorted(complete)
+            if n.startswith("pdf_tide_") and root[n].attrs.get("stored_only")
+        ]
+    old = [m for m in attrs["tide_methods_stored"] if m != used]
+    methods = [used] + [m for m in old if m in variants]
+    methods += [m for m in variants if m not in methods]
+    if methods == list(attrs["tide_methods_stored"]):
+        return
+    _put_group_attrs(
+        loc, group, attrs | {"tide_methods_stored": methods}, storage_options
+    )
+    if "pdf_tide" in complete:
+        with _quiet_zarr():
+            root = _open_zarr_group(loc, group, storage_options, mode="a")
+            root["pdf_tide"].attrs["tide_methods_stored"] = methods
+    consolidate_run(target_root, storage_options=storage_options)
+
+
 def write_tide_variant(
     ds, target_root, method, *, storage_options=None, time_chunk=None
 ):
@@ -937,13 +1005,15 @@ def write_tide_variant(
         "stored_only": 1,
         "long_name": f"tide emission probability by the {method} method (stored only)",
     }
-    return write_step(
+    stored = write_step(
         variant,
         target_root,
         "tide_variants",
         storage_options=storage_options,
         time_chunk=time_chunk,
     )
+    _sync_tide_methods(target_root, storage_options)
+    return stored
 
 
 #: Group attribute of a run: what each step wrote, ``{step: {"arrays": [...],
@@ -1179,6 +1249,21 @@ def open_step(target_root, step, *, storage_options=None, chunks=None):
         raise ValueError(f"unknown step {step!r}; one of {sorted(STEPS)}")
     loc = run_location(target_root)
     group = _group(loc)
+    if step == "tide_variants":
+        if not _group_exists(loc, group, storage_options):
+            return None
+        run = _open_run_group(loc, group, storage_options, chunks, target_root)
+        names = [
+            n
+            for n in run.data_vars
+            if str(n).startswith("pdf_tide_") and run[n].attrs.get("stored_only")
+        ]
+        record = _step_record(loc, group, storage_options)
+        names = [n for n in names if n in _recorded(record, step, "arrays")]
+        if not names:
+            return None
+        flags = [f"has_{n}" for n in names if f"has_{n}" in run.variables]
+        return run[names + flags]
     if _group_exists(loc, group, storage_options):
         run = _open_run_group(loc, group, storage_options, chunks, target_root)
         wanted = {v: k for k, v in STEPS[step].items() if v in run.data_vars}
@@ -2458,6 +2543,8 @@ def delete_from_step(target_root, step, *, storage_options=None):
     _put_group_attrs(loc, group, _clean_attrs(kept), storage_options)
     consolidate_run(target_root, storage_options=storage_options)
     _consolidate_ancestors(loc, group, storage_options)
+    if "tide_variants" in nodes:  # the methods listed follow the arrays that remain
+        _sync_tide_methods(target_root, storage_options)
     return {
         "steps": sorted(nodes),
         "variables": gone,

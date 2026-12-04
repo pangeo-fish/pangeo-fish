@@ -1256,7 +1256,10 @@ def write_tide_terms(
 
     ``tide_methods`` (default: only ``tide_method``) are the methods stored;
     ``tide_method`` is the one the HMM uses and must be among them (else
-    :class:`ValueError`). To change the methods of a run, delete
+    :class:`ValueError`). All the payloads are checked before anything is written;
+    if a write fails, what this call wrote is deleted, so the call can be repeated.
+    ``tide_methods_stored`` lists the methods whose arrays are complete in the run
+    (it follows writes and deletions). To change the methods of a run, delete
     ``tide_source`` first (``delete_from_step(run, "tide_source")`` also deletes
     ``tide``, ``tide_variants`` and what depends on them). The used one is written as ``pdf_tide`` (step ``tide``,
     with the attributes ``tide_method`` and ``tide_methods_stored`` on the run and
@@ -1290,31 +1293,55 @@ def write_tide_terms(
     missing = [m for m in methods if m not in likelihoods]
     if missing:
         raise ValueError(f"no likelihood given for the tide methods {missing}")
-    tide_healpix.write_tide_pdf_healpix(
-        likelihoods[tide_method],
-        target_root,
-        behav_found,
-        step=step,
-        storage_options=storage_options,
-    )
-    merge_tide_with_total(
-        target_root,
-        storage_options=storage_options,
-        save=True,
-        tide_method=tide_method,
-        tide_methods_stored=methods,
-    )
-    written = ["pdf_tide"]
-    for method in methods:
-        if method == tide_method:
-            continue
-        daily = tide_healpix.daily_tide_dataset(likelihoods[method], behav_found)
+    from pangeo_fish import runstore
+
+    # 1. everything is checked before anything is written: the payloads of all the
+    # methods (variables, grid, days) and the state of the run
+    dailies = {
+        m: tide_healpix.daily_tide_dataset(likelihoods[m], behav_found) for m in methods
+    }
+    for m, daily in dailies.items():
+        try:
+            merge_tide_with_total(
+                target_root, storage_options=storage_options, daily=daily
+            )
+        except FileNotFoundError:
+            raise
+        except Exception as err:
+            raise ValueError(f"the tide method {m!r} cannot be merged: {err}") from err
+    runstore.check_tide_writable(target_root, storage_options=storage_options)
+    # 2. written; a failure takes back what this call wrote, so the call can be
+    # repeated (the run had no tide, and nothing that depends on it)
+    try:
+        tide_healpix.write_tide_pdf_healpix(
+            likelihoods[tide_method],
+            target_root,
+            behav_found,
+            step=step,
+            storage_options=storage_options,
+        )
         merge_tide_with_total(
             target_root,
             storage_options=storage_options,
             save=True,
-            daily=daily,
-            method=method,
+            tide_method=tide_method,
+            tide_methods_stored=[tide_method],
         )
-        written.append(f"pdf_tide_{method}")
+        written = ["pdf_tide"]
+        for method in methods:
+            if method == tide_method:
+                continue
+            merge_tide_with_total(
+                target_root,
+                storage_options=storage_options,
+                save=True,
+                daily=dailies[method],
+                method=method,
+            )
+            written.append(f"pdf_tide_{method}")
+    except BaseException:
+        runstore.delete_from_step(
+            target_root, "tide_source", storage_options=storage_options
+        )
+        raise
     return written

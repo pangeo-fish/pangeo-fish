@@ -151,7 +151,7 @@ def test_tide_terms_store_both_use_one(tmp_path, used):
     assert written == ["pdf_tide", f"pdf_tide_{other}"]
     back = runstore.open_run(run)
     assert back["pdf_tide"].attrs["tide_method"] == used
-    assert list(back["pdf_tide"].attrs["tide_methods_stored"]) == ["still", "pedersen"]
+    assert list(back["pdf_tide"].attrs["tide_methods_stored"]) == [used, other]
     assert back.attrs["tide_method"] == used
     assert back[f"pdf_tide_{other}"].attrs["stored_only"] == 1
     assert f"has_pdf_tide_{other}" in back.variables
@@ -164,8 +164,15 @@ def test_tide_terms_store_both_use_one(tmp_path, used):
         back["pdf_tide"].values, back[f"pdf_tide_{other}"].values, equal_nan=True
     )
     xr.testing.assert_allclose(_combined(run), _combined(only))
-    # the variant alone can be deleted
+    step = runstore.open_step(run, "tide_variants")
+    assert f"pdf_tide_{other}" in step and f"has_pdf_tide_{other}" in step
+    assert "pdf_tide" not in step
+    # the variant alone can be deleted, and is no longer listed
     runstore.delete_from_step(run, "tide_variants")
+    assert runstore.open_step(run, "tide_variants") is None
+    after = runstore.open_run(run)
+    assert list(after.attrs["tide_methods_stored"]) == [used]
+    assert list(after["pdf_tide"].attrs["tide_methods_stored"]) == [used]
     assert f"pdf_tide_{other}" not in runstore.open_run(run)
     assert "pdf_tide" in runstore.open_run(run)
 
@@ -323,3 +330,80 @@ def test_pedersen_gets_the_time_step_and_water_column_of_still(monkeypatch):
         tide.compute_tide_likelihoods(
             None, None, ("pedersen",), still_kwargs={"sigma": 1.0}
         )
+
+
+def test_rejected_second_payload_writes_nothing_and_can_be_retried(tmp_path):
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    _emission(run)
+    bad = _likelihood(1).drop_vars("ocean_mask")
+    likelihoods = {"still": _likelihood(0), "pedersen": bad}
+    with pytest.raises(ValueError, match="ocean_mask"):
+        tide.write_tide_terms(
+            likelihoods,
+            run,
+            tide_method="still",
+            tide_methods=("still", "pedersen"),
+            behav_found=[1] * 4,
+        )
+    back = runstore.open_run(run)
+    assert "pdf_tide" not in back and "tide_methods_stored" not in back.attrs
+    likelihoods["pedersen"] = _likelihood(1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tide.write_tide_terms(
+            likelihoods,
+            run,
+            tide_method="still",
+            tide_methods=("still", "pedersen"),
+            behav_found=[1] * 4,
+        )
+    assert list(runstore.open_run(run).attrs["tide_methods_stored"]) == [
+        "still",
+        "pedersen",
+    ]
+
+
+def test_a_failed_variant_write_is_taken_back(tmp_path, monkeypatch):
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    _emission(run)
+    likelihoods = {"still": _likelihood(0), "pedersen": _likelihood(1)}
+    real = runstore.write_tide_variant
+
+    def failing(*args, **kw):
+        raise OSError("lost connection")
+
+    monkeypatch.setattr(runstore, "write_tide_variant", failing)
+    with pytest.raises(OSError):
+        tide.write_tide_terms(
+            likelihoods,
+            run,
+            tide_method="still",
+            tide_methods=("still", "pedersen"),
+            behav_found=[1] * 4,
+        )
+    monkeypatch.setattr(runstore, "write_tide_variant", real)
+    back = runstore.open_run(run)
+    assert "pdf_tide" not in back and "tide_methods_stored" not in back.attrs
+    assert not [n for n in back.variables if str(n).startswith("pdf_tide")]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        written = tide.write_tide_terms(
+            likelihoods,
+            run,
+            tide_method="still",
+            tide_methods=("still", "pedersen"),
+            behav_found=[1] * 4,
+        )
+    assert written == ["pdf_tide", "pdf_tide_pedersen"]
+
+
+def test_tide_terms_are_refused_after_the_combined_step(tmp_path):
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    _emission(run)
+    combined = _likelihood(0)[["pdf"]]
+    runstore.write_step(combined, run, "combined")
+    with pytest.raises(runstore.RunExistsError):
+        tide.write_tide_terms(
+            {"still": _likelihood(0)}, run, tide_method="still", behav_found=[1] * 4
+        )
+    assert "pdf_combined" in runstore.open_run(run)
