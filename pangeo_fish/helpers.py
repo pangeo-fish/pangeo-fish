@@ -133,6 +133,7 @@ __all__ = [
     "compute_detection_time_intervals",
     "plot_tag",
     "load_model",
+    "list_reference_models",
     "compute_diff",
     "open_diff_dataset",
     "regrid_dataset",
@@ -897,6 +898,26 @@ def _copernicus_time_bounds(dataset_id, time_slice, tag_log):
     )
 
 
+def _copernicus_requests(dataset_id: str):
+    """Datasets, parts and variables that :func:`load_model` opens.
+
+    Returns a list of ``(dataset_id, part, variables)``: the temperature
+    dataset first (with ``zos`` when SSH is in the same dataset), then the
+    separate SSH dataset if any, and the static dataset last. It follows
+    :func:`_resolve_copernicus_datasets`, as :func:`_open_copernicus_model`
+    does, and :func:`list_reference_models` uses it to check what
+    ``load_model`` needs.
+    """
+    temperature_id, ssh_id, static_id, static_part = _resolve_copernicus_datasets(
+        dataset_id
+    )
+    if ssh_id == temperature_id:
+        requests = [(temperature_id, None, ["thetao", "zos"])]
+    else:
+        requests = [(temperature_id, None, ["thetao"]), (ssh_id, None, ["zos"])]
+    return requests + [(static_id, static_part, ["deptho", "mask"])]
+
+
 def _align_copernicus_coordinates(reference, other, dataset_id):
     """Accept roundoff only; never interpolate spatial or temporal coordinates."""
     for name in ("latitude", "longitude", "depth", "time"):
@@ -1470,6 +1491,379 @@ def load_model(
             copernicus_model_name=copernicus_model_name
         )
     return reference_model
+
+
+#: Default candidates for :func:`list_reference_models`: daily-mean 3D
+#: potential temperature datasets (``dataset_id`` -> ``product_id``).
+_REFERENCE_MODEL_CANDIDATES = {
+    "cmems_mod_glo_phy_my_0.083deg_P1D-m": "GLOBAL_MULTIYEAR_PHY_001_030",
+    "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m": "IBI_MULTIYEAR_PHY_005_002",
+    "cmems_mod_nws_phy-t_my_7km-3D_P1D-m": "NWSHELF_MULTIYEAR_PHY_004_009",
+    "cmems_mod_med_phy-temp_my_4.2km_P1D-m": "MEDSEA_MULTIYEAR_PHY_006_004",
+    "cmems_mod_bal_phy_my_P1D-m": "BALTICSEA_MULTIYEAR_PHY_003_011",
+    "cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m": "GLOBAL_ANALYSISFORECAST_PHY_001_024",
+    "cmems_mod_ibi_phy_anfc_0.027deg-3D_P1D-m": "IBI_ANALYSISFORECAST_PHY_005_001",
+    "cmems_mod_nws_phy-tem_anfc_1.5km-3D_P1D-m": "NWSHELF_ANALYSISFORECAST_PHY_004_013",
+}
+
+_REFERENCE_MODEL_COLUMNS = [
+    "dataset_id",
+    "product_id",
+    "version",
+    "lon_step",
+    "lat_step",
+    "dx_km",
+    "dy_km",
+    "lon_range",
+    "lat_range",
+    "time_start",
+    "time_end",
+    "bbox_share",
+    "covers_bbox",
+    "covers_period",
+    "load_model",
+    "note",
+]
+
+
+def _describe_version(dataset):
+    """Version that ``copernicusmarine.open_dataset`` opens by default.
+
+    ``copernicusmarine`` sorts the versions of each described dataset so that
+    the default one comes first (released before not yet released, not
+    retired before retired, then the largest label), and ``open_dataset``
+    without ``dataset_version`` takes that first version. During a version
+    transition the largest label may not be the default yet, so do not
+    compare labels here.
+    """
+    return dataset.versions[0]
+
+
+def _describe_part(version, name=None):
+    """Part opened like ``copernicusmarine``: ``name``, else the first part.
+
+    As for versions, the toolbox sorts parts so that the default one comes
+    first. Returns ``None`` if ``name`` is not a part of ``version``.
+    """
+    if name is not None:
+        return next((part for part in version.parts if part.name == name), None)
+    return version.parts[0]
+
+
+def _describe_variables(part):
+    """Variables of the ARCO service of a described part, by short name."""
+    for service in part.services:
+        if service.service_name in ("arco-geo-series", "static-arco"):
+            return {variable.short_name: variable for variable in service.variables}
+    return {}
+
+
+def _coordinate_extent(coordinate):
+    """Return ``(minimum, maximum, step)`` of a described coordinate."""
+    values = coordinate.values
+    if coordinate.minimum_value is not None and coordinate.maximum_value is not None:
+        minimum, maximum = coordinate.minimum_value, coordinate.maximum_value
+    elif values:
+        minimum, maximum = min(values), max(values)
+    else:
+        return None, None, None
+    step = coordinate.step
+    if step is None and values and len(values) > 1:
+        step = float(np.median(np.abs(np.diff(np.sort(values)))))
+    return float(minimum), float(maximum), None if step is None else float(step)
+
+
+def _describe_time(value, unit):
+    """Convert a described time value (e.g. ``milliseconds since 1970...``)."""
+    name, _, epoch = (unit or "milliseconds since 1970-01-01").partition(" since ")
+    epoch = pd.Timestamp(epoch.split("Z")[0].strip() or "1970-01-01")
+    units = {"milliseconds": "ms", "seconds": "s", "minutes": "min", "hours": "h"}
+    return epoch + pd.to_timedelta(value, unit=units.get(name.strip(), "ms"))
+
+
+def _bbox_geometry(bbox):
+    """Shapely rectangle of a ``{"longitude", "latitude"}`` bbox."""
+    from shapely.geometry import box
+
+    (lon0, lon1), (lat0, lat1) = bbox["longitude"], bbox["latitude"]
+    return box(lon0, lat0, lon1, lat1)
+
+
+def _geodesic_area(geometry):
+    """Area (m2) of a lon/lat shapely geometry on the WGS84 ellipsoid.
+
+    ``pyproj`` joins vertices by geodesics, whereas the edges of a lon/lat
+    rectangle follow parallels and meridians: segments are first densified
+    to 0.05 degrees so that the edges keep their lon/lat shape.
+    """
+    import pyproj
+    import shapely
+    from shapely.geometry import box
+    from shapely.ops import orient
+
+    geod = pyproj.Geod(ellps="WGS84")
+
+    def piece_area(piece):
+        # Exterior rings and holes must contribute opposite signed areas.
+        piece = orient(shapely.segmentize(piece, 0.05))
+        area, _ = geod.geometry_area_perimeter(piece)
+        return abs(area)
+
+    west, south, east, north = geometry.bounds
+    if east - west <= 90:
+        return piece_area(geometry)
+    # Geod reports a signed area up to half the globe. Longitude strips
+    # keep large areas on the intended side of that limit.
+    cuts = [*np.arange(west, east, 90), east]
+    return sum(
+        piece_area(geometry.intersection(box(left, south, right, north)))
+        for left, right in zip(cuts[:-1], cuts[1:], strict=True)
+    )
+
+
+def _model_extent(lon_range, lat_range, bounds):
+    """Rectangular model extent in the longitude convention of the study area."""
+    import shapely
+    from shapely.geometry import box
+
+    west, _, east, _ = bounds
+    south, north = lat_range
+    lon0, lon1 = lon_range
+    if lon1 - lon0 >= 359:  # global grid: any longitude
+        return box(west, south, east, north)
+    first = int(np.ceil((west - lon1) / 360))
+    last = int(np.floor((east - lon0) / 360))
+    return shapely.union_all(
+        [
+            box(lon0 + 360 * shift, south, lon1 + 360 * shift, north)
+            for shift in range(first, last + 1)
+        ]
+    )
+
+
+def _bbox_share(area, lon_range, lat_range):
+    """Share of a bbox rectangle or polygon inside the model's WGS84 extent."""
+    geometry = _bbox_geometry(area) if isinstance(area, Mapping) else area
+    if not geometry.area > 0:
+        return 0.0
+    extent = _model_extent(lon_range, lat_range, geometry.bounds)
+    if extent.covers(geometry):
+        return 1.0
+    inside = geometry.intersection(extent)
+    if not inside.area > 0:
+        return 0.0
+    share = _geodesic_area(inside) / _geodesic_area(geometry)
+    return float(np.clip(share, 0, 1))
+
+
+def _grid_spacing_km(lon_step, lat_step, lon, lat):
+    """Grid spacing ``(dx_km, dy_km)`` at ``(lon, lat)`` on the WGS84 ellipsoid.
+
+    Geodesic length of one longitude step along the parallel and of one
+    latitude step along the meridian, centred on the point.
+    """
+    import pyproj
+
+    geod = pyproj.Geod(ellps="WGS84")
+    *_, dx = geod.inv(lon - lon_step / 2, lat, lon + lon_step / 2, lat)
+    *_, dy = geod.inv(lon, lat - lat_step / 2, lon, lat + lat_step / 2)
+    return dx / 1000.0, dy / 1000.0
+
+
+def _load_model_support(dataset_id, catalogue):
+    """Whether ``load_model`` can open ``dataset_id`` (catalogue check only).
+
+    ``catalogue`` maps ``dataset_id`` to described datasets of the same
+    product. Returns ``(supported, note)``.
+    """
+    requests = _copernicus_requests(dataset_id)
+    for required_id, part_name, variables in requests:
+        if required_id not in catalogue:
+            return False, f"companion dataset {required_id!r} not found"
+        part = _describe_part(_describe_version(catalogue[required_id]), part_name)
+        if part is None:
+            return False, f"{required_id!r} has no part {part_name!r}"
+        missing = sorted(set(variables) - set(_describe_variables(part)))
+        if missing:
+            return False, f"{required_id!r} lacks {', '.join(missing)}"
+    return True, ""
+
+
+def _reference_model_row(dataset_id, catalogue, area, bbox, start, stop):
+    """Coverage of ``area`` (bbox dict or polygon; ``bbox`` is its bounding box) and ``[start, stop]`` by one described dataset.
+
+    ``catalogue`` maps ``dataset_id`` to described datasets of its product.
+    Returns the table columns other than ``dataset_id`` and ``product_id``.
+    """
+    if dataset_id not in catalogue:
+        return {"note": "dataset not found in product"}
+    version = _describe_version(catalogue[dataset_id])
+    variables = _describe_variables(_describe_part(version))
+    if "thetao" not in variables:
+        return {"note": "no thetao variable"}
+    coords = {c.coordinate_id: c for c in variables["thetao"].coordinates}
+    lon_min, lon_max, lon_step = _coordinate_extent(coords["longitude"])
+    lat_min, lat_max, lat_step = _coordinate_extent(coords["latitude"])
+    time_min, time_max, _ = _coordinate_extent(coords["time"])
+    unit = coords["time"].coordinate_unit
+    time_start = _describe_time(time_min, unit)
+    time_end = _describe_time(time_max, unit)
+    if not _copernicus_is_subdaily(dataset_id):
+        # The model loader requests daily products at calendar-day resolution.
+        start, stop = start.normalize(), stop.normalize()
+        time_start, time_end = time_start.normalize(), time_end.normalize()
+    share = _bbox_share(area, (lon_min, lon_max), (lat_min, lat_max))
+    supported, note = _load_model_support(dataset_id, catalogue)
+    rectangle = _bbox_geometry(bbox)
+    extent = _model_extent((lon_min, lon_max), (lat_min, lat_max), rectangle.bounds)
+    dx_km, dy_km = _grid_spacing_km(
+        lon_step, lat_step, np.mean(bbox["longitude"]), np.mean(bbox["latitude"])
+    )
+    return {
+        "version": version.label,
+        "lon_step": lon_step,
+        "lat_step": lat_step,
+        "dx_km": dx_km,
+        "dy_km": dy_km,
+        "lon_range": (lon_min, lon_max),
+        "lat_range": (lat_min, lat_max),
+        "time_start": time_start,
+        "time_end": time_end,
+        "bbox_share": share,
+        "covers_bbox": bool(extent.covers(rectangle)),
+        "covers_period": bool(time_start <= start and time_end >= stop),
+        "load_model": supported,
+        "note": note,
+    }
+
+
+def _describe_product(product_id):
+    """Described datasets of ``product_id`` by ``dataset_id``, or the error.
+
+    Only a missing product and network failures (``requests`` errors are
+    ``OSError``) are reported as a row note; any other error, such as a
+    change in the shape of the ``describe`` response, is raised.
+    """
+    try:
+        described = copernicusmarine.describe(
+            product_id=product_id, disable_progress_bar=True
+        )
+    except (copernicusmarine.ProductNotFound, OSError) as error:
+        return error
+    return {
+        dataset.dataset_id: dataset
+        for product in described.products
+        for dataset in product.datasets
+    }
+
+
+def list_reference_models(
+    *,
+    area=None,
+    time_slice: slice,
+    candidates: dict[str, str] = None,
+    bbox: dict[str, tuple[float, float]] = None,
+) -> pd.DataFrame:
+    """List Copernicus Marine reference models covering a bbox and a period.
+
+    Only catalogue metadata is read (:func:`copernicusmarine.describe`), so no
+    login is required and no data is downloaded.
+
+    Parameters
+    ----------
+    area : dict, shapely.Polygon, mapping or path
+        Study area. Either a bbox dict with keys ``longitude`` and
+        ``latitude`` (degrees, longitudes in ``[-180, 180]``; other keys such
+        as ``max_depth`` are ignored), or a shapely (Multi)Polygon, a GeoJSON
+        mapping or the path of a GeoJSON file (read with
+        :func:`pangeo_fish.leaf_grid._read_geometry`). Copernicus Marine
+        requests and catalogue extents are rectangles, so a polygon is
+        reduced to its bounding box for the coverage check; only
+        ``bbox_share`` uses the polygon itself.
+    bbox : dict, optional
+        Alias of ``area`` for a bbox dict, kept for backward compatibility.
+        Give ``area`` or ``bbox``, not both.
+    time_slice : slice
+        Period of the tag, e.g. ``slice("2023-05-03", "2023-06-08")``.
+        Provide both endpoints. Timezone-aware timestamps are converted to UTC.
+        Daily products are checked by date and subdaily products by timestamp.
+    candidates : dict, optional
+        Mapping of ``dataset_id`` to ``product_id`` to check. Defaults to the
+        daily 3D temperature datasets of the GLORYS, IBI, NWS, MED and BAL
+        reanalyses and of the GLO, IBI and NWS analysis/forecast products.
+
+    Returns
+    -------
+    table : pandas.DataFrame
+        One row per dataset with the default ``version`` (the one
+        ``copernicusmarine.open_dataset`` opens), the grid spacing
+        (``lon_step``/``lat_step`` in degrees, ``dx_km``/``dy_km``: geodesic
+        lengths on the WGS84 ellipsoid at the centre of the bounding box), the
+        time coverage, ``bbox_share`` (share of the study area, the bbox
+        rectangle or the polygon, that lies inside the model extent, from
+        WGS84 geodesic areas), ``covers_bbox``,
+        ``covers_period``, ``load_model`` (whether :func:`load_model` can open
+        it directly with ``copernicus_model_name``) and a ``note``. Rows are
+        sorted with full coverage and finest grids first.
+
+    Notes
+    -----
+    Coverage uses the rectangular lon/lat extent of the grid cell centres. It
+    does not account for land, so a fully "covered" bbox can still contain
+    few ocean cells. The Copernicus Marine API only takes rectangles: a
+    polygon ``area`` is checked through its bounding box, and its exact shape
+    only enters ``bbox_share``. ``load_model`` support is a catalogue check (companion
+    SSH and static datasets and required variables exist), not a test open.
+    """
+    if (area is None) == (bbox is None):
+        raise ValueError("give exactly one of `area` and `bbox`")
+    if area is None:
+        area = bbox
+    if isinstance(area, Mapping) and {"longitude", "latitude"} <= set(area):
+        bbox = {"longitude": area["longitude"], "latitude": area["latitude"]}
+        area = bbox
+    else:
+        from pangeo_fish.leaf_grid import _read_geometry
+
+        area = _read_geometry(area)
+        lon0, lat0, lon1, lat1 = area.bounds
+        bbox = {"longitude": (lon0, lon1), "latitude": (lat0, lat1)}
+    if candidates is None:
+        candidates = _REFERENCE_MODEL_CANDIDATES
+    start, stop = pd.to_datetime(
+        [time_slice.start, time_slice.stop], format="mixed", utc=True
+    ).tz_convert(None)
+    if pd.isna(start) or pd.isna(stop) or start > stop:
+        raise ValueError(
+            "`time_slice` must specify both endpoints in chronological order"
+        )
+
+    catalogues = {}
+    rows = []
+    for dataset_id, product_id in candidates.items():
+        if product_id not in catalogues:
+            catalogues[product_id] = _describe_product(product_id)
+        catalogue = catalogues[product_id]
+        if isinstance(catalogue, Exception):
+            details = {"note": f"describe failed: {catalogue}"}
+        else:
+            details = _reference_model_row(
+                dataset_id, catalogue, area, bbox, start, stop
+            )
+        rows.append({"dataset_id": dataset_id, "product_id": product_id} | details)
+
+    table = pd.DataFrame(rows).reindex(columns=_REFERENCE_MODEL_COLUMNS)
+    for name in ("covers_bbox", "covers_period", "load_model"):
+        # ``fillna`` on an object column warns about silent downcasting (pandas 2.2)
+        table[name] = table[name].eq(True)
+    table = table.assign(_area=table["dx_km"] * table["dy_km"])
+    table = table.sort_values(
+        ["covers_period", "covers_bbox", "bbox_share", "_area"],
+        ascending=[False, False, False, True],
+        na_position="last",
+        kind="stable",
+    )
+    return table.drop(columns="_area").reset_index(drop=True)
 
 
 def compute_diff(
