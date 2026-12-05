@@ -616,7 +616,9 @@ def check_boundary_mass(
     inside = xr.DataArray(band, dims="cells")
     total = states.sum("cells")
     in_band = states.where(inside, 0.0).sum("cells")
-    total, in_band = xr.Dataset({"t": total, "b": in_band}).compute().to_array().values
+    # one compute for both sums (shared graph when the states are dask arrays)
+    both = xr.Dataset({"t": total, "b": in_band}).compute()
+    total, in_band = both["t"].values, both["b"].values
     share = xr.DataArray(
         np.divide(in_band, total, out=np.zeros_like(in_band), where=total > 0),
         dims="time",
