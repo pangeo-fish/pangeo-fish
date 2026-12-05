@@ -17,7 +17,7 @@ LABELS = ("start", "center", "end")
 
 #: Label convention of the Copernicus Marine datasets whose served time labels were
 #: checked against the actual coordinates (``copernicusmarine.open_dataset``,
-#: 2026-12-04), by exact dataset id: ``{id: (time_label, what was checked, step, phase)}``; an entry applies only to
+#: 2026-12-04–05), by exact dataset id: ``{id: (time_label, what was checked, step, phase)}``; an entry applies only to
 #: an axis with that step and labels at that phase after 00:00 (as checked).
 #: The suffix of an id (``P1D-m``) gives the averaging period and type, not where
 #: the label sits in it: the product manuals describe midnight-to-midnight daily
@@ -31,6 +31,12 @@ VERIFIED_PRODUCTS = {
         "0h",
     ),
     "cmems_mod_glo_phy_my_0.083deg_P1D-m": (
+        "start",
+        "daily mean served at 00:00 (PUM: midnight-to-midnight mean)",
+        "1D",
+        "0h",
+    ),
+    "cmems_mod_nws_phy-t_my_7km-3D_P1D-m": (
         "start",
         "daily mean served at 00:00 (PUM: midnight-to-midnight mean)",
         "1D",

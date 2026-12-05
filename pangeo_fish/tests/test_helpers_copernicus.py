@@ -151,6 +151,22 @@ def test_nws_reanalysis_requests(client, fields):
         assert call["end_datetime"] == "2021-06-03"
 
 
+def test_nws_reanalysis_keeps_the_day_of_an_afternoon_release(client, fields):
+    _, datasets = client
+    datasets[NWS_MY] = fields[["thetao"]]
+    datasets[NWS_MY_SSH] = fields[["zos"]]
+    datasets[NWS_MY_STATIC] = fields[["deptho", "mask"]]
+
+    model = helpers.load_model(
+        copernicus_model_name=NWS_MY,
+        time_slice=slice("2021-06-01T13:07", "2021-06-03T10:00"),
+        tag_log=None,
+        bbox=BBOX,
+    )
+
+    np.testing.assert_array_equal(model.time.values, fields.time.values)
+
+
 def test_legacy_combined_product(client, fields):
     mock, _ = client
     actual = open_model(GLOBAL)

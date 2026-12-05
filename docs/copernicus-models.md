@@ -76,9 +76,10 @@ models opened from an intake catalogue, a parquet file or a `.zarr` store (`uri`
 keep `depth + XE`. The chosen coordinate is stored in `model.attrs["vertical_coordinate"]`.
 Sources: IBI QUIDs (CMEMS-IBI-QUID-005-001 and 005-002) describe z\* levels,
 while the IBI PUM speaks of geopotential levels; NWS PUM 3.0 describes the
-surface layer and the interpolation to fixed depths (the same rule is applied to
-the 7 km reanalysis by name; its own documentation has not been checked). The global products'
-vertical coordinate has not been checked against their documentation.
+surface layer and the interpolation to fixed depths for the hourly product.
+The [7 km reanalysis manual, §II.4](https://documentation.marine.copernicus.eu/PUM/CMEMS-NWS-PUM-004-009-011.pdf#page=15)
+describes the same convention. The global products' vertical coordinate has not
+been checked against their documentation.
 
 ### Which model to use
 
@@ -102,6 +103,11 @@ vertical coordinate has not been checked against their documentation.
   If no sea cell of the requested area has a temperature, the loader raises a
   `ValueError`; if only some have none, it issues a `UserWarning` with the
   extent that has data.
+- **North-West Shelf 7 km reanalysis in shallow water:** the model imposes a
+  minimum depth of 10 m during simulation and does not model exposed seabed.
+  The [product manual, §II.4](https://documentation.marine.copernicus.eu/PUM/CMEMS-NWS-PUM-004-009-011.pdf#page=13)
+  identifies the Wadden Sea as particularly affected and advises against
+  direct use in areas with extensive depths below 10 m.
 - **Global 6-hourly model:**
   - There is no 6-hourly sea surface height. `zos` is read from the hourly-mean
     2D dataset (stamped on the hour) and sampled at 00, 06, 12 and 18 UTC.
