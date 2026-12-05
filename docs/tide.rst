@@ -173,6 +173,12 @@ step, while that of ``detect_tide`` is labelled at the centre of its 25 h window
 the output steps) says which, and a flag at the start of a step stands for the window
 centred on the centre of the step, in both modes. With ``freq``, a window holds the
 means (at their mean time) of the whole record, as in the still-tag likelihood.
+"auto" reads flags whose times are ALL step labels as step-labelled: pass
+``tide_found_at="centre"`` for ``detect_tide`` flags on an index that happens to
+coincide with the step labels (e.g. hourly flags on hourly steps), else the window
+moves by half a step. The steps end at the last ``freq`` mean, as in the still-tag
+likelihood: with a ``freq`` coarser than the sampling (e.g. ``"3h"``) the record
+may give one step fewer than the raw samples would.
 
 The error parameters are those of the MATLAB code and have not been calibrated
 for this package:

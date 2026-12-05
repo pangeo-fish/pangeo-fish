@@ -345,7 +345,7 @@ def test_plot_colour_to_matches_the_zoom():
     region = cr.credible_region(ds["states"])
     track = track_cells(ds, np.arange(6) % 7)
     fig = cr.plot_credible_track(
-        ds, region, track, every=1, colour_from=2, colour_to="2021-02-05"
+        ds, region, track, every=1, colour_from=2, colour_to="2020-06-05"
     )
     plt.close(fig)
 
