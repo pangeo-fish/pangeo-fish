@@ -432,3 +432,14 @@ Mixed-level grid
 
    read_leaf_set
    check_same_leaves
+
+.. currentmodule:: pangeo_fish.gauges
+.. autosummary::
+   :toctree: generated
+
+   list_gauges
+   fetch_gauges
+   fetch_gauges_in_area
+   GaugeSeries
+   GaugeError
+   GaugeDownloadDeclined
