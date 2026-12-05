@@ -22,7 +22,9 @@ def _sigma_3d():
     return values
 
 
-def _model(sigma_values, sigma_dims, standard_name="ocean_sigma_coordinate", coord=True):
+def _model(
+    sigma_values, sigma_dims, standard_name="ocean_sigma_coordinate", coord=True
+):
     temp = np.full((3, 4, 2, 2), 14.0)
     temp[:, :, 0, 1] = np.nan
     sigma = (
@@ -48,7 +50,9 @@ def _model(sigma_values, sigma_dims, standard_name="ocean_sigma_coordinate", coo
 def _load(tmp_path, ds, **kwargs):
     path = str(tmp_path / "model.zarr")
     ds.to_zarr(path, mode="w", zarr_format=3)
-    return helpers.load_model(uri=path, tag_log=None, time_slice=PERIOD, bbox=BBOX, **kwargs)
+    return helpers.load_model(
+        uri=path, tag_log=None, time_slice=PERIOD, bbox=BBOX, **kwargs
+    )
 
 
 def _expected_depth():
@@ -73,14 +77,19 @@ def test_per_column_sigma_depth(tmp_path, coord, dims):
     assert model["sigma"].dims == ("depth", "lat", "lon")
     assert model["dynamic_depth"].attrs["vertical_coordinate"] == "sigma"
     depth = model["dynamic_depth"].transpose("time", "depth", "lat", "lon")
-    np.testing.assert_allclose(depth.values, np.broadcast_to(_expected_depth(), (3, 4, 2, 2)))
+    np.testing.assert_allclose(
+        depth.values, np.broadcast_to(_expected_depth(), (3, 4, 2, 2))
+    )
     # levels sorted from the surface; ``depth`` is only an ordering (mean fraction)
     assert (np.diff(model["depth"].values) > 0).all()
-    np.testing.assert_allclose(model["sigma"].isel(lat=1, lon=1).values, SIGMA[::-1] * 0.5)
+    np.testing.assert_allclose(
+        model["sigma"].isel(lat=1, lon=1).values, SIGMA[::-1] * 0.5
+    )
     # the surface level is at 0, the lowest level at -sigma * (H0 + XE) (per column)
     assert float(depth.isel(depth=0).max()) == 0.0
     np.testing.assert_allclose(
-        depth.isel(time=0, depth=-1).values[1, :], [(40 + XE) * 0.9 * 0.8, (20 + XE) * 0.9 * 0.5]
+        depth.isel(time=0, depth=-1).values[1, :],
+        [(40 + XE) * 0.9 * 0.8, (20 + XE) * 0.9 * 0.5],
     )
     np.testing.assert_array_equal(model["mask"].values, [[1, 0], [1, 1]])
     assert depth.isel(lat=0, lon=1).isnull().all().compute().item()
@@ -102,15 +111,21 @@ def test_per_column_sigma_matches_1d(tmp_path):
     a = _load(tmp_path / "a", one_d, vertical_coordinate="sigma")
     b = _load(tmp_path / "b", three_d, vertical_coordinate="sigma")
     xr.testing.assert_allclose(
-        a["dynamic_depth"].transpose("time", "depth", "lat", "lon").reset_coords(drop=True),
-        b["dynamic_depth"].transpose("time", "depth", "lat", "lon").reset_coords(drop=True),
+        a["dynamic_depth"]
+        .transpose("time", "depth", "lat", "lon")
+        .reset_coords(drop=True),
+        b["dynamic_depth"]
+        .transpose("time", "depth", "lat", "lon")
+        .reset_coords(drop=True),
     )
     np.testing.assert_array_equal(a["depth"].values, b["depth"].values)
     np.testing.assert_array_equal(a["mask"].values, b["mask"].values)
 
 
 def test_per_column_s_coordinate_not_implemented(tmp_path):
-    ds = _model(_sigma_3d(), ("level", "lat", "lon"), standard_name="ocean_s_coordinate")
+    ds = _model(
+        _sigma_3d(), ("level", "lat", "lon"), standard_name="ocean_s_coordinate"
+    )
     with pytest.raises(NotImplementedError, match="per-column"):
         _load(tmp_path, ds, vertical_coordinate="sigma")
 
@@ -119,7 +134,9 @@ def test_per_column_sigma_out_of_range(tmp_path):
     values = _sigma_3d() - 0.5
     with pytest.warns(UserWarning, match="should be in"):
         model = _load(
-            tmp_path, _model(values, ("level", "lat", "lon")), vertical_coordinate="sigma"
+            tmp_path,
+            _model(values, ("level", "lat", "lon")),
+            vertical_coordinate="sigma",
         )
     # clipped to [-1, 0]
     assert float(model["dynamic_depth"].max()) <= 1.0 * (100 + XE)
@@ -159,7 +176,9 @@ def _prepared(ds):
 
 
 def test_per_column_sigma_surface_first_gives_the_same_depth():
-    seabed_first = np.broadcast_to(SIGMA[:, None, None] * SCALE.mean(), (4, 3, 3)).copy()
+    seabed_first = np.broadcast_to(
+        SIGMA[:, None, None] * SCALE.mean(), (4, 3, 3)
+    ).copy()
     a = _prepared(_model_in_memory(seabed_first))
     b = _prepared(_model_in_memory(seabed_first[::-1]))
     np.testing.assert_allclose(a["depth"].values, b["depth"].values)
@@ -202,7 +221,9 @@ def test_per_column_sigma_all_nan_subsample_widens_then_falls_back():
     bad = np.broadcast_to(np.array([0.0, -0.5, -0.5, -1.0])[:, None, None], (4, 3, 3))
     with pytest.warns(UserWarning, match="order of the levels"):
         prepared = helpers._with_per_column_sigma(_model_in_memory(bad.copy()), "sigma")
-    np.testing.assert_allclose(prepared["sigma"].isel(lat=0, lon=0).values, bad[:, 0, 0])
+    np.testing.assert_allclose(
+        prepared["sigma"].isel(lat=0, lon=0).values, bad[:, 0, 0]
+    )
 
 
 def test_per_column_sigma_does_not_read_the_whole_array():
@@ -215,7 +236,9 @@ def test_per_column_sigma_does_not_read_the_whole_array():
 
     n_lat = 100
     values = np.broadcast_to(SIGMA[:, None, None], (4, n_lat, 8)).copy()
-    lazy = dask_array.from_array(values, chunks=(4, 1, 8)).map_blocks(count, dtype=float)
+    lazy = dask_array.from_array(values, chunks=(4, 1, 8)).map_blocks(
+        count, dtype=float
+    )
     ds = _model_in_memory(values)
     ds["sigma"] = (("level", "lat", "lon"), lazy, ds["sigma"].attrs)
     prepared = _prepared(ds)

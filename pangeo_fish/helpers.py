@@ -923,9 +923,7 @@ def _set_sigma_dynamic_depth(model: xr.Dataset) -> xr.Dataset:
                 "is not supported; only ocean_sigma_coordinate can have "
                 "sigma(level, lat, lon)."
             )
-    if sigma.ndim == 1 and not bool(
-        ((sigma <= 1e-6) & (sigma >= -1 - 1e-6)).all()
-    ):
+    if sigma.ndim == 1 and not bool(((sigma <= 1e-6) & (sigma >= -1 - 1e-6)).all()):
         raise ValueError(
             "The sigma values must be in [-1, 0] (-1 at the seabed, 0 at the "
             f"surface), found [{float(sigma.min())}, {float(sigma.max())}]."
