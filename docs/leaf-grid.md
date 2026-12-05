@@ -43,7 +43,7 @@ leaves = read_leaf_set(storage.open_healpix_zarr("grid.zarr"))
 
 1. The cells of `region` at `min_level` are the start (or give `region_cells`, NESTED ids).
 2. With `depth`, the optimal tree minimises `sum(cost) + penalty * n_leaves`, where the cost of a cell is the squared error of the depth in it (variance times the number of source cells, so that it adds up over area). `penalty` is in that unit: a leaf where the depth varies by about `s` m over `n` source cells costs `s**2 * n`. A larger `penalty` gives fewer, coarser leaves.
-3. `force=(cells, cell_level, level)`, `split=rule` and `coast_level` refine further (for example along a river).
+3. `force=(cells, cell_level, level)`, `force_polygons=` with `force_level=`, `split=rule` and `coast_level` refine further (for example along a river).
 4. The set is balanced 2:1, so that it is valid for the movement operator.
 
 ## A polygon as the study area
@@ -68,6 +68,46 @@ grid = build_leaf_set(
 - **Record.** The attribute `leaf_grid` holds `study_area` with the polygon as WKT, the cover level, the wall rule and `n_wall_leaves`.
 
 On the Scheldt shad domain (levels 11 to 15, `penalty=15`, GEBCO 2024, `drop_land=False`) the box gives 43,212 leaves and the polygon 24,350 (of which 553 are wall leaves); the water area is the same to 0.1 km² (the Scheldt and North Sea polygons, `keep_component_at` the release).
+
+## Forcing a level inside polygons (rivers)
+
+The depth cost cannot see narrow water that the depth source does not resolve (a river). `force_polygons=` takes one polygon or several (shapely geometries, GeoJSON mappings or GeoJSON paths, or a list of them; holes are honoured) and `force_level=` the level: every leaf that touches the polygons is at least `force_level` fine.
+
+```python
+grid = build_leaf_set(
+    study_area="domain.geojson",
+    min_level=11,
+    max_level=15,
+    depth=depth,
+    penalty=15.0,
+    polygons=water,
+    force_polygons="river.geojson",
+    force_level=15,
+)
+```
+
+- **Cells.** The cells of `force_level` that touch the polygons come from `healpix_geo.nested.polygon_coverage` (WGS84), with the same code as `study_area` (the cells wholly inside a hole are taken out, so a hole is not forced). Only cells within the selected start region are forced. The refinement itself is `healpix_analyse` (the `force` of `optimal_leaves`), and the 2:1 balance is applied after it, so leaves next to the forced ones are at most one level coarser.
+- **Not with `force=`.** Give `force=` or `force_polygons=`, not both. `force_level` must lie between `min_level` and `max_level`.
+- **Record.** The attribute `leaf_grid` holds `force_polygons`: the WKT, the level and the number of forced cells.
+
+## Depth from the HEALPix GEBCO
+
+`depth="gebco"` reads the depth from the tiled HEALPix GEBCO (`pangeo_fish.leaf_inputs.open_gebco_depth`), so that one GEBCO gives both the grid and the depth. Only the tiles and cells of the start region are read (`region`, `region_cells` or `study_area`, at `min_level`).
+
+```python
+grid = build_leaf_set(
+    study_area="domain.geojson",
+    min_level=11,
+    max_level=15,
+    depth="gebco",
+    penalty=15.0,
+)
+```
+
+- `gebco_level`: level of the GEBCO group (8 to 14); default `max_level`, limited to 8..14.
+- `gebco_base_url`: root URI of the tiles (`https://`, `s3://` or a local directory); default `leaf_inputs.GEBCO_URL`. `gebco_storage_options` goes to fsspec.
+- A tile that does not exist raises (no silent hole in the depth). A depth given as a `DataArray` works as before; the `gebco_*` arguments need `depth="gebco"`.
+- The record in `leaf_grid` says `depth.source` is `"gebco"` or `"given"`.
 
 ## The result
 
