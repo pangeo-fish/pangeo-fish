@@ -86,6 +86,8 @@ notebooks = ["papermill>=2.7,<3", "ipykernel>=6.29,<8"]
 # astronomical arguments and nodal corrections for pangeo_fish.tide_healpix (needed by the
 # Complete demo). PyPI has no wheels: prefer `conda install -c conda-forge pyfes`.
 tide = ["pyfes>=2026.10"]
+# read a model from an Icechunk repository: load_model(uri=...) (tested with 2.3.1)
+icechunk = ["icechunk>=1.0"]
 
 [project.urls]
 "Homepage" = "https://github.com/pangeo-fish/pangeo-fish"

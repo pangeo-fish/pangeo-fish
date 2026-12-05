@@ -1,6 +1,7 @@
 # Exercise the lower bounds of the migrated interfaces together on Python 3.12.
 xarray==2025.8.0
 zarr==3.1.2
+icechunk==1.0.0
 kerchunk==0.2.9
 fsspec==2025.7.0
 s3fs==2025.7.0

@@ -17,6 +17,7 @@ High-level Functions
    plot_tag
    list_reference_models
    load_model
+   regular_grid_from_2d_lat_lon
    compute_diff
    open_diff_dataset
    regrid_dataset
