@@ -14,10 +14,18 @@ Two kinds of HEALPix grids are supported:
   ``healpix_geo.zuniq``), written with ``refinement_level = null`` and
   ``indexing_scheme = "zuniq"``.
 
-The storage chunks hold one time step by default (``time_chunk=1``): a viewer
-reads one map per request. All the cells of a map stay in one chunk unless one
-map is larger than ``target_chunk_bytes`` (64 MiB), in which case the cells are
-split into nearly equal chunks.
+The storage chunks of the maps hold one time step by default (``time_chunk=1``): a
+viewer reads one map per request. All the cells of a map stay in one chunk unless
+one map is larger than ``target_chunk_bytes`` (64 MiB), in which case the cells
+are split into nearly equal chunks.
+
+``time_chunk`` applies to the *maps* only: the arrays that have the cell
+dimension, or (writers without a grid) a non-time dimension larger than
+:py:data:`SMALL_DIM` (16). Every other array with a time dimension (``time`` or
+``<prefix>_time``) is a time series (``filled_leaves``, ``model_time``, the
+columns of a track, ``(time, bounds)`` windows ...): it is stored in one chunk
+along time (bounded by ``target_chunk_bytes``), so that a viewer reads it in one
+request instead of one request per step.
 
 The layout of the outputs of a run (``<project>.zarr/<tag>/<experiment>``) is in
 :py:mod:`pangeo_fish.runstore`.
@@ -40,6 +48,10 @@ ZARR_FORMAT = 3
 #: Default number of time steps per storage chunk (one map per chunk). Read at call
 #: time: set ``pangeo_fish.storage.DEFAULT_TIME_CHUNK`` to change it for a session.
 DEFAULT_TIME_CHUNK = 1
+
+#: A non-time dimension up to this size does not make an array a map (``bounds``,
+#: ``(time, 2)`` windows): such arrays are stored in one chunk along time.
+SMALL_DIM = 16
 
 #: Default upper bound (64 MiB) for one storage chunk of a HEALPix store.
 DEFAULT_TARGET_CHUNK_BYTES = 64 * 2**20
@@ -117,11 +129,21 @@ def write_time_blocks(
     defaults to :py:data:`DEFAULT_TIME_CHUNK`), so that every region of ``step``
     time steps ends on chunk boundaries (``safe_chunks`` stays enabled). The
     final, partial chunk is allowed.
+
+    As in :py:func:`prepare_dggs_zarr`, the time series (arrays without the cells,
+    see the module docstring) are one chunk along time: they cannot be written by
+    regions of ``step`` steps, so they are written whole, with the time-independent
+    variables, after the regions.
     """
     if not isinstance(step, int) or step <= 0:
         raise ValueError("step must be a positive integer")
     chunk = gcd(resolve_time_chunk(time_chunk), step)
-    ds = _clear_encodings(ds.chunk({time_dim: chunk}))
+    spatial = ds.attrs.get("dggs", {}).get("spatial_dimension")
+    ds = _clear_encodings(
+        _chunk_variables(
+            ds, {time_dim: chunk}, chunk, DEFAULT_TARGET_CHUNK_BYTES, spatial=spatial
+        )
+    )
     kw = dict(
         group=group,
         storage_options=storage_options,
@@ -129,7 +151,15 @@ def write_time_blocks(
         consolidated=False,
     )
     ds.to_zarr(store, mode="w", compute=False, **kw)
-    static = [name for name in ds.variables if time_dim not in ds[name].dims]
+    static = [
+        name
+        for name in ds.variables
+        if time_dim not in ds[name].dims
+        or (
+            name not in ds.xindexes  # the time index is written with the regions
+            and not _is_map(ds[name].variable, [time_dim], spatial)
+        )
+    ]
     temporal = ds.drop_vars(static)
     for start in range(0, ds.sizes[time_dim], step):
         end = min(start + step, ds.sizes[time_dim])
@@ -137,7 +167,8 @@ def write_time_blocks(
             store, mode="r+", region={time_dim: slice(start, end)}, **kw
         )
     if static:
-        ds[static].to_zarr(store, mode="a", **kw)
+        # Dataset selection also carries coordinates whose dimensions still fit.
+        ds.drop_vars(temporal.variables).to_zarr(store, mode="a", **kw)
 
 
 def _with_dggs_attrs(ds):
@@ -299,6 +330,51 @@ def _time_dims(ds):
     return [dim for dim in ds.dims if dim == "time" or dim.endswith("_time")]
 
 
+def _is_map(var, time_dims, spatial=None):
+    """Whether ``time_chunk`` applies to ``var``: it has the cell dimension, or a
+    non-time dimension larger than :py:data:`SMALL_DIM`."""
+    others = [d for d in var.dims if d not in time_dims]
+    return (spatial is not None and spatial in var.dims) or any(
+        var.sizes[d] > SMALL_DIM for d in others
+    )
+
+
+def _chunk_variables(ds, chunks, time_chunk, target_chunk_bytes, spatial=None):
+    """Chunk each variable on its own (a mixed dataset has no common chunks).
+
+    Maps (:py:func:`_is_map`) get ``chunks`` along the cells and ``time_chunk``
+    along time. A time series (every dimension is a time dimension, or a small
+    one) is one chunk along time, or the fewest equal chunks of at most
+    ``target_chunk_bytes``. Index coordinates are not chunked.
+    """
+    time_dims = _time_dims(ds)
+    out = {}
+    for name, var in ds.variables.items():
+        if name in ds.xindexes or not var.dims:
+            continue
+        if _is_map(var, time_dims, spatial):
+            c = {d: chunks[d] for d in var.dims if d in chunks}
+        else:
+            c = {}
+            for d in var.dims:
+                if d not in time_dims:
+                    continue
+                row = var.dtype.itemsize * int(
+                    np.prod([s for k, s in var.sizes.items() if k != d])
+                )
+                limit = max(1, int(target_chunk_bytes // max(row, 1)))
+                n = max(1, -(-var.sizes[d] // limit))
+                c[d] = max(1, -(-var.sizes[d] // n))
+        out[name] = var.chunk(c) if c else var
+    new = ds.copy(deep=False)
+    for name, var in out.items():
+        if name in new.coords:
+            new = new.assign_coords({name: var})
+        else:
+            new[name] = var
+    return new
+
+
 def _storage_chunks(ds, dim, target_chunk_bytes, time_chunk):
     """Storage chunks: ``time_chunk`` time steps, and all cells unless a map is too big."""
     time_dims = _time_dims(ds)
@@ -352,11 +428,14 @@ def prepare_dggs_zarr(
     """Prepare a HEALPix dataset for a Zarr store: metadata and storage chunks.
 
     Adds the metadata of :py:func:`with_dggs_metadata` and chooses the chunks:
-    ``time_chunk`` time steps per chunk (default 1, one map), and all the cells in
+    ``time_chunk`` time steps per chunk (default 1, one map) for the arrays that
+    have the cells, and all the cells in
     one chunk unless that is larger than ``target_chunk_bytes``; then the cells
     are split into the fewest nearly equal chunks that fit. Pass
-    ``cell_chunk_size`` to force at most that many cells per chunk. Sparse cells
-    keep their order. The input dataset is not modified.
+    ``cell_chunk_size`` to force at most that many cells per chunk. Arrays
+    without the cells that vary in time (time series, ``(time, bounds)``) are
+    one chunk along time (at most ``target_chunk_bytes``), not ``time_chunk``.
+    Sparse cells keep their order. The input dataset is not modified.
     """
     time_chunk = resolve_time_chunk(time_chunk)
     _check_chunk_args(time_chunk, target_chunk_bytes, cell_chunk_size)
@@ -368,7 +447,7 @@ def prepare_dggs_zarr(
         chunks = {dim: int(cell_chunk_size)}
         for time_dim in _time_dims(ds):
             chunks[time_dim] = min(ds.sizes[time_dim], int(time_chunk))
-    return ds.chunk(chunks)
+    return _chunk_variables(ds, chunks, time_chunk, target_chunk_bytes, spatial=dim)
 
 
 @_quiet
@@ -405,9 +484,10 @@ def write_healpix_zarr(
         ``"a"`` adds the variables to an existing group (existing variables of the
         same name are replaced; the dimensions must match).
     time_chunk : int, optional
-        Time steps per storage chunk; default :py:data:`DEFAULT_TIME_CHUNK` (1).
+        Time steps per storage chunk of the maps (arrays with the cells); default
+        :py:data:`DEFAULT_TIME_CHUNK` (1). Time series are one chunk along time.
     target_chunk_bytes : int, default: 64 MiB
-        Upper bound of one storage chunk along the cells.
+        Upper bound of one storage chunk along the cells (and of a time series).
     consolidated : bool, default: True
         Consolidate the metadata of the written group (and of its children).
 
@@ -448,7 +528,10 @@ def write_plain_zarr(
     """Write a dataset without a HEALPix grid (model grid, tables) in Zarr format 3.
 
     Inherited encodings are cleared, CF attributes are added where known and the
-    time dimension (if any) is chunked by ``time_chunk``.
+    time dimension (if any) is chunked by ``time_chunk`` for the arrays that have a
+    non-time dimension larger than :py:data:`SMALL_DIM` (a model grid
+    ``(time, lat, lon)``); time series and ``(time, bounds)`` arrays are one chunk
+    along time (at most :py:data:`DEFAULT_TARGET_CHUNK_BYTES`).
     """
     import xarray as xr
 
@@ -458,7 +541,8 @@ def write_plain_zarr(
     ds = _clear_encodings(with_cf_attrs(ds))
     time_dims = _time_dims(ds)
     if time_dims:
-        ds = ds.chunk({dim: min(ds.sizes[dim], time_chunk) for dim in time_dims})
+        chunks = {dim: min(ds.sizes[dim], time_chunk) for dim in time_dims}
+        ds = _chunk_variables(ds, chunks, time_chunk, DEFAULT_TARGET_CHUNK_BYTES)
     ds.to_zarr(
         store,
         group=group,
