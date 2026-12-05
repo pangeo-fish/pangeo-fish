@@ -5527,20 +5527,16 @@ def open_distributions(
         ny = res[1]
         lon_target = np.linspace(bbox["longitude"][0], bbox["longitude"][1], nx)
         lat_target = np.linspace(bbox["latitude"][0], bbox["latitude"][1], ny)
-        lon_2d, lat_2d = np.meshgrid(lon_target, lat_target)
-
-        BilinearResampler = _resampler("BilinearResampler")
-
-        resampler_hp2grid = (
-            None
-            if mixed_grid
-            else BilinearResampler(
+        resampler_hp2grid = None
+        if not mixed_grid:
+            lon_2d, lat_2d = np.meshgrid(lon_target, lat_target)
+            BilinearResampler = _resampler("BilinearResampler")
+            resampler_hp2grid = BilinearResampler(
                 lon_deg=lon_2d.ravel(),
                 lat_deg=lat_2d.ravel(),
                 level=refinement_level,
                 ellipsoid=ellipsoid,
             )
-        )
         target_coords = {"latitude": lat_target, "longitude": lon_target}
 
         data = dataset_to_2d(data_hp, resampler_hp2grid, (ny, nx), target_coords)

@@ -9,6 +9,8 @@ computed in the tests from ``healpix_geo.nested.neighbours``, not from the code
 under test.
 """
 
+import subprocess
+import sys
 import warnings
 from collections import Counter
 
@@ -27,6 +29,41 @@ from pangeo_fish.mixed import read_leaf_set
 
 LEVEL = 7
 SIGMA_KM = 40.0  # about 0.8 leaf at level 7, so the kernel reaches across the wall
+
+
+def test_failed_healpix_analyse_import_can_be_retried(tmp_path):
+    module = tmp_path / "healpix_analyse.py"
+    module.write_text('raise RuntimeError("initialization failed")\n')
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from pangeo_fish.hmm.mixed import _readonly
+
+assert "healpix_analyse" not in sys.modules
+operator = ([], [], [], 0)
+try:
+    _readonly(operator)
+except RuntimeError as error:
+    assert str(error) == "initialization failed"
+else:
+    raise AssertionError("Expected the dependency import to fail")
+
+assert "healpix_analyse" not in sys.modules
+Path(sys.argv[1], "healpix_analyse.py").write_text(
+    "FilterOperator = lambda *fields: fields\\n"
+)
+assert _readonly(operator)[3] == 0
+""",
+            str(tmp_path),
+        ],
+        check=True,
+    )
 
 
 def _rings():

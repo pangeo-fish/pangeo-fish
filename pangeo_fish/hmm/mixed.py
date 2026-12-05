@@ -25,11 +25,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from pangeo_fish._lazy import lazy_import
 from pangeo_fish.lengths import length_to_km
 from pangeo_fish.mixed import ELLIPSOIDS, LeafSet
-
-healpix_analyse = lazy_import("healpix_analyse")
 
 __all__ = ["MixedWaterKernels"]
 
@@ -50,6 +47,8 @@ class _Entry:
 
 def _readonly(operator):
     """The fields of a ``FilterOperator`` as read-only views (no copy)."""
+    import healpix_analyse
+
     views = []
     for array in operator[:3]:
         view = np.asarray(array).view()
@@ -223,6 +222,8 @@ class MixedWaterKernels:
         self._lock = threading.Lock()
         self._distances = None
         if self.max_step_km is not None:
+            import healpix_analyse
+
             try:
                 self._distances = healpix_analyse.multiorder_water_distances(
                     leaf_set.levels,
@@ -252,7 +253,9 @@ class MixedWaterKernels:
         return [key / 1000.0 for key in self._entries]
 
     def _build(self, sigma_m: float):
-        """The operator of one sigma: the only place that calls the library."""
+        """Build the forward movement operator for one sigma."""
+        import healpix_analyse
+
         if self._distances is None:
             try:
                 return healpix_analyse.multiorder_filter_operator(
@@ -280,6 +283,8 @@ class MixedWaterKernels:
         operator = self._build(sigma_m)
         if self.csr_backend == "gather":
             return _Entry(operator)
+        import healpix_analyse
+
         # the tuple (about 16 bytes per non-zero) is not kept next to the matrix
         return _Entry(
             csr=healpix_analyse.filter_operator_csr(operator, backend=self.csr_backend)
@@ -333,6 +338,8 @@ class MixedWaterKernels:
         with self._lock:
             entry = self._entry(sigma_km)
             if entry.transpose is None:
+                import healpix_analyse
+
                 entry.transpose = healpix_analyse.transpose_filter_operator(
                     _forward(entry)
                 )
@@ -350,6 +357,8 @@ class MixedWaterKernels:
         is not kept) for the ``"torch"`` and ``"scipy"`` backends; the plain operator tuple for
         ``"gather"``.
         """
+        import healpix_analyse
+
         backend = self.csr_backend
         with self._lock:
             entry = self._entry(sigma_km)
