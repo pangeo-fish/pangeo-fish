@@ -879,7 +879,17 @@ def _set_sigma_dynamic_depth(model: xr.Dataset) -> xr.Dataset:
     ).assign_attrs(vertical_coordinate="sigma")
 
 
-_NON_VERTICAL_DIMS = {"time", "lat", "lon", "latitude", "longitude", "x", "y", "xi", "yi"}
+_NON_VERTICAL_DIMS = {
+    "time",
+    "lat",
+    "lon",
+    "latitude",
+    "longitude",
+    "x",
+    "y",
+    "xi",
+    "yi",
+}
 
 
 def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
@@ -1448,14 +1458,19 @@ def _prepare_store_model(
         # ``depth`` holds the fraction of the water column below the surface
         # (0 at the surface, 1 at the seabed), surface first; the sigma values
         # stay in the coordinate ``sigma`` along ``depth``
-        ds = ds.drop_vars([v for v in {sigma, vertical_dim, "depth"} if v in ds.variables])
+        ds = ds.drop_vars(
+            [v for v in {sigma, vertical_dim, "depth"} if v in ds.variables]
+        )
         if vertical_dim != "depth":
             ds = ds.rename({vertical_dim: "depth"})
         ds = ds.assign_coords(
             depth=(
                 "depth",
                 -sigma_values,
-                {"long_name": "fraction of the water column below the surface", "units": "1"},
+                {
+                    "long_name": "fraction of the water column below the surface",
+                    "units": "1",
+                },
             ),
             sigma=("depth", sigma_values, sigma_attrs),
         ).sortby("depth")
@@ -1582,7 +1597,10 @@ def _open_icechunk_model(
     source = f"The Icechunk repository {uri!r}"
     _require_variables(ds, extra, source)
     return _prepare_store_model(
-        ds, source, variable_names=variable_names, vertical_coordinate=vertical_coordinate
+        ds,
+        source,
+        variable_names=variable_names,
+        vertical_coordinate=vertical_coordinate,
     )
 
 
@@ -1689,7 +1707,9 @@ def load_model(
     """
     extra = _check_extra_variables(variables)
     if uri_format not in (None, "icechunk", "zarr"):
-        raise ValueError(f'uri_format must be "icechunk" or "zarr", got {uri_format!r}.')
+        raise ValueError(
+            f'uri_format must be "icechunk" or "zarr", got {uri_format!r}.'
+        )
     is_icechunk = uri is not None and (
         uri_format == "icechunk"
         or (
@@ -1788,7 +1808,9 @@ def load_model(
                 None, (bbox["max_depth"] - reference_model["XE"].min()).compute()
             )
         )
-    reference_model = reference_model.chunk({"time": chunk_time, "lat": -1, "lon": -1, "depth": -1})
+    reference_model = reference_model.chunk(
+        {"time": chunk_time, "lat": -1, "lon": -1, "depth": -1}
+    )
     if uri is None:
         reference_model = reference_model.assign_attrs(
             copernicus_model_name=copernicus_model_name

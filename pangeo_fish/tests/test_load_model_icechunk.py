@@ -31,7 +31,11 @@ def _mars_like():
     temp[:, :, 0, 1] = np.nan  # land
     ds = xr.Dataset(
         {
-            "TEMP": (("time", "level", "lat", "lon"), temp, {"units": "degree_Celsius"}),
+            "TEMP": (
+                ("time", "level", "lat", "lon"),
+                temp,
+                {"units": "degree_Celsius"},
+            ),
             "XE": (("time", "lat", "lon"), np.full((3, 2, 2), XE)),
             "H0": (("lat", "lon"), H0),
         },
@@ -146,7 +150,9 @@ def test_zarr_uri_unchanged(tmp_path):
             "deptho": (("lat", "lon"), [[100.0, np.nan], [100.0, 100.0]]),
         },
         coords={
-            "time": np.array(["2021-06-01", "2021-06-02", "2021-06-03"], dtype="datetime64[ns]"),
+            "time": np.array(
+                ["2021-06-01", "2021-06-02", "2021-06-03"], dtype="datetime64[ns]"
+            ),
             "depth": [0.5, 10.0, 30.0],
             "lat": [48.025, 48.05],
             "lon": [-4.999, -4.971],
@@ -155,7 +161,9 @@ def test_zarr_uri_unchanged(tmp_path):
     ds["thetao"].attrs["units"] = "degree_Celsius"
     path = str(tmp_path / "plain.zarr")
     ds.to_zarr(path, mode="w", zarr_format=3)
-    model = helpers.load_model(uri=path, tag_log=_tag(ds.time), time_slice=PERIOD, bbox=BBOX)
+    model = helpers.load_model(
+        uri=path, tag_log=_tag(ds.time), time_slice=PERIOD, bbox=BBOX
+    )
     assert set(model.data_vars) == {
         "TEMP",
         "XE",
@@ -165,7 +173,9 @@ def test_zarr_uri_unchanged(tmp_path):
     }
     assert "vertical_coordinate" not in model.attrs
     assert model.sizes["depth"] == 2  # max_depth selection still applies
-    np.testing.assert_allclose(model.dynamic_depth.isel(time=0, lat=0, lon=0), [0.7, 10.2])
+    np.testing.assert_allclose(
+        model.dynamic_depth.isel(time=0, lat=0, lon=0), [0.7, 10.2]
+    )
     with pytest.raises(ValueError, match="only for Icechunk"):
         helpers.load_model(
             uri=path, tag_log=_tag(ds.time), time_slice=PERIOD, bbox=BBOX, branch="x"
@@ -219,7 +229,11 @@ def test_load_model_icechunk_sigma(repo_path):
     assert model.chunks["time"] == (1, 1, 1)
     # explicit format, and the CF attribute alone selects sigma
     auto = helpers.load_model(
-        uri=path, uri_format="icechunk", tag_log=_tag(time), time_slice=PERIOD, bbox=BBOX
+        uri=path,
+        uri_format="icechunk",
+        tag_log=_tag(time),
+        time_slice=PERIOD,
+        bbox=BBOX,
     )
     xr.testing.assert_allclose(auto.dynamic_depth, model.dynamic_depth)
 
