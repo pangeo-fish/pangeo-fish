@@ -43,10 +43,10 @@ reference_model = load_model(
 
 ## Repositories over HTTPS and virtual chunks
 
-`uri` can also be an `http(s)://` URL (read-only). A repository can hold *virtual
-chunks*: references to chunks of other files, typically NetCDF files indexed with
+`uri` can also be an `http(s)://` URL (read-only). A repository can hold _virtual
+chunks_: references to chunks of other files, typically NetCDF files indexed with
 VirtualiZarr, so that the files are not copied. Icechunk reads such chunks only from
-the *virtual chunk containers* that the reader authorizes, and pangeo-fish authorizes
+the _virtual chunk containers_ that the reader authorizes, and pangeo-fish authorizes
 only the containers named in `virtual_chunks` (Icechunk >= 2.4, chunk locations
 `vcc://<name>/...`):
 
