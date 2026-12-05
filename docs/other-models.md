@@ -35,35 +35,69 @@ reference_model = load_model(
   `uri_format="icechunk"`. `.zarr` paths are still zarr stores.
 - The variables must be called `TEMP`, `XE` and `H0` (or `thetao`, `zos`, `deptho`), or
   be mapped with `variable_names` as for `.zarr` stores. The dimensions are `time`,
-  the vertical dimension, `lat` and `lon` (`latitude` and `longitude` are renamed).
+  the vertical dimension, `lat` and `lon` (`latitude` and `longitude` are renamed), or
+  a regular grid stored with 2-D coordinates (see below).
 - The `time` labels are used as they are: pass `time_label` (see
   {doc}`time-steps`) when the store has no `time_bnds`.
 
-## Terrain-following (sigma) levels, MARS3D
+## Regular grids stored with 2-D latitude and longitude
 
-The Ifremer MARC MARS3D model uses sigma levels. `load_model(..., vertical_coordinate="sigma")`
-(or automatically, when a variable has the CF attribute
-`standard_name = "ocean_sigma_coordinate"`) prepares such a model:
+Some files store a regular lat/lon grid with 2-D coordinate variables `latitude(nj, ni)`
+and `longitude(nj, ni)`, MARS3D for example. `load_model` converts such a dataset to 1-D
+`lat` and `lon` when the grid is *separable* (the latitude is constant along the second
+dimension and the longitude along the first, to 1e-6 degrees): the fill values of the
+coordinates are ignored and the axes are sorted increasingly. The same conversion is
+available as `pangeo_fish.helpers.regular_grid_from_2d_lat_lon(ds)`. A rotated or
+curvilinear grid raises an error: regrid the model first.
 
-- `sigma` is read from the dataset: the coordinate with the CF attribute, or, when
-  `"sigma"` is requested explicitly without it, the coordinate of the vertical dimension
-  if all its values are in [-1, 0]. Other values raise an error.
-- `dynamic_depth = -sigma * (H0 + XE)`: the depth of each level below the
-  instantaneous surface, 0 at the surface (`sigma = 0`) and `H0 + XE` at the seabed
-  (`sigma = -1`). A dry column (`H0 + XE <= 0`) has all its levels at the surface.
-- The vertical dimension becomes `depth` and holds `-sigma` (the fraction of the water
-  column, not metres); the sigma values are in the coordinate `sigma`; levels are
-  sorted from the surface. The `max_depth` of `bbox` does not cut sigma levels.
-- `mask` (1 sea, 0 land) comes from the NaN of the temperature at the first time step,
-  and `H0` is NaN on land.
+## Terrain-following levels, MARS3D
 
-For MARS3D, the variables of the copy are `TEMP` (stored as packed `int16`, with
-`scale_factor` and `add_offset`, which xarray decodes), `XE` (surface elevation) and `H0`
-(bathymetry), on a regular lat/lon grid with 40 sigma levels, hourly. These facts come
-from an OPeNDAP inspection of the dataset `MARC-MANGAE2500-MARS3D_F1-FOR_FULL_TIME_SERIE`
-(2026-11-20). The sign convention of the sigma values (-1 at the seabed, 0 at the
-surface, positive up) was **not** verified on the data itself: check the attributes of
-your copy, and the label convention of the time axis (instantaneous or mean).
+`load_model(..., vertical_coordinate="sigma")` (or automatically, when a variable has the CF
+attribute `standard_name = "ocean_sigma_coordinate"` or `"ocean_s_coordinate"`) prepares
+a model with terrain-following levels:
 
-Licence and access to MARS3D data stay with the study: the library only reads the
-repository you give it.
+- The coordinate is read from the dataset: the variable with one of the two CF
+  `standard_name`, or, when `"sigma"` is requested explicitly without it, the
+  coordinate of the vertical dimension if all its values are in [-1, 0]. Other values
+  raise an error. If `"sigma"` is requested and no such coordinate exists, or if the
+  temperature has no `depth` dimension and no sigma coordinate, the error says so.
+- `ocean_sigma_coordinate` (or a coordinate without `standard_name`): the CF rule
+  `z = eta + s * (depth + eta)`, i.e. a depth below the instantaneous surface of
+  `-s * (H0 + XE)`.
+- `ocean_s_coordinate` with a `formula_terms` attribute: the CF formula
+  `z = eta * (1 + s) + depth_c * s + (depth - depth_c) * C(s)` and a depth below the
+  surface of `eta - z`. The names of `a`, `b` and `depth_c` come from `formula_terms`;
+  `eta` and `depth` are `XE` and `H0`. `C(s)` is read from a variable along the
+  vertical dimension when the file has one (a `C` term, or a name such as `Csu_sig`),
+  otherwise computed from `a` and `b` with the CF stretching function. When a term
+  is missing from the dataset (for example a copy that kept only `TEMP`, `XE` and
+  `H0`), a warning says so and the plain rule `-s * (H0 + XE)` is used.
+- A dry column (`H0 + XE <= 0`) has all its levels at the surface; land (`H0` NaN) is NaN.
+- The vertical dimension becomes `depth` and holds `-s` (the fraction of the water
+  column, not metres); the values of `s` are in the coordinate `sigma`; levels are
+  sorted from the surface. The `max_depth` of `bbox` does not cut these levels.
+- `mask` (1 sea, 0 land) has dimensions `(lat, lon)`: a cell is sea if the temperature
+  of the first time step is valid at some level. `H0` is NaN on land. (For Copernicus
+  products `mask` keeps its `depth` dimension.)
+
+What a MARS3D file (`MARC_F1-MARS3D-MANGAE2500`) looks like, checked on one file
+(2025-06-01):
+
+- Dimensions `time`, `level` (40), `nj` (624) and `ni` (822); `latitude(nj, ni)` and
+  `longitude(nj, ni)` are 2-D with a fill value, and separable.
+- The vertical coordinate is `level`, with `standard_name = "ocean_s_coordinate"`.
+  Its values are the middle of the layers, from -0.9875 at the seabed to -0.0125 near the
+  surface (seabed first, `positive = "up"`); there is no value 0 at the surface. The
+  attribute `formula_terms` is `s: level eta: XE depth: H0 a: theta b: b depth_c: hc`
+  and `Csu_sig(level)` holds `C(s)`; `theta` and `b` are scalars and `hc` is 2-D.
+- `TEMP` is stored as packed `int16` (`scale_factor`, `add_offset`, which xarray decodes),
+  with the land set to the fill value. `XE` is the surface elevation (`time, nj, ni`, in
+  metres, positive up) and `H0` the bathymetry below the mean sea level (positive
+  down, a few cells are 0 or negative). Time steps are hourly.
+- To copy a region of a file into a repository, keep `TEMP`, `XE`, `H0`, `hc`, `Csu_sig`,
+  `theta`, `b`, `latitude` and `longitude` (and `level` with its attributes): without the
+  terms of the formula the plain rule is used. In the Scheldt area, the two rules
+  differ by up to about 4 cm, and more where the water is deeper.
+- The files do not say whether a time label is the instantaneous value or the mean
+  over the hour (no `time_bnds`, no `cell_methods`). Choose the convention with
+  `time_label` (see {doc}`time-steps`) once it is known.

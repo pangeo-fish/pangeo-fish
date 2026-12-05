@@ -848,21 +848,57 @@ def _set_dynamic_depth(model: xr.Dataset, vertical_coordinate: str) -> xr.Datase
     ).assign_attrs(vertical_coordinate=vertical_coordinate)
 
 
+_SIGMA_STANDARD_NAMES = ("ocean_sigma_coordinate", "ocean_s_coordinate")
+
+
+def _parse_formula_terms(formula_terms: str) -> dict[str, str]:
+    """Parse a CF ``formula_terms`` attribute (``"s: level eta: XE ..."``)."""
+    return dict(re.findall(r"(\w+):\s*(\S+)", formula_terms or ""))
+
+
+def _s_coordinate_function(s, a, b):
+    """CF ``ocean_s_coordinate`` stretching function C(s)."""
+    return (1 - b) * np.sinh(a * s) / np.sinh(a) + b * (
+        np.tanh(a * (s + 0.5)) / (2 * np.tanh(0.5 * a)) - 0.5
+    )
+
+
+def _find_stretching_function(model: xr.Dataset, terms: dict[str, str]):
+    """The variable holding C(s) along ``depth``: the term ``C`` or a ``Cs*`` / ``C*`` variable."""
+    name = terms.get("C")
+    if name is not None:
+        return name if name in model.variables else None
+    for name, var in model.variables.items():
+        if var.dims == ("depth",) and re.fullmatch(r"c(s\w*)?|c_\w+", name.lower()):
+            return name
+    return None
+
+
 def _set_sigma_dynamic_depth(model: xr.Dataset) -> xr.Dataset:
-    """Depth below the instantaneous surface of terrain-following (sigma) levels.
+    """Depth below the instantaneous surface of terrain-following levels.
 
     The dataset needs a coordinate ``sigma`` along ``depth`` (CF
-    ``ocean_sigma_coordinate``: values in [-1, 0], -1 at the seabed and 0 at the
-    surface), ``XE`` (surface elevation) and ``H0`` (depth of the seabed below
-    the mean sea level, positive down). The depth of a level below the
-    instantaneous surface is ``-sigma * (H0 + XE)``: 0 at the surface, ``H0 + XE`` at
-    the seabed. A water column with ``H0 + XE <= 0`` (dry) has all its levels at
-    the surface; land (``H0`` NaN) is NaN.
+    ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``: values in [-1, 0], -1 at the
+    seabed and 0 at the surface), ``XE`` (surface elevation ``eta``) and ``H0`` (depth
+    of the seabed below the mean sea level, positive down).
+
+    - ``ocean_sigma_coordinate`` (and a coordinate without ``standard_name``): CF
+      ``z = eta + s * (depth + eta)``.
+    - ``ocean_s_coordinate`` with ``formula_terms`` (``a``, ``b`` and ``depth_c``, and
+      ``C`` when the file has the function): CF ``z = eta * (1 + s) + depth_c * s +
+      (depth - depth_c) * C(s)``, with ``C`` read from its variable or computed from
+      ``a`` and ``b``. The names of the terms come from ``formula_terms``; ``eta`` and
+      ``depth`` are ``XE`` and ``H0``. If a term is missing from the dataset, the sigma
+      rule is used, with a warning.
+
+    ``dynamic_depth = eta - z``: 0 at the surface, ``H0 + eta`` at the seabed. A
+    water column with ``H0 + eta <= 0`` (dry) has all its levels at the surface;
+    land (``H0`` NaN) is NaN.
     """
     if "sigma" not in model.coords:
         raise ValueError(
             'The "sigma" vertical coordinate needs a ``sigma`` coordinate along '
-            "``depth`` (CF ``ocean_sigma_coordinate``)."
+            "``depth`` (CF ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``)."
         )
     sigma = model["sigma"]
     if not bool(((sigma <= 1e-6) & (sigma >= -1 - 1e-6)).all()):
@@ -870,8 +906,38 @@ def _set_sigma_dynamic_depth(model: xr.Dataset) -> xr.Dataset:
             "The sigma values must be in [-1, 0] (-1 at the seabed, 0 at the "
             f"surface), found [{float(sigma.min())}, {float(sigma.max())}]."
         )
-    column = (model["H0"] + model["XE"]).clip(min=0).where(model["H0"].notnull())
-    dynamic = (-sigma).clip(min=0) * column
+    eta, h0 = model["XE"], model["H0"]
+    s = sigma.clip(min=-1, max=0)
+    dynamic = None
+    if sigma.attrs.get("standard_name") == "ocean_s_coordinate":
+        terms = _parse_formula_terms(sigma.attrs.get("formula_terms", ""))
+        stretch = _find_stretching_function(model, terms)
+        needed = ["depth_c"] + ([] if stretch else ["a", "b"])
+        missing = [
+            f"{role} ({terms.get(role, 'not in formula_terms')})"
+            for role in needed
+            if terms.get(role) not in model.variables
+        ]
+        if missing:
+            warnings.warn(
+                "ocean_s_coordinate: the terms of the CF formula are missing from "
+                f"the dataset: {', '.join(missing)}. The depth of the levels uses the "
+                "plain sigma rule -sigma * (H0 + XE) instead.",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            depth_c = model[terms["depth_c"]]
+            if stretch:
+                c = model[stretch]
+            else:
+                c = _s_coordinate_function(s, model[terms["a"]], model[terms["b"]])
+            z = eta * (1 + s) + depth_c * s + (h0 - depth_c) * c
+            dynamic = eta - z
+            dynamic = dynamic.where((h0 + eta) > 0, 0).where(h0.notnull())
+    if dynamic is None:
+        column = (h0 + eta).clip(min=0).where(h0.notnull())
+        dynamic = (-s) * column
     dims = model["dynamic_depth"].dims
     attrs = model["dynamic_depth"].attrs | {"vertical_coordinate": "sigma"}
     return model.assign(
@@ -889,19 +955,21 @@ _NON_VERTICAL_DIMS = {
     "y",
     "xi",
     "yi",
+    "ni",
+    "nj",
 }
 
 
 def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
-    """Name of the sigma coordinate (CF ``ocean_sigma_coordinate``) of ``ds``.
+    """Name of the sigma coordinate (CF ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``) of ``ds``.
 
-    The CF attribute ``standard_name = "ocean_sigma_coordinate"`` identifies it.
-    If ``explicit`` (the caller asked for ``"sigma"``) and no variable has the
-    attribute, the coordinate along the vertical dimension of ``temperature``
-    is used when all its values are in [-1, 0]. Returns ``None`` if not found.
+    The CF attribute ``standard_name`` identifies it. If ``explicit`` (the caller
+    asked for ``"sigma"``) and no variable has the attribute, the coordinate along
+    the vertical dimension of ``temperature`` is used when all its values are in
+    [-1, 0]. Returns ``None`` if not found.
     """
     for name, var in ds.variables.items():
-        if var.attrs.get("standard_name") == "ocean_sigma_coordinate":
+        if var.attrs.get("standard_name") in _SIGMA_STANDARD_NAMES:
             return name
     if not explicit:
         return None
@@ -912,6 +980,72 @@ def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
     if bool(((values <= 1e-6) & (values >= -1 - 1e-6)).all()):
         return vertical[0]
     return None
+
+
+def regular_grid_from_2d_lat_lon(
+    ds: xr.Dataset,
+    latitude: str = "latitude",
+    longitude: str = "longitude",
+    tolerance: float = 1e-6,
+) -> xr.Dataset:
+    """Turn a regular grid stored with 2-D ``latitude`` / ``longitude`` into 1-D ``lat`` / ``lon``.
+
+    Some models (MARS3D: dimensions ``nj`` and ``ni``) store a regular lat/lon grid
+    with 2-D coordinate variables ``latitude(nj, ni)`` and ``longitude(nj, ni)``. If
+    the latitude is constant along the second dimension and the longitude along the
+    first (the grid is *separable*), the dimensions become ``lat`` and ``lon`` with 1-D
+    coordinates, sorted increasingly, and the 2-D variables are dropped. Fill values
+    (NaN once decoded) are ignored.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        The dataset. Returned unchanged if ``latitude`` is not 2-D.
+    latitude, longitude : str
+        Names of the 2-D coordinate variables.
+    tolerance : float, default: 1e-6
+        Largest tolerated variation, in degrees, of the latitude along the second
+        dimension (longitude along the first).
+
+    Raises
+    ------
+    ValueError
+        If the grid is not separable (rotated or curvilinear), or if a row or a column
+        has no valid coordinate.
+    """
+    if latitude not in ds.variables or ds[latitude].ndim != 2:
+        return ds
+    if longitude not in ds.variables or ds[longitude].dims != ds[latitude].dims:
+        raise ValueError(
+            f"{latitude!r} and {longitude!r} must have the same two dimensions."
+        )
+    dim_lat, dim_lon = ds[latitude].dims
+    lat2d = ds[latitude].astype("float64")
+    lon2d = ds[longitude].astype("float64")
+    # a fill value that was not decoded (1e38 in MARS3D) is not a coordinate
+    lat2d = lat2d.where(abs(lat2d) <= 90)
+    lon2d = lon2d.where(abs(lon2d) <= 360)
+    lat1d = lat2d.median(dim_lon, skipna=True)
+    lon1d = lon2d.median(dim_lat, skipna=True)
+    if bool(lat1d.isnull().any()) or bool(lon1d.isnull().any()):
+        raise ValueError(
+            f"{latitude!r} / {longitude!r} have a row or a column without valid values."
+        )
+    dev_lat = float(abs(lat2d - lat1d).max())
+    dev_lon = float(abs(lon2d - lon1d).max())
+    if dev_lat > tolerance or dev_lon > tolerance:
+        raise ValueError(
+            "The grid is not separable: the 2-D latitude / longitude vary along the "
+            f"other dimension by up to {max(dev_lat, dev_lon):.3g} degrees (rotated or "
+            "curvilinear grid). Only regular lat/lon grids are supported; regrid the "
+            "model first."
+        )
+    ds = ds.drop_vars([latitude, longitude])
+    ds = ds.rename({dim_lat: "lat", dim_lon: "lon"}).assign_coords(
+        lat=("lat", lat1d.values, {"standard_name": "latitude", "units": "degrees_north"}),
+        lon=("lon", lon1d.values, {"standard_name": "longitude", "units": "degrees_east"}),
+    )
+    return ds.sortby(["lat", "lon"])
 
 
 def _resolve_copernicus_datasets(dataset_id: str):
@@ -1427,6 +1561,9 @@ def _prepare_store_model(
     # depending on the zarr version, the time may be opened as ``datetime64[us]``
     ds = ds.assign_coords(time=ds["time"].astype("datetime64[ns]"))
 
+    # regular grid stored with 2-D separable latitude / longitude (MARS3D: nj, ni)
+    ds = regular_grid_from_2d_lat_lon(ds)
+
     sigma = None
     if temperature in ds.variables:
         sigma = _find_sigma_coordinate(
@@ -1437,8 +1574,22 @@ def _prepare_store_model(
     if vertical_coordinate == "sigma" and sigma is None:
         raise ValueError(
             f'{source}: vertical_coordinate="sigma" needs a sigma coordinate '
-            '(``standard_name = "ocean_sigma_coordinate"``, or values in [-1, 0] '
-            "along the vertical dimension of the temperature)."
+            '(``standard_name`` ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``, or '
+            "values in [-1, 0] along the vertical dimension of the temperature), "
+            "none was found."
+        )
+
+    if (
+        sigma is None
+        and temperature in ds.variables
+        and "depth" not in ds[temperature].dims
+    ):
+        raise ValueError(
+            f"{source}: the temperature {temperature!r} has dimensions "
+            f"{ds[temperature].dims} and no ``depth`` dimension, and no sigma "
+            '(``standard_name`` ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``) '
+            "coordinate was found. Rename the vertical dimension to ``depth`` or give "
+            "it the CF ``standard_name`` of a sigma coordinate."
         )
 
     # dimension names used by the rest of the pipeline
@@ -1458,19 +1609,14 @@ def _prepare_store_model(
         # ``depth`` holds the fraction of the water column below the surface
         # (0 at the surface, 1 at the seabed), surface first; the sigma values
         # stay in the coordinate ``sigma`` along ``depth``
-        ds = ds.drop_vars(
-            [v for v in {sigma, vertical_dim, "depth"} if v in ds.variables]
-        )
+        ds = ds.drop_vars([v for v in {sigma, vertical_dim, "depth"} if v in ds.variables])
         if vertical_dim != "depth":
             ds = ds.rename({vertical_dim: "depth"})
         ds = ds.assign_coords(
             depth=(
                 "depth",
                 -sigma_values,
-                {
-                    "long_name": "fraction of the water column below the surface",
-                    "units": "1",
-                },
+                {"long_name": "fraction of the water column below the surface", "units": "1"},
             ),
             sigma=("depth", sigma_values, sigma_attrs),
         ).sortby("depth")
@@ -1483,14 +1629,14 @@ def _prepare_store_model(
 
 
 def _add_mask_from_temperature(model: xr.Dataset) -> xr.Dataset:
-    """Add ``mask`` (1 for sea, 0 for land) and set ``H0`` to NaN on land.
+    """Add ``mask`` (``(lat, lon)``, 1 for sea, 0 for land) and set ``H0`` to NaN on land.
 
     A cell is sea if the temperature of the first time step is not NaN (the
     fill value of the file) at some level. This reads one time step.
     """
     first = model["TEMP"].isel(time=0, drop=True).notnull()
     sea = first.any("depth").compute()
-    mask = first.compute().astype("int8").rename("mask")
+    mask = sea.astype("int8").transpose("lat", "lon").rename("mask")
     return model.assign(mask=mask, H0=model["H0"].where(sea)).assign(
         dynamic_bathymetry=lambda ds: (ds["H0"] + ds["XE"]).assign_attrs(
             {"units": "m", "positive": "down"}
@@ -1597,10 +1743,7 @@ def _open_icechunk_model(
     source = f"The Icechunk repository {uri!r}"
     _require_variables(ds, extra, source)
     return _prepare_store_model(
-        ds,
-        source,
-        variable_names=variable_names,
-        vertical_coordinate=vertical_coordinate,
+        ds, source, variable_names=variable_names, vertical_coordinate=vertical_coordinate
     )
 
 
@@ -1683,14 +1826,20 @@ def load_model(
         Only for ``.zarr`` stores and Icechunk repositories: how ``dynamic_depth``
         (depth of each level below the instantaneous surface) is derived. By default
         it is ``depth + XE`` as before, unless the store has a CF sigma coordinate
-        (``standard_name = "ocean_sigma_coordinate"``), in which case ``"sigma"`` is
-        used. ``"sigma"``: the levels are terrain-following, ``sigma`` in [-1, 0] (-1
-        at the seabed, 0 at the surface) and ``dynamic_depth = -sigma * (H0 + XE)``;
-        the vertical dimension is renamed ``depth`` and holds ``-sigma``, the sigma
-        values are in the coordinate ``sigma``, the levels are sorted from the
-        surface, ``mask`` is built from the NaN of the temperature (first time step)
-        and ``H0`` is NaN on land. ``max_depth`` of ``bbox`` does not cut sigma
-        levels. The other values are described in the Copernicus Marine section.
+        (``standard_name`` ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``), in
+        which case ``"sigma"`` is used. ``"sigma"``: the levels are terrain-following,
+        ``s`` in [-1, 0] (-1 at the seabed, 0 at the surface). For
+        ``ocean_sigma_coordinate``, ``dynamic_depth = -s * (H0 + XE)``; for
+        ``ocean_s_coordinate`` with ``formula_terms`` (MARS3D) it is ``XE - z`` with
+        the CF formula ``z = XE * (1 + s) + depth_c * s + (H0 - depth_c) * C(s)``.
+        The vertical dimension is renamed ``depth`` and holds ``-s``, the values of
+        ``s`` are in the coordinate ``sigma``, the levels are sorted from the
+        surface, ``mask`` has dimensions ``(lat, lon)`` and is built from the NaN of
+        the temperature (first time step) and ``H0`` is NaN on land. ``max_depth`` of
+        ``bbox`` does not cut sigma levels. A regular grid stored with 2-D separable
+        ``latitude`` / ``longitude`` (``nj``, ``ni``) is converted to ``lat`` /
+        ``lon`` (see :func:`regular_grid_from_2d_lat_lon`). The other values are
+        described in the Copernicus Marine section.
 
     time_label : {"auto", "start", "center", "end"}, default: "auto"
         Where the labels of the model time axis sit in their window (see
@@ -1707,9 +1856,7 @@ def load_model(
     """
     extra = _check_extra_variables(variables)
     if uri_format not in (None, "icechunk", "zarr"):
-        raise ValueError(
-            f'uri_format must be "icechunk" or "zarr", got {uri_format!r}.'
-        )
+        raise ValueError(f'uri_format must be "icechunk" or "zarr", got {uri_format!r}.')
     is_icechunk = uri is not None and (
         uri_format == "icechunk"
         or (
@@ -1808,9 +1955,7 @@ def load_model(
                 None, (bbox["max_depth"] - reference_model["XE"].min()).compute()
             )
         )
-    reference_model = reference_model.chunk(
-        {"time": chunk_time, "lat": -1, "lon": -1, "depth": -1}
-    )
+    reference_model = reference_model.chunk({"time": chunk_time, "lat": -1, "lon": -1, "depth": -1})
     if uri is None:
         reference_model = reference_model.assign_attrs(
             copernicus_model_name=copernicus_model_name
