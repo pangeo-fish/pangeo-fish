@@ -130,7 +130,6 @@ dask.config.set(scheduler="synchronous")
 
 The synchronous scheduler runs the step without parallelism, so it is slower.
 
-The project's own test run in CI sets `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`.
 
 ## Help and Troubleshooting
 
