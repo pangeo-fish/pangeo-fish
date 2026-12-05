@@ -108,19 +108,39 @@ jobs:
         run: |
           if [ '${{ runner.os }}' = macOS ]; then
             # The unchanged release also crashes in native PyTorch after
-            # earlier test modules on macOS. Isolate native library state while
-            # retaining every test and accumulating coverage across processes.
+            # earlier test modules on macOS. Keep one fresh process per test
+            # file (isolates native library state, retains every test and
+            # accumulates coverage across processes), but run several of
+            # them at once: the import of torch and friends (~15 s per
+            # process) dominated the 30 minutes of the serial loop.
             # Fail the job if ANY test file fails or aborts, not only the last one.
             python -m coverage erase
-            failed=""
-            for test_file in pangeo_fish/tests/test_*.py; do
-              python -m pytest --cov=pangeo_fish --cov-append "$test_file" \
-                || failed="$failed $test_file"
-            done
-            if [ -n "$failed" ]; then
-              echo "::error::test files failed or aborted:$failed"
+            rm -rf .ci-logs && mkdir -p .ci-logs
+            run_one() {
+              f="$1"; name="$(basename "$f")"
+              if COVERAGE_FILE="$PWD/.coverage.$name" \
+                  python -m pytest --cov=pangeo_fish "$f" > ".ci-logs/$name.log" 2>&1; then
+                echo "ok      $f"
+              else
+                echo "FAILED  $f"
+                echo "$f" >> .ci-logs/failed.txt
+                echo "::group::log of failed $f"; cat ".ci-logs/$name.log"; echo "::endgroup::"
+              fi
+            }
+            export -f run_one
+            # macos-latest has 3 vCPUs; one thread per process avoids oversubscription.
+            # Largest files first so the long ones do not end up alone at the tail.
+            ls -S pangeo_fish/tests/test_*.py \
+              | OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 xargs -P 3 -I{} bash -c 'run_one {}'
+            python -m coverage combine .coverage.* || true
+            python -m coverage report || true
+            if [ -s .ci-logs/failed.txt ]; then
+              echo "::error::test files failed or aborted: $(tr '\n' ' ' < .ci-logs/failed.txt)"
               exit 1
             fi
           else
-            python -m pytest --cov=pangeo_fish
+            # One process, tests spread over the runner's cores. Whole files go
+            # to one worker (--dist loadfile) so module-level fixtures and
+            # shared files are not split between workers.
+            python -m pytest -n auto --dist loadfile --cov=pangeo_fish
           fi
