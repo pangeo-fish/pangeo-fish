@@ -39,8 +39,11 @@ table = helpers.credible_region_table(
 )  # n_cells, area, mass, track point, track_in_region
 ```
 
-- Navy, pink, orange run over the period of the zoom. For an overview that uses the same colour for the same date, pass `colour_from=` the first day of the zoom: the earlier days go from light blue to navy.
+- Navy, pink, orange run over the period of the zoom. For an overview that uses the same colour for the same date, pass `colour_from=` and `colour_to=` the first and last day of the zoom: the earlier days go from light blue to navy.
 - Release is an orange triangle, recapture a pink star (`release=`, `recapture=`, `(lon, lat)`).
 - Consecutive days at the same point share one label (`"06/01-06/09"`); each label takes the first of eight offsets where it overlaps no other label.
 - The cells are drawn with the vertices of `healpix_geo` on the ellipsoid recorded in the grid (WGS84 when none is recorded, with a warning).
 - Land: `coastline=` takes a shapely geometry (polygons are filled grey), a GeoDataFrame, or a list of `(lon, lat)` arrays. Without it the leaves of the grid that are land (`mask` False) are filled grey, and a grid without `mask` has no coast drawn. The functions use no coastline data of their own.
+
+- A track may miss days (a `(time, cells)` array with an empty row, or a table without that time): the point is NaN, not drawn, and `track_valid` is False in the table.
+- Grids that cross the antimeridian (longitude ±180°) are not supported.

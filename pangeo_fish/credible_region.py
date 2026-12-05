@@ -16,6 +16,10 @@ The dataset passed to the functions is one grid, on the dimension ``cells``:
 The cells are drawn with the vertices of ``healpix_geo`` on the ellipsoid of the grid.
 A grid that records no ellipsoid is read as WGS84, with the usual
 :py:class:`pangeo_fish.dggs.MissingEllipsoidWarning`.
+
+Grids that cross the antimeridian (longitude +-180 degrees) are not supported: the
+polygons are drawn with the longitudes of ``healpix_geo`` as they are, and a cell that
+spans the line is drawn across the map.
 """
 
 from __future__ import annotations
@@ -89,9 +93,7 @@ class _Grid:
         if self.kind == "zuniq":
             area = healpix_analyse.leaf_area(self.levels(), ellipsoid=self.ellipsoid)
             return np.asarray(area, dtype="float64") / 1.0e6
-        area = healpix_analyse.leaf_area(
-            np.array([self.level]), ellipsoid=self.ellipsoid
-        )
+        area = healpix_analyse.leaf_area(np.array([self.level]), ellipsoid=self.ellipsoid)
         return float(np.asarray(area, dtype="float64")[0]) / 1.0e6
 
     def vertices(self, index):
@@ -100,9 +102,7 @@ class _Grid:
         if self.kind == "zuniq":
             import healpix_geo.zuniq
 
-            lon, lat = healpix_geo.zuniq.vertices(
-                self.zuniq[index], ellipsoid=self.ellipsoid
-            )
+            lon, lat = healpix_geo.zuniq.vertices(self.zuniq[index], ellipsoid=self.ellipsoid)
         else:
             lon, lat = self._module().vertices(
                 self.ids[index], self.level, ellipsoid=self.ellipsoid
@@ -136,9 +136,7 @@ class _Grid:
                 ids = healpix_geo.nested.lonlat_to_healpix(
                     lon[ok], lat[ok], int(level), ellipsoid=self.ellipsoid
                 )
-                zu = healpix_geo.nested.to_zuniq(
-                    np.asarray(ids, dtype="uint64"), int(level)
-                )
+                zu = healpix_geo.nested.to_zuniq(np.asarray(ids, dtype="uint64"), int(level))
                 pos = np.clip(np.searchsorted(keys, zu), 0, keys.size - 1)
                 hit = keys[pos] == zu
                 sub[hit] = order[pos[hit]]
@@ -168,9 +166,7 @@ def _grid_info(ds):
         level = attrs.get("level")
     if level is None:
         raise ValueError("cell_ids has no 'level' attribute: the grid level is unknown")
-    scheme = getattr(info, "indexing_scheme", None) or attrs.get(
-        "indexing_scheme", "nested"
-    )
+    scheme = getattr(info, "indexing_scheme", None) or attrs.get("indexing_scheme", "nested")
     ellipsoid = getattr(info, "ellipsoid", None)
     if ellipsoid is None:
         ellipsoid = attrs.get("ellipsoid")
@@ -286,9 +282,7 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
         density = values
     else:
         with np.errstate(divide="ignore", invalid="ignore"):
-            density = np.where(
-                area_arr > 0, values / np.where(area_arr > 0, area_arr, 1.0), 0.0
-            )
+            density = np.where(area_arr > 0, values / np.where(area_arr > 0, area_arr, 1.0), 0.0)
 
     region = np.zeros((nt, nc), dtype=bool)
     reached = np.full(nt, np.nan)
@@ -299,7 +293,7 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
         order = np.argsort(-density[t], kind="stable")
         order = order[values[t, order] > 0]
         cumulative = np.cumsum(values[t, order]) / total
-        n = min(int(np.searchsorted(cumulative, mass)) + 1, order.size)
+        n = min(int(np.searchsorted(cumulative, mass - 1e-12)) + 1, order.size)
         region[t, order[:n]] = True
         reached[t] = cumulative[n - 1]
 
@@ -318,9 +312,7 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
         "long_name": f"highest-density region holding at least {mass:.0%} of the probability"
     }
     out.attrs["requested_mass"] = float(mass)
-    return out.assign_coords(
-        {k: v for k, v in coords.items() if set(v.dims) <= {tdim, dim}}
-    )
+    return out.assign_coords({k: v for k, v in coords.items() if set(v.dims) <= {tdim, dim}})
 
 
 # ---------------------------------------------------------------------------
@@ -348,26 +340,31 @@ def _track_positions(ds, grid, track):
     ``viterbi_track`` of a run: its largest value is the cell); a ``(lon, lat)`` pair of
     arrays, one value per time step; a dataset, data frame or ``movingpandas``
     trajectory with ``longitude`` and ``latitude`` (``lon``, ``lat``) on ``time``.
-    ``index`` is the position of the cell that contains the point, -1 where none.
+    ``index`` is the position of the cell that contains the point, -1 where none
+    (also for a missing day, whose longitude and latitude are NaN: a time step of a
+    cell array without any value, or a time missing from a table).
     """
     times = _times(ds)
     n = len(times)
-    if isinstance(track, tuple) and len(track) == 2:
+    if isinstance(track, tuple | list) and len(track) == 2:
         lon, lat = (np.asarray(v, dtype="float64") for v in track)
         if lon.shape != (n,) or lat.shape != (n,):
             raise ValueError(f"the track needs {n} positions, got {lon.shape}")
         return lon, lat, grid.locate(lon, lat)
     if isinstance(track, xr.DataArray | np.ndarray) and np.ndim(track) == 2:
+        if isinstance(track, xr.DataArray) and "time" in track.dims and track.dims[0] != "time":
+            track = track.transpose("time", ...)  # (cells, time) is accepted
         values = np.nan_to_num(np.asarray(track, dtype="float64"))
         if values.shape != (n, grid.size):
             raise ValueError(
                 f"a track on cells must have shape {(n, grid.size)}, got {values.shape}"
             )
-        if (values.sum(axis=1) <= 0).any():
-            raise ValueError("the track has a time step without a cell")
-        index = values.argmax(axis=1)
+        has_cell = values.sum(axis=1) > 0  # a missing day (all zero or NaN) has no cell
+        index = np.where(has_cell, values.argmax(axis=1), -1)
         clon, clat = grid.centres()
-        return clon[index], clat[index], index
+        lon = np.where(has_cell, clon[index], np.nan)
+        lat = np.where(has_cell, clat[index], np.nan)
+        return lon, lat, index
     if hasattr(track, "df") and not isinstance(track, pd.DataFrame):
         track = track.df  # movingpandas trajectory
     if isinstance(track, xr.Dataset):
@@ -436,7 +433,8 @@ def credible_region_table(ds, region, track, *, area=None):
     -------
     pandas.DataFrame
         Indexed by ``time``, columns ``n_cells``, ``area_km2`` (if known), ``mass``,
-        ``longitude``, ``latitude``, ``track_in_region`` (bool).
+        ``longitude``, ``latitude``, ``track_valid`` (bool: the track has a point that day;
+        a missing day is NaN and not in the region) and ``track_in_region`` (bool).
     """
     grid = _Grid(ds)
     mask = _region_mask(ds, region, grid)
@@ -445,22 +443,26 @@ def credible_region_table(ds, region, track, *, area=None):
     ok = index >= 0
     inside[ok] = mask[np.arange(len(lon))[ok], index[ok]]
     table = pd.DataFrame({"n_cells": mask.sum(axis=1)}, index=_times(ds))
-    if "area_km2" in region:
+    if _has_var(region, "area_km2"):
         table["area_km2"] = region["area_km2"].values
     elif area is not None:
         table["area_km2"] = (mask * np.broadcast_to(area, (grid.size,))).sum(axis=1)
-    if "mass" in region:
+    if _has_var(region, "mass"):
         table["mass"] = region["mass"].values
     table["longitude"], table["latitude"] = lon, lat
+    table["track_valid"] = np.isfinite(lon) & np.isfinite(lat)
     table["track_in_region"] = inside
     table.index.name = "time"
     return table
 
 
+def _has_var(region, name):
+    """Whether ``region`` is a dataset with the variable ``name`` (not a bare array)."""
+    return hasattr(region, "data_vars") and name in region.data_vars
+
+
 def _region_mask(ds, region, grid):
-    mask = np.asarray(
-        region["region"].values if hasattr(region, "data_vars") else region
-    )
+    mask = np.asarray(region["region"].values if hasattr(region, "data_vars") else region)
     if mask.shape != (len(_times(ds)), grid.size):
         raise ValueError(
             f"region has shape {mask.shape}, the dataset has"
@@ -474,23 +476,25 @@ def _region_mask(ds, region, grid):
 # ---------------------------------------------------------------------------
 
 
-def _colours(n, first, colour_from, last):
+def _colours(n, first, colour_from, last, colour_to=None):
     """One colour per time step.
 
     Navy, pink, orange from ``colour_from`` (default ``first``) to ``last``; light blue to
-    navy before ``colour_from``.
+    navy before ``colour_from``. ``colour_to`` (default ``last``) is the day of the
+    last colour (orange).
     """
     from matplotlib.colors import LinearSegmentedColormap
 
     main = LinearSegmentedColormap.from_list("navy_pink_orange", [NAVY, PINK, ORANGE])
     pre = LinearSegmentedColormap.from_list("light_blue_navy", [LIGHT_BLUE, NAVY])
     start = first if colour_from is None else colour_from
+    stop = last if colour_to is None else colour_to
     out = []
     for t in range(n):
         if t < start:
             out.append(pre(t / start if start > 0 else 1.0))
         else:
-            out.append(main(max(t - start, 0) / max(last - start, 1)))
+            out.append(main(max(t - start, 0) / max(stop - start, 1)))
     return out
 
 
@@ -597,6 +601,7 @@ def plot_credible_track(
     start=None,
     end=None,
     colour_from=None,
+    colour_to=None,
     release=None,
     recapture=None,
     coastline=None,
@@ -614,9 +619,9 @@ def plot_credible_track(
     ``max(0.08, min(0.22, 4 / number_of_regions))``.
 
     Colours (always on the date): navy, pink, orange over the period shown (or from
-    ``colour_from`` to the last day shown); light blue to navy for the days before
-    ``colour_from``. A zoom on a period and an overview that gives ``colour_from=`` the
-    first day of the zoom, use one colour for one date. Release is an orange triangle,
+    ``colour_from`` to ``colour_to``, default the last day shown); light blue to navy for
+    the days before ``colour_from``. A zoom and an overview give one date the same colour
+    when the overview's ``colour_from``/``colour_to`` are the zoom's first and last day. Release is an orange triangle,
     recapture a pink star.
 
     Parameters
@@ -641,6 +646,9 @@ def plot_credible_track(
         map covers the regions of all days shown; with it, the regions and points shown.
     colour_from : timestamp-like or int, optional
         First day of the navy-pink-orange colours (see above).
+    colour_to : timestamp-like or int, optional
+        Last day of the navy-pink-orange colours (default: the last day shown). Pass the
+        end of the zoom to an overview that must match it.
     release, recapture : (lon, lat), optional
         The release and recapture positions, drawn as markers.
     coastline : geometry, GeoDataFrame or list of (lon, lat) arrays, optional
@@ -668,11 +676,10 @@ def plot_credible_track(
     first = _time_index(times, start, "left")
     last = _time_index(times, end, "right")
     if not 0 <= first <= last < n:
-        raise ValueError(
-            f"the period shown is empty (positions {first} to {last} of {n})"
-        )
+        raise ValueError(f"the period shown is empty (positions {first} to {last} of {n})")
     cfrom = None if colour_from is None else _time_index(times, colour_from, "left")
-    colour = _colours(n, first, cfrom, last)
+    cto = None if colour_to is None else _time_index(times, colour_to, "right")
+    colour = _colours(n, first, cfrom, last, cto)
     shown = sorted(set(range(first, last + 1, every)) | {last})
 
     def shapes_of(days):
@@ -694,12 +701,10 @@ def plot_credible_track(
     else:
         margin = 0.1
         xs = np.concatenate(
-            [[s.bounds[0], s.bounds[2]] for s in shapes.values()]
-            + [lon[first : last + 1]]
+            [[s.bounds[0], s.bounds[2]] for s in shapes.values()] + [lon[first : last + 1]]
         )
         ys = np.concatenate(
-            [[s.bounds[1], s.bounds[3]] for s in shapes.values()]
-            + [lat[first : last + 1]]
+            [[s.bounds[1], s.bounds[3]] for s in shapes.values()] + [lat[first : last + 1]]
         )
     ex0, ex1 = np.nanmin(xs) - margin, np.nanmax(xs) + margin
     ey0, ey1 = np.nanmin(ys) - margin, np.nanmax(ys) + margin
@@ -752,9 +757,7 @@ def plot_credible_track(
     )
     _markers(ax, release, recapture)
 
-    ax.set_xlim(
-        ex0, ex1
-    )  # the extent must be final before the label boxes are measured
+    ax.set_xlim(ex0, ex1)  # the extent must be final before the label boxes are measured
     ax.set_ylim(ey0, ey1)
     ax.set_aspect(aspect)
     ax.set_xlabel("longitude (°E)")
@@ -812,8 +815,7 @@ def plot_credible_track(
     mass = region.attrs.get("requested_mass") if hasattr(region, "attrs") else None
     pct = f"{mass:.0%} " if mass else ""
     ax.set_title(
-        title
-        or f"Track (line; one dot per day), date and {pct}region every {every} days",
+        title or f"Track (line; one dot per day), date and {pct}region every {every} days",
         fontsize=10,
     )
     fig.tight_layout()
@@ -874,11 +876,9 @@ def plot_credible_sheet(
     x0, y0 = extent.min(axis=0) - 0.25
     x1, y1 = extent.max(axis=0) + 0.25
     nrow = int(np.ceil(len(days) / ncol))
-    fig, axes = plt.subplots(
-        nrow, ncol, figsize=(ncol * 2.9, nrow * 2.0), dpi=dpi, squeeze=False
-    )
+    fig, axes = plt.subplots(nrow, ncol, figsize=(ncol * 2.9, nrow * 2.0), dpi=dpi, squeeze=False)
     aspect = 1 / np.cos(np.deg2rad((y0 + y1) / 2))
-    areas = region["area_km2"].values if "area_km2" in region else None
+    areas = region["area_km2"].values if _has_var(region, "area_km2") else None
     for k, ax in enumerate(axes.flat):
         if k >= len(days):
             ax.axis("off")
@@ -895,9 +895,7 @@ def plot_credible_sheet(
             )
         )
         ax.plot(lon[t], lat[t], "o", ms=3.5, color=NAVY, mec="white", mew=0.4, zorder=5)
-        _markers(
-            ax, release, recapture, size_scale=0.4, edge="white", width=0.3, zorder=4
-        )
+        _markers(ax, release, recapture, size_scale=0.4, edge="white", width=0.3, zorder=4)
         ax.set_xlim(x0, x1)
         ax.set_ylim(y0, y1)
         ax.set_aspect(aspect)
