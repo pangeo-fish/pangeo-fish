@@ -889,8 +889,9 @@ def tide_to_healpix(
     # Regrid by temporal chunks to limit memory
     times = lik_full.time.to_index()
     n_time = len(times)
-    # chunks are cut just after 12:00 so that no centred daily window
-    # (T - 12 h, T + 12 h] is split
+    # legacy method (``tide_pdf``): its daily window is the centred
+    # (T - 12 h, T + 12 h], so the chunks are cut just after 12:00 to not split it
+    # (the healpix / pedersen likelihoods use the HMM steps [T, T + 1 day))
     days = _window_labels(times + _HOURLY_BIN_CENTRE, "1D")
 
     day_starts = np.flatnonzero(np.r_[True, days[1:] != days[:-1]])
@@ -1190,6 +1191,12 @@ def compute_tide_likelihoods(
     requested (it is then used for ``tide_found`` and not returned); a
     ``tide_found`` in ``pedersen_kwargs`` is used instead.
 
+    With ``window`` (e.g. ``"25h"``) in ``still_kwargs`` (and ``steps``, the HMM
+    steps, for the labels of the HMM) both methods give one likelihood per output
+    step, from a window centred on the step, tempered by ``step / window`` (see
+    :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`): ``window``,
+    ``overlap`` and ``steps`` are passed on to the Pedersen likelihood.
+
     Returns
     -------
     dict
@@ -1204,7 +1211,15 @@ def compute_tide_likelihoods(
         # the same time labels and water column as the still-tag likelihood, so that
         # the two methods describe the same days (set them in pedersen_kwargs to
         # use others)
-        for key in ("time_step", "freq", "water_column"):
+        # (with a ``window`` the Pedersen likelihood takes it too: one window per step)
+        for key in (
+            "time_step",
+            "freq",
+            "water_column",
+            "window",
+            "overlap",
+            "steps",
+        ):
             if key in still_kwargs and key not in pedersen_kwargs:
                 pedersen_kwargs[key] = still_kwargs[key]
         if pedersen_kwargs.get("water_column") is None:

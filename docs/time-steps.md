@@ -83,6 +83,16 @@ The windows are the coordinate `time_bnds` (with `model_time_bnds`, `model_time`
 - A step without record is NaN (no information).
 - Behaviour segments (`segments.step_intervals`) use the same windows, from the `time_bnds` of the dataset; a segment that starts exactly at the end of a window is not in it.
 
+## The tide term on the HMM steps
+
+The tide likelihoods (`still_tag_tide_likelihood`, `pedersen_tide_likelihood`, `leaf_terms.tide_term`, `tide.compute_tide_likelihoods`) take `steps=` (the HMM steps, `hmm_time_steps` or `steps_from_dataset` of a run). The output `time` is then exactly the labels of the HMM steps (a step without samples gets a uniform pdf; the term is matched to the HMM time by exact label), and the windows `time_bnds` are carried on the result. The window of a step is centred on the **centre** of the step `[start, end)`, `start + (end - start) / 2`.
+
+**By default (without `steps`) the tide term uses the HMM steps too.** From `time_step` it makes the steps as `hmm_time_steps` does for `hmm_time_step=time_step` with `time_label="start"` (the regular steps `[t, t + time_step)` from 00:00): the label is the start of the step, the window of a step is the step itself `[start, end)`, and the window of `window=` is centred on `start + time_step/2`. `time_step=None` (one window for the whole record) is unchanged. So an hourly step `[s, s + 1 h)` is labelled `s` and holds the depth means in `[s, s + 1 h)`, and a day `[D, D + 1 day)` is labelled `D` (midnight), the label of a daily model with `time_label="start"`.
+
+**Results of earlier daily runs shift by half a step.** Earlier versions labelled the centre `T` of the right-closed window `(T - time_step/2, T + time_step/2]` (12 h for a day, 30 min for an hour), which is half a step off the HMM windows of a model labelled by the start of its step: the depth means of `[D + 12 h, D + 24 h)` went to the day `D + 1`. Daily tide terms made before this change (`still` and `pedersen`, also the one-window-per-day Pedersen selection, which now takes the flagged windows whose centre is in `[D, D + 1 day)`) do not reproduce and should be recomputed. The legacy hourly-pdf method (`tide_pdf`, `tide_to_healpix`) keeps its `(T - 12 h, T + 12 h]` day.
+
+`window=` (`"25h"`) separates the window of the tide evidence from the step. An hourly step has one depth mean, below `min_samples` (12), so with `window=None` the tide term has no evidence at any hourly step; with `window="25h"` each step is evaluated on the 25 depth means centred on it. Neighbouring windows overlap, so every depth mean enters about 25 steps and the product over the steps would count the tide 25 times: `overlap="temper"` (default) multiplies each log-likelihood by `step / window` (1/25 here), so a sample counts once in total on average; `overlap="none"` does not. A window not longer than the step is never tempered.
+
 ## Use
 
 ```python
