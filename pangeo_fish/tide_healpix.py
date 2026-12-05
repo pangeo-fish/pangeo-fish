@@ -36,11 +36,12 @@ Contents
   :func:`latlon_constants_from_amplitude_phase`, :func:`constants_to_healpix`.
 """
 
+from functools import partial
+
+import dask.array as da
 import numpy as np
 import pandas as pd
 import xarray as xr
-from dask import delayed
-from dask.array import from_delayed
 
 from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.time_steps import (
@@ -627,19 +628,116 @@ def _per_cell(values, constants, name, dtype):
     return out
 
 
-def _stack_tide_windows(rows, starts, allowed, constants):
-    """Assemble per-window cell vectors, keeping the constants' spatial chunks."""
-    key = _id_name(constants)
-    empty = xr.full_like(allowed, np.nan, dtype=float).assign_coords(
-        {key: constants[key]}
+def _cell_blocks(kernel, arrays, lead, cell_chunks):
+    """Run ``kernel`` once per cell chunk, whatever the number of windows.
+
+    ``arrays`` are ``(array, dims)`` pairs: ``dims`` is ``"kc"`` (constituent, cell)
+    or ``"c"`` (cell). ``kernel`` gets the blocks (constituents in one block) and
+    returns an array of shape ``(*lead, n_cells_of_block)``. All the windows of a
+    block are computed inside the kernel, so the Dask graph holds one task per cell
+    chunk (instead of about 70 to 170 per window and chunk). Without chunks
+    (``cell_chunks`` None) the kernel runs once on the whole arrays.
+    """
+    if cell_chunks is None:
+        return kernel(*[np.asarray(a) for a, _ in arrays])
+    args = []
+    for a, dims in arrays:
+        if isinstance(a, da.Array):
+            a = a.rechunk({a.ndim - 1: cell_chunks, **({0: -1} if a.ndim > 1 else {})})
+        else:
+            a = da.from_array(
+                np.asarray(a),
+                chunks=((-1,) if len(dims) > 1 else ()) + (cell_chunks,),
+            )
+        args += [a, dims]
+    lead_idx = "abcdefgh"[: len(lead)]
+    return da.blockwise(
+        kernel,
+        lead_idx + "c",
+        *args,
+        new_axes=dict(zip(lead_idx, lead)),
+        concatenate=True,
+        dtype=float,
+        meta=np.empty((0,) * (len(lead) + 1), dtype=float),
     )
+
+
+def _cell_chunks_of(constants):
+    """Chunk sizes of the cell axis of the constants (None when not Dask-backed)."""
     chunks = constants["tide_real"].chunksizes
-    if chunks:
-        empty = empty.chunk({CELL_DIM: chunks[CELL_DIM]})
-    return xr.concat(
-        [rows.get(w, empty) for w in range(len(starts))],
-        dim=xr.IndexVariable("time", starts.values),
+    return chunks[CELL_DIM] if chunks else None
+
+
+def _constants_blocks(constants):
+    """Real and imaginary constants as ``(constituent, cell)`` arrays."""
+    return tuple(
+        constants[name].transpose(CONSTITUENT_DIM, CELL_DIM).data
+        for name in ("tide_real", "tide_imag")
     )
+
+
+def _tide_windows_array(data, starts, constants):
+    """Label a ``(time, cell)`` array of windows (NumPy or Dask) like the constants."""
+    key = _id_name(constants)
+    return xr.DataArray(
+        data, dims=("time", CELL_DIM), coords={"time": starts.values}
+    ).assign_coords({key: constants[key]})
+
+
+def _split_steps(ds):
+    """One chunk per step (the cell chunks are kept) for the lazy variables.
+
+    The likelihood is computed with all the steps in one block per cell chunk, which
+    keeps the graph small; the steps stay the unit of the results (and of the HMM),
+    and splitting costs one slicing task per output, step and cell chunk, at the end.
+    """
+    return ds.assign(
+        {
+            name: var.chunk({"time": 1})
+            for name, var in ds.data_vars.items()
+            if "time" in var.dims and var.chunks
+        }
+    )
+
+
+def _still_kernel(real, imag, *wc, plan):
+    """Log-likelihood, rms and detection rms of all windows on one block of cells."""
+    wc = wc[0] if wc else None
+    n_cells = real.shape[1]
+    out = np.full((3, plan["n_win"], n_cells), np.nan)
+    sigma = plan["sigma"]
+    for w, i0, i1, values, n, temper in plan["windows"]:
+        eta = plan["fcos"][i0:i1] @ real + plan["fsin"][i0:i1] @ imag
+        r = values[:, None] - eta
+        demeaned = r - r.mean(axis=0)
+        out[2, w] = np.sqrt((demeaned**2).mean(axis=0))
+        r = demeaned if wc is None else r - wc
+        ms = (r**2).mean(axis=0)
+        out[0, w] = -0.5 * n * ms / sigma**2 * temper
+        out[1, w] = np.sqrt(ms)
+    return out
+
+
+def _pedersen_kernel(real, imag, wc, allowed, bathy_sd, *, plan):
+    """Log-likelihood of all windows (and bathymetry-only steps) on one block."""
+    out = np.full((plan["n_win"], real.shape[1]), np.nan)
+    seen = set()
+    for w, i0, i1, values, chol, temper in plan["windows"]:
+        eta = plan["fcos"][i0:i1] @ real + plan["fsin"][i0:i1] @ imag
+        resid = np.where(allowed, values[:, None] - (eta + wc), 0.0)
+        ll = np.where(allowed, _log_gaussian_columns(resid.T, chol), np.nan)
+        if temper is not None:
+            ll = ll * temper
+        out[w] = out[w] + ll if w in seen else ll
+        seen.add(w)
+    for w, d_max, fcos, fsin in plan["bathymetry"]:
+        eta = fcos @ real + fsin @ imag
+        out[w] = np.where(
+            allowed,
+            _bathymetry_only_loglik(d_max, eta, wc, bathy_sd, plan["z_off_bottom"]),
+            np.nan,
+        )
+    return out
 
 
 def _normalize_tide_windows(loglik, allowed, used):
@@ -740,11 +838,13 @@ def still_tag_tide_likelihood(
         Pressure depth of the tag (m, positive down) indexed by time (UTC).
     constants : xarray.Dataset
         Harmonic constants on the HMM cells. With Dask-backed constants, likelihood
-        fields are lazy, partitioned by output window and by cell chunk.
-        Constants that are not Dask-backed are loaded into memory once. Each window
-        adds about 70 Dask tasks per cell chunk (measured: about 170 tasks per step and
-        cell chunk for the Pedersen likelihood), so hourly steps over a long record
-        build a large graph: use a coarse ``time_step`` or large cell chunks.
+        fields are lazy, with one chunk per output step and per cell chunk.
+        Constants that are not Dask-backed are loaded into memory once. All the
+        windows of a cell chunk are computed in one task (about one task per cell
+        chunk plus one slicing task per step and chunk for the outputs), so hourly
+        steps over a long record build a small graph. The task holds the likelihood
+        of all steps for its cells in memory: ``n_steps x cell_chunk`` values per
+        field, so use smaller cell chunks for very long records.
     sigma : float
         Model error (m) on one ``freq`` sample.
     water_column : array-like or xarray.DataArray, optional
@@ -908,27 +1008,21 @@ def still_tag_tide_likelihood(
 
     n_win = len(starts)
     allowed = xr.DataArray(allowed, dims=CELL_DIM)
-    if water_column is not None:
-        wc = xr.DataArray(wc, dims=CELL_DIM)
-    loglik_rows, rms_rows, shape_rows = {}, {}, {}
     n_samples = last_in - first_in
     no_tide_rms = np.full(n_win, np.nan)
     eligible_windows = np.flatnonzero(n_samples >= max(min_samples, 1))
+    windows = []
+    plan = {"n_win": n_win, "sigma": sigma, "windows": windows}
     if eligible_windows.size:
         basis = _bin_nodal_basis(
             series, hourly, freq, constants[CONSTITUENT_DIM].values
         )
+        plan["fcos"] = basis["fcos"].transpose("time", CONSTITUENT_DIM).values
+        plan["fsin"] = basis["fsin"].transpose("time", CONSTITUENT_DIM).values
     for w in eligible_windows:
-        in_window = slice(int(first_in[w]), int(last_in[w]))
-        sel = hourly.iloc[in_window]
+        i0, i1 = int(first_in[w]), int(last_in[w])
+        sel = hourly.iloc[i0:i1]
         no_tide_rms[w] = float(np.sqrt(((sel - sel.mean()) ** 2).mean()))
-        eta = _tide_from_basis(constants, basis.isel(time=in_window))
-        depth_values = xr.DataArray(sel.values, dims="time", coords={"time": eta.time})
-        r = depth_values - eta
-        demeaned = r - r.mean("time", skipna=False)
-        shape_rows[w] = np.sqrt((demeaned**2).mean("time", skipna=False))
-        r = demeaned if water_column is None else r - wc
-        ms = (r**2).mean("time", skipna=False)
         if n_eff is None:
             n = len(sel)
         elif full_window is None:
@@ -936,12 +1030,21 @@ def still_tag_tide_likelihood(
         else:
             fw = full_window if np.ndim(full_window) == 0 else full_window[w]
             n = n_eff * min(1.0, len(sel) / fw)
-        loglik_rows[w] = -0.5 * n * ms / sigma**2 * float(temper[w])
-        rms_rows[w] = np.sqrt(ms)
+        windows.append((int(w), i0, i1, sel.values, n, float(temper[w])))
 
-    loglik = _stack_tide_windows(loglik_rows, starts, allowed, constants)
-    rms = _stack_tide_windows(rms_rows, starts, allowed, constants)
-    shape_rms = _stack_tide_windows(shape_rows, starts, allowed, constants)
+    # one task per cell chunk: all the windows are computed inside the block
+    blocks = _constants_blocks(constants)
+    if water_column is not None:
+        blocks += (wc,)
+    stacked = _cell_blocks(
+        partial(_still_kernel, plan=plan),
+        [(a, "kc") for a in blocks[:2]] + [(a, "c") for a in blocks[2:]],
+        (3, n_win),
+        _cell_chunks_of(constants),
+    )
+    loglik = _tide_windows_array(stacked[0], starts, constants)
+    rms = _tide_windows_array(stacked[1], starts, constants)
+    shape_rms = _tide_windows_array(stacked[2], starts, constants)
     best_rms = shape_rms.where(allowed & np.isfinite(shape_rms)).min(CELL_DIM)
     no_tide_rms = xr.DataArray(no_tide_rms, dims="time", coords={"time": starts.values})
     used = np.isfinite(best_rms)
@@ -1000,6 +1103,7 @@ def still_tag_tide_likelihood(
             ),
         },
     )
+    ds = _split_steps(ds)
     if steps is not None:
         ds = carry_time_bounds(steps, ds)
     return ds
@@ -1491,18 +1595,20 @@ def pedersen_tide_likelihood(
     )
     if (bathy_var[allowed] <= 0).any():
         raise ValueError("bathy_variance must be positive")
-    bathy_sd = xr.DataArray(np.sqrt(bathy_var), dims=CELL_DIM)
-    wc = xr.DataArray(wc, dims=CELL_DIM)
+    bathy_sd = np.sqrt(bathy_var)
+    allowed_np = allowed
     allowed = xr.DataArray(allowed, dims=CELL_DIM)
-    chunks = constants["tide_real"].chunksizes
 
-    def eta_at(index):
-        """Tide (n, cells) at the exact times of ``index`` (no averaging)."""
+    def basis_at(index):
+        """Basis ``(fcos, fsin)`` (n, constituents) at the exact times of ``index``."""
         if modulations is not None:
-            mod = modulations.sel(time=pd.DatetimeIndex(index).values)
+            mod = _select_modulations(
+                modulations.sel(time=pd.DatetimeIndex(index).values), constituents
+            )
         else:
-            mod = None
-        return predict_tide(constants, times=index.values, modulations=mod)
+            mod = nodal_modulations(index.values, list(constituents))
+        basis = _tidal_basis(mod).transpose("time", CONSTITUENT_DIM)
+        return basis["fcos"].values, basis["fsin"].values
 
     # ---- labels -------------------------------------------------------------
     _check_overlap(overlap)
@@ -1586,7 +1692,6 @@ def pedersen_tide_likelihood(
             step_windows=(starts, step_a, step_b),
         )
 
-    loglik_rows = {}
     n_windows = np.zeros(n_win, dtype=int)
     step_counts = np.bincount(sample_labels[sample_labels >= 0], minlength=n_win)
     if per_step:
@@ -1596,32 +1701,50 @@ def pedersen_tide_likelihood(
     else:
         n_samples = step_counts
 
-    basis_all = None
+    # Select the windows (small, in the main process); the heavy part, the tide of
+    # every window at every cell, is one task per cell chunk (see _cell_blocks).
+    selected = []
     for row in windows.itertuples(index=False):
         w = starts.get_loc(row.label)
         lo = row.centre - _hours_ns(window_hours) / 2
         hi = row.centre + _hours_ns(window_hours) / 2
         # ``expected`` counts samples, or means when ``freq`` is set
         if freq is None:
-            sel = series[(series.index >= lo) & (series.index < hi)]
-            used = sel
+            i0 = series.index.searchsorted(lo, side="left")
+            i1 = series.index.searchsorted(hi, side="left")
+            used = series.iloc[i0:i1]
         else:
             i0 = count_index.searchsorted(lo, side="left")
             i1 = count_index.searchsorted(hi, side="left")
             used = means.iloc[i0:i1]
         if len(used) < max(2, min_fraction * expected):
             continue
+        selected.append((w, int(i0), int(i1), row, used))
+
+    plan = {
+        "n_win": n_win,
+        "windows": [],
+        "bathymetry": [],
+        "z_off_bottom": z_off_bottom,
+    }
+    if selected:
+        lo_i = min(item[1] for item in selected)
+        hi_i = max(item[2] for item in selected)
         if freq is None:
-            eta = eta_at(sel.index)
+            fcos, fsin = basis_at(series.index[lo_i:hi_i])
         else:
-            if basis_all is None:
-                basis_all = _bin_nodal_basis(
-                    series, means, freq, constituents, modulations=modulations
-                )
-            eta = _tide_from_basis(constants, basis_all.isel(time=slice(i0, i1)))
+            basis_all = _bin_nodal_basis(
+                series, means, freq, constituents, modulations=modulations
+            )
+            basis_all = basis_all.transpose("time", CONSTITUENT_DIM)
+            fcos = basis_all["fcos"].values[lo_i:hi_i]
+            fsin = basis_all["fsin"].values[lo_i:hi_i]
+        plan["fcos"], plan["fsin"] = fcos, fsin
+    for w, i0, i1, row, used in selected:
         hours = _seconds_since(used.index, used.index[0]) / 3600.0
         eps_w = epsilon if not np.isfinite(row.rmse) else float(row.rmse)
-        covariance_kwargs = dict(
+        chol = _pedersen_cholesky(
+            hours,
             white_noise_sd=white_noise_sd,
             epsilon=eps_w,
             ar_decay_hours=ar_decay_hours,
@@ -1629,26 +1752,16 @@ def pedersen_tide_likelihood(
             tidal_roughness_sd=tidal_roughness_sd,
             depth_offset_sd=depth_offset_sd,
         )
-        if chunks:
-            # One factor per window, shared by every cell block on demand.
-            factor = delayed(_pedersen_cholesky)(hours, **covariance_kwargs)
-            chol = from_delayed(factor, shape=(len(hours), len(hours)), dtype=float)
-            eta = eta.chunk({"time": -1})
-        else:
-            chol = _pedersen_cholesky(hours, **covariance_kwargs)
-        depth_values = xr.DataArray(used.values, dims="time", coords={"time": eta.time})
-        resid = (depth_values - (eta + wc)).where(allowed, 0.0)
-        ll = xr.apply_ufunc(
-            _log_gaussian_columns,
-            resid,
-            xr.DataArray(chol, dims=("cov_row", "cov_col")),
-            input_core_dims=[["time"], ["cov_row", "cov_col"]],
-            dask="parallelized",
-            output_dtypes=[float],
-        ).where(allowed)
-        if per_step:
-            ll = ll * float(temper[w])
-        loglik_rows[w] = loglik_rows.get(w, 0.0) + ll
+        plan["windows"].append(
+            (
+                w,
+                i0 - lo_i,
+                i1 - lo_i,
+                used.values,
+                chol,
+                float(temper[w]) if per_step else None,
+            )
+        )
         n_windows[w] += 1
 
     tidal = n_windows > 0
@@ -1656,19 +1769,21 @@ def pedersen_tide_likelihood(
         for w in np.flatnonzero(~tidal & (step_counts > 0)):
             sel = series[sample_labels == w]
             t_deep = sel.idxmax()
-            eta = eta_at(pd.DatetimeIndex([t_deep])).isel(time=0, drop=True)
-            loglik_rows[w] = xr.apply_ufunc(
-                _bathymetry_only_loglik,
-                float(sel.max()),
-                eta,
-                wc,
-                bathy_sd,
-                z_off_bottom,
-                dask="parallelized",
-                output_dtypes=[float],
-            ).where(allowed)
+            fcos, fsin = basis_at(pd.DatetimeIndex([t_deep]))
+            plan["bathymetry"].append((int(w), float(sel.max()), fcos[0], fsin[0]))
 
-    loglik = _stack_tide_windows(loglik_rows, starts, allowed, constants)
+    blocks = _constants_blocks(constants)
+    loglik = _tide_windows_array(
+        _cell_blocks(
+            partial(_pedersen_kernel, plan=plan),
+            [(blocks[0], "kc"), (blocks[1], "kc")]
+            + [(a, "c") for a in (wc, allowed_np, bathy_sd)],
+            (n_win,),
+            _cell_chunks_of(constants),
+        ),
+        starts,
+        constants,
+    )
     has_likelihood = (allowed & np.isfinite(loglik)).any(CELL_DIM)
     pdf = _normalize_tide_windows(loglik, allowed, has_likelihood)
     fill = missing_cells == "mean" and water is not None
@@ -1716,7 +1831,7 @@ def pedersen_tide_likelihood(
             "non_tidal": non_tidal,
         },
     )
-    out = carry_time_bounds(steps, out)
+    out = carry_time_bounds(steps, _split_steps(out))
     return out
 
 
