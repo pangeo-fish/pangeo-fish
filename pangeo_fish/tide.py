@@ -889,8 +889,9 @@ def tide_to_healpix(
     # Regrid by temporal chunks to limit memory
     times = lik_full.time.to_index()
     n_time = len(times)
-    # chunks are cut just after 12:00 so that no centred daily window
-    # (T - 12 h, T + 12 h] is split
+    # legacy method (``tide_pdf``): its daily window is the centred
+    # (T - 12 h, T + 12 h], so the chunks are cut just after 12:00 to not split it
+    # (the healpix / pedersen likelihoods use the HMM steps [T, T + 1 day))
     days = _window_labels(times + _HOURLY_BIN_CENTRE, "1D")
 
     day_starts = np.flatnonzero(np.r_[True, days[1:] != days[:-1]])

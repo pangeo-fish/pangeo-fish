@@ -302,3 +302,98 @@ def test_pedersen_bathymetry_skips_steps_without_local_samples(setup):
     )
     assert out["n_samples"].values[2] > 0
     np.testing.assert_array_equal(out["has_likelihood"].values, [1, 1, 0, 0])
+
+
+def _record_window_sizes(monkeypatch):
+    """Number of bins of each Pedersen window, in the order they are evaluated."""
+    sizes = []
+    real = th._pedersen_cholesky
+
+    def spy(hours, **kw):
+        sizes.append(len(hours))
+        return real(hours, **kw)
+
+    monkeypatch.setattr(th, "_pedersen_cholesky", spy)
+    return sizes
+
+
+@pytest.mark.parametrize("hourly", [False, True])
+def test_pedersen_uses_the_window_of_the_still_flag(setup, monkeypatch, hourly):
+    """The still ``tide_found`` (labelled at the step start) stands for the window
+    centred on the step: Pedersen uses the samples of the still window of that step,
+    daily (default mode, one window per day) and hourly (per-step mode)."""
+    const, depth, steps, water = setup
+    sizes = _record_window_sizes(monkeypatch)
+    if hourly:
+        kw = dict(window="25h", steps=steps, freq="1h")
+        p_kw = dict(window="25h", steps=steps)
+    else:
+        kw = dict(window="25h", time_step="1D", freq="1h")
+        p_kw = dict(time_step="1D")
+    still_lik = th.still_tag_tide_likelihood(
+        depth, const, sigma=0.3, water_column=water, **kw
+    )
+    ped = th.pedersen_tide_likelihood(
+        depth,
+        const,
+        water,
+        tide_found=still_lik["tide_found"],
+        freq="1h",
+        min_fraction=0.8,
+        **p_kw,
+    )
+    np.testing.assert_array_equal(ped["time"].values, still_lik["time"].values)
+    used = ped["n_windows"].values > 0
+    if hourly:
+        assert used.sum() > 40
+    else:
+        np.testing.assert_array_equal(ped["n_windows"].values, [1, 1, 1, 1])
+        assert ped.sizes["time"] == 4
+    # the bins of each Pedersen window = the hourly means of the still window
+    np.testing.assert_array_equal(sizes, still_lik["n_samples"].values[used])
+    assert ped.attrs["time_step"] == ("steps" if hourly else "1D")
+
+
+def test_pedersen_flags_of_detect_tide_stay_centres(setup, monkeypatch):
+    """Flags labelled at sample times (detect_tide) keep being window centres."""
+    const, depth, steps, water = setup
+    sizes = _record_window_sizes(monkeypatch)
+    found = pd.Series(False, depth.index)
+    found[pd.Timestamp("2023-08-02 12:00")] = True  # centre of the day, not a label
+    ped = th.pedersen_tide_likelihood(
+        depth, const, water, tide_found=found, freq="1h", time_step="1D"
+    )
+    assert ped["n_windows"].values.tolist() == [0, 1, 0, 0]
+    assert sizes == [25]
+    with pytest.raises(ValueError, match="tide_found_at"):
+        th.pedersen_tide_likelihood(
+            depth, const, water, tide_found=found, tide_found_at="start"
+        )
+
+
+def test_still_and_pedersen_have_the_same_steps(setup):
+    """Data ending at 00:00: 4 steps in both (the last sample is in the hour before)."""
+    const, depth, steps, water = setup
+    st = th.still_tag_tide_likelihood(
+        depth, const, sigma=0.3, water_column=water, freq="1h"
+    )
+    ped = th.pedersen_tide_likelihood(
+        depth,
+        const,
+        water,
+        tide_found=st["tide_found"],
+        freq="1h",
+        non_tidal="bathymetry",
+    )
+    assert st.sizes["time"] == ped.sizes["time"] == DAYS
+    np.testing.assert_array_equal(st["time"].values, ped["time"].values)
+
+
+def test_overlap_attribute_is_the_effective_one(setup):
+    _, _, steps, _ = setup
+    assert still(setup, window="25h", steps=steps).attrs["overlap"] == "temper"
+    assert still(setup, window="1h", steps=steps).attrs["overlap"] == "none"
+    assert still(setup, window="25h", steps=steps, overlap="none").attrs["overlap"] == (
+        "none"
+    )
+    assert still(setup, steps=steps).attrs["time_step"] == "steps"

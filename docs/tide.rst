@@ -167,6 +167,13 @@ expected samples. Windows may overlap (``max_overlap_hours`` is not used) and ea
 log-likelihood is multiplied by ``step / window`` (``overlap="temper"``, default;
 ``"none"`` for no scaling). Without ``window`` the selection above is unchanged.
 
+The ``tide_found`` of ``still_tag_tide_likelihood`` is labelled at the start of each
+step, while that of ``detect_tide`` is labelled at the centre of its 25 h window:
+``tide_found_at`` (``"auto"``: step labels if every time of the flags is a label of
+the output steps) says which, and a flag at the start of a step stands for the window
+centred on the centre of the step, in both modes. With ``freq``, a window holds the
+means (at their mean time) of the whole record, as in the still-tag likelihood.
+
 The error parameters are those of the MATLAB code and have not been calibrated
 for this package:
 
