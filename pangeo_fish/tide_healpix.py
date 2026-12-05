@@ -989,14 +989,12 @@ def still_tag_tide_likelihood(
             "time_step": (
                 "steps"
                 if steps_given
-                else "segment"
-                if time_step is None
-                else time_step
+                else "segment" if time_step is None else time_step
             ),
             "window": "step" if window is None else str(window),
-            "overlap": "temper"
-            if (temper < 1).any() and overlap == "temper"
-            else "none",
+            "overlap": (
+                "temper" if (temper < 1).any() and overlap == "temper" else "none"
+            ),
             "detection_ratio": (
                 "none" if detection_ratio is None else float(detection_ratio)
             ),
