@@ -13,6 +13,7 @@ Welcome to pangeo-fish's documentation!
     ellipsoid
     output-layout
     copernicus-models
+    other-models
     choosing-conv-method
     leaf-grid
     depth-diagnostics

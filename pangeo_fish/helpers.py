@@ -799,6 +799,9 @@ _COPERNICUS_SPLIT_PRODUCTS = {
 }
 
 
+VERTICAL_COORDINATES = ("geopotential", "zstar", "nws", "sigma")
+
+
 def _vertical_coordinate(dataset_id: str) -> str:
     """Vertical coordinate of a Copernicus Marine physics product.
 
@@ -822,10 +825,13 @@ def _set_dynamic_depth(model: xr.Dataset, vertical_coordinate: str) -> xr.Datase
 
     ``"geopotential"`` keeps ``depth + XE``. ``"zstar"`` uses
     ``depth * (H0 + XE) / H0``. ``"nws"`` keeps ``depth + XE`` except for the
-    surface level (``depth == 0``), which stays at 0.
+    surface level (``depth == 0``), which stays at 0. ``"sigma"`` uses
+    ``-sigma * (H0 + XE)`` (see :func:`_set_sigma_dynamic_depth`).
     """
     if vertical_coordinate == "geopotential":
         return model
+    if vertical_coordinate == "sigma":
+        return _set_sigma_dynamic_depth(model)
     depth, XE, H0 = model["depth"], model["XE"], model["H0"]
     if vertical_coordinate == "zstar":
         # stretch factor of the water column; 0 for dry cells, NaN on land
@@ -840,6 +846,62 @@ def _set_dynamic_depth(model: xr.Dataset, vertical_coordinate: str) -> xr.Datase
     return model.assign(
         dynamic_depth=dynamic.transpose(*dims).assign_attrs(attrs)
     ).assign_attrs(vertical_coordinate=vertical_coordinate)
+
+
+def _set_sigma_dynamic_depth(model: xr.Dataset) -> xr.Dataset:
+    """Depth below the instantaneous surface of terrain-following (sigma) levels.
+
+    The dataset needs a coordinate ``sigma`` along ``depth`` (CF
+    ``ocean_sigma_coordinate``: values in [-1, 0], -1 at the seabed and 0 at the
+    surface), ``XE`` (surface elevation) and ``H0`` (depth of the seabed below
+    the mean sea level, positive down). The depth of a level below the
+    instantaneous surface is ``-sigma * (H0 + XE)``: 0 at the surface, ``H0 + XE`` at
+    the seabed. A water column with ``H0 + XE <= 0`` (dry) has all its levels at
+    the surface; land (``H0`` NaN) is NaN.
+    """
+    if "sigma" not in model.coords:
+        raise ValueError(
+            'The "sigma" vertical coordinate needs a ``sigma`` coordinate along '
+            "``depth`` (CF ``ocean_sigma_coordinate``)."
+        )
+    sigma = model["sigma"]
+    if not bool(((sigma <= 1e-6) & (sigma >= -1 - 1e-6)).all()):
+        raise ValueError(
+            "The sigma values must be in [-1, 0] (-1 at the seabed, 0 at the "
+            f"surface), found [{float(sigma.min())}, {float(sigma.max())}]."
+        )
+    column = (model["H0"] + model["XE"]).clip(min=0).where(model["H0"].notnull())
+    dynamic = (-sigma).clip(min=0) * column
+    dims = model["dynamic_depth"].dims
+    attrs = model["dynamic_depth"].attrs | {"vertical_coordinate": "sigma"}
+    return model.assign(
+        dynamic_depth=dynamic.transpose(*dims).assign_attrs(attrs)
+    ).assign_attrs(vertical_coordinate="sigma")
+
+
+_NON_VERTICAL_DIMS = {"time", "lat", "lon", "latitude", "longitude", "x", "y", "xi", "yi"}
+
+
+def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
+    """Name of the sigma coordinate (CF ``ocean_sigma_coordinate``) of ``ds``.
+
+    The CF attribute ``standard_name = "ocean_sigma_coordinate"`` identifies it.
+    If ``explicit`` (the caller asked for ``"sigma"``) and no variable has the
+    attribute, the coordinate along the vertical dimension of ``temperature``
+    is used when all its values are in [-1, 0]. Returns ``None`` if not found.
+    """
+    for name, var in ds.variables.items():
+        if var.attrs.get("standard_name") == "ocean_sigma_coordinate":
+            return name
+    if not explicit:
+        return None
+    vertical = [d for d in ds[temperature].dims if d not in _NON_VERTICAL_DIMS]
+    if len(vertical) != 1 or vertical[0] not in ds.variables:
+        return None
+    values = ds[vertical[0]]
+    if bool(((values <= 1e-6) & (values >= -1 - 1e-6)).all()):
+        return vertical[0]
+    return None
 
 
 def _resolve_copernicus_datasets(dataset_id: str):
@@ -1262,7 +1324,11 @@ def _open_parquet_model(parquet_url: str, remote_options=None):
 
 
 def _open_zarr_model(
-    zarr_url: str, remote_options=None, variable_names=None, variables=None
+    zarr_url: str,
+    remote_options=None,
+    variable_names=None,
+    variables=None,
+    vertical_coordinate=None,
 ):
     """Open a ``.zarr`` store holding a reference model on a regular lat/lon grid.
 
@@ -1300,12 +1366,43 @@ def _open_zarr_model(
     extra = _check_extra_variables(variables, dropped=["land", *(variable_names or {})])
     ds = xr.open_zarr(zarr_url, storage_options=remote_options or None)
     _require_variables(ds, extra, f"The zarr store {zarr_url!r}")
+    return _prepare_store_model(
+        ds,
+        f"The zarr store {zarr_url!r}",
+        variable_names=variable_names,
+        vertical_coordinate=vertical_coordinate,
+    )
+
+
+def _prepare_store_model(
+    ds: xr.Dataset,
+    source: str,
+    *,
+    variable_names=None,
+    vertical_coordinate: str | None = None,
+):
+    """Shared preparation of a model opened from a zarr store or an Icechunk repository.
+
+    ``vertical_coordinate`` is ``None`` (the vertical coordinate is sigma only if
+    the CF attribute ``standard_name = "ocean_sigma_coordinate"`` says so,
+    otherwise ``depth + XE`` as before), or one of ``"geopotential"``, ``"zstar"``,
+    ``"nws"`` and ``"sigma"``.
+    """
+    if vertical_coordinate not in (None, *VERTICAL_COORDINATES):
+        raise ValueError(
+            f"vertical_coordinate must be one of {VERTICAL_COORDINATES} or None, "
+            f"got {vertical_coordinate!r}."
+        )
     # the encoding of a zarr v3 store (serializer, ...) can make a later
     # ``to_zarr`` with another ``zarr_format`` fail
     ds = ds.drop_encoding()
 
     if variable_names is None:
-        variable_names = {"thetao": "TEMP", "zos": "XE", "deptho": "H0"}
+        if all(name in ds.variables for name in ("TEMP", "XE", "H0")):
+            variable_names = {"TEMP": "TEMP", "XE": "XE", "H0": "H0"}
+        else:
+            variable_names = {"thetao": "TEMP", "zos": "XE", "deptho": "H0"}
+    temperature = next((k for k, v in variable_names.items() if v == "TEMP"), None)
     h0 = next((k for k, v in variable_names.items() if v == "H0"), None)
     if "land" in ds.variables and h0 in ds.variables:
         # ``~`` on an integer 0/1 mask would give -1/-2 (all true): make it boolean
@@ -1315,12 +1412,178 @@ def _open_zarr_model(
 
     if "time" not in ds.variables:
         raise ValueError(
-            f"The zarr store {zarr_url!r} has no ``time`` coordinate, "
-            f"found: {list(ds.coords)}."
+            f"{source} has no ``time`` coordinate, found: {list(ds.coords)}."
         )
     # depending on the zarr version, the time may be opened as ``datetime64[us]``
     ds = ds.assign_coords(time=ds["time"].astype("datetime64[ns]"))
-    return prepare_dataset(ds, names=variable_names)
+
+    sigma = None
+    if temperature in ds.variables:
+        sigma = _find_sigma_coordinate(
+            ds, temperature, explicit=vertical_coordinate == "sigma"
+        )
+    if vertical_coordinate is None and sigma is not None:
+        vertical_coordinate = "sigma"
+    if vertical_coordinate == "sigma" and sigma is None:
+        raise ValueError(
+            f'{source}: vertical_coordinate="sigma" needs a sigma coordinate '
+            '(``standard_name = "ocean_sigma_coordinate"``, or values in [-1, 0] '
+            "along the vertical dimension of the temperature)."
+        )
+
+    # dimension names used by the rest of the pipeline
+    aliases = {}
+    for wanted, other in (("lat", "latitude"), ("lon", "longitude")):
+        if wanted not in ds.dims and other in ds.dims:
+            aliases[other] = wanted
+    if aliases:
+        ds = ds.rename(aliases)
+
+    if sigma is not None:
+        if ds[sigma].ndim != 1:
+            raise ValueError(f"The sigma coordinate {sigma!r} must be 1-dimensional.")
+        vertical_dim = ds[sigma].dims[0]
+        sigma_values = ds[sigma].values
+        sigma_attrs = ds[sigma].attrs
+        # ``depth`` holds the fraction of the water column below the surface
+        # (0 at the surface, 1 at the seabed), surface first; the sigma values
+        # stay in the coordinate ``sigma`` along ``depth``
+        ds = ds.drop_vars([v for v in {sigma, vertical_dim, "depth"} if v in ds.variables])
+        if vertical_dim != "depth":
+            ds = ds.rename({vertical_dim: "depth"})
+        ds = ds.assign_coords(
+            depth=(
+                "depth",
+                -sigma_values,
+                {"long_name": "fraction of the water column below the surface", "units": "1"},
+            ),
+            sigma=("depth", sigma_values, sigma_attrs),
+        ).sortby("depth")
+    model = prepare_dataset(ds, names=variable_names)
+    if sigma is not None or vertical_coordinate not in (None, "geopotential"):
+        model = _set_dynamic_depth(model, vertical_coordinate)
+    if vertical_coordinate == "sigma":
+        model = _add_mask_from_temperature(model)
+    return model
+
+
+def _add_mask_from_temperature(model: xr.Dataset) -> xr.Dataset:
+    """Add ``mask`` (1 for sea, 0 for land) and set ``H0`` to NaN on land.
+
+    A cell is sea if the temperature of the first time step is not NaN (the
+    fill value of the file) at some level. This reads one time step.
+    """
+    first = model["TEMP"].isel(time=0, drop=True).notnull()
+    sea = first.any("depth").compute()
+    mask = first.compute().astype("int8").rename("mask")
+    return model.assign(mask=mask, H0=model["H0"].where(sea)).assign(
+        dynamic_bathymetry=lambda ds: (ds["H0"] + ds["XE"]).assign_attrs(
+            {"units": "m", "positive": "down"}
+        )
+    )
+
+
+def _is_icechunk_repository(uri: str) -> bool:
+    """True for a local directory with the layout of an Icechunk repository."""
+    path = uri[len("file://") :] if uri.startswith("file://") else uri
+    # icechunk 2: ``repo`` file; icechunk 1: ``refs`` folder; both have ``snapshots``
+    return os.path.isdir(os.path.join(path, "snapshots")) and (
+        os.path.isfile(os.path.join(path, "repo"))
+        or os.path.isdir(os.path.join(path, "refs"))
+    )
+
+
+def _icechunk_storage(uri: str, storage_options=None):
+    """Icechunk storage for a local path or an ``s3://bucket/prefix`` URL.
+
+    ``storage_options`` follows the other readers (s3fs names): ``anon``, ``key``,
+    ``secret``, ``token``, ``endpoint_url`` and ``region_name`` (also inside
+    ``client_kwargs``). Without credentials, they come from the environment.
+    """
+    import icechunk
+
+    options = dict(storage_options or {})
+    client_kwargs = options.pop("client_kwargs", None) or {}
+    if "://" not in uri or uri.startswith("file://"):
+        path = uri[len("file://") :] if uri.startswith("file://") else uri
+        return icechunk.local_filesystem_storage(path)
+    scheme, _, rest = uri.partition("://")
+    if scheme not in ("s3", "s3a"):
+        raise ValueError(
+            f"Icechunk repositories can be opened from a local path or an s3:// URL, got {uri!r}."
+        )
+    bucket, _, prefix = rest.partition("/")
+    endpoint = options.get("endpoint_url") or client_kwargs.get("endpoint_url")
+    region = options.get("region_name") or client_kwargs.get("region_name")
+    key, secret = options.get("key"), options.get("secret")
+    anonymous = bool(options.get("anon", False))
+    return icechunk.s3_storage(
+        bucket=bucket,
+        prefix=prefix.strip("/"),
+        region=region,
+        endpoint_url=endpoint,
+        allow_http=bool(endpoint and endpoint.startswith("http://")),
+        force_path_style=endpoint is not None,
+        access_key_id=key,
+        secret_access_key=secret,
+        session_token=options.get("token"),
+        anonymous=True if anonymous else None,
+        from_env=True if not anonymous and key is None else None,
+    )
+
+
+def _open_icechunk_model(
+    uri: str,
+    remote_options=None,
+    *,
+    branch: str | None = None,
+    tag: str | None = None,
+    snapshot_id: str | None = None,
+    variable_names=None,
+    variables=None,
+    vertical_coordinate: str | None = None,
+):
+    """Open a model stored in an Icechunk repository (read-only).
+
+    Parameters
+    ----------
+    uri : str
+        Local path or ``s3://bucket/prefix`` URL of the repository.
+    remote_options : dict, optional
+        Storage options for an object store (see :func:`_icechunk_storage`).
+    branch, tag, snapshot_id : str, optional
+        The version to read; at most one. Default: the branch ``"main"``.
+    variable_names, variables
+        As for ``.zarr`` stores (:func:`_open_zarr_model`). By default the
+        variables must be named ``TEMP``, ``XE`` and ``H0``, or ``thetao``, ``zos``
+        and ``deptho``.
+    vertical_coordinate : str, optional
+        See :func:`load_model`.
+    """
+    if sum(x is not None for x in (branch, tag, snapshot_id)) > 1:
+        raise ValueError("Give at most one of ``branch``, ``tag`` and ``snapshot_id``.")
+    try:
+        import icechunk
+    except ImportError as error:
+        raise ImportError(
+            "Reading an Icechunk repository needs the optional dependency "
+            '``icechunk``: install it with ``pip install "pangeo-fish[icechunk]"`` '
+            "or ``conda install -c conda-forge icechunk``."
+        ) from error
+    extra = _check_extra_variables(variables, dropped=["land", *(variable_names or {})])
+    repo = icechunk.Repository.open(_icechunk_storage(uri, remote_options))
+    if tag is not None:
+        session = repo.readonly_session(tag=tag)
+    elif snapshot_id is not None:
+        session = repo.readonly_session(snapshot_id=snapshot_id)
+    else:
+        session = repo.readonly_session(branch=branch or "main")
+    ds = xr.open_zarr(session.store, consolidated=False)
+    source = f"The Icechunk repository {uri!r}"
+    _require_variables(ds, extra, source)
+    return _prepare_store_model(
+        ds, source, variable_names=variable_names, vertical_coordinate=vertical_coordinate
+    )
 
 
 def load_model(
@@ -1337,6 +1600,11 @@ def load_model(
     variable_names: dict[str, str] | None = None,
     variables: list[str] | None = None,
     time_label: str = "auto",
+    uri_format: str | None = None,
+    branch: str | None = None,
+    tag: str | None = None,
+    snapshot_id: str | None = None,
+    vertical_coordinate: str | None = None,
 ) -> xr.Dataset:
     """Load and prepare a reference model.
 
@@ -1344,9 +1612,10 @@ def load_model(
     ----------
     uri : str, optional
         Path to the data — an intake catalog (ending with ``.yaml``), a
-        parquet array (ending with ``.parq``) or a ``.zarr`` store. If ``None``, the
-        model is fetched directly from the Copernicus Marine Service using
-        ``copernicus_model_name``.
+        parquet array (ending with ``.parq``), a ``.zarr`` store or an Icechunk
+        repository (local path or ``s3://bucket/prefix``, with ``remote_options`` for
+        the endpoint and credentials). If ``None``, the model is fetched directly from
+        the Copernicus Marine Service using ``copernicus_model_name``.
     tag_log : xarray.Dataset
         The DST data
     time_slice : slice
@@ -1381,6 +1650,30 @@ def load_model(
         North-West Shelf ``-tem-``) do not have ``uo`` / ``vo`` here: open that
         currents dataset with ``copernicusmarine.open_dataset`` instead.
 
+    uri_format : {"icechunk", "zarr"}, optional
+        Force the kind of store. By default an Icechunk repository is recognised
+        when ``uri`` ends with ``.icechunk``, or when it is a local directory with the
+        layout of a repository (a ``snapshots`` folder and a ``repo`` file or a ``refs`` folder); a ``.zarr``
+        ``uri`` is a zarr store otherwise. Use ``"icechunk"`` for any other name, in
+        particular for an ``s3://`` repository whose name does not end with
+        ``.icechunk``. Needs the optional dependency ``icechunk``
+        (``pip install "pangeo-fish[icechunk]"``).
+    branch, tag, snapshot_id : str, optional
+        Only for an Icechunk repository: the version to read (at most one; default:
+        the branch ``"main"``). The repository is opened read-only.
+    vertical_coordinate : {"geopotential", "zstar", "nws", "sigma"}, optional
+        Only for ``.zarr`` stores and Icechunk repositories: how ``dynamic_depth``
+        (depth of each level below the instantaneous surface) is derived. By default
+        it is ``depth + XE`` as before, unless the store has a CF sigma coordinate
+        (``standard_name = "ocean_sigma_coordinate"``), in which case ``"sigma"`` is
+        used. ``"sigma"``: the levels are terrain-following, ``sigma`` in [-1, 0] (-1
+        at the seabed, 0 at the surface) and ``dynamic_depth = -sigma * (H0 + XE)``;
+        the vertical dimension is renamed ``depth`` and holds ``-sigma``, the sigma
+        values are in the coordinate ``sigma``, the levels are sorted from the
+        surface, ``mask`` is built from the NaN of the temperature (first time step)
+        and ``H0`` is NaN on land. ``max_depth`` of ``bbox`` does not cut sigma
+        levels. The other values are described in the Copernicus Marine section.
+
     time_label : {"auto", "start", "center", "end"}, default: "auto"
         Where the labels of the model time axis sit in their window (see
         :doc:`time-steps`). The model keeps every window that meets the period,
@@ -1395,6 +1688,29 @@ def load_model(
         The subset data
     """
     extra = _check_extra_variables(variables)
+    if uri_format not in (None, "icechunk", "zarr"):
+        raise ValueError(f'uri_format must be "icechunk" or "zarr", got {uri_format!r}.')
+    is_icechunk = uri is not None and (
+        uri_format == "icechunk"
+        or (
+            uri_format is None
+            and (
+                uri.rstrip("/").endswith(".icechunk")
+                or (not uri.endswith(".yaml") and _is_icechunk_repository(uri))
+            )
+        )
+    )
+    if not is_icechunk and any(x is not None for x in (branch, tag, snapshot_id)):
+        raise ValueError(
+            "``branch``, ``tag`` and ``snapshot_id`` are only for Icechunk repositories."
+        )
+    if vertical_coordinate is not None and (
+        uri is None or uri.endswith((".yaml", ".parq", ".parquet", ".json"))
+    ):
+        raise ValueError(
+            "``vertical_coordinate`` is only for ``.zarr`` stores and Icechunk "
+            "repositories (Copernicus Marine products have their own)."
+        )
 
     if uri is None:
         model = _open_copernicus_model(
@@ -1420,16 +1736,28 @@ def load_model(
         reference_ds = _open_parquet_model(uri, remote_options=remote_options)
         _require_variables(reference_ds, extra, f"The reference {uri!r}")
         model = prepare_dataset(reference_ds)
-    elif uri.rstrip("/").endswith(".zarr"):
+    elif is_icechunk:
+        model = _open_icechunk_model(
+            uri,
+            remote_options=remote_options,
+            branch=branch,
+            tag=tag,
+            snapshot_id=snapshot_id,
+            variable_names=variable_names,
+            variables=extra,
+            vertical_coordinate=vertical_coordinate,
+        )
+    elif uri_format == "zarr" or uri.rstrip("/").endswith(".zarr"):
         model = _open_zarr_model(
             uri,
             remote_options=remote_options,
             variable_names=variable_names,
             variables=extra,
+            vertical_coordinate=vertical_coordinate,
         )
     else:
         raise ValueError(
-            'Only intake catalogs, "parquet" data, ".zarr" stores or `uri=None` (Copernicus Marine) can be loaded.'
+            'Only intake catalogs, "parquet" data, ".zarr" stores, Icechunk repositories or `uri=None` (Copernicus Marine) can be loaded.'
         )
 
     # Sub-daily Copernicus data are already bounded by the requested timestamps.
@@ -1450,13 +1778,17 @@ def load_model(
         except TimeStepError:
             # the label convention is unknown: the earlier selection on the labels
             model = model.sel(time=adapt_model_time(time_slice))
-    reference_model = (
-        model.sel(lat=slice(*bbox["latitude"]), lon=slice(*bbox["longitude"])).pipe(
-            lambda ds: ds.sel(
-                depth=slice(None, (bbox["max_depth"] - ds["XE"].min()).compute())
+    reference_model = model.sel(
+        lat=slice(*bbox["latitude"]), lon=slice(*bbox["longitude"])
+    )
+    if model.attrs.get("vertical_coordinate") != "sigma":
+        # sigma levels are fractions of the water column: no depth selection
+        reference_model = reference_model.sel(
+            depth=slice(
+                None, (bbox["max_depth"] - reference_model["XE"].min()).compute()
             )
         )
-    ).chunk({"time": chunk_time, "lat": -1, "lon": -1, "depth": -1})
+    reference_model = reference_model.chunk({"time": chunk_time, "lat": -1, "lon": -1, "depth": -1})
     if uri is None:
         reference_model = reference_model.assign_attrs(
             copernicus_model_name=copernicus_model_name
