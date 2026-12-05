@@ -66,11 +66,14 @@ a model with terrain-following levels:
   `-s * (H0 + XE)`.
 - Per-column sigma: some models (for example the POM generalized-sigma models, with
   hybrid z-sigma layers such as JCOPE-T) give each water column its own sigma,
-  `sigma(level, lat, lon)` (`sigma = ZZ / -H`). A coordinate or a data variable
+  `sigma(level, lat, lon)` (`sigma = ZZ / H` with `ZZ <= 0` the layer depth and `H > 0`
+  the water depth: -1 at the seabed, 0 at the surface). A coordinate or a data variable
   with the `ocean_sigma_coordinate` `standard_name` and dimensions `level`, `lat`, `lon`
   (`lat` and `lon` in any order) is read lazily, and the depth is
   `-sigma(level, lat, lon) * (H0 + XE)`, the same rule as the 1-D case. NaN values of
-  `sigma` (land) are allowed, and the `sigma` coordinate of the result keeps the
+  `sigma` (land) are allowed. Only a subsample of the columns is read, to check the
+  range [-1, 0] (a warning, the values are clipped) and to order the levels (stored
+  surface first or seabed first). The `sigma` coordinate of the result keeps the
   dimensions `(depth, lat, lon)`. The values of `depth` then only order the levels
   (mean fraction over a subsample of the columns). A per-column `ocean_s_coordinate`
   raises `NotImplementedError`.

@@ -915,17 +915,17 @@ def _set_sigma_dynamic_depth(model: xr.Dataset) -> xr.Dataset:
     sigma = model["sigma"]
     if sigma.ndim > 1:
         # per-column sigma ``sigma(depth, lat, lon)`` (POM generalized sigma): NaN
-        # on land
+        # on land. The range is not checked here (it would read the whole array):
+        # the values are clipped lazily, and a subsample was checked on loading.
         if sigma.attrs.get("standard_name") == "ocean_s_coordinate":
             raise NotImplementedError(
                 "ocean_s_coordinate with a per-column s (more than one dimension) "
                 "is not supported; only ocean_sigma_coordinate can have "
                 "sigma(level, lat, lon)."
             )
-        in_range = sigma.isnull() | ((sigma <= 1e-6) & (sigma >= -1 - 1e-6))
-    else:
-        in_range = (sigma <= 1e-6) & (sigma >= -1 - 1e-6)
-    if not bool(in_range.all()):
+    if sigma.ndim == 1 and not bool(
+        ((sigma <= 1e-6) & (sigma >= -1 - 1e-6)).all()
+    ):
         raise ValueError(
             "The sigma values must be in [-1, 0] (-1 at the seabed, 0 at the "
             f"surface), found [{float(sigma.min())}, {float(sigma.max())}]."
@@ -1010,12 +1010,48 @@ def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
     return None
 
 
+def _centred_stride(size: int, target: int) -> np.ndarray:
+    """About ``target`` indices spread over ``range(size)``, centred (all if small)."""
+    stride = max(1, size // target)
+    return np.arange(stride // 2, size, stride)
+
+
+def _level_order_from_sample(sigma_da: xr.DataArray, sigma: str):
+    """``-mean(sigma)`` per level over a coarse subsample of columns, or ``None``.
+
+    Only columns with a finite sigma at every level are used. The sample is widened
+    (denser) if it has none. A warning says so when the sample is out of [-1, 0].
+    """
+    for target in (50, 250, 1250):
+        sample = sigma_da.isel(
+            lat=_centred_stride(sigma_da.sizes["lat"], target),
+            lon=_centred_stride(sigma_da.sizes["lon"], target),
+        )
+        values = sample.values.reshape(sample.shape[0], -1)
+        values = values[:, np.isfinite(values).all(axis=0)]
+        if values.shape[1]:
+            if values.min() < -1 - 1e-6 or values.max() > 1e-6:
+                warnings.warn(
+                    f"The sigma values of {sigma!r} should be in [-1, 0] (-1 at the "
+                    f"seabed, 0 at the surface), found [{values.min()}, "
+                    f"{values.max()}] in a subsample of the columns; they are "
+                    "clipped.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            return -values.mean(axis=1)
+    return None
+
+
 def _with_per_column_sigma(ds: xr.Dataset, sigma: str) -> xr.Dataset:
     """Store the per-column ``sigma(level, lat, lon)`` as coordinate ``sigma``.
 
-    The vertical dimension becomes ``depth`` and holds ``-mean(sigma)`` of a coarse
-    subsample of the columns (only to order the levels from the surface). The
-    values of ``sigma`` stay lazy.
+    The vertical dimension becomes ``depth``. It holds ``-mean(sigma)`` of a coarse
+    subsample of the columns, which only orders the levels from the surface (a
+    descending order is reversed). If the order cannot be established (no column
+    with finite values in the sample, or the mean is not strictly monotonic), the
+    stored level order is kept, ``depth`` holds the level fraction, and a warning
+    is raised. The values of ``sigma`` stay lazy (only the subsample is read).
     """
     sigma_da = ds[sigma]
     vertical_dim = sigma_da.dims[0]
@@ -1025,30 +1061,37 @@ def _with_per_column_sigma(ds: xr.Dataset, sigma: str) -> xr.Dataset:
             "(level, lat, lon) in any order of lat and lon."
         )
     sigma_da = sigma_da.transpose(vertical_dim, "lat", "lon")
-    sample = sigma_da.isel(
-        lat=slice(None, None, max(1, sigma_da.sizes["lat"] // 50)),
-        lon=slice(None, None, max(1, sigma_da.sizes["lon"] // 50)),
+    n_level = sigma_da.sizes[vertical_dim]
+    depth = _level_order_from_sample(sigma_da, sigma)
+    order = depth is not None and (
+        bool(np.all(np.diff(depth) > 0)) or bool(np.all(np.diff(depth) < 0))
     )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN land levels
-        level_mean = sample.mean(("lat", "lon")).values
-    if np.isnan(level_mean).any():
-        raise ValueError(f"The sigma variable {sigma!r} has no valid value.")
+    if not order:
+        warnings.warn(
+            f"The order of the levels of {sigma!r} could not be established from "
+            "the sigma values (no finite column in the subsample, or not strictly "
+            "monotonic): the stored order is kept, and it must run from the "
+            "surface to the seabed.",
+            UserWarning,
+            stacklevel=2,
+        )
+        depth = np.arange(n_level) / max(n_level - 1, 1)
     lazy = sigma_da.chunk({}).rename({vertical_dim: "depth"}).variable
     ds = ds.drop_vars([v for v in {sigma, vertical_dim, "depth"} if v in ds.variables])
     if vertical_dim != "depth":
         ds = ds.rename({vertical_dim: "depth"})
-    return ds.assign_coords(
+    ds = ds.assign_coords(
         depth=(
             "depth",
-            -level_mean,
+            depth,
             {
                 "long_name": "fraction of the water column below the surface",
                 "units": "1",
             },
         ),
         sigma=xr.Variable(lazy.dims, lazy.data, sigma_da.attrs),
-    ).sortby("depth")
+    )
+    return ds.sortby("depth")
 
 
 def regular_grid_from_2d_lat_lon(
