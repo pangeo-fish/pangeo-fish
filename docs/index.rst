@@ -17,6 +17,7 @@ Welcome to pangeo-fish's documentation!
     leaf-grid
     gauges
     depth-diagnostics
+    result-checks
     credible-region
     notebook
     tide
