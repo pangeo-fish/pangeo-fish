@@ -18,7 +18,9 @@ from pangeo_fish.tests.test_leaf_grid import (
     leaves_of,
 )
 
-pytestmark = pytest.mark.filterwarnings('ignore:A "predictor_index" entry:RuntimeWarning')
+pytestmark = pytest.mark.filterwarnings(
+    'ignore:A "predictor_index" entry:RuntimeWarning'
+)
 
 MIN_LEVEL, MAX_LEVEL, FORCE_LEVEL = 11, 13, 13
 # a ring of "river" (outer 3.1-3.3 x 51.2-51.3, hole 3.12-3.28 x 51.21-51.29)
@@ -74,7 +76,9 @@ def plain(depth):
 
 @pytest.fixture(scope="module")
 def forced(depth):
-    return build_leaf_set(depth=depth, force_polygons=RING, force_level=FORCE_LEVEL, **BASE)
+    return build_leaf_set(
+        depth=depth, force_polygons=RING, force_level=FORCE_LEVEL, **BASE
+    )
 
 
 def test_leaves_touching_the_polygon_are_forced_and_others_are_not(plain, forced):
@@ -107,7 +111,9 @@ def test_the_hole_is_not_forced(forced, depth):
     """Fails if the hole is covered like the ring (outer ring only): the hole then
     holds as many fine leaves as the solid polygon. Balance keeps level 12 and 13
     leaves next to the ring, so the test counts the fine leaves."""
-    solid = build_leaf_set(depth=depth, force_polygons=OUTER, force_level=FORCE_LEVEL, **BASE)
+    solid = build_leaf_set(
+        depth=depth, force_polygons=OUTER, force_level=FORCE_LEVEL, **BASE
+    )
     assert fine_in_hole(solid) > 0
     assert fine_in_hole(forced) < fine_in_hole(solid) / 2
     # the middle of the hole is coarser than the forced level
@@ -121,7 +127,9 @@ def test_the_hole_is_not_forced(forced, depth):
         assert (lv < FORCE_LEVEL) or not centre.any()
 
 
-def test_balance_holds_and_polygons_may_be_a_geojson_or_several(forced, depth, tmp_path):
+def test_balance_holds_and_polygons_may_be_a_geojson_or_several(
+    forced, depth, tmp_path
+):
     """Fails if the forced set is not valid 2:1, or a GeoJSON / list gives another set."""
     import healpix_analyse
 
@@ -137,13 +145,18 @@ def test_balance_holds_and_polygons_may_be_a_geojson_or_several(forced, depth, t
     assert (from_file["zuniq"].values == forced["zuniq"].values).all()
     parts = build_leaf_set(
         depth=depth,
-        force_polygons=[shapely.box(3.1, 51.2, 3.3, 51.22), shapely.box(3.1, 51.28, 3.3, 51.3)],
+        force_polygons=[
+            shapely.box(3.1, 51.2, 3.3, 51.22),
+            shapely.box(3.1, 51.28, 3.3, 51.3),
+        ],
         force_level=FORCE_LEVEL,
         **BASE,
     )
     assert parts["level"].values.max() == FORCE_LEVEL
     assert len(parts["zuniq"]) < len(
-        build_leaf_set(depth=depth, force_polygons=OUTER, force_level=FORCE_LEVEL, **BASE)["zuniq"]
+        build_leaf_set(
+            depth=depth, force_polygons=OUTER, force_level=FORCE_LEVEL, **BASE
+        )["zuniq"]
     )
 
 
@@ -198,7 +211,9 @@ def gebco_root(tmp_path, depth):
 def test_depth_from_gebco_equals_the_depth_given(gebco_root, depth):
     """Fails if the GEBCO depth differs from passing the same depth explicitly."""
     given = build_leaf_set(depth=depth, **BASE)
-    read = build_leaf_set(depth="gebco", gebco_base_url=gebco_root, gebco_level=DEPTH_LEVEL, **BASE)
+    read = build_leaf_set(
+        depth="gebco", gebco_base_url=gebco_root, gebco_level=DEPTH_LEVEL, **BASE
+    )
     assert (read["zuniq"].values == given["zuniq"].values).all()
     for name in ("depth_mean", "depth_std", "depth_count"):
         np.testing.assert_array_equal(read[name].values, given[name].values)
@@ -229,7 +244,9 @@ def test_gebco_reads_only_the_start_region(gebco_root, depth, monkeypatch):
         gebco_base_url=gebco_root,
         gebco_level=DEPTH_LEVEL,
     )
-    assert seen and len(seen) <= len(set(depth["cell_ids"].values >> (2 * (DEPTH_LEVEL - 3))))
+    assert seen and len(seen) <= len(
+        set(depth["cell_ids"].values >> (2 * (DEPTH_LEVEL - 3)))
+    )
 
 
 def test_gebco_arguments_are_checked(depth):

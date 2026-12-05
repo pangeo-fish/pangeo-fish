@@ -46,7 +46,9 @@ def _shapely():
     try:
         import shapely  # noqa: F401
     except ImportError as error:
-        raise ImportError("water polygons (polygons=) need shapely: pip install shapely") from error
+        raise ImportError(
+            "water polygons (polygons=) need shapely: pip install shapely"
+        ) from error
 
 
 def _read_geometry(study_area):
@@ -140,7 +142,9 @@ class _Area:
         # a polygon east of 180 is given in [0, 360), any other in [-180, 180]
         self.east_of_180 = self.geometry.bounds[2] > 180.0
         polygons = (
-            [self.geometry] if self.geometry.geom_type == "Polygon" else list(self.geometry.geoms)
+            [self.geometry]
+            if self.geometry.geom_type == "Polygon"
+            else list(self.geometry.geoms)
         )
 
         def cover(ring):
@@ -260,7 +264,9 @@ def _zuniq(levels, ids):
 
 def _region_cells(region, region_cells, min_level, ellipsoid):
     if (region is None) == (region_cells is None):
-        raise ValueError("give exactly one of region= (lon/lat box), region_cells= and study_area=")
+        raise ValueError(
+            "give exactly one of region= (lon/lat box), region_cells= and study_area="
+        )
     if region_cells is not None:
         cells = np.asarray(region_cells)
         if cells.ndim != 1 or cells.dtype.kind not in "iu" or cells.size == 0:
@@ -271,11 +277,17 @@ def _region_cells(region, region_cells, min_level, ellipsoid):
     try:
         lon_min, lat_min, lon_max, lat_max = (float(v) for v in region)
     except (TypeError, ValueError):
-        raise ValueError("region must be (lon_min, lat_min, lon_max, lat_max) in degrees") from None
+        raise ValueError(
+            "region must be (lon_min, lat_min, lon_max, lat_max) in degrees"
+        ) from None
     if not (lon_min < lon_max and lat_min < lat_max):
         raise ValueError(f"region is empty or inverted: {tuple(region)}")
-    if not (-180.0 <= lon_min and lon_max <= 180.0 and -90.0 <= lat_min and lat_max <= 90.0):
-        raise ValueError("region must lie within longitude [-180, 180], latitude [-90, 90]")
+    if not (
+        -180.0 <= lon_min and lon_max <= 180.0 and -90.0 <= lat_min and lat_max <= 90.0
+    ):
+        raise ValueError(
+            "region must lie within longitude [-180, 180], latitude [-90, 90]"
+        )
     ids, _, _ = healpix_geo.nested.zone_coverage(
         (lon_min, lat_min, lon_max, lat_max), min_level, ellipsoid=ellipsoid
     )
@@ -330,7 +342,9 @@ class _Depth:
             self.lon = np.asarray(depth.coords[lon_name].values, dtype="float64")
             self.lat = np.asarray(depth.coords[lat_name].values, dtype="float64")
         else:
-            raise ValueError("depth must be 1-d (HEALPix cells) or 2-d (lat/lon raster)")
+            raise ValueError(
+                "depth must be 1-d (HEALPix cells) or 2-d (lat/lon raster)"
+            )
 
     def restrict(self, area):
         """Keep only the source cells inside the study polygon (centre in the polygon).
@@ -356,7 +370,9 @@ class _Depth:
 
     def _call(self, values, levels, ids, **kwargs):
         if self.kind == "healpix":
-            return self.ha.aggregate_to_leaves(values, self.level, self.ids, levels, ids, **kwargs)
+            return self.ha.aggregate_to_leaves(
+                values, self.level, self.ids, levels, ids, **kwargs
+            )
         return self.ha.raster_to_leaves(
             values,
             self.lon,
@@ -586,12 +602,16 @@ def build_leaf_set(
     if not 0 <= min_level <= max_level <= 29:
         raise ValueError("need 0 <= min_level <= max_level <= 29")
     if depth is None and polygons is None:
-        raise ValueError("give depth= and/or polygons=: the water must come from somewhere")
+        raise ValueError(
+            "give depth= and/or polygons=: the water must come from somewhere"
+        )
     gebco = isinstance(depth, str)
     if gebco and depth != "gebco":
         raise ValueError(f"depth must be a DataArray or 'gebco', got {depth!r}")
     if not gebco and (
-        gebco_base_url is not None or gebco_level is not None or gebco_storage_options is not None
+        gebco_base_url is not None
+        or gebco_level is not None
+        or gebco_storage_options is not None
     ):
         raise ValueError("gebco_* arguments need depth='gebco'")
     if depth is not None and penalty is None:
@@ -627,7 +647,12 @@ def build_leaf_set(
         start = _region_cells(region, region_cells, min_level, ellipsoid)
     if gebco:
         depth, depth_level = _open_gebco(
-            start, min_level, max_level, gebco_level, gebco_base_url, gebco_storage_options
+            start,
+            min_level,
+            max_level,
+            gebco_level,
+            gebco_base_url,
+            gebco_storage_options,
         )
     forced = None
     if force_polygons is not None:
@@ -637,7 +662,9 @@ def build_leaf_set(
             int(force_level),
             int(force_level),
         )
-    source = None if depth is None else _Depth(depth, depth_level, land_depth, ellipsoid)
+    source = (
+        None if depth is None else _Depth(depth, depth_level, land_depth, ellipsoid)
+    )
     if source is not None and study is not None:
         source.restrict(study)
 
@@ -670,7 +697,9 @@ def build_leaf_set(
         return source.wet(lv, ci)
 
     if split is not None:
-        levels, ids = ha.refine_leaves(levels, ids, split=split, max_level=max_level, balance=False)
+        levels, ids = ha.refine_leaves(
+            levels, ids, split=split, max_level=max_level, balance=False
+        )
     if coast_level is not None:
 
         def coast(lv, ci):
@@ -796,7 +825,11 @@ def build_leaf_set(
         )
     )
     for name, values in columns.items():
-        attrs = {"units": "m"} if name.split("_")[1] in ("mean", "std", "min", "max") else {}
+        attrs = (
+            {"units": "m"}
+            if name.split("_")[1] in ("mean", "std", "min", "max")
+            else {}
+        )
         ds = ds.assign_coords({name: ("cells", kept(values), attrs)})
     if contacts is not None:  # possibly empty: explicitly no contact between any leaves
         ds["water_contact_from"] = ("water_contacts", zuniq[contacts[0]])
@@ -833,7 +866,9 @@ def build_leaf_set(
                 "kind": source.kind,
                 "level": getattr(source, "level", None),
                 "land_depth": float(land_depth),
-                "thresholds": {k: float(v) for k, v in (depth_thresholds or {}).items()},
+                "thresholds": {
+                    k: float(v) for k, v in (depth_thresholds or {}).items()
+                },
             }
         ),
         "penalty": None if penalty is None else float(penalty),
