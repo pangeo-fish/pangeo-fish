@@ -376,10 +376,14 @@ def test_load_model_icechunk_virtual_chunks(virtual_repo, repo_path):
     stored = icechunk.Repository.fetch_config(storage).virtual_chunk_containers
     assert list(stored) == ["https://data.invalid/models/"]
 
-    # recorded HTTP(S) containers are authorized without replacement
-    config, auth = helpers._virtual_chunk_access(icechunk, storage)
+    # nothing is authorized unless named; None keeps the recorded HTTP(S) prefix
+    assert helpers._virtual_chunk_access(icechunk, storage) == (None, {})
+    config, auth = helpers._virtual_chunk_access(icechunk, storage, {"data": None})
     assert config is None
     assert list(auth) == ["https://data.invalid/models/"]
+    unauthorized = helpers.load_model(uri=path, **kwargs)
+    with pytest.raises(Exception, match="authorize"):
+        unauthorized.TEMP.compute()
     config, auth = helpers._virtual_chunk_access(
         icechunk, storage, {"data": "https://mirror.example.org/m"}
     )
@@ -388,7 +392,7 @@ def test_load_model_icechunk_virtual_chunks(virtual_repo, repo_path):
 
     with pytest.raises(ValueError, match="named containers are \\['data'\\]"):
         helpers.load_model(uri=path, virtual_chunks={"marc": str(files)}, **kwargs)
-    with pytest.raises(ValueError, match="local directory or an http"):
+    with pytest.raises(ValueError, match="None, a local directory or an http"):
         helpers.load_model(uri=path, virtual_chunks={"data": "s3://b/p"}, **kwargs)
 
 

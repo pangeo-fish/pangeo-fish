@@ -10,7 +10,8 @@ pip install "pangeo-fish[icechunk]"   # or: conda install -c conda-forge icechun
 
 ## Opening a repository
 
-`uri` is a local path or an `s3://bucket/prefix` URL. `remote_options` gives the object
+`uri` is a local path, an `s3://bucket/prefix` URL or an `http(s)://` URL (see
+below). `remote_options` gives the object
 store options with the names of the other readers (`anon`, `key`, `secret`, `token`,
 `endpoint_url`, `region_name`, also inside `client_kwargs`); without credentials they
 come from the environment.
@@ -39,6 +40,47 @@ reference_model = load_model(
   a regular grid stored with 2-D coordinates (see below).
 - The `time` labels are used as they are: pass `time_label` (see
   {doc}`time-steps`) when the store has no `time_bnds`.
+
+## Repositories over HTTPS and virtual chunks
+
+`uri` can also be an `http(s)://` URL (read-only). A repository can hold *virtual
+chunks*: references to chunks of other files, typically NetCDF files indexed with
+VirtualiZarr, so that the files are not copied. Icechunk reads such chunks only from
+the *virtual chunk containers* that the reader authorizes, and pangeo-fish authorizes
+only the containers named in `virtual_chunks` (Icechunk >= 2.4, chunk locations
+`vcc://<name>/...`):
+
+- `{"name": None}`: read the container at the `http(s)://` prefix recorded in the
+  repository, without credentials;
+- `{"name": "/a/local/directory/"}` or `{"name": "https://another.host/prefix/"}`:
+  read it there instead, for this call only (nothing is written to the repository).
+
+The MARC F1-E2500 repository of the shad study, for example, records the container
+`marc` at `https://data-dataref.ifremer.fr/marc/`, which is
+`/scale/reference/ref3/public/modeles_marc/` on Datarmor:
+
+```python
+# anywhere: repository and NetCDF files over HTTPS
+reference_model = load_model(
+    uri="https://data-taos.ifremer.fr/pangeo-fish/marc/ICECHUNK/f1_e2500.icechunk",
+    virtual_chunks={"marc": None},
+    tag_log=tag_log,
+    time_slice=time_slice,
+    bbox=bbox,
+)
+# on Datarmor: repository and NetCDF files from disk
+reference_model = load_model(
+    uri="/scale/project/taos-s/public/pangeo-fish/marc/ICECHUNK/f1_e2500.icechunk",
+    virtual_chunks={"marc": "/scale/reference/ref3/public/modeles_marc/"},
+    tag_log=tag_log,
+    time_slice=time_slice,
+    bbox=bbox,
+)
+```
+
+Without `virtual_chunks`, reading a virtual chunk fails with an Icechunk error that
+asks to authorize its container. `remote_options={"headers": {...}}` is sent with the
+requests for the repository only, not for the virtual chunks.
 
 ## Regular grids stored with 2-D latitude and longitude
 
