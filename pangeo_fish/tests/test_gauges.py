@@ -5,6 +5,7 @@ with handwritten payloads of the shapes the two services return (HIC KiWIS and t
 Rijkswaterstaat DDL), and ``gauges._sleep`` does not wait.
 """
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -326,6 +327,8 @@ def test_list_polygon_with_a_hole_and_geojson(monkeypatch, sleeps, tmp_path):
     # a station on the boundary is inside
     edge = gauges.list_gauges((3.4, 51.2, 3.5, 51.3), "temperature", sources="hic")
     assert "hic:h-in" in set(edge["name"])
+    east_edge = gauges.list_gauges((3.2, 51.2, 3.4, 51.3), "temperature", sources="hic")
+    assert "hic:h-in" in set(east_edge["name"])
     with pytest.raises(ValueError, match="bbox"):
         gauges.list_gauges((3.5, 51.2, 3.2, 51.3), "temperature")
     with pytest.raises(ValueError, match="variable"):
@@ -339,6 +342,11 @@ def test_list_period_and_empty(monkeypatch, sleeps):
     got = gauges.list_gauges(BOX, "temperature", period=("2023-05-01", "2023-06-01"))
     assert "hic:h-old" not in set(got["name"])  # ended in 2015
     assert "rws:rin" in set(got["name"])  # no coverage known: kept
+    rws_only = gauges.list_gauges(
+        BOX, "temperature", sources="rws", period=("2023-05-01", "2023-06-01")
+    )
+    assert list(rws_only["name"]) == ["rws:rin"]
+    assert pd.isna(rws_only.loc[0, "last_time"])
     none = gauges.list_gauges((10, 10, 11, 11), "temperature")
     assert none.empty and list(none.columns) == gauges.COLUMNS
 
@@ -486,6 +494,18 @@ def test_rws_temperature_sensors_204_and_month_requests(monkeypatch, sleeps):
     )
 
 
+def test_rws_unsuccessful_response_is_not_empty_data(monkeypatch, sleeps):
+    serve(monkeypatch, Server(catalogue=CATALOGUE))
+    table = gauges.list_gauges(BOX, "temperature", sources="rws")
+
+    def fail(request, timeout):
+        return 200, b'{"Succesvol": false, "Foutmelding": "server error"}'
+
+    monkeypatch.setattr(gauges, "_urlopen", fail)
+    with pytest.raises(gauges.GaugeError, match="rin.*server error"):
+        gauges.fetch_gauges(table, "2023-05-01", "2023-05-02")
+
+
 def test_fetch_validates_its_input(monkeypatch, sleeps):
     serve(monkeypatch, Server(STATIONS, catalogue=CATALOGUE))
     both = gauges.list_gauges(BOX, ["temperature", "water_level"])
@@ -541,6 +561,19 @@ def test_retries_back_off_then_succeed(monkeypatch):
     assert len(calls) == 4
     assert [w for w in waited if w != 0.5] == [2.0, 4.0, 8.0]  # doubling back-off
     assert waited.count(0.5) == 4  # a pause before every request
+
+
+def test_retries_incomplete_download(monkeypatch, sleeps):
+    attempts = iter([http.client.IncompleteRead(b'{"partial":'), b"[]"])
+
+    def urlopen(request, timeout):
+        result = next(attempts)
+        if isinstance(result, http.client.IncompleteRead):
+            raise result
+        return 200, result
+
+    monkeypatch.setattr(gauges, "_urlopen", urlopen)
+    assert gauges._Client(retries=1).get(gauges.HIC_URL, {}) == []
 
 
 def test_retries_give_up_and_errors_are_not_retried(monkeypatch, sleeps):

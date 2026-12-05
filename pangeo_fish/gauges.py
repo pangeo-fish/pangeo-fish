@@ -26,6 +26,7 @@ Time stamps are UTC, as naive ``datetime64[ns]`` (the convention of the tag logs
 from __future__ import annotations
 
 import collections
+import http.client
 import json
 import time
 import urllib.error
@@ -126,7 +127,12 @@ class _Client:
             _sleep(self.pause)
             try:
                 status, body = _urlopen(request, self.timeout)
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                http.client.IncompleteRead,
+            ) as error:
                 last = f"{type(error).__name__}: {error}"
             else:
                 if status == 204:
@@ -212,10 +218,10 @@ def _inside(geometry, lon, lat):
     import shapely
 
     lon = np.asarray(lon, dtype="float64")
-    if geometry.bounds[2] > 180.0:
-        lon = np.mod(lon, 360.0)
-    else:
-        lon = np.mod(lon + 180.0, 360.0) - 180.0
+    lower = 0.0 if geometry.bounds[2] > 180.0 else -180.0
+    # Keep in-range coordinates exact for stations on a polygon boundary.
+    wrap = (lon < lower) | (lon > lower + 360.0)
+    lon = np.where(wrap, np.mod(lon - lower, 360.0) + lower, lon)
     return shapely.intersects_xy(geometry, lon, np.asarray(lat, dtype="float64"))
 
 
@@ -414,11 +420,12 @@ def list_gauges(
         return _empty_table()
     table = pd.DataFrame(rows)
     table["name"] = table["source"] + ":" + table["station_id"].astype(str)
+    table["first_time"] = pd.to_datetime(table["first_time"], utc=True)
+    table["last_time"] = pd.to_datetime(table["last_time"], utc=True)
     table = table[_inside(geometry, table["lon"], table["lat"])]
     if period is not None:
         begin, end = _utc(period[0]), _utc(period[1])
-        known = table["first_time"].notna() & table["last_time"].notna()
-        outside = known & ((table["last_time"] < begin) | (table["first_time"] >= end))
+        outside = (table["last_time"] < begin) | (table["first_time"] >= end)
         table = table[~outside]
     table = table.drop_duplicates(["name", "variable"], keep="last")
     return (
@@ -480,8 +487,12 @@ def _rws_series(client, row, start, end, process=_RWS_PROCESS):
                 },
             },
         )
-        if not answer or not answer.get("Succesvol"):
+        if answer is None:  # HTTP 204: no observations in this interval
             continue
+        if not answer.get("Succesvol"):
+            raise GaugeError(
+                f"RWS station {row['station_id']}: {answer.get('Foutmelding', answer)}"
+            )
         for block in answer["WaarnemingenLijst"]:
             meta = block["AquoMetadata"]
             if meta.get("ProcesType") != process:
