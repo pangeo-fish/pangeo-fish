@@ -45,7 +45,9 @@ VARIABLES = ("temperature", "water_level")
 _CANONICAL_UNIT = {"temperature": "degC", "water_level": "m"}
 _HIC_PARAMETER = {"temperature": "WT", "water_level": "W"}
 _RWS_QUANTITY = {"temperature": "T", "water_level": "WATHTE"}
-_RWS_PROCESS = "meting"  # measured; the water height also comes as "astronomisch" (prediction)
+_RWS_PROCESS = (
+    "meting"  # measured; the water height also comes as "astronomisch" (prediction)
+)
 _RWS_MISSING = 1e8  # 999999999 is the missing-value code
 _HIC_DATUM = "not stated by the API"
 _NOT_APPLICABLE = "not applicable"
@@ -133,7 +135,9 @@ class _Client:
                     try:
                         return json.loads(body)
                     except ValueError as error:
-                        raise GaugeError(f"{request.full_url}: the answer is not JSON") from error
+                        raise GaugeError(
+                            f"{request.full_url}: the answer is not JSON"
+                        ) from error
                 if status not in _RETRY_STATUS:
                     raise GaugeError(
                         f"{request.full_url}: HTTP {status}: "
@@ -142,11 +146,15 @@ class _Client:
                 last = f"HTTP {status}"
             if attempt < self.retries:
                 _sleep(min(self.backoff * 2**attempt, 300.0))
-        raise GaugeError(f"{request.full_url}: failed after {self.retries + 1} attempts ({last})")
+        raise GaugeError(
+            f"{request.full_url}: failed after {self.retries + 1} attempts ({last})"
+        )
 
     def get(self, url, params):
         query = urllib.parse.urlencode(params)
-        request = urllib.request.Request(f"{url}?{query}", headers={"User-Agent": USER_AGENT})
+        request = urllib.request.Request(
+            f"{url}?{query}", headers={"User-Agent": USER_AGENT}
+        )
         return self._send(request)
 
     def post(self, url, body):
@@ -413,7 +421,11 @@ def list_gauges(
         outside = known & ((table["last_time"] < begin) | (table["first_time"] >= end))
         table = table[~outside]
     table = table.drop_duplicates(["name", "variable"], keep="last")
-    return table[COLUMNS].sort_values(["variable", "source", "name"]).reset_index(drop=True)
+    return (
+        table[COLUMNS]
+        .sort_values(["variable", "source", "name"])
+        .reset_index(drop=True)
+    )
 
 
 # -------------------------------------------------------------------------------- fetching
@@ -508,7 +520,9 @@ def _as_series(times, values, unit, variable, start, end):
     series = pd.Series(_to_canonical(values, unit, variable), index=index)
     series = series[~series.index.duplicated(keep="first")].sort_index()
     series = series[(series.index >= _utc(start)) & (series.index < _utc(end))]
-    series.index = series.index.tz_convert("UTC").tz_localize(None).astype("datetime64[ns]")
+    series.index = (
+        series.index.tz_convert("UTC").tz_localize(None).astype("datetime64[ns]")
+    )
     return series.rename_axis("time")
 
 
@@ -571,7 +585,16 @@ def fetch_gauges(
     * Licences of the sources are the study's to check.
     """
     table = pd.DataFrame(table)
-    needed = {"source", "station_id", "name", "lon", "lat", "variable", "series_id", "unit"}
+    needed = {
+        "source",
+        "station_id",
+        "name",
+        "lon",
+        "lat",
+        "variable",
+        "series_id",
+        "unit",
+    }
     missing = needed - set(table.columns)
     if missing:
         raise ValueError(f"the station table lacks the columns {sorted(missing)}")
@@ -598,9 +621,11 @@ def fetch_gauges(
                         row["name"],
                         _as_series(times, values, unit, variable, start, end),
                         unit,
-                        row.get("datum", _HIC_DATUM)
-                        if variable == "water_level"
-                        else _NOT_APPLICABLE,
+                        (
+                            row.get("datum", _HIC_DATUM)
+                            if variable == "water_level"
+                            else _NOT_APPLICABLE
+                        ),
                     )
                 )
         elif row["source"] == "rws":
@@ -614,7 +639,11 @@ def fetch_gauges(
                         row["name"] + suffix[key],
                         _as_series(times, values, key[1], variable, start, end),
                         key[1],
-                        key[0] or "not stated" if variable == "water_level" else _NOT_APPLICABLE,
+                        (
+                            key[0] or "not stated"
+                            if variable == "water_level"
+                            else _NOT_APPLICABLE
+                        ),
                     )
                 )
         else:
@@ -651,14 +680,18 @@ def fetch_gauges(
         values.index.name = "time"
     else:
         values = pd.DataFrame(index=pd.DatetimeIndex([], name="time"))
-        stations = pd.DataFrame(columns=["name", "lon", "lat", "variable", "unit", "datum", "n"])
+        stations = pd.DataFrame(
+            columns=["name", "lon", "lat", "variable", "unit", "datum", "n"]
+        )
     datums = dict(zip(stations["name"], stations["datum"])) if rows else {}
     if variable == "water_level" and len(set(datums.values())) > 1:
         import warnings
 
         warnings.warn(
             "water levels in different vertical datums, not brought to a common one: "
-            + ", ".join(f"{d}: {n}" for d, n in sorted((v, k) for k, v in datums.items())),
+            + ", ".join(
+                f"{d}: {n}" for d, n in sorted((v, k) for k, v in datums.items())
+            ),
             UserWarning,
             stacklevel=2,
         )
@@ -701,7 +734,11 @@ def fetch_gauges_in_area(
         :func:`fetch_gauges`.
     """
     names = _variables(variables)
-    net = {k: options[k] for k in ("retries", "backoff", "pause", "timeout") if k in options}
+    net = {
+        k: options[k]
+        for k in ("retries", "backoff", "pause", "timeout")
+        if k in options
+    }
     table = list_gauges(area, names, sources=sources, period=(start, end), **net)
     if confirm:
         shown = ["variable", "source", "name", "station_name", "lon", "lat"]

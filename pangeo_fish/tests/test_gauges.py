@@ -83,7 +83,10 @@ def rws_catalogue(stations):
             },
         ],
         "AquoMetadataLocatieLijst": [
-            {"AquoMetaData_MessageID": {"T": 129, "WATHTE": 153}[g], "Locatie_MessageID": i}
+            {
+                "AquoMetaData_MessageID": {"T": 129, "WATHTE": 153}[g],
+                "Locatie_MessageID": i,
+            }
             for i, _, _, _, _, offered in stations
             for g in offered
         ],
@@ -140,7 +143,9 @@ class Server:
     def __call__(self, request, timeout):
         url = request.full_url
         if url.startswith(gauges.HIC_URL):
-            q = {k: v[0] for k, v in urllib.parse.parse_qs(url.split("?", 1)[1]).items()}
+            q = {
+                k: v[0] for k, v in urllib.parse.parse_qs(url.split("?", 1)[1]).items()
+            }
             if q["request"] == "getTimeseriesList":
                 return 200, json.dumps(self.hic_list).encode()
             self.hic_requests.append(q)
@@ -169,12 +174,19 @@ class Server:
         hi = pd.Timestamp(body["Periode"]["Einddatumtijd"])
         blocks = []
         for block in self.rws_blocks.get(key, []):
-            kept = [m for m in block["MetingenLijst"] if lo <= pd.Timestamp(m["Tijdstip"]) < hi]
+            kept = [
+                m
+                for m in block["MetingenLijst"]
+                if lo <= pd.Timestamp(m["Tijdstip"]) < hi
+            ]
             if kept:
                 blocks.append({**block, "MetingenLijst": kept})
         if not blocks:
             return 204, b""
-        return 200, json.dumps({"Succesvol": True, "WaarnemingenLijst": blocks}).encode()
+        return (
+            200,
+            json.dumps({"Succesvol": True, "WaarnemingenLijst": blocks}).encode(),
+        )
 
 
 @pytest.fixture
@@ -191,7 +203,10 @@ def serve(monkeypatch, server):
 
 def hourly(first, count, value, tz="+01:00"):
     times = pd.date_range(first, periods=count, freq="1h")
-    return [(t.strftime("%Y-%m-%dT%H:%M:%S.000") + tz, value(i)) for i, t in enumerate(times)]
+    return [
+        (t.strftime("%Y-%m-%dT%H:%M:%S.000") + tz, value(i))
+        for i, t in enumerate(times)
+    ]
 
 
 # ------------------------------------------------------------------------ chunks and units
@@ -213,15 +228,24 @@ def test_month_chunks_edges():
     assert (got[-1][1] - got[-1][0]).days == 29
     assert f("2023-05-03", "2023-05-03") == []
     # a time with an offset is taken in UTC
-    assert str(f("2023-05-01T01:00:00+02:00", "2023-05-02")[0][0]) == "2023-04-30 23:00:00+00:00"
+    assert (
+        str(f("2023-05-01T01:00:00+02:00", "2023-05-02")[0][0])
+        == "2023-04-30 23:00:00+00:00"
+    )
 
 
 def test_unit_conversion():
-    np.testing.assert_allclose(gauges._to_canonical([57, -10], "cm", "water_level"), [0.57, -0.1])
+    np.testing.assert_allclose(
+        gauges._to_canonical([57, -10], "cm", "water_level"), [0.57, -0.1]
+    )
     np.testing.assert_allclose(gauges._to_canonical([1500], "mm", "water_level"), [1.5])
     np.testing.assert_allclose(gauges._to_canonical([3.0], "m", "water_level"), [3.0])
-    np.testing.assert_allclose(gauges._to_canonical([11.5], "oC", "temperature"), [11.5])
-    np.testing.assert_allclose(gauges._to_canonical([283.15], "K", "temperature"), [10.0])
+    np.testing.assert_allclose(
+        gauges._to_canonical([11.5], "oC", "temperature"), [11.5]
+    )
+    np.testing.assert_allclose(
+        gauges._to_canonical([283.15], "K", "temperature"), [10.0]
+    )
     with pytest.raises(gauges.GaugeError, match="unit"):
         gauges._to_canonical([1.0], "ft", "water_level")
 
@@ -231,7 +255,9 @@ STATIONS = [
     hic_row("In/River", "h-in", 51.25, 3.4, "1"),
     hic_row("Out/River", "h-out", 51.25, 3.9, "2"),
     hic_row("Hole/Lake", "h-hole", 51.34, 3.345, "3"),
-    hic_row("Old/River", "h-old", 51.25, 3.3, "4", stop="2015-01-01T00:00:00.000+01:00"),
+    hic_row(
+        "Old/River", "h-old", 51.25, 3.3, "4", stop="2015-01-01T00:00:00.000+01:00"
+    ),
     hic_row("Level/River", "h-w", 51.25, 3.4, "5", kind="W", unit="m"),
     hic_row("NoPos/River", "h-nopos", "", "", "6"),
 ]
@@ -267,7 +293,9 @@ def test_list_bbox_variable_and_source(monkeypatch, sleeps):
     hic_level = gauges.list_gauges(BOX, "water_level", sources=["hic"])
     assert list(hic_level["name"]) == ["hic:h-w"]
     assert hic_level["datum"].iloc[0] == "not stated by the API"
-    assert server.catalogue_requests == 2  # one per call with rws, none for the HIC-only call
+    assert (
+        server.catalogue_requests == 2
+    )  # one per call with rws, none for the HIC-only call
     # a list of variables downloads the RWS catalogue once
     server.catalogue_requests = 0
     many = gauges.list_gauges(BOX, ["temperature", "water_level"])
@@ -285,14 +313,16 @@ def test_list_polygon_with_a_hole_and_geojson(monkeypatch, sleeps, tmp_path):
     filled = gauges.list_gauges(outer, "temperature", sources="hic")
     assert "hic:h-hole" in set(filled["name"])
     mapping = shapely.geometry.mapping(donut)
-    assert set(gauges.list_gauges(mapping, "temperature", sources="hic")["name"]) == set(
-        got["name"]
-    )
+    assert set(
+        gauges.list_gauges(mapping, "temperature", sources="hic")["name"]
+    ) == set(got["name"])
     path = tmp_path / "area.geojson"
-    path.write_text(json.dumps({"type": "Feature", "geometry": mapping, "properties": {}}))
-    assert set(gauges.list_gauges(str(path), "temperature", sources="hic")["name"]) == set(
-        got["name"]
+    path.write_text(
+        json.dumps({"type": "Feature", "geometry": mapping, "properties": {}})
     )
+    assert set(
+        gauges.list_gauges(str(path), "temperature", sources="hic")["name"]
+    ) == set(got["name"])
     # a station on the boundary is inside
     edge = gauges.list_gauges((3.4, 51.2, 3.5, 51.3), "temperature", sources="hic")
     assert "hic:h-in" in set(edge["name"])
@@ -347,12 +377,17 @@ def test_hic_local_time_offset_and_resample(monkeypatch, sleeps):
     rows = [hic_row("In/River", "h-in", 51.25, 3.4, "1")]
     # 10 min values with a summer-time offset: 02:00+02:00 is 00:00 UTC
     stamps = pd.date_range("2023-05-01 02:00", periods=12, freq="10min")
-    values = [(t.strftime("%Y-%m-%dT%H:%M:%S.000+02:00"), 10.0 + i) for i, t in enumerate(stamps)]
+    values = [
+        (t.strftime("%Y-%m-%dT%H:%M:%S.000+02:00"), 10.0 + i)
+        for i, t in enumerate(stamps)
+    ]
     serve(monkeypatch, Server(rows, hic_values={"1": values}))
     table = gauges.list_gauges(BOX, "temperature", sources="hic")
     raw = gauges.fetch_gauges(table, "2023-05-01", "2023-05-02").values
     assert raw.index[0] == pd.Timestamp("2023-05-01 00:00")
-    hourly_ = gauges.fetch_gauges(table, "2023-05-01", "2023-05-02", resample="1h").values
+    hourly_ = gauges.fetch_gauges(
+        table, "2023-05-01", "2023-05-02", resample="1h"
+    ).values
     assert list(hourly_.index) == [
         pd.Timestamp("2023-05-01 00:00"),
         pd.Timestamp("2023-05-01 01:00"),
@@ -401,13 +436,19 @@ def test_rws_keeps_measured_series_and_the_datum(monkeypatch, sleeps):
     table = table[table["name"] == "rws:rin"]
     got = gauges.fetch_gauges(table, "2023-05-01", "2023-05-02")
     col = got.values["rws:rin"].dropna()
-    assert list(col.index) == [pd.Timestamp("2023-05-01 00:00"), pd.Timestamp("2023-05-01 00:20")]
+    assert list(col.index) == [
+        pd.Timestamp("2023-05-01 00:00"),
+        pd.Timestamp("2023-05-01 00:20"),
+    ]
     np.testing.assert_allclose(col.to_numpy(), [1.2, 1.4])  # cm -> m, sentinel dropped
     assert got.values.attrs["datum"] == {"rws:rin": "NAP"}
     assert got.stations["source_unit"].iloc[0] == "cm"
     body = server.rws_requests[0]
     assert body["Periode"]["Begindatumtijd"] == "2023-05-01T00:00:00.000+00:00"
-    assert body["AquoPlusWaarnemingMetadata"]["AquoMetadata"]["Grootheid"]["Code"] == "WATHTE"
+    assert (
+        body["AquoPlusWaarnemingMetadata"]["AquoMetadata"]["Grootheid"]["Code"]
+        == "WATHTE"
+    )
     # every datum, labelled; mixing datums warns
     with pytest.warns(UserWarning, match="datum"):
         both = gauges.fetch_gauges(table, "2023-05-01", "2023-05-02", datum=None)
@@ -424,7 +465,9 @@ def test_rws_temperature_sensors_204_and_month_requests(monkeypatch, sleeps):
         ("2023-06-01T05:00:00.000+01:00", v + 1, h, "NAP"),
     ]
     blocks = {
-        ("rin", "T"): [rws_block("meting", "oC", "NVT", pts("-330", 11.0) + pts("-100", 12.0))]
+        ("rin", "T"): [
+            rws_block("meting", "oC", "NVT", pts("-330", 11.0) + pts("-100", 12.0))
+        ]
     }
     server = serve(monkeypatch, Server(catalogue=CATALOGUE, rws_blocks=blocks))
     table = gauges.list_gauges(BOX, "temperature", sources="rws")
@@ -437,7 +480,9 @@ def test_rws_temperature_sensors_204_and_month_requests(monkeypatch, sleeps):
     assert len(server.rws_requests) == 2
     empty = gauges.fetch_gauges(table, "2024-01-01", "2024-01-05")
     assert (
-        empty.values.empty and empty.stations.empty and empty.values.attrs["no_data"] == ["rws:rin"]
+        empty.values.empty
+        and empty.stations.empty
+        and empty.values.attrs["no_data"] == ["rws:rin"]
     )
 
 
@@ -457,7 +502,10 @@ def test_fetch_validates_its_input(monkeypatch, sleeps):
 
 def test_unknown_unit_is_an_error(monkeypatch, sleeps):
     rows = [hic_row("In/River", "h-in", 51.25, 3.4, "1", unit="degF")]
-    serve(monkeypatch, Server(rows, hic_values={"1": hourly("2023-05-01", 3, lambda i: 50.0)}))
+    serve(
+        monkeypatch,
+        Server(rows, hic_values={"1": hourly("2023-05-01", 3, lambda i: 50.0)}),
+    )
     table = gauges.list_gauges(BOX, "temperature", sources="hic")
     with pytest.raises(gauges.GaugeError, match="unit"):
         gauges.fetch_gauges(table, "2023-05-01", "2023-05-02")
@@ -500,7 +548,9 @@ def test_retries_give_up_and_errors_are_not_retried(monkeypatch, sleeps):
     with pytest.raises(gauges.GaugeError, match="3 attempts"):
         gauges._Client(retries=2, backoff=1.0, pause=0).get(gauges.HIC_URL, {})
     assert len(calls) == 3
-    calls = flaky(monkeypatch, [(500, b'{"type": "error", "code": "InvalidParameterValue"}')])
+    calls = flaky(
+        monkeypatch, [(500, b'{"type": "error", "code": "InvalidParameterValue"}')]
+    )
     with pytest.raises(gauges.GaugeError, match="InvalidParameterValue"):
         gauges._Client(retries=5, backoff=1.0, pause=0).get(gauges.HIC_URL, {})
     assert len(calls) == 1
@@ -514,7 +564,9 @@ def test_retries_give_up_and_errors_are_not_retried(monkeypatch, sleeps):
 
 def test_a_kiwis_error_answer_stops_the_fetch(monkeypatch, sleeps):
     rows = [hic_row("In/River", "h-in", 51.25, 3.4, "1")]
-    serve(monkeypatch, Server(rows, hic_values={}))  # unknown ts_id: HTTP 500 error JSON
+    serve(
+        monkeypatch, Server(rows, hic_values={})
+    )  # unknown ts_id: HTTP 500 error JSON
     table = gauges.list_gauges(BOX, "temperature", sources="hic")
     with pytest.raises(gauges.GaugeError, match="HTTP 500"):
         gauges.fetch_gauges(table, "2023-05-01", "2023-05-02")
@@ -534,7 +586,9 @@ def leaves(grid):
     return read_leaf_set(grid)
 
 
-def test_fetched_gauges_go_into_station_values_on_leaves(monkeypatch, sleeps, grid, leaves):
+def test_fetched_gauges_go_into_station_values_on_leaves(
+    monkeypatch, sleeps, grid, leaves
+):
     idx = np.flatnonzero(river_leaves(leaves))
     river = idx[np.argsort(leaves.lon[idx])]
     at = [river[2], river[len(river) // 2], river[-3]]
@@ -553,11 +607,19 @@ def test_fetched_gauges_go_into_station_values_on_leaves(monkeypatch, sleeps, gr
     }
     catalogue = rws_catalogue([(1, "mid", "Middle", lon[1], lat[1], {"T"})])
     mid = rws_block(
-        "meting", "oC", "NVT", [(t, 7.0 + i, "-100", "NAP") for i, t in enumerate(stamps)]
+        "meting",
+        "oC",
+        "NVT",
+        [(t, 7.0 + i, "-100", "NAP") for i, t in enumerate(stamps)],
     )
     serve(
         monkeypatch,
-        Server(rows, hic_values=hic_values, catalogue=catalogue, rws_blocks={("mid", "T"): [mid]}),
+        Server(
+            rows,
+            hic_values=hic_values,
+            catalogue=catalogue,
+            rws_blocks={("mid", "T"): [mid]},
+        ),
     )
     area = (
         float(lon.min()) - 0.01,
@@ -569,7 +631,9 @@ def test_fetched_gauges_go_into_station_values_on_leaves(monkeypatch, sleeps, gr
         area, "2023-05-01", "2023-05-01T04:00", confirm=False, pause=0
     )["temperature"]
     assert list(got.stations["name"]) == list(got.values.columns)
-    out = li.station_values_on_leaves(got.values, got.stations, grid, max_distance_m=1.0)
+    out = li.station_values_on_leaves(
+        got.values, got.stations, grid, max_distance_m=1.0
+    )
     assert out.dims == ("time", "cells") and out.sizes["time"] == 4
     assert sorted(out.attrs["stations_used"]) == sorted(got.values.columns)
     assert out.attrs["stations_dropped"] == []
@@ -580,7 +644,9 @@ def test_fetched_gauges_go_into_station_values_on_leaves(monkeypatch, sleeps, gr
     assert np.isnan(out.values[:, leaves.blocked]).all()
     # a filtered copy of the table and the matching columns go in as well
     sub = got.stations[got.stations["source"] == "hic"]
-    only = li.station_values_on_leaves(got.values[list(sub["name"])], sub, grid, max_distance_m=1.0)
+    only = li.station_values_on_leaves(
+        got.values[list(sub["name"])], sub, grid, max_distance_m=1.0
+    )
     assert only.attrs["stations_used"] == list(sub["name"])
 
 
@@ -588,7 +654,9 @@ def test_fetched_gauges_go_into_station_values_on_leaves(monkeypatch, sleeps, gr
 def helper_server(monkeypatch):
     rows = [hic_row("In/River", "h-in", 51.25, 3.4, "1")]
     values = hourly("2023-05-01", 3, lambda i: 10.0 + i, tz="+00:00")
-    return serve(monkeypatch, Server(rows, hic_values={"1": values}, catalogue=CATALOGUE))
+    return serve(
+        monkeypatch, Server(rows, hic_values={"1": values}, catalogue=CATALOGUE)
+    )
 
 
 def test_helper_confirm_prints_the_table_and_asks(monkeypatch, sleeps, capsys):

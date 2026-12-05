@@ -6,7 +6,12 @@
 from pangeo_fish.gauges import fetch_gauges_in_area
 from pangeo_fish.leaf_inputs import station_values_on_leaves
 
-area = (3.0, 51.0, 4.6, 51.5)  # lon_min, lat_min, lon_max, lat_max; or a polygon, GeoJSON mapping or path
+area = (
+    3.0,
+    51.0,
+    4.6,
+    51.5,
+)  # lon_min, lat_min, lon_max, lat_max; or a polygon, GeoJSON mapping or path
 found = fetch_gauges_in_area(
     area, "2023-05-01", "2023-06-10", variables=["temperature"], resample="1h"
 )  # prints the table of gauges found and asks y/n; confirm=False downloads directly
@@ -28,10 +33,10 @@ gauges = fetch_gauges(table, "2023-05-01", "2023-06-10")
 
 ## Sources
 
-| key | service | temperature | water level |
-|---|---|---|---|
+| key     | service                                                                                                  | temperature         | water level                            |
+| ------- | -------------------------------------------------------------------------------------------------------- | ------------------- | -------------------------------------- |
 | `"hic"` | Flanders Hydrological Information Centre (waterinfo.be), KiWIS `https://hicws.vlaanderen.be/KiWIS/KiWIS` | parameter type `WT` | parameter type `W` (tidal water level) |
-| `"rws"` | Rijkswaterstaat Waterdata (DDL) `https://ddapi20-waterwebservices.rijkswaterstaat.nl` | `Grootheid` `T` | `Grootheid` `WATHTE` |
+| `"rws"` | Rijkswaterstaat Waterdata (DDL) `https://ddapi20-waterwebservices.rijkswaterstaat.nl`                    | `Grootheid` `T`     | `Grootheid` `WATHTE`                   |
 
 No login is needed. For HIC the processed values (series name `Pv`) are used. For RWS only the measured series (`ProcesType` `meting`) are kept: the service also delivers the astronomical prediction of the water height, and derived series such as daily means, which are skipped. Missing-value codes are dropped. Requests are made one calendar month at a time, spaced by `pause` seconds, and retried with back-off after HTTP 429, 502-504 and network errors.
 
