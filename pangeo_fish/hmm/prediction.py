@@ -515,7 +515,6 @@ class OldUpDownGaussian1DHealpix(Predictor):
         }
 
 
-
 @dataclass
 class UpDownGaussian1DHealpix(Predictor):
     """Gaussian filter on a HEALPix patch, built on a multi-resolution LargeConv.

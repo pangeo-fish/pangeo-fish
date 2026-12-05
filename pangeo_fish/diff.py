@@ -110,18 +110,14 @@ def _record_differences(model_temp, model_depth, tag_temp, tag_depth):
     return diff_temp
 
 
-@numba.guvectorize(
-    _diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True, cache=True
-)
+@numba.guvectorize(_diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True, cache=True)
 def _diff_z(model_temp, model_depth, tag_temp, tag_depth, result):
     diff_temp = _record_differences(model_temp, model_depth, tag_temp, tag_depth)
     valid = diff_temp[~np.isnan(diff_temp)]
     result[0] = np.mean(valid) if valid.size else np.nan
 
 
-@numba.guvectorize(
-    _diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True, cache=True
-)
+@numba.guvectorize(_diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True, cache=True)
 def _diff_z_median(model_temp, model_depth, tag_temp, tag_depth, result):
     diff_temp = _record_differences(model_temp, model_depth, tag_temp, tag_depth)
     valid = diff_temp[~np.isnan(diff_temp)]

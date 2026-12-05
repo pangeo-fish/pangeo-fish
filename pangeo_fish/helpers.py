@@ -30,7 +30,6 @@ import s3fs
 import tqdm
 import xarray as xr
 import xdggs  # noqa: F401
-
 from matplotlib.figure import Figure
 from pint_xarray import unit_registry as ureg
 from scipy import ndimage
@@ -5299,7 +5298,6 @@ def decode_trajectories(
     pangeo_fish.hmm.estimator.EagerEstimator.decode
     """
     import movingpandas as mpd
-
     import torch
 
     from pangeo_fish import tracks
