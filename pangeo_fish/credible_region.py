@@ -93,7 +93,9 @@ class _Grid:
         if self.kind == "zuniq":
             area = healpix_analyse.leaf_area(self.levels(), ellipsoid=self.ellipsoid)
             return np.asarray(area, dtype="float64") / 1.0e6
-        area = healpix_analyse.leaf_area(np.array([self.level]), ellipsoid=self.ellipsoid)
+        area = healpix_analyse.leaf_area(
+            np.array([self.level]), ellipsoid=self.ellipsoid
+        )
         return float(np.asarray(area, dtype="float64")[0]) / 1.0e6
 
     def vertices(self, index):
@@ -102,7 +104,9 @@ class _Grid:
         if self.kind == "zuniq":
             import healpix_geo.zuniq
 
-            lon, lat = healpix_geo.zuniq.vertices(self.zuniq[index], ellipsoid=self.ellipsoid)
+            lon, lat = healpix_geo.zuniq.vertices(
+                self.zuniq[index], ellipsoid=self.ellipsoid
+            )
         else:
             lon, lat = self._module().vertices(
                 self.ids[index], self.level, ellipsoid=self.ellipsoid
@@ -136,7 +140,9 @@ class _Grid:
                 ids = healpix_geo.nested.lonlat_to_healpix(
                     lon[ok], lat[ok], int(level), ellipsoid=self.ellipsoid
                 )
-                zu = healpix_geo.nested.to_zuniq(np.asarray(ids, dtype="uint64"), int(level))
+                zu = healpix_geo.nested.to_zuniq(
+                    np.asarray(ids, dtype="uint64"), int(level)
+                )
                 pos = np.clip(np.searchsorted(keys, zu), 0, keys.size - 1)
                 hit = keys[pos] == zu
                 sub[hit] = order[pos[hit]]
@@ -166,7 +172,9 @@ def _grid_info(ds):
         level = attrs.get("level")
     if level is None:
         raise ValueError("cell_ids has no 'level' attribute: the grid level is unknown")
-    scheme = getattr(info, "indexing_scheme", None) or attrs.get("indexing_scheme", "nested")
+    scheme = getattr(info, "indexing_scheme", None) or attrs.get(
+        "indexing_scheme", "nested"
+    )
     ellipsoid = getattr(info, "ellipsoid", None)
     if ellipsoid is None:
         ellipsoid = attrs.get("ellipsoid")
@@ -282,7 +290,9 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
         density = values
     else:
         with np.errstate(divide="ignore", invalid="ignore"):
-            density = np.where(area_arr > 0, values / np.where(area_arr > 0, area_arr, 1.0), 0.0)
+            density = np.where(
+                area_arr > 0, values / np.where(area_arr > 0, area_arr, 1.0), 0.0
+            )
 
     region = np.zeros((nt, nc), dtype=bool)
     reached = np.full(nt, np.nan)
@@ -312,7 +322,9 @@ def credible_region(states, *, mass=0.95, area=None, dim="cells"):
         "long_name": f"highest-density region holding at least {mass:.0%} of the probability"
     }
     out.attrs["requested_mass"] = float(mass)
-    return out.assign_coords({k: v for k, v in coords.items() if set(v.dims) <= {tdim, dim}})
+    return out.assign_coords(
+        {k: v for k, v in coords.items() if set(v.dims) <= {tdim, dim}}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +364,11 @@ def _track_positions(ds, grid, track):
             raise ValueError(f"the track needs {n} positions, got {lon.shape}")
         return lon, lat, grid.locate(lon, lat)
     if isinstance(track, xr.DataArray | np.ndarray) and np.ndim(track) == 2:
-        if isinstance(track, xr.DataArray) and "time" in track.dims and track.dims[0] != "time":
+        if (
+            isinstance(track, xr.DataArray)
+            and "time" in track.dims
+            and track.dims[0] != "time"
+        ):
             track = track.transpose("time", ...)  # (cells, time) is accepted
         values = np.nan_to_num(np.asarray(track, dtype="float64"))
         if values.shape != (n, grid.size):
@@ -462,7 +478,9 @@ def _has_var(region, name):
 
 
 def _region_mask(ds, region, grid):
-    mask = np.asarray(region["region"].values if hasattr(region, "data_vars") else region)
+    mask = np.asarray(
+        region["region"].values if hasattr(region, "data_vars") else region
+    )
     if mask.shape != (len(_times(ds)), grid.size):
         raise ValueError(
             f"region has shape {mask.shape}, the dataset has"
@@ -676,7 +694,9 @@ def plot_credible_track(
     first = _time_index(times, start, "left")
     last = _time_index(times, end, "right")
     if not 0 <= first <= last < n:
-        raise ValueError(f"the period shown is empty (positions {first} to {last} of {n})")
+        raise ValueError(
+            f"the period shown is empty (positions {first} to {last} of {n})"
+        )
     cfrom = None if colour_from is None else _time_index(times, colour_from, "left")
     cto = None if colour_to is None else _time_index(times, colour_to, "right")
     colour = _colours(n, first, cfrom, last, cto)
@@ -701,10 +721,12 @@ def plot_credible_track(
     else:
         margin = 0.1
         xs = np.concatenate(
-            [[s.bounds[0], s.bounds[2]] for s in shapes.values()] + [lon[first : last + 1]]
+            [[s.bounds[0], s.bounds[2]] for s in shapes.values()]
+            + [lon[first : last + 1]]
         )
         ys = np.concatenate(
-            [[s.bounds[1], s.bounds[3]] for s in shapes.values()] + [lat[first : last + 1]]
+            [[s.bounds[1], s.bounds[3]] for s in shapes.values()]
+            + [lat[first : last + 1]]
         )
     ex0, ex1 = np.nanmin(xs) - margin, np.nanmax(xs) + margin
     ey0, ey1 = np.nanmin(ys) - margin, np.nanmax(ys) + margin
@@ -757,7 +779,9 @@ def plot_credible_track(
     )
     _markers(ax, release, recapture)
 
-    ax.set_xlim(ex0, ex1)  # the extent must be final before the label boxes are measured
+    ax.set_xlim(
+        ex0, ex1
+    )  # the extent must be final before the label boxes are measured
     ax.set_ylim(ey0, ey1)
     ax.set_aspect(aspect)
     ax.set_xlabel("longitude (°E)")
@@ -815,7 +839,8 @@ def plot_credible_track(
     mass = region.attrs.get("requested_mass") if hasattr(region, "attrs") else None
     pct = f"{mass:.0%} " if mass else ""
     ax.set_title(
-        title or f"Track (line; one dot per day), date and {pct}region every {every} days",
+        title
+        or f"Track (line; one dot per day), date and {pct}region every {every} days",
         fontsize=10,
     )
     fig.tight_layout()
@@ -876,7 +901,9 @@ def plot_credible_sheet(
     x0, y0 = extent.min(axis=0) - 0.25
     x1, y1 = extent.max(axis=0) + 0.25
     nrow = int(np.ceil(len(days) / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(ncol * 2.9, nrow * 2.0), dpi=dpi, squeeze=False)
+    fig, axes = plt.subplots(
+        nrow, ncol, figsize=(ncol * 2.9, nrow * 2.0), dpi=dpi, squeeze=False
+    )
     aspect = 1 / np.cos(np.deg2rad((y0 + y1) / 2))
     areas = region["area_km2"].values if _has_var(region, "area_km2") else None
     for k, ax in enumerate(axes.flat):
@@ -895,7 +922,9 @@ def plot_credible_sheet(
             )
         )
         ax.plot(lon[t], lat[t], "o", ms=3.5, color=NAVY, mec="white", mew=0.4, zorder=5)
-        _markers(ax, release, recapture, size_scale=0.4, edge="white", width=0.3, zorder=4)
+        _markers(
+            ax, release, recapture, size_scale=0.4, edge="white", width=0.3, zorder=4
+        )
         ax.set_xlim(x0, x1)
         ax.set_ylim(y0, y1)
         ax.set_aspect(aspect)

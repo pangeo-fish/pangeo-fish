@@ -76,7 +76,9 @@ def test_mixed_region_reaches_mass_in_density_order(mass):
     check_density_prefix(s, s / area, out["region"].values, mass)
     assert (out["mass"].values >= mass - 1e-12).all()
     assert (out["n_cells"].values == out["region"].values.sum(axis=1)).all()
-    np.testing.assert_allclose(out["area_km2"].values, (out["region"].values * area).sum(axis=1))
+    np.testing.assert_allclose(
+        out["area_km2"].values, (out["region"].values * area).sum(axis=1)
+    )
 
 
 def test_order_is_by_density_not_by_mass():
@@ -215,7 +217,9 @@ def test_table_counts_track_inside_region(grid):
     cells = np.asarray(cells)
     by_position = helpers.credible_region_table(ds, region, (clon[cells], clat[cells]))
     assert by_position["track_in_region"].tolist() == table["track_in_region"].tolist()
-    frame = pd.DataFrame({"longitude": clon[cells], "latitude": clat[cells]}, index=TIMES)
+    frame = pd.DataFrame(
+        {"longitude": clon[cells], "latitude": clat[cells]}, index=TIMES
+    )
     by_frame = cr.credible_region_table(ds, region, frame)
     assert by_frame["track_in_region"].sum() == 3
 
@@ -248,8 +252,12 @@ def test_plots_smoke(grid):
     kw = dict(release=(lon[0], lat[0]), recapture=(lon[-1], lat[-1]))
     figs = [
         helpers.plot_credible_track(ds, region, track, every=2, **kw),
-        helpers.plot_credible_track(ds, region, track, every=1, start="2020-06-03", end=5, **kw),
-        helpers.plot_credible_track(ds, region, track, every=3, colour_from="2020-06-04"),
+        helpers.plot_credible_track(
+            ds, region, track, every=1, start="2020-06-03", end=5, **kw
+        ),
+        helpers.plot_credible_track(
+            ds, region, track, every=3, colour_from="2020-06-04"
+        ),
         helpers.plot_credible_sheet(ds, region, track, ncol=3, **kw),
     ]
     assert all(len(f.axes) >= 1 for f in figs)
@@ -288,7 +296,14 @@ def test_one_hot_track_with_missing_days():
     track[4] = np.nan
     table = cr.credible_region_table(ds, region, track)
     assert table["track_valid"].tolist() == [True, True, False, True, False, True]
-    assert table["longitude"].isna().tolist() == [False, False, True, False, True, False]
+    assert table["longitude"].isna().tolist() == [
+        False,
+        False,
+        True,
+        False,
+        True,
+        False,
+    ]
     assert not table["track_in_region"].iloc[[2, 4]].any()
     # (cells, time) is read as (time, cells)
     flipped = cr.credible_region_table(ds, region, track.transpose("cells", "time"))
@@ -329,7 +344,9 @@ def test_plot_colour_to_matches_the_zoom():
     ds, _ = mixed_ds()
     region = cr.credible_region(ds["states"])
     track = track_cells(ds, np.arange(6) % 7)
-    fig = cr.plot_credible_track(ds, region, track, every=1, colour_from=2, colour_to="2021-02-05")
+    fig = cr.plot_credible_track(
+        ds, region, track, every=1, colour_from=2, colour_to="2021-02-05"
+    )
     plt.close(fig)
 
 
