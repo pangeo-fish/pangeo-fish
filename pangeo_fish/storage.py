@@ -25,7 +25,10 @@ dimension, or (writers without a grid) a non-time dimension larger than
 ``<prefix>_time``) is a time series (``filled_leaves``, ``model_time``, the
 columns of a track, ``(time, bounds)`` windows ...): it is stored in one chunk
 along time (bounded by ``target_chunk_bytes``), so that a viewer reads it in one
-request instead of one request per step.
+request instead of one request per step. Stores written before this rule keep
+one chunk per step for these series (``mode="a"`` keeps the chunks an array
+already has): call :py:func:`rechunk_time_series` on such a store, or on each
+run of it, to rewrite the series in one chunk (the values do not change).
 
 The layout of the outputs of a run (``<project>.zarr/<tag>/<experiment>``) is in
 :py:mod:`pangeo_fish.runstore`.
@@ -121,6 +124,7 @@ def write_time_blocks(
     storage_options=None,
     time_dim="time",
     time_chunk=None,
+    target_chunk_bytes=DEFAULT_TARGET_CHUNK_BYTES,
 ):
     """Write bounded, chunk-aligned time regions and time-independent variables.
 
@@ -133,7 +137,10 @@ def write_time_blocks(
     As in :py:func:`prepare_dggs_zarr`, the time series (arrays without the cells,
     see the module docstring) are one chunk along time: they cannot be written by
     regions of ``step`` steps, so they are written whole, with the time-independent
-    variables, after the regions.
+    variables, after the regions (``target_chunk_bytes`` bounds one chunk of a
+    series). The series are written last: after a crash in the middle of the
+    write they are still at their fill values, while the regions already written
+    hold data.
     """
     if not isinstance(step, int) or step <= 0:
         raise ValueError("step must be a positive integer")
@@ -141,7 +148,7 @@ def write_time_blocks(
     spatial = ds.attrs.get("dggs", {}).get("spatial_dimension")
     ds = _clear_encodings(
         _chunk_variables(
-            ds, {time_dim: chunk}, chunk, DEFAULT_TARGET_CHUNK_BYTES, spatial=spatial
+            ds, {time_dim: chunk}, int(target_chunk_bytes), spatial=spatial
         )
     )
     kw = dict(
@@ -339,11 +346,17 @@ def _is_map(var, time_dims, spatial=None):
     )
 
 
-def _chunk_variables(ds, chunks, time_chunk, target_chunk_bytes, spatial=None):
+def _series_chunk(size, row_bytes, target_chunk_bytes):
+    """Chunk length along time: all ``size`` steps, or equal chunks of at most the target."""
+    limit = max(1, int(target_chunk_bytes // max(row_bytes, 1)))
+    n = max(1, -(-size // limit))
+    return max(1, -(-size // n))
+
+
+def _chunk_variables(ds, chunks, target_chunk_bytes, spatial=None):
     """Chunk each variable on its own (a mixed dataset has no common chunks).
 
-    Maps (:py:func:`_is_map`) get ``chunks`` along the cells and ``time_chunk``
-    along time. A time series (every dimension is a time dimension, or a small
+    Maps (:py:func:`_is_map`) get ``chunks`` (cells and time). A time series (every dimension is a time dimension, or a small
     one) is one chunk along time, or the fewest equal chunks of at most
     ``target_chunk_bytes``. Index coordinates are not chunked.
     """
@@ -362,9 +375,7 @@ def _chunk_variables(ds, chunks, time_chunk, target_chunk_bytes, spatial=None):
                 row = var.dtype.itemsize * int(
                     np.prod([s for k, s in var.sizes.items() if k != d])
                 )
-                limit = max(1, int(target_chunk_bytes // max(row, 1)))
-                n = max(1, -(-var.sizes[d] // limit))
-                c[d] = max(1, -(-var.sizes[d] // n))
+                c[d] = _series_chunk(var.sizes[d], row, target_chunk_bytes)
         out[name] = var.chunk(c) if c else var
     new = ds.copy(deep=False)
     for name, var in out.items():
@@ -447,7 +458,7 @@ def prepare_dggs_zarr(
         chunks = {dim: int(cell_chunk_size)}
         for time_dim in _time_dims(ds):
             chunks[time_dim] = min(ds.sizes[time_dim], int(time_chunk))
-    return _chunk_variables(ds, chunks, time_chunk, target_chunk_bytes, spatial=dim)
+    return _chunk_variables(ds, chunks, target_chunk_bytes, spatial=dim)
 
 
 @_quiet
@@ -523,6 +534,7 @@ def write_plain_zarr(
     storage_options=None,
     mode="w",
     time_chunk=None,
+    target_chunk_bytes=DEFAULT_TARGET_CHUNK_BYTES,
     consolidated=True,
 ):
     """Write a dataset without a HEALPix grid (model grid, tables) in Zarr format 3.
@@ -531,7 +543,8 @@ def write_plain_zarr(
     time dimension (if any) is chunked by ``time_chunk`` for the arrays that have a
     non-time dimension larger than :py:data:`SMALL_DIM` (a model grid
     ``(time, lat, lon)``); time series and ``(time, bounds)`` arrays are one chunk
-    along time (at most :py:data:`DEFAULT_TARGET_CHUNK_BYTES`).
+    along time (at most ``target_chunk_bytes``, default
+    :py:data:`DEFAULT_TARGET_CHUNK_BYTES`).
     """
     import xarray as xr
 
@@ -542,7 +555,7 @@ def write_plain_zarr(
     time_dims = _time_dims(ds)
     if time_dims:
         chunks = {dim: min(ds.sizes[dim], time_chunk) for dim in time_dims}
-        ds = _chunk_variables(ds, chunks, time_chunk, DEFAULT_TARGET_CHUNK_BYTES)
+        ds = _chunk_variables(ds, chunks, int(target_chunk_bytes))
     ds.to_zarr(
         store,
         group=group,
@@ -607,6 +620,91 @@ def consolidate(store, *, group=None, storage_options=None):
             path=group or None,
             zarr_format=ZARR_FORMAT,
         )
+
+
+def _is_time_dim(dim):
+    return dim == "time" or str(dim).endswith("_time")
+
+
+@_quiet
+def rechunk_time_series(store, group=None, storage_options=None, *, recursive=True):
+    """Rewrite the time series of an existing group in one chunk along time.
+
+    For stores written before time series were stored in one chunk (one chunk per
+    time step, which makes a viewer send one request per step): every array that
+    has a time dimension (``time`` or ``<prefix>_time``) and no other dimension
+    larger than :py:data:`SMALL_DIM` or the cell dimension of the group's DGGS
+    attributes is rewritten with the chunks :py:func:`prepare_dggs_zarr` would give
+    it (one chunk, or equal chunks of at most :py:data:`DEFAULT_TARGET_CHUNK_BYTES`).
+    Values, attributes, dtype and fill value do not change; maps and arrays that
+    already have these chunks are not touched. The metadata is consolidated.
+
+    Parameters
+    ----------
+    store : str, path or zarr store
+    group : str, optional
+        Group to rewrite, e.g. a run (``<tag>/<experiment>``).
+    storage_options : dict, optional
+    recursive : bool, default: True
+        Also rewrite the child groups (``tracks/<name>``, ``model_grid``, ...).
+
+    Returns
+    -------
+    list of str
+        The arrays rewritten (paths relative to ``group``).
+    """
+    import zarr
+
+    root = zarr.open_group(
+        zarr_store(store, storage_options),
+        path=group or "",
+        mode="r+",
+        use_consolidated=False,
+    )
+    done = []
+
+    def visit(node, prefix):
+        spatial = (node.attrs.get("dggs") or {}).get("spatial_dimension")
+        for name, arr in list(node.arrays()):
+            dims = tuple(arr.metadata.dimension_names or ())
+            time_axes = [i for i, d in enumerate(dims) if _is_time_dim(d)]
+            if not time_axes or dims == (name,):  # not a series, or an index
+                continue
+            if any(
+                i not in time_axes and (d == spatial or arr.shape[i] > SMALL_DIM)
+                for i, d in enumerate(dims)
+            ):
+                continue  # a map
+            chunks = list(arr.chunks)
+            for i in time_axes:
+                row = arr.dtype.itemsize * int(
+                    np.prod([n for k, n in enumerate(arr.shape) if k != i])
+                )
+                chunks[i] = _series_chunk(arr.shape[i], row, DEFAULT_TARGET_CHUNK_BYTES)
+            if tuple(chunks) == tuple(arr.chunks) or 0 in arr.shape:
+                continue
+            data = arr[...]
+            new = node.create_array(
+                name,
+                shape=arr.shape,
+                chunks=tuple(chunks),
+                dtype=arr.dtype,
+                fill_value=arr.fill_value,
+                dimension_names=dims,
+                attributes=dict(arr.attrs),
+                compressors=arr.compressors,
+                overwrite=True,
+            )
+            new[...] = data
+            done.append(f"{prefix}{name}")
+        if recursive:
+            for name, child in node.groups():
+                visit(child, f"{prefix}{name}/")
+
+    visit(root, "")
+    if done:
+        consolidate(store, group=group, storage_options=storage_options)
+    return done
 
 
 def _json_safe(value):

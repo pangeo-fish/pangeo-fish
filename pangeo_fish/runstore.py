@@ -1456,6 +1456,7 @@ def write_source(
     storage_options=None,
     time_chunk=None,
     step=None,
+    target_chunk_bytes=storage.DEFAULT_TARGET_CHUNK_BYTES,
 ):
     """Write a dataset on another grid or period as the child group ``<name>`` of the run.
 
@@ -1465,6 +1466,8 @@ def write_source(
     datasets get the DGGS metadata. Used for ``model_grid`` (the temperature
     difference on the ocean model grid) and ``sources/tide``. With ``step``, a
     HEALPix dataset is written by blocks of ``step`` time steps (to bound memory).
+    ``target_chunk_bytes`` bounds one storage chunk (cells of a map, or a time
+    series).
 
     A child group the run already has is refused (:py:class:`RunExistsError`),
     as in :py:func:`write_step`. The child is marked incomplete until it is
@@ -1491,6 +1494,7 @@ def write_source(
                 storage_options=storage_options,
                 time_dim=f"{prefix}_time",
                 time_chunk=time_chunk,
+                target_chunk_bytes=target_chunk_bytes,
             )
             storage.set_group_attrs(
                 loc.store, prepared.attrs, group=path, storage_options=storage_options
@@ -1507,6 +1511,7 @@ def write_source(
             group=path,
             storage_options=storage_options,
             time_chunk=time_chunk,
+            target_chunk_bytes=target_chunk_bytes,
             consolidated=False,
         )
 

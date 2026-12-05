@@ -196,3 +196,50 @@ def test_time_blocks_evaluate_map_coordinates_once(tmp_path):
             back["aux_map"].isel(cells=0).values, np.arange(4)
         )
         np.testing.assert_array_equal(back["time_bnds"], ds["time_bnds"])
+
+
+def test_rechunk_time_series_of_an_old_store(tmp_path):
+    path = tmp_path / "old.zarr"
+    ds = _dataset().drop_vars("time_bnds")
+    # a store as written before the fix: one chunk per step for everything
+    ds.chunk({"time": 1, "cells": -1}).pipe(storage.with_dggs_metadata).to_zarr(
+        path, mode="w", zarr_format=3, consolidated=False
+    )
+    assert _chunks(path, "filled_leaves") == (1,)
+    before = xr.open_zarr(path, consolidated=False).load()
+
+    done = storage.rechunk_time_series(path)
+
+    assert sorted(done) == ["filled_leaves", "model_time"]
+    assert _chunks(path, "filled_leaves") == (N_TIME,)
+    assert _chunks(path, "model_time") == (N_TIME,)
+    assert _chunks(path, "pdf")[0] == 1  # maps untouched
+    after = xr.open_zarr(path, consolidated=True).load()
+    xr.testing.assert_identical(after, before)
+    assert storage.rechunk_time_series(path) == []  # nothing left to do
+
+
+def test_rechunk_time_series_of_a_run(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = _dataset().drop_vars("time_bnds")
+    runstore.write_step(ds.rename(pdf="states"), run, "states")
+    root = tmp_path / "p.zarr" / "T" / "e"
+    # make the series old-style
+    import shutil
+
+    shutil.rmtree(root / "filled_leaves")
+    ds[["filled_leaves"]].chunk({"time": 1}).to_zarr(
+        tmp_path / "p.zarr", group="T/e", mode="a", zarr_format=3, consolidated=False
+    )
+    assert _chunks(root, "filled_leaves") == (1,)
+    storage.rechunk_time_series(tmp_path / "p.zarr", group="T/e")
+    assert _chunks(root, "filled_leaves") == (N_TIME,)
+    back = runstore.open_run(run)
+    np.testing.assert_array_equal(back.filled_leaves, ds.filled_leaves)
+
+
+def test_target_chunk_bytes_reaches_write_time_blocks(tmp_path):
+    path = tmp_path / "b.zarr"
+    ds = storage.with_dggs_metadata(_dataset())
+    storage.write_time_blocks(ds, path, step=5, target_chunk_bytes=80)
+    assert _chunks(path, "filled_leaves") == (10,)
