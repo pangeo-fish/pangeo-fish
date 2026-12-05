@@ -5,6 +5,7 @@ with ``warn=True`` (the default), emits a :py:class:`UserWarning` when it finds
 a problem.
 """
 
+import json
 import warnings
 
 import numpy as np
@@ -15,6 +16,7 @@ from pangeo_fish.lengths import length_to_km
 from pangeo_fish.time_steps import reshape_by_steps, resolve_steps
 
 __all__ = [
+    "check_boundary_mass",
     "check_event_position",
     "diagnose_depth_vs_bathymetry",
 ]
@@ -387,3 +389,281 @@ def diagnose_depth_vs_bathymetry(
         warnings.warn(message, UserWarning, stacklevel=2)
 
     return diagnostic
+
+
+# --- mass at the edge of the domain ---------------------------------------------
+
+#: Default share of the mass in the edge band above which a run is flagged.
+EDGE_MASS_THRESHOLD = 0.2
+#: The edge share must also be this many times the share of the water area.
+EDGE_MASS_AREA_FACTOR = 2.0
+
+
+def _uniform_edges(cell_ids, water):
+    """Positions of the water cells on the open edge, and the neighbour pairs.
+
+    A cell that is not in ``cell_ids`` is outside the domain (a water cell with
+    such a neighbour, by edge or vertex, is on the open edge); a neighbour that is
+    in the grid but not water is land (the coast).
+    """
+    import healpix_geo.nested
+
+    level = int(cell_ids.attrs["level"])
+    ids = np.asarray(cell_ids.values, dtype="int64")
+    order = np.argsort(ids)
+    sorted_ids = ids[order]
+    around = np.asarray(
+        healpix_geo.nested.neighbours(ids.astype("uint64"), level, connectivity="all")
+    )
+    where = np.searchsorted(sorted_ids, np.maximum(around, 0))
+    where = np.minimum(where, ids.size - 1)
+    present = (around >= 0) & (sorted_ids[where] == around)
+    position = np.where(present, order[where], -1)
+    open_edge = water & (position < 0).any(axis=1)
+    first = np.repeat(np.arange(ids.size), 8)[present.ravel()]
+    second = position.ravel()[present.ravel()]
+    return open_edge, first, second, True, "cells absent from the grid are outside"
+
+
+def _leaf_edges(ds, water):
+    """Open-edge leaves and adjacent pairs of a mixed-level leaf set (zuniq)."""
+    import healpix_analyse as ha
+    import healpix_geo.nested
+    import shapely
+
+    from pangeo_fish.leaf_grid import LEAF_GRID_ATTR, _Area, _overlap
+    from pangeo_fish.mixed import read_leaf_set
+
+    leaves = read_leaf_set(ds)
+    levels, ids = leaves.levels, leaves.ids.astype("int64")
+    params = json.loads(ds.attrs[LEAF_GRID_ATTR]) if LEAF_GRID_ATTR in ds.attrs else {}
+    study = params.get("study_area")
+    area = (
+        _Area(shapely.from_wkt(study["wkt"]), study["cover_level"], params["ellipsoid"])
+        if study
+        else None
+    )
+    first, second, _ = ha.leaf_adjacency(levels, ids)
+    first, second = np.concatenate([first, second]), np.concatenate([second, first])
+
+    # outside the domain: leaves of the wall (they do not touch the study polygon) ...
+    outside = np.zeros(levels.size, dtype=bool) if area is None else ~area.touching(
+        levels, ids
+    )
+    open_edge = water & np.bincount(first[outside[second]], minlength=levels.size).astype(bool)
+    # ... and places that no leaf covers (the rim of the set, or removed land)
+    free_any = np.zeros(levels.size, dtype=bool)
+    free_outside = np.zeros(levels.size, dtype=bool)
+    for level in np.unique(levels):
+        member = np.flatnonzero(levels == level)
+        around = np.asarray(
+            healpix_geo.nested.neighbours(
+                ids[member].astype("uint64"), int(level), connectivity="all"
+            )
+        ).astype("int64")
+        cells = around.ravel()
+        valid = cells >= 0
+        covered, partial = _overlap(levels, ids, int(level), cells[valid])
+        free = np.zeros(cells.size, dtype=bool)
+        free[valid] = ~covered & ~partial
+        out = free.copy()
+        if area is not None and free.any():
+            out[free] = ~area.touching(np.full(int(free.sum()), level), cells[free])
+        owner = np.repeat(member, 8)
+        free_any[owner[free]] = True
+        free_outside[owner[out]] = True
+    if area is not None:
+        open_edge |= water & free_outside
+        separated, note = True, "outside = not touching the study polygon"
+    elif params.get("drop_land"):
+        # removed land and the outside of the set cannot be told apart
+        open_edge = water & free_any
+        separated = False
+        note = "drop_land without a study polygon: land and outside are not separable"
+    else:
+        open_edge |= water & free_any
+        separated, note = True, "outside = places that no leaf covers"
+    return leaves, open_edge, first, second, separated, note
+
+
+def _within_rings(seed, water, first, second, rings):
+    """Water cells within ``rings`` hops (through water) of the ``seed`` cells."""
+    band = seed.copy()
+    link = water[first] & water[second]
+    first, second = first[link], second[link]
+    for _ in range(rings - 1):
+        band = band | np.bincount(first[band[second]], minlength=band.size).astype(bool)
+    return band
+
+
+def check_boundary_mass(
+    states,
+    grid=None,
+    *,
+    width: int = 1,
+    threshold: float = EDGE_MASS_THRESHOLD,
+    area_factor: float = EDGE_MASS_AREA_FACTOR,
+    warn: bool = True,
+) -> xr.Dataset:
+    """Check that the posterior does not pile up at the open edge of the domain.
+
+    Where the domain edge is only a line that was drawn on the sea (a box, a
+    study polygon), the fish may really be beyond it: the edge then acts as a sink
+    and the run is wrong near it. Mass at the coast is normal and is not counted.
+    The check is a report on the final result, after the run.
+
+    The edge band is the water cells (leaves) that touch the outside of the domain
+    (by edge or vertex) and, with ``width > 1``, the water cells within ``width``
+    rings of neighbours of them (counted in cells of the grid: on a mixed-level
+    grid the rings of coarse leaves are wider in distance; no distance is used).
+    For each time step the share of the probability mass in the band is compared
+    with the share of the water area of the band, so that a band that is a large
+    part of a small domain is not flagged by itself.
+
+    Parameters
+    ----------
+    states : xarray.DataArray or xarray.Dataset
+        Probability mass per cell or leaf, with dimensions ``time`` and ``cells``
+        (the ``states`` of :py:func:`pangeo_fish.helpers.compute_states`, not
+        ``states_density``). May be dask-backed: one pass is made, and the result
+        is the only thing computed. A Dataset must hold ``states``.
+    grid : xarray.Dataset, optional
+        The grid: ``states`` itself if it is a Dataset, or the coordinates and
+        ``mask`` of the run (``True`` is water; all cells are water without it).
+
+        * Fixed-level HEALPix (coordinate ``cell_ids`` with the ``level``
+          attribute): the cells of the grid are the domain. A cell that is not in
+          the grid is outside; a cell of the grid with ``mask`` False is land. A
+          grid from which the land cells were removed cannot separate coast and
+          edge: keep them with ``mask`` False.
+        * Mixed levels (coordinate ``zuniq``): read like
+          :py:func:`pangeo_fish.mixed.read_leaf_set` (``mask``, ``wet_fraction``
+          and ``leaf_area``). With the ``leaf_grid`` attribute of
+          :py:func:`pangeo_fish.leaf_grid.build_leaf_set` and a ``study_area``,
+          the outside is what does not touch the polygon (the wall leaves and the
+          places beyond). Without a polygon the outside is every place that no
+          leaf covers. With ``drop_land`` and no polygon the coast and the edge
+          cannot be told apart: the result then has ``separated=False`` (the
+          band includes the coast) and the run is not flagged.
+    width : int, default: 1
+        Rings of neighbouring cells in the band, 1 being the cells at the edge.
+    threshold : float, default: 0.2
+        The run is flagged when the maximum share of mass in the band is above this
+        value ...
+    area_factor : float, default: 2
+        ... and above ``area_factor`` times the share of the water area of the band.
+    warn : bool, default: True
+        Emit a :py:class:`UserWarning` when the run is flagged.
+
+    Returns
+    -------
+    report : xarray.Dataset
+        ``edge_mass`` along ``time`` (share of the mass in the band, 0 to 1);
+        scalars ``max_edge_mass``, ``max_edge_mass_time``, ``edge_area_share``
+        (share of the water area in the band), ``n_edge_cells`` (cells in the
+        band), ``flagged`` (bool). Attributes: ``separated`` (bool, whether the
+        coast could be told from the open edge), ``note``, ``width``,
+        ``threshold``, ``area_factor``.
+    """
+    if isinstance(states, xr.Dataset):
+        if grid is None:
+            grid = states
+        states = states["states"]
+    if grid is None:
+        grid = states.to_dataset(name="states")
+    if "cells" not in states.dims or "time" not in states.dims:
+        raise ValueError(
+            f"states needs the dimensions time and cells, got {states.dims}"
+        )
+    if width < 1:
+        raise ValueError(f"width must be at least 1, got {width}")
+    if "mask" in grid.variables:
+        water = np.asarray(grid["mask"].values, dtype=bool)
+    else:
+        water = np.ones(states.sizes["cells"], dtype=bool)
+    if water.size != states.sizes["cells"]:
+        raise ValueError(
+            f"the grid has {water.size} cells and states {states.sizes['cells']}"
+        )
+
+    if "zuniq" in grid.coords:
+        if "zuniq" in states.coords and not np.array_equal(
+            states["zuniq"].values, grid["zuniq"].values
+        ):
+            raise ValueError("states and grid do not have the same leaves")
+        leaves, seed, first, second, separated, note = _leaf_edges(grid, water)
+        if "leaf_area" in grid.coords:
+            area = np.asarray(grid["leaf_area"].values, dtype="float64")
+        else:
+            area = _leaf_area(leaves)
+        if leaves.wet_fraction is not None:
+            area = area * leaves.wet_fraction
+    elif "cell_ids" in grid.coords and "level" in grid["cell_ids"].attrs:
+        seed, first, second, separated, note = _uniform_edges(grid["cell_ids"], water)
+        area = np.ones(water.size)  # HEALPix cells have equal areas
+    else:
+        raise ValueError(
+            "the grid needs a `zuniq` coordinate (mixed levels) or a `cell_ids`"
+            " coordinate with a `level` attribute (HEALPix)"
+        )
+    band = _within_rings(seed, water, first, second, int(width))
+    area_share = float(area[band & water].sum() / area[water].sum())
+
+    inside = xr.DataArray(band, dims="cells")
+    total = states.sum("cells")
+    in_band = states.where(inside, 0.0).sum("cells")
+    total, in_band = xr.Dataset({"t": total, "b": in_band}).compute().to_array().values
+    share = xr.DataArray(
+        np.divide(in_band, total, out=np.zeros_like(in_band), where=total > 0),
+        dims="time",
+        coords={"time": states["time"].values},
+        name="edge_mass",
+    )
+    top = int(np.argmax(share.values))
+    maximum = float(share[top])
+    flagged = bool(
+        separated and maximum > threshold and maximum > area_factor * area_share
+    )
+    report = xr.Dataset(
+        {
+            "edge_mass": share,
+            "max_edge_mass": maximum,
+            "max_edge_mass_time": share["time"].values[top],
+            "edge_area_share": area_share,
+            "n_edge_cells": int((band & water).sum()),
+            "flagged": flagged,
+        },
+        attrs=dict(
+            separated=separated,
+            note=note,
+            width=int(width),
+            threshold=threshold,
+            area_factor=area_factor,
+        ),
+    )
+    if warn and flagged:
+        warnings.warn(
+            f"Up to {maximum:.0%} of the probability mass is in the band at the"
+            f" open edge of the domain (at {np.datetime_as_string(report['max_edge_mass_time'].values, unit='m')}), which is"
+            f" {maximum / area_share:.1f} times its share of the water area"
+            f" ({area_share:.1%}). The edge may act as a sink: if it is only a"
+            " drawn line on the sea, the fish may be beyond it. Enlarge the"
+            " domain there, or check the tag and the model near the edge.",
+            UserWarning,
+            stacklevel=2,
+        )
+    elif warn and not separated:
+        warnings.warn(
+            f"The coast and the open edge cannot be told apart ({note}): the"
+            " edge-mass check was not applied; see `edge_mass` for the band"
+            " including the coast.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return report
+
+
+def _leaf_area(leaves):
+    from pangeo_fish.mixed import leaf_area_km2
+
+    return leaf_area_km2(leaves)

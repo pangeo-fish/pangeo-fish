@@ -56,6 +56,7 @@ Diagnostics
 .. autosummary::
    :toctree: generated
 
+   check_boundary_mass
    check_event_position
    diagnose_depth_vs_bathymetry
 

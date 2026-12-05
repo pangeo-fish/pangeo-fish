@@ -16,6 +16,7 @@ Welcome to pangeo-fish's documentation!
     choosing-conv-method
     leaf-grid
     depth-diagnostics
+    result-checks
     credible-region
     notebook
     tide
