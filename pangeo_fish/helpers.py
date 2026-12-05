@@ -1700,6 +1700,10 @@ def _reference_model_row(dataset_id, catalogue, area, bbox, start, stop):
     unit = coords["time"].coordinate_unit
     time_start = _describe_time(time_min, unit)
     time_end = _describe_time(time_max, unit)
+    if not _copernicus_is_subdaily(dataset_id):
+        # The model loader requests daily products at calendar-day resolution.
+        start, stop = start.normalize(), stop.normalize()
+        time_start, time_end = time_start.normalize(), time_end.normalize()
     share = _bbox_share(area, (lon_min, lon_max), (lat_min, lat_max))
     supported, note = _load_model_support(dataset_id, catalogue)
     rectangle = _bbox_geometry(bbox)
@@ -1715,8 +1719,8 @@ def _reference_model_row(dataset_id, catalogue, area, bbox, start, stop):
         "dy_km": dy_km,
         "lon_range": (lon_min, lon_max),
         "lat_range": (lat_min, lat_max),
-        "time_start": time_start.normalize(),
-        "time_end": time_end.normalize(),
+        "time_start": time_start,
+        "time_end": time_end,
         "bbox_share": share,
         "covers_bbox": bool(extent.covers(rectangle)),
         "covers_period": bool(time_start <= start and time_end >= stop),
@@ -1773,6 +1777,8 @@ def list_reference_models(
         Give ``area`` or ``bbox``, not both.
     time_slice : slice
         Period of the tag, e.g. ``slice("2023-05-03", "2023-06-08")``.
+        Provide both endpoints. Timezone-aware timestamps are converted to UTC.
+        Daily products are checked by date and subdaily products by timestamp.
     candidates : dict, optional
         Mapping of ``dataset_id`` to ``product_id`` to check. Defaults to the
         daily 3D temperature datasets of the GLORYS, IBI, NWS, MED and BAL
@@ -1816,8 +1822,13 @@ def list_reference_models(
         bbox = {"longitude": (lon0, lon1), "latitude": (lat0, lat1)}
     if candidates is None:
         candidates = _REFERENCE_MODEL_CANDIDATES
-    start = pd.Timestamp(time_slice.start).normalize()
-    stop = pd.Timestamp(time_slice.stop).normalize()
+    start, stop = pd.to_datetime(
+        [time_slice.start, time_slice.stop], format="mixed", utc=True
+    ).tz_convert(None)
+    if pd.isna(start) or pd.isna(stop) or start > stop:
+        raise ValueError(
+            "`time_slice` must specify both endpoints in chronological order"
+        )
 
     catalogues = {}
     rows = []

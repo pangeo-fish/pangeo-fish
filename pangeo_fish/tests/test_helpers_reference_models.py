@@ -489,3 +489,25 @@ def test_list_reference_models_rejects_bad_area(fake_describe):
             time_slice=PERIOD,
             candidates={IBI: "IBI_MY"},
         )
+
+
+def test_subdaily_reference_model_period_uses_utc_timestamps(fake_describe):
+    hourly = "cmems_mod_test_phy_PT1H-i"
+    temperature = variable("thetao", time=("2023-05-03 02:00", "2023-06-08 10:00"))
+    fake_describe({"TEST": [dataset(hourly, {"default": [temperature]})]})
+    options = dict(bbox=BBOX, candidates={hourly: "TEST"})
+    utc_inside = slice("2023-05-03T03:00:00+01:00", "2023-06-08T11:00:00+01:00")
+    utc_outside = slice("2023-05-03T03:00:00+01:00", "2023-06-08T12:00:00+01:00")
+    inside = helpers.list_reference_models(time_slice=utc_inside, **options).iloc[0]
+    outside = helpers.list_reference_models(time_slice=utc_outside, **options).iloc[0]
+    assert inside["covers_period"]
+    assert inside["time_end"] == pd.Timestamp("2023-06-08 10:00")
+    assert not outside["covers_period"]
+
+
+@pytest.mark.parametrize(
+    "period", [slice(None, "2023-06-08"), slice("2023-06-08", "2023-05-03")]
+)
+def test_reference_model_requires_an_ordered_period(period):
+    with pytest.raises(ValueError, match="both endpoints in chronological order"):
+        helpers.list_reference_models(bbox=BBOX, time_slice=period, candidates={})
