@@ -46,9 +46,7 @@ def _shapely():
     try:
         import shapely  # noqa: F401
     except ImportError as error:
-        raise ImportError(
-            "water polygons (polygons=) need shapely: pip install shapely"
-        ) from error
+        raise ImportError("water polygons (polygons=) need shapely: pip install shapely") from error
 
 
 def _read_geometry(study_area):
@@ -59,6 +57,9 @@ def _read_geometry(study_area):
 
     if hasattr(study_area, "geom_type"):
         geometry = study_area
+    elif isinstance(study_area, (list, tuple)):
+        # several polygons (shapely, GeoJSON mappings or paths): their union
+        geometry = shapely.union_all([_read_geometry(part) for part in study_area])
     else:
         if isinstance(study_area, (str, os.PathLike)):
             with open(study_area) as stream:
@@ -139,9 +140,7 @@ class _Area:
         # a polygon east of 180 is given in [0, 360), any other in [-180, 180]
         self.east_of_180 = self.geometry.bounds[2] > 180.0
         polygons = (
-            [self.geometry]
-            if self.geometry.geom_type == "Polygon"
-            else list(self.geometry.geoms)
+            [self.geometry] if self.geometry.geom_type == "Polygon" else list(self.geometry.geoms)
         )
 
         def cover(ring):
@@ -261,9 +260,7 @@ def _zuniq(levels, ids):
 
 def _region_cells(region, region_cells, min_level, ellipsoid):
     if (region is None) == (region_cells is None):
-        raise ValueError(
-            "give exactly one of region= (lon/lat box), region_cells= and study_area="
-        )
+        raise ValueError("give exactly one of region= (lon/lat box), region_cells= and study_area=")
     if region_cells is not None:
         cells = np.asarray(region_cells)
         if cells.ndim != 1 or cells.dtype.kind not in "iu" or cells.size == 0:
@@ -274,17 +271,11 @@ def _region_cells(region, region_cells, min_level, ellipsoid):
     try:
         lon_min, lat_min, lon_max, lat_max = (float(v) for v in region)
     except (TypeError, ValueError):
-        raise ValueError(
-            "region must be (lon_min, lat_min, lon_max, lat_max) in degrees"
-        ) from None
+        raise ValueError("region must be (lon_min, lat_min, lon_max, lat_max) in degrees") from None
     if not (lon_min < lon_max and lat_min < lat_max):
         raise ValueError(f"region is empty or inverted: {tuple(region)}")
-    if not (
-        -180.0 <= lon_min and lon_max <= 180.0 and -90.0 <= lat_min and lat_max <= 90.0
-    ):
-        raise ValueError(
-            "region must lie within longitude [-180, 180], latitude [-90, 90]"
-        )
+    if not (-180.0 <= lon_min and lon_max <= 180.0 and -90.0 <= lat_min and lat_max <= 90.0):
+        raise ValueError("region must lie within longitude [-180, 180], latitude [-90, 90]")
     ids, _, _ = healpix_geo.nested.zone_coverage(
         (lon_min, lat_min, lon_max, lat_max), min_level, ellipsoid=ellipsoid
     )
@@ -339,9 +330,7 @@ class _Depth:
             self.lon = np.asarray(depth.coords[lon_name].values, dtype="float64")
             self.lat = np.asarray(depth.coords[lat_name].values, dtype="float64")
         else:
-            raise ValueError(
-                "depth must be 1-d (HEALPix cells) or 2-d (lat/lon raster)"
-            )
+            raise ValueError("depth must be 1-d (HEALPix cells) or 2-d (lat/lon raster)")
 
     def restrict(self, area):
         """Keep only the source cells inside the study polygon (centre in the polygon).
@@ -367,9 +356,7 @@ class _Depth:
 
     def _call(self, values, levels, ids, **kwargs):
         if self.kind == "healpix":
-            return self.ha.aggregate_to_leaves(
-                values, self.level, self.ids, levels, ids, **kwargs
-            )
+            return self.ha.aggregate_to_leaves(values, self.level, self.ids, levels, ids, **kwargs)
         return self.ha.raster_to_leaves(
             values,
             self.lon,
@@ -403,6 +390,28 @@ class _Depth:
         return self._call(self.values, levels, ids, **kwargs)["valid_fraction"]
 
 
+def _open_gebco(start, min_level, max_level, gebco_level, base_url, storage_options):
+    """The HEALPix GEBCO depth of the start cells (``open_gebco_depth``)."""
+    from pangeo_fish import leaf_inputs
+
+    level = int(max_level if gebco_level is None else gebco_level)
+    if gebco_level is None:
+        level = min(max(level, 8), 14)
+    elif not 8 <= level <= 14:
+        raise ValueError("gebco_level must lie between 8 and 14")
+    zuniq = np.sort(_zuniq(np.full(start.size, min_level), start.astype("int64")))
+    cells = xr.Dataset(coords={"zuniq": ("cells", zuniq, {"ellipsoid": _ELLIPSOID})})
+    kwargs = {} if base_url is None else {"base_url": base_url}
+    depth = leaf_inputs.open_gebco_depth(
+        cells,
+        source_level=level,
+        storage_options=storage_options,
+        missing="raise",
+        **kwargs,
+    )
+    return depth, level
+
+
 def build_leaf_set(
     *,
     region=None,
@@ -418,21 +427,18 @@ def build_leaf_set(
     penalty: float | None = None,
     split: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     force: tuple | None = None,
+    force_polygons=None,
+    force_level: int | None = None,
     coast_level: int | None = None,
     polygons=None,
     water_refine: int = 4,
     keep_component_at: tuple[float, float] | None = None,
     drop_land: bool = False,
+    gebco_base_url: str | None = None,
+    gebco_level: int | None = None,
+    gebco_storage_options: Mapping | None = None,
 ) -> xr.Dataset:
     """Build a balanced mixed-level leaf set, with its water and depth description.
-
-    Planned: ``depth`` will also be readable from the global HEALPix GEBCO icechunk
-    (``pangeo_fish.leaf_inputs.open_gebco_depth``), so that one GEBCO gives both the
-    grid and the depth; for now open it with that function and pass the result.
-
-    Planned: ``depth`` will also be read from the same tiled HEALPix GEBCO
-    (``pangeo_fish.leaf_inputs.open_gebco_depth``), so that one GEBCO gives both the
-    grid and the depth; for now open it with that function and pass the result.
 
     Steps (each one a ``healpix_analyse`` call, see the module docstring): the cells
     of ``region`` at ``min_level`` (``healpix_geo`` ``zone_coverage``); the optimal
@@ -440,6 +446,12 @@ def build_leaf_set(
     given; the caller's ``split`` rule and the coast rule (``refine_leaves``); 2:1
     balance (``balance_leaves``); the water share and contacts of the final leaves;
     the water component of ``keep_component_at``; the depth statistics.
+
+    ``depth="gebco"`` reads the depth from the tiled HEALPix GEBCO
+    (:py:func:`pangeo_fish.leaf_inputs.open_gebco_depth`), only for the cells of the
+    start region (``region``, ``region_cells`` or ``study_area`` at ``min_level``), so
+    that one GEBCO gives both the grid and the depth (network, unless
+    ``gebco_base_url`` is a local directory).
 
     Parameters
     ----------
@@ -470,8 +482,10 @@ def build_leaf_set(
         Coarsest and finest level of the leaves.
     ellipsoid : "WGS84"
         Passed to every library call. Only ``"WGS84"`` is accepted.
-    depth : xarray.DataArray, optional
-        Depth below the surface in metres, positive down. Either 1-d with a
+    depth : xarray.DataArray or "gebco", optional
+        ``"gebco"``: read the HEALPix GEBCO (``sea_depth``, metres positive down) for the
+        start cells, at ``gebco_level``; see ``gebco_base_url``, ``gebco_level`` and
+        ``gebco_storage_options``. Otherwise the depth below the surface in metres, positive down. Either 1-d with a
         ``cell_ids`` coordinate (a HEALPix field of one level, ``depth_level``, or
         the ``level`` attribute of ``cell_ids``), or 2-d with 1-d ``longitude`` /
         ``latitude`` (or ``lon``/``lat``, ``x``/``y``) coordinates (a raster, binned
@@ -494,6 +508,16 @@ def build_leaf_set(
     force : (cells, cell_level, level), optional
         Leaves that overlap ``cells`` (NESTED ids at ``cell_level``) are at least
         ``level`` fine, for example the cells along a river.
+    force_polygons : shapely polygon, GeoJSON mapping or GeoJSON path, optional
+        One polygon or several (a ``FeatureCollection`` is merged; holes are honoured,
+        cells wholly inside a hole are not forced), read as ``study_area``. With
+        ``force_level``: every leaf that touches them is at least ``force_level``
+        fine (for example river polygons that the depth cannot see). The cells come
+        from ``healpix_geo`` ``polygon_coverage`` at ``force_level`` (WGS84), the
+        refinement from ``healpix_analyse``; 2:1 balance holds afterwards. Cannot be
+        combined with ``force=``. Recorded in the ``leaf_grid`` attribute.
+    force_level : int, optional
+        Level for ``force_polygons``, between ``min_level`` and ``max_level``.
     coast_level : int, optional
         Leaves that are partly water (``0 < wet_fraction < 1``) are split down to
         this level (at most ``max_level``).
@@ -507,6 +531,15 @@ def build_leaf_set(
     keep_component_at : (lon, lat), optional
         Keep only the connected water that holds this point (``water_component``);
         other water leaves become land. Raises if the point is not in water.
+    gebco_base_url : str, optional
+        With ``depth="gebco"``: root URI of the tiled HEALPix GEBCO (``https://``,
+        ``s3://`` or a local directory); default
+        :py:data:`pangeo_fish.leaf_inputs.GEBCO_URL`.
+    gebco_level : int, optional
+        With ``depth="gebco"``: level of the GEBCO group (8 to 14). Default
+        ``max_level`` limited to 8..14.
+    gebco_storage_options : mapping, optional
+        With ``depth="gebco"``: passed to fsspec.
     drop_land : bool
         ``False`` (default): land leaves stay in the set with ``mask`` False
         (``wet_fraction`` 1 there, as ``read_leaf_set`` asks for a value in (0, 1]
@@ -553,9 +586,14 @@ def build_leaf_set(
     if not 0 <= min_level <= max_level <= 29:
         raise ValueError("need 0 <= min_level <= max_level <= 29")
     if depth is None and polygons is None:
-        raise ValueError(
-            "give depth= and/or polygons=: the water must come from somewhere"
-        )
+        raise ValueError("give depth= and/or polygons=: the water must come from somewhere")
+    gebco = isinstance(depth, str)
+    if gebco and depth != "gebco":
+        raise ValueError(f"depth must be a DataArray or 'gebco', got {depth!r}")
+    if not gebco and (
+        gebco_base_url is not None or gebco_level is not None or gebco_storage_options is not None
+    ):
+        raise ValueError("gebco_* arguments need depth='gebco'")
     if depth is not None and penalty is None:
         raise ValueError("penalty= is required with depth= (the price of one leaf)")
     if polygons is not None:
@@ -569,6 +607,14 @@ def build_leaf_set(
     if coast_level is not None and not min_level <= int(coast_level) <= max_level:
         raise ValueError("coast_level must lie between min_level and max_level")
 
+    if (force_polygons is None) != (force_level is None):
+        raise ValueError("force_polygons= and force_level= go together")
+    if force_polygons is not None:
+        if force is not None:
+            raise ValueError("give force= or force_polygons=, not both")
+        if not min_level <= int(force_level) <= max_level:
+            raise ValueError("force_level must lie between min_level and max_level")
+
     study = None
     if study_area is not None:
         if region is not None or region_cells is not None:
@@ -579,9 +625,19 @@ def build_leaf_set(
         start = study.start_cells(min_level)
     else:
         start = _region_cells(region, region_cells, min_level, ellipsoid)
-    source = (
-        None if depth is None else _Depth(depth, depth_level, land_depth, ellipsoid)
-    )
+    if gebco:
+        depth, depth_level = _open_gebco(
+            start, min_level, max_level, gebco_level, gebco_base_url, gebco_storage_options
+        )
+    forced = None
+    if force_polygons is not None:
+        forced = _Area(force_polygons, int(force_level), ellipsoid)
+        force = (
+            forced.start_cells(int(force_level)).astype("int64"),
+            int(force_level),
+            int(force_level),
+        )
+    source = None if depth is None else _Depth(depth, depth_level, land_depth, ellipsoid)
     if source is not None and study is not None:
         source.restrict(study)
 
@@ -614,9 +670,7 @@ def build_leaf_set(
         return source.wet(lv, ci)
 
     if split is not None:
-        levels, ids = ha.refine_leaves(
-            levels, ids, split=split, max_level=max_level, balance=False
-        )
+        levels, ids = ha.refine_leaves(levels, ids, split=split, max_level=max_level, balance=False)
     if coast_level is not None:
 
         def coast(lv, ci):
@@ -742,11 +796,7 @@ def build_leaf_set(
         )
     )
     for name, values in columns.items():
-        attrs = (
-            {"units": "m"}
-            if name.split("_")[1] in ("mean", "std", "min", "max")
-            else {}
-        )
+        attrs = {"units": "m"} if name.split("_")[1] in ("mean", "std", "min", "max") else {}
         ds = ds.assign_coords({name: ("cells", kept(values), attrs)})
     if contacts is not None:  # possibly empty: explicitly no contact between any leaves
         ds["water_contact_from"] = ("water_contacts", zuniq[contacts[0]])
@@ -779,19 +829,27 @@ def build_leaf_set(
             None
             if source is None
             else {
+                "source": "gebco" if gebco else "given",
                 "kind": source.kind,
                 "level": getattr(source, "level", None),
                 "land_depth": float(land_depth),
-                "thresholds": {
-                    k: float(v) for k, v in (depth_thresholds or {}).items()
-                },
+                "thresholds": {k: float(v) for k, v in (depth_thresholds or {}).items()},
             }
         ),
         "penalty": None if penalty is None else float(penalty),
         "split_rule": split is not None,
+        "force_polygons": (
+            None
+            if forced is None
+            else {
+                "wkt": forced.wkt,
+                "level": int(force_level),
+                "n_cells": int(force[0].size),
+            }
+        ),
         "force": (
             None
-            if force is None
+            if force is None or forced is not None
             else {
                 "n_cells": int(np.size(force[0])),
                 "cell_level": int(force[1]),
