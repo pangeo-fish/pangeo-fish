@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import inspect
 import logging
 import os
@@ -7,6 +9,7 @@ import warnings
 from collections.abc import Mapping
 from importlib.metadata import version
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import copernicusmarine
 import dask
@@ -24,11 +27,9 @@ import numpy as np
 import pandas as pd
 import pint
 import s3fs
-import torch
 import tqdm
 import xarray as xr
 import xdggs  # noqa: F401
-from healpix_resample import BilinearResampler, CloughTocherResampler
 from matplotlib.figure import Figure
 from pint_xarray import unit_registry as ureg
 from scipy import ndimage
@@ -121,6 +122,9 @@ from pangeo_fish.visualization import (
     render_frame,
     states_to_plot,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 
@@ -454,12 +458,37 @@ def reshape_to_2d(ds: xr.Dataset):
     return grid.to_2d(ds)
 
 
+_RESAMPLERS = ("BilinearResampler", "CloughTocherResampler")
+
+
+def _resampler(name):
+    """``healpix_resample`` imports torch: load it when a resampler is first used.
+
+    A name set on this module (a test double, say) takes precedence.
+    """
+    if name in globals():
+        return globals()[name]
+    import healpix_resample
+
+    return getattr(healpix_resample, name)
+
+
+def __getattr__(name):
+    if name in _RESAMPLERS:
+        return _resampler(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 # Replace reshape_to_2d
 
 
 # --- utilitaires ------------------------------------------------------------
 def _np(x):
-    return x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)
+    # torch is imported only when something already holds a tensor
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.is_tensor(x):
+        return x.detach().cpu().numpy()
+    return np.asarray(x)
 
 
 def fill_nearest(a, max_dist=None):
@@ -550,6 +579,8 @@ def healpix_to_grid(
     hi0 = _np(resampler.hi)[:, 0]
     has_cell = hi0 >= 0
     hi0 = np.where(has_cell, hi0, 0)
+
+    import torch
 
     out = np.empty((vals.shape[0], *shape), dtype="float32")
     for i in range(0, vals.shape[0], batch):
@@ -2887,6 +2918,9 @@ def regrid_dataset_hpresample(
     # threshold=-1: keep every cell reached by a source;
     # the land/ocean separation is then done with mask_threshold.
     # ------------------------------------------------------------------
+    BilinearResampler = _resampler("BilinearResampler")
+    CloughTocherResampler = _resampler("CloughTocherResampler")
+
     resampler_mask = BilinearResampler(
         lon_deg=lon,
         lat_deg=lat,
@@ -3875,6 +3909,8 @@ _TORCH_CONV_METHODS = ("FFTConv", "LargeHealpixConv", "HealpixAnalyseLargeConv")
 
 def _check_device(device: str | torch.device, conv_method: str | None = None) -> None:
     """Validate the CPU or CUDA device before building the predictor."""
+    import torch
+
     if device is None:
         raise ValueError('device must not be None. Use "cpu" or "cuda".')
     try:
@@ -5384,6 +5420,7 @@ def decode_trajectories(
     pangeo_fish.hmm.estimator.EagerEstimator.decode
     """
     import movingpandas as mpd
+    import torch
 
     from pangeo_fish import tracks
 
@@ -5612,18 +5649,16 @@ def open_distributions(
         ny = res[1]
         lon_target = np.linspace(bbox["longitude"][0], bbox["longitude"][1], nx)
         lat_target = np.linspace(bbox["latitude"][0], bbox["latitude"][1], ny)
-        lon_2d, lat_2d = np.meshgrid(lon_target, lat_target)
-
-        resampler_hp2grid = (
-            None
-            if mixed_grid
-            else BilinearResampler(
+        resampler_hp2grid = None
+        if not mixed_grid:
+            lon_2d, lat_2d = np.meshgrid(lon_target, lat_target)
+            BilinearResampler = _resampler("BilinearResampler")
+            resampler_hp2grid = BilinearResampler(
                 lon_deg=lon_2d.ravel(),
                 lat_deg=lat_2d.ravel(),
                 level=refinement_level,
                 ellipsoid=ellipsoid,
             )
-        )
         target_coords = {"latitude": lat_target, "longitude": lon_target}
 
         data = dataset_to_2d(data_hp, resampler_hp2grid, (ny, nx), target_coords)

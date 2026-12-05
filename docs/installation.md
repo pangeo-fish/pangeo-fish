@@ -64,6 +64,8 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 
 The conda environment above already contains the CPU-only build (`pytorch-cpu` from conda-forge).
 
+The numerical kernels are compiled by numba on first import and cached next to the package (or in the user cache directory). In a read-only installation, for example a container running with an arbitrary user id, set `NUMBA_CACHE_DIR` to a writable directory to keep the cache; without any writable location the kernels are simply compiled at every start.
+
 For GPU runs, create a separate environment with a CUDA build of PyTorch before installing `pangeo-fish`.
 
 - With pip, use the command from the [PyTorch installation selector](https://pytorch.org/get-started/locally/) for your platform and CUDA version.

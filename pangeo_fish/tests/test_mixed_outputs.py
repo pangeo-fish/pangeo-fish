@@ -121,6 +121,30 @@ def test_density_round_trips_through_the_run_store(mixed_run):
     np.testing.assert_array_equal(stored["zuniq"].values, leaves.zuniq)
 
 
+def test_open_mixed_distributions_without_resampler(mixed_run, monkeypatch):
+    root, _, _, _, _ = mixed_run
+    monkeypatch.setattr(
+        runstore,
+        "read_resampling_info",
+        lambda *args, **kwargs: {
+            "bbox": {"longitude": [9.5, 10.5], "latitude": [44.5, 45.5]},
+            "resolution_2D": [3, 3],
+            "ellipsoid": "WGS84",
+            "refinement_level": 8,
+        },
+    )
+
+    def unexpected_resampler(name):
+        pytest.fail(f"Mixed distributions requested {name}")
+
+    monkeypatch.setattr(helpers, "_resampler", unexpected_resampler)
+    ds = helpers.open_distributions(
+        target_root=root, storage_options=None, chunks=CHUNKS
+    )
+    assert ds["states_density"].dims == ("time", "latitude", "longitude")
+    assert ds["states_density"].notnull().any().compute().item()
+
+
 def test_deleting_the_states_step_deletes_the_density_too(tmp_path):
     emission, _ = make_emission()
     (tmp_path / "p.zarr").mkdir()
