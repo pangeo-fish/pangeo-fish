@@ -356,9 +356,10 @@ def _series_chunk(size, row_bytes, target_chunk_bytes):
 def _chunk_variables(ds, chunks, target_chunk_bytes, spatial=None):
     """Chunk each variable on its own (a mixed dataset has no common chunks).
 
-    Maps (:py:func:`_is_map`) get ``chunks`` (cells and time). A time series (every dimension is a time dimension, or a small
-    one) is one chunk along time, or the fewest equal chunks of at most
-    ``target_chunk_bytes``. Index coordinates are not chunked.
+    Maps (:py:func:`_is_map`) get ``chunks`` (cells and time). A time series
+    (every dimension is a time dimension, or a small one) is one chunk along
+    time, or the fewest equal chunks of at most ``target_chunk_bytes``. Index
+    coordinates are not chunked.
     """
     time_dims = _time_dims(ds)
     out = {}
@@ -626,6 +627,17 @@ def _is_time_dim(dim):
     return dim == "time" or str(dim).endswith("_time")
 
 
+_RECHUNK_TMP = "__rechunk_tmp"
+_RECHUNK_VERIFIED = "rechunk_verified"
+
+
+def _same_values(a, b):
+    try:
+        return bool(np.array_equal(a, b, equal_nan=True))
+    except TypeError:  # dtypes without NaN (integers, strings, bool)
+        return bool(np.array_equal(a, b))
+
+
 @_quiet
 def rechunk_time_series(store, group=None, storage_options=None, *, recursive=True):
     """Rewrite the time series of an existing group in one chunk along time.
@@ -636,8 +648,27 @@ def rechunk_time_series(store, group=None, storage_options=None, *, recursive=Tr
     larger than :py:data:`SMALL_DIM` or the cell dimension of the group's DGGS
     attributes is rewritten with the chunks :py:func:`prepare_dggs_zarr` would give
     it (one chunk, or equal chunks of at most :py:data:`DEFAULT_TARGET_CHUNK_BYTES`).
-    Values, attributes, dtype and fill value do not change; maps and arrays that
-    already have these chunks are not touched. The metadata is consolidated.
+    Values, attributes, dtype, fill value, filters, serializer and compressors do
+    not change; maps and arrays that already have these chunks are not touched,
+    and sharded arrays are skipped with a warning.
+
+    Each series is loaded whole (at most 64 MiB). It is first copied, verified, to
+    a temporary array ``<name>__rechunk_tmp``, then the original is replaced from
+    it and the copy deleted. If the process is killed, the original is intact (kill
+    before the copy was verified) or the verified copy is still there: rerun the
+    function, it finishes from the copy. The only window is the replacement of one
+    array, while the copy holds the data.
+
+    The consolidated metadata of every group visited is rewritten, the children
+    first, then ``group``, then each parent of ``group`` up to the store root that
+    already has consolidated metadata (a project store: ``<tag>``, then the root
+    that :py:func:`pangeo_fish.runstore.index_project` wrote). That is needed
+    because a reader that opens a group below a consolidated root takes the
+    chunks from the root's metadata; a parent with no consolidated metadata is
+    left without. Re-consolidating the root lists the whole store: for a project
+    with many runs, rewrite all the runs first, then call
+    :py:func:`pangeo_fish.runstore.index_project` once (the parents are then
+    rewritten again, which is harmless).
 
     Parameters
     ----------
@@ -653,18 +684,58 @@ def rechunk_time_series(store, group=None, storage_options=None, *, recursive=Tr
     list of str
         The arrays rewritten (paths relative to ``group``).
     """
+    import warnings
+
     import zarr
 
-    root = zarr.open_group(
-        zarr_store(store, storage_options),
-        path=group or "",
-        mode="r+",
-        use_consolidated=False,
-    )
-    done = []
+    zstore = zarr_store(store, storage_options)
 
-    def visit(node, prefix):
+    def open_node(path):  # never through a parent's (possibly stale) metadata
+        return zarr.open_group(zstore, path=path, mode="r+", use_consolidated=False)
+
+    root_path = group.strip("/") if group else ""
+    done = []
+    visited = []  # (depth, path of the group in the store)
+
+    def rewrite(node, name, arr, data, dims, chunks):
+        tmp_name = name + _RECHUNK_TMP
+        options = dict(
+            shape=arr.shape,
+            chunks=tuple(chunks),
+            dtype=arr.dtype,
+            fill_value=arr.fill_value,
+            dimension_names=dims,
+            attributes=dict(arr.attrs),
+            filters=arr.filters,
+            serializer=arr.serializer,
+            compressors=arr.compressors,
+        )
+        if tmp_name not in node:
+            tmp = node.create_array(tmp_name, overwrite=True, **options)
+            tmp[...] = data
+            if not _same_values(tmp[...], data):
+                del node[tmp_name]
+                raise RuntimeError(f"{name}: the rechunked copy differs; not replaced")
+            tmp.attrs[_RECHUNK_VERIFIED] = True
+        new = node.create_array(name, overwrite=True, **options)
+        new[...] = node[tmp_name][...]
+        del node[tmp_name]
+
+    def visit(node, path, prefix):
+        visited.append((path.count("/") + 1 if path else 0, path))
         spatial = (node.attrs.get("dggs") or {}).get("spatial_dimension")
+        names = [n for n, _ in node.arrays()]
+        for name in names:
+            if name.endswith(_RECHUNK_TMP):
+                original = name[: -len(_RECHUNK_TMP)]
+                tmp = node[name]
+                if original in names and tmp.attrs.get(_RECHUNK_VERIFIED):
+                    arr = node[original]  # finish an interrupted replacement
+                    dims = tuple(arr.metadata.dimension_names or ())
+                    rewrite(node, original, arr, tmp[...], dims, tmp.chunks)
+                    done.append(f"{prefix}{original}")
+                else:  # the copy was not verified: the original is intact
+                    del node[name]
         for name, arr in list(node.arrays()):
             dims = tuple(arr.metadata.dimension_names or ())
             time_axes = [i for i, d in enumerate(dims) if _is_time_dim(d)]
@@ -683,27 +754,32 @@ def rechunk_time_series(store, group=None, storage_options=None, *, recursive=Tr
                 chunks[i] = _series_chunk(arr.shape[i], row, DEFAULT_TARGET_CHUNK_BYTES)
             if tuple(chunks) == tuple(arr.chunks) or 0 in arr.shape:
                 continue
-            data = arr[...]
-            new = node.create_array(
-                name,
-                shape=arr.shape,
-                chunks=tuple(chunks),
-                dtype=arr.dtype,
-                fill_value=arr.fill_value,
-                dimension_names=dims,
-                attributes=dict(arr.attrs),
-                compressors=arr.compressors,
-                overwrite=True,
-            )
-            new[...] = data
+            if arr.shards is not None:
+                warnings.warn(f"{prefix}{name} is sharded: not rechunked", stacklevel=3)
+                continue
+            rewrite(node, name, arr, arr[...], dims, chunks)
             done.append(f"{prefix}{name}")
         if recursive:
-            for name, child in node.groups():
-                visit(child, f"{prefix}{name}/")
+            for name in sorted(node.group_keys()):
+                child = f"{path}/{name}" if path else name
+                visit(open_node(child), child, f"{prefix}{name}/")
 
-    visit(root, "")
+    visit(open_node(root_path), root_path, "")
     if done:
-        consolidate(store, group=group, storage_options=storage_options)
+        parents = [
+            "/".join(root_path.split("/")[:n])
+            for n in range(root_path.count("/") if root_path else 0, -1, -1)
+        ]
+        stale = [
+            path
+            for path in parents
+            if zarr.open_group(
+                zstore, path=path, mode="r"
+            ).metadata.consolidated_metadata
+            is not None
+        ]
+        for path in [p for _, p in sorted(visited, reverse=True)] + stale:
+            consolidate(store, group=path or None, storage_options=storage_options)
     return done
 
 
