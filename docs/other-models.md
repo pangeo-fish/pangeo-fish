@@ -64,6 +64,16 @@ a model with terrain-following levels:
 - `ocean_sigma_coordinate` (or a coordinate without `standard_name`): the CF rule
   `z = eta + s * (depth + eta)`, i.e. a depth below the instantaneous surface of
   `-s * (H0 + XE)`.
+- Per-column sigma: some models (for example the POM generalized-sigma models, with
+  hybrid z-sigma layers such as JCOPE-T) give each water column its own sigma,
+  `sigma(level, lat, lon)` (`sigma = ZZ / -H`). A coordinate or a data variable
+  with the `ocean_sigma_coordinate` `standard_name` and dimensions `level`, `lat`, `lon`
+  (`lat` and `lon` in any order) is read lazily, and the depth is
+  `-sigma(level, lat, lon) * (H0 + XE)`, the same rule as the 1-D case. NaN values of
+  `sigma` (land) are allowed, and the `sigma` coordinate of the result keeps the
+  dimensions `(depth, lat, lon)`. The values of `depth` then only order the levels
+  (mean fraction over a subsample of the columns). A per-column `ocean_s_coordinate`
+  raises `NotImplementedError`.
 - `ocean_s_coordinate` with a `formula_terms` attribute: the CF formula
   `z = eta * (1 + s) + depth_c * s + (depth - depth_c) * C(s)` and a depth below the
   surface of `eta - z`. The names of `a`, `b` and `depth_c` come from `formula_terms`;

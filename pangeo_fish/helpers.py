@@ -913,7 +913,19 @@ def _set_sigma_dynamic_depth(model: xr.Dataset) -> xr.Dataset:
             "``depth`` (CF ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``)."
         )
     sigma = model["sigma"]
-    if not bool(((sigma <= 1e-6) & (sigma >= -1 - 1e-6)).all()):
+    if sigma.ndim > 1:
+        # per-column sigma ``sigma(depth, lat, lon)`` (POM generalized sigma): NaN
+        # on land
+        if sigma.attrs.get("standard_name") == "ocean_s_coordinate":
+            raise NotImplementedError(
+                "ocean_s_coordinate with a per-column s (more than one dimension) "
+                "is not supported; only ocean_sigma_coordinate can have "
+                "sigma(level, lat, lon)."
+            )
+        in_range = sigma.isnull() | ((sigma <= 1e-6) & (sigma >= -1 - 1e-6))
+    else:
+        in_range = (sigma <= 1e-6) & (sigma >= -1 - 1e-6)
+    if not bool(in_range.all()):
         raise ValueError(
             "The sigma values must be in [-1, 0] (-1 at the seabed, 0 at the "
             f"surface), found [{float(sigma.min())}, {float(sigma.max())}]."
@@ -982,9 +994,10 @@ def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
     vertical = [dim for dim in ds[temperature].dims if dim not in _NON_VERTICAL_DIMS]
     for name, var in ds.variables.items():
         if (
-            var.ndim == 1
+            var.ndim in (1, 3)
             and var.dims[0] in vertical
             and var.attrs.get("standard_name") in _SIGMA_STANDARD_NAMES
+            and (var.ndim == 1 or not set(var.dims[1:]) & set(vertical))
         ):
             return name
     if not explicit:
@@ -995,6 +1008,47 @@ def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
     if bool(((values <= 1e-6) & (values >= -1 - 1e-6)).all()):
         return vertical[0]
     return None
+
+
+def _with_per_column_sigma(ds: xr.Dataset, sigma: str) -> xr.Dataset:
+    """Store the per-column ``sigma(level, lat, lon)`` as coordinate ``sigma``.
+
+    The vertical dimension becomes ``depth`` and holds ``-mean(sigma)`` of a coarse
+    subsample of the columns (only to order the levels from the surface). The
+    values of ``sigma`` stay lazy.
+    """
+    sigma_da = ds[sigma]
+    vertical_dim = sigma_da.dims[0]
+    if set(sigma_da.dims[1:]) != {"lat", "lon"}:
+        raise ValueError(
+            f"The sigma variable {sigma!r} has dimensions {sigma_da.dims}: expected "
+            "(level, lat, lon) in any order of lat and lon."
+        )
+    sigma_da = sigma_da.transpose(vertical_dim, "lat", "lon")
+    sample = sigma_da.isel(
+        lat=slice(None, None, max(1, sigma_da.sizes["lat"] // 50)),
+        lon=slice(None, None, max(1, sigma_da.sizes["lon"] // 50)),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN land levels
+        level_mean = sample.mean(("lat", "lon")).values
+    if np.isnan(level_mean).any():
+        raise ValueError(f"The sigma variable {sigma!r} has no valid value.")
+    lazy = sigma_da.chunk({}).rename({vertical_dim: "depth"}).variable
+    ds = ds.drop_vars([v for v in {sigma, vertical_dim, "depth"} if v in ds.variables])
+    if vertical_dim != "depth":
+        ds = ds.rename({vertical_dim: "depth"})
+    return ds.assign_coords(
+        depth=(
+            "depth",
+            -level_mean,
+            {
+                "long_name": "fraction of the water column below the surface",
+                "units": "1",
+            },
+        ),
+        sigma=xr.Variable(lazy.dims, lazy.data, sigma_da.attrs),
+    ).sortby("depth")
 
 
 def regular_grid_from_2d_lat_lon(
@@ -1648,7 +1702,9 @@ def _prepare_store_model(
     if aliases:
         ds = ds.rename(aliases)
 
-    if sigma is not None:
+    if sigma is not None and ds[sigma].ndim == 3:
+        ds = _with_per_column_sigma(ds, sigma)
+    elif sigma is not None:
         vertical_dim = ds[sigma].dims[0]
         sigma_values = ds[sigma].values
         sigma_attrs = ds[sigma].attrs
