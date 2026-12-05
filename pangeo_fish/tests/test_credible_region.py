@@ -417,3 +417,88 @@ def test_credible_sheet_includes_track_outside_region():
             assert ax.get_ylim()[0] < track[1][index] < ax.get_ylim()[1]
     finally:
         plt.close(fig)
+
+
+def walk_ds(ndays, ncells=12, level=4):
+    """A one-level grid with ``ndays`` days; the probability moves along the cells."""
+    ids = np.arange(100, 100 + ncells, dtype="uint64")
+    times = pd.date_range("2020-01-01", periods=ndays, freq="D")
+    centre = np.linspace(0, ncells - 1, ndays)
+    states = np.exp(-0.5 * ((np.arange(ncells)[None, :] - centre[:, None]) / 1.5) ** 2)
+    states /= states.sum(axis=1, keepdims=True)
+    ds = xr.Dataset(
+        {"states": (("time", "cells"), states)},
+        coords={
+            "time": times,
+            "cell_ids": (
+                "cells",
+                ids,
+                {"level": level, "indexing_scheme": "nested", "ellipsoid": "WGS84"},
+            ),
+        },
+    )
+    return ds, track_cells(ds, states.argmax(axis=1))
+
+
+def texts_of(fig):
+    ax = fig.axes[0]
+    return [t.get_text() for t in ax.texts]
+
+
+@pytest.mark.parametrize("ndays", [3, 200])
+def test_automatic_layout_track_and_sheet(ndays):
+    import matplotlib.pyplot as plt
+
+    ds, track = walk_ds(ndays)
+    region = cr.credible_region(ds["states"])
+    fig = cr.plot_credible_track(ds, region, track)
+    labels = texts_of(fig)
+    assert 1 <= len(labels) <= 21
+    assert labels[0].startswith("01/01")  # first and last day are labelled
+    if ndays > 3:
+        assert any(
+            f"{pd.Timestamp('2020-01-01') + pd.Timedelta(days=ndays - 1):%m/%d}" in t
+            for t in labels
+        )
+    # the extent covers all the clouds and the track
+    grid = cr._Grid(ds)
+    verts = grid.vertices(np.where(region["region"].values.any(axis=0))[0])
+    ax = fig.axes[0]
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    assert x0 <= verts[..., 0].min() and verts[..., 0].max() <= x1
+    assert y0 <= verts[..., 1].min() and verts[..., 1].max() <= y1
+    assert len(fig.axes) == 2  # map and date colour bar
+    ticks = fig.axes[1].get_yticks()
+    assert 2 <= len(ticks) <= 6
+    plt.close(fig)
+
+    sheet = cr.plot_credible_sheet(ds, region, track)
+    panels = [a for a in sheet.axes if a.axison]
+    assert len(panels) == ndays
+    assert len(sheet.axes) < ndays + 8  # no more than one row of spare panels
+    sx0, sx1 = panels[0].get_xlim()
+    assert sx0 <= verts[..., 0].min() and verts[..., 0].max() <= sx1
+    plt.close(sheet)
+
+
+def test_automatic_every_is_bounded_and_explicit_values_are_kept():
+    import matplotlib.pyplot as plt
+
+    assert cr._auto_every(3, 10) == 1
+    assert cr._auto_every(200, 10) == 30
+    for n in (2, 10, 50, 365, 2000):
+        for target in (3, 10, 20):
+            every = cr._auto_every(n, target)
+            assert len(range(0, n, every)) <= target
+    ds, track = walk_ds(40)
+    region = cr.credible_region(ds["states"])
+    fig = cr.plot_credible_track(ds, region, track, every=4)
+    assert len(texts_of(fig)) <= 11  # 10 regular days, the last one is day 39
+    plt.close(fig)
+    fig = cr.plot_credible_track(ds, region, track, max_labels=3)
+    assert len(texts_of(fig)) <= 4
+    plt.close(fig)
+    fig = cr.plot_credible_track(ds, region, track, colourbar=False)
+    assert len(fig.axes) == 1
+    plt.close(fig)

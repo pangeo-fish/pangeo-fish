@@ -517,6 +517,82 @@ def _colours(n, first, colour_from, last, colour_to=None):
 
 
 # ---------------------------------------------------------------------------
+# automatic layout
+# ---------------------------------------------------------------------------
+
+_NICE_STEPS = (1, 2, 3, 4, 5, 7, 10, 14, 15, 20, 30, 50, 100, 200, 365)
+
+
+def _auto_every(n_days, target):
+    """Smallest round step (days) that gives at most ``target`` labels over ``n_days``."""
+    if n_days <= 1:
+        return 1
+    target = max(int(target), 2)
+    need = int(np.ceil((n_days - 1) / (target - 1)))
+    for step in _NICE_STEPS:
+        if step >= need:
+            return step
+    return need
+
+
+def _shown_days(first, last, every):
+    """Days that carry a label: every ``every``-th day from ``first`` and ``last``."""
+    return sorted(set(range(first, last + 1, every)) | {last})
+
+
+def _auto_label_target(lon, lat, first, last, extent, width):
+    """How many labels the track can carry: one per inch of drawn path, at most 20.
+
+    ``extent`` is ``(x0, x1, y0, y1)`` in degrees, ``width`` the figure width in inches.
+    """
+    x0, x1, y0, y1 = extent
+    k = np.cos(np.deg2rad((y0 + y1) / 2))
+    dx = np.diff(lon[first : last + 1]) * k
+    dy = np.diff(lat[first : last + 1])
+    path = np.nansum(np.hypot(dx, dy))
+    span = max((x1 - x0) * k, y1 - y0, 1e-9)
+    inches = path / span * width
+    return int(np.clip(inches / 1.2, 3, min(20.0, 1.3 * width)))
+
+
+def _extent(xs, ys, margin):
+    """``(x0, x1, y0, y1)`` of the points plus a margin (degrees).
+
+    ``margin=None``: 6 % of the larger side, at least 0.02 degrees.
+    """
+    xs, ys = np.asarray(xs, dtype="float64"), np.asarray(ys, dtype="float64")
+    xs, ys = xs[np.isfinite(xs)], ys[np.isfinite(ys)]
+    if xs.size == 0 or ys.size == 0:
+        raise ValueError("nothing to draw: no region cell and no track point")
+    if margin is None:
+        margin = max(0.06 * max(np.ptp(xs), np.ptp(ys)), 0.02)
+    return xs.min() - margin, xs.max() + margin, ys.min() - margin, ys.max() + margin
+
+
+def _date_colourbar(fig, ax, times, start, stop):
+    """Colour bar over the dates of the navy-pink-orange colours (3 to 6 date ticks)."""
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
+
+    if stop <= start:
+        return None
+    main = LinearSegmentedColormap.from_list("navy_pink_orange", [NAVY, PINK, ORANGE])
+    bar = fig.colorbar(
+        ScalarMappable(Normalize(start, stop), main),
+        ax=ax,
+        fraction=0.025,
+        pad=0.02,
+        shrink=0.8,
+    )
+    nticks = int(min(6, max(2, stop - start + 1)))
+    ticks = np.unique(np.round(np.linspace(start, stop, nticks)).astype(int))
+    bar.set_ticks(ticks)
+    bar.set_ticklabels([f"{times[t]:%Y-%m-%d}" for t in ticks])
+    bar.ax.tick_params(labelsize=8)
+    return bar
+
+
+# ---------------------------------------------------------------------------
 # drawing
 # ---------------------------------------------------------------------------
 
@@ -615,7 +691,7 @@ def plot_credible_track(
     region,
     track,
     *,
-    every=10,
+    every=None,
     start=None,
     end=None,
     colour_from=None,
@@ -626,6 +702,9 @@ def plot_credible_track(
     title=None,
     figsize_width=15,
     dpi=130,
+    max_labels=None,
+    margin=None,
+    colourbar=True,
 ):
     """One map: the decoded track, one dot per day, and the date and region every ``every`` days.
 
@@ -657,8 +736,19 @@ def plot_credible_track(
         (the tracks of :py:func:`pangeo_fish.runstore.read_tracks`).
         Dated tracks are aligned to the grid by exact time, with missing positions
         left empty.
-    every : int, default: 10
-        One label and one region every ``every`` days of the period shown.
+    every : int, optional
+        One label and one region every ``every`` days of the period shown (and on the
+        last day). Default: chosen from the number of days, the figure width and the
+        length of the track on the map, a round step (1, 2, 5, 7, 10, 14, 15, 20, 30
+        ... days) that gives at most about one label per inch of track and 20 in all.
+    max_labels : int, optional
+        Upper bound of the number of labelled days: ``every`` is raised to respect it.
+    margin : float, optional
+        Margin around the regions and the track, in degrees. Default: 6 % of the
+        larger side of the map (at least 0.02 degrees).
+    colourbar : bool, default: True
+        Draw a colour bar with the dates of the navy-pink-orange colours; it has 2 to 6
+        ticks, fewer when the period is short.
     start, end : timestamp-like or int, optional
         The period shown (inclusive): dates, or positions in ``time``. Without ``start`` the
         map covers the regions of all days shown; with it, the regions and points shown.
@@ -700,7 +790,28 @@ def plot_credible_track(
     cfrom = None if colour_from is None else _time_index(times, colour_from, "left")
     cto = None if colour_to is None else _time_index(times, colour_to, "right")
     colour = _colours(n, first, cfrom, last, cto)
-    shown = sorted(set(range(first, last + 1, every)) | {last})
+    ndays = last - first + 1
+    if every is None:
+        keep_all = np.where(mask[first : last + 1].any(axis=0))[0]
+        verts = grid.vertices(keep_all).reshape(-1, 2) if keep_all.size else None
+        ex = _extent(
+            np.concatenate([[] if verts is None else verts[:, 0], lon[first : last + 1]]),
+            np.concatenate([[] if verts is None else verts[:, 1], lat[first : last + 1]]),
+            margin,
+        )
+        every = _auto_every(
+            ndays, _auto_label_target(lon, lat, first, last, ex, figsize_width)
+        )
+        if max_labels is not None:
+            every = max(every, _auto_every(ndays, max_labels))
+        shown = _shown_days(first, last, every)
+        if every > 1:  # a regular day next to the last one would collide with it
+            shown = [t for t in shown if t == first or t == last or last - t >= every / 2]
+    else:
+        every = max(int(every), 1)
+        if max_labels is not None:
+            every = max(every, _auto_every(ndays, max_labels))
+        shown = _shown_days(first, last, every)
 
     def shapes_of(days):
         out = {}
@@ -713,13 +824,11 @@ def plot_credible_track(
     shapes = shapes_of(shown)
     if start is None:
         keep = np.where(mask[first : last + 1].any(axis=0))[0]
-        margin = 0.25
         pts = grid.vertices(keep).reshape(-1, 2) if keep.size else np.empty((0, 2))
         bounds = [pts[:, 0], pts[:, 1]] if keep.size else [np.array([]), np.array([])]
         xs = np.concatenate([bounds[0], lon[first : last + 1]])
         ys = np.concatenate([bounds[1], lat[first : last + 1]])
     else:
-        margin = 0.1
         xs = np.concatenate(
             [[s.bounds[0], s.bounds[2]] for s in shapes.values()]
             + [lon[first : last + 1]]
@@ -728,8 +837,7 @@ def plot_credible_track(
             [[s.bounds[1], s.bounds[3]] for s in shapes.values()]
             + [lat[first : last + 1]]
         )
-    ex0, ex1 = np.nanmin(xs) - margin, np.nanmax(xs) + margin
-    ey0, ey1 = np.nanmin(ys) - margin, np.nanmax(ys) + margin
+    ex0, ex1, ey0, ey1 = _extent(xs, ys, margin)
     aspect = 1 / np.cos(np.deg2rad((ey0 + ey1) / 2))
 
     fig, ax = plt.subplots(
@@ -778,6 +886,10 @@ def plot_credible_track(
         zorder=5,
     )
     _markers(ax, release, recapture)
+    if colourbar:
+        _date_colourbar(
+            fig, ax, times, first if cfrom is None else cfrom, last if cto is None else cto
+        )
 
     ax.set_xlim(
         ex0, ex1
@@ -852,7 +964,7 @@ def plot_credible_sheet(
     region,
     track,
     *,
-    ncol=8,
+    ncol=None,
     start=None,
     end=None,
     release=None,
@@ -860,6 +972,7 @@ def plot_credible_sheet(
     coastline=None,
     title=None,
     dpi=110,
+    margin=None,
 ):
     """A contact sheet: one small map per day with the credible region and the track point.
 
@@ -872,8 +985,12 @@ def plot_credible_sheet(
     ----------
     ds, region, track, release, recapture, coastline, title
         As in :py:func:`plot_credible_track`.
-    ncol : int, default: 8
-        Panels per row.
+    ncol : int, optional
+        Panels per row. Default: from the number of days and the shape of the extent
+        (about 16:9 sheet, 3 to 8 columns; a tall extent gets more, narrower rows).
+    margin : float, optional
+        Margin around the union of the regions and the track, in degrees (default: 6 %
+        of the larger side, at least 0.02 degrees).
     start, end : timestamp-like or int, optional
         The days drawn.
 
@@ -898,13 +1015,21 @@ def plot_credible_sheet(
     allv = np.concatenate([polys[i] for i in keep])
     points = np.column_stack([lon[days], lat[days]])
     extent = np.concatenate([allv, points[np.isfinite(points).all(axis=1)]])
-    x0, y0 = extent.min(axis=0) - 0.25
-    x1, y1 = extent.max(axis=0) + 0.25
+    x0, x1, y0, y1 = _extent(extent[:, 0], extent[:, 1], margin)
+    aspect = 1 / np.cos(np.deg2rad((y0 + y1) / 2))
+    # panel height / width follows the extent, kept between 0.4 and 1.4
+    shape = float(np.clip((y1 - y0) * aspect / (x1 - x0), 0.4, 1.4))
+    if ncol is None:
+        ncol = int(np.clip(round(np.sqrt(len(days) * 16 / 9 / shape)), 3, 8))
+        ncol = min(ncol, max(len(days), 1))
     nrow = int(np.ceil(len(days) / ncol))
     fig, axes = plt.subplots(
-        nrow, ncol, figsize=(ncol * 2.9, nrow * 2.0), dpi=dpi, squeeze=False
+        nrow,
+        ncol,
+        figsize=(ncol * 2.9, nrow * (2.9 * shape + 0.3)),
+        dpi=dpi,
+        squeeze=False,
     )
-    aspect = 1 / np.cos(np.deg2rad((y0 + y1) / 2))
     areas = region["area_km2"].values if _has_var(region, "area_km2") else None
     for k, ax in enumerate(axes.flat):
         if k >= len(days):
