@@ -29,7 +29,9 @@ track = ds[
 ]  # one cell per time step; or (lon, lat), or a table / trajectory with longitude and latitude on time
 kw = dict(release=(lon0, lat0), recapture=(lon1, lat1))
 
-fig = helpers.plot_credible_track(ds, region, track, **kw)  # overview: labels, extent, colour bar chosen automatically
+fig = helpers.plot_credible_track(
+    ds, region, track, **kw
+)  # overview: labels, extent, colour bar chosen automatically
 fig = helpers.plot_credible_track(
     ds, region, track, every=2, start="2020-06-20", **kw  # zoom
 )
