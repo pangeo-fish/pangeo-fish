@@ -524,7 +524,7 @@ _NICE_STEPS = (1, 2, 3, 4, 5, 7, 10, 14, 15, 20, 30, 50, 100, 200, 365)
 
 
 def _auto_every(n_days, target):
-    """Smallest round step (days) that gives at most ``target`` labels over ``n_days``."""
+    """Smallest round step (days) that gives at most ``target`` labels in ``n_days``."""
     if n_days <= 1:
         return 1
     target = max(int(target), 2)
@@ -794,9 +794,11 @@ def plot_credible_track(
     if every is None:
         keep_all = np.where(mask[first : last + 1].any(axis=0))[0]
         verts = grid.vertices(keep_all).reshape(-1, 2) if keep_all.size else None
+        vx = np.array([]) if verts is None else verts[:, 0]
+        vy = np.array([]) if verts is None else verts[:, 1]
         ex = _extent(
-            np.concatenate([[] if verts is None else verts[:, 0], lon[first : last + 1]]),
-            np.concatenate([[] if verts is None else verts[:, 1], lat[first : last + 1]]),
+            np.concatenate([vx, lon[first : last + 1]]),
+            np.concatenate([vy, lat[first : last + 1]]),
             margin,
         )
         every = _auto_every(
@@ -806,7 +808,9 @@ def plot_credible_track(
             every = max(every, _auto_every(ndays, max_labels))
         shown = _shown_days(first, last, every)
         if every > 1:  # a regular day next to the last one would collide with it
-            shown = [t for t in shown if t == first or t == last or last - t >= every / 2]
+            shown = [
+                t for t in shown if t == first or t == last or last - t >= every / 2
+            ]
     else:
         every = max(int(every), 1)
         if max_labels is not None:
@@ -888,7 +892,11 @@ def plot_credible_track(
     _markers(ax, release, recapture)
     if colourbar:
         _date_colourbar(
-            fig, ax, times, first if cfrom is None else cfrom, last if cto is None else cto
+            fig,
+            ax,
+            times,
+            first if cfrom is None else cfrom,
+            last if cto is None else cto,
         )
 
     ax.set_xlim(
