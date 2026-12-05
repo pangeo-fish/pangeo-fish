@@ -913,7 +913,7 @@ def _set_sigma_dynamic_depth(model: xr.Dataset) -> xr.Dataset:
             "``depth`` (CF ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``)."
         )
     sigma = model["sigma"]
-    if not bool(((sigma <= 1e-6) & (sigma >= -1 - 1e-6)).all()):
+    if sigma.ndim == 1 and not bool(((sigma <= 1e-6) & (sigma >= -1 - 1e-6)).all()):
         raise ValueError(
             "The sigma values must be in [-1, 0] (-1 at the seabed, 0 at the "
             f"surface), found [{float(sigma.min())}, {float(sigma.max())}]."
@@ -975,18 +975,29 @@ def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
     """Name of the sigma coordinate (CF ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``) of ``ds``.
 
     The CF attribute ``standard_name`` identifies it on a vertical dimension of
-    ``temperature``. If ``explicit`` (the caller asked for ``"sigma"``) and no
+    ``temperature``. A per-column field on the temperature grid takes precedence
+    over a nominal 1-D coordinate. If ``explicit`` (the caller asked for ``"sigma"``) and no
     such variable has the attribute, the coordinate along the vertical dimension
     is used when all its values are in [-1, 0]. Returns ``None`` if not found.
     """
-    vertical = [dim for dim in ds[temperature].dims if dim not in _NON_VERTICAL_DIMS]
+    dimensions = ds[temperature].dims
+    vertical = [dim for dim in dimensions if dim not in _NON_VERTICAL_DIMS]
+    one_dimensional = None
     for name, var in ds.variables.items():
+        if not var.dims or var.dims[0] not in vertical:
+            continue
+        if var.attrs.get("standard_name") not in _SIGMA_STANDARD_NAMES:
+            continue
         if (
-            var.ndim == 1
-            and var.dims[0] in vertical
-            and var.attrs.get("standard_name") in _SIGMA_STANDARD_NAMES
+            var.ndim == 3
+            and set(var.dims[1:]) == {"lat", "lon"}
+            and set(var.dims).issubset(dimensions)
         ):
             return name
+        if var.ndim == 1 and one_dimensional is None:
+            one_dimensional = name
+    if one_dimensional is not None:
+        return one_dimensional
     if not explicit:
         return None
     if len(vertical) != 1 or vertical[0] not in ds.variables:
@@ -995,6 +1006,96 @@ def _find_sigma_coordinate(ds: xr.Dataset, temperature: str, explicit: bool):
     if bool(((values <= 1e-6) & (values >= -1 - 1e-6)).all()):
         return vertical[0]
     return None
+
+
+def _centred_stride(size: int, target: int) -> np.ndarray:
+    """About ``target`` indices spread over ``range(size)``, centred (all if small)."""
+    stride = max(1, (size + target - 1) // target)
+    return np.arange(stride // 2, size, stride)
+
+
+def _sample_per_column_sigma(sigma: xr.DataArray) -> np.ndarray:
+    """Increase sampling density when the sparse sample misses complete columns."""
+    for target in (50, 250, 1250):
+        sampled = sigma.isel(
+            lat=_centred_stride(sigma.sizes["lat"], target),
+            lon=_centred_stride(sigma.sizes["lon"], target),
+        )
+        values = sampled.to_numpy().reshape(sampled.sizes[sigma.dims[0]], -1)
+        if np.isfinite(values).all(axis=0).any():
+            break
+        if (
+            sampled.sizes["lat"] == sigma.sizes["lat"]
+            and sampled.sizes["lon"] == sigma.sizes["lon"]
+        ):
+            break
+    return values
+
+
+def _with_per_column_sigma(
+    ds: xr.Dataset, sigma: str, area: dict[str, slice] | None = None
+) -> xr.Dataset:
+    """Store per-column sigma and place the shallowest level first."""
+    if ds[sigma].attrs.get("standard_name") == "ocean_s_coordinate":
+        raise NotImplementedError(
+            "ocean_s_coordinate with a per-column s is not supported."
+        )
+    if area is not None:
+        ds = ds.sel(area)
+    vertical_dim = ds[sigma].dims[0]
+    sigma_da = ds[sigma].transpose(vertical_dim, "lat", "lon")
+    values = _sample_per_column_sigma(sigma_da)
+    out_of_range = (values < -1 - 1e-6) | (values > 1e-6)
+    if out_of_range.any():
+        warnings.warn(
+            f"The sigma values of {sigma!r} should be in [-1, 0] (-1 at the seabed, "
+            "0 at the surface). Out-of-range values in the sample are clipped for "
+            "the depth calculation.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    fractions = -values.clip(-1, 0)
+    # Check columns individually. Comparing only the mean can hide layer crossings.
+    # The cumulative min/max carries finite values across missing levels.
+    increasing = (fractions[1:] > np.fmin.accumulate(fractions, axis=0)[:-1]).any()
+    decreasing = (fractions[1:] < np.fmax.accumulate(fractions, axis=0)[:-1]).any()
+    if increasing and decreasing:
+        raise ValueError(
+            f"Sampled columns of {sigma!r} do not have a common surface-to-seabed level order."
+        )
+    if decreasing:
+        sigma_da = sigma_da.isel({vertical_dim: slice(None, None, -1)})
+        ds = ds.isel({vertical_dim: slice(None, None, -1)})
+        fractions = fractions[::-1]
+
+    complete = np.isfinite(values).all(axis=0)
+    n_level = sigma_da.sizes[vertical_dim]
+    depth = fractions[:, complete].mean(axis=1) if complete.any() else None
+    depth_name = "fraction of the water column below the surface"
+    if depth is None or (np.diff(depth) <= 0).any():
+        if not (increasing or decreasing) and n_level > 1:
+            warnings.warn(
+                f"The order of the levels of {sigma!r} could not be established "
+                "from the sampled columns. The stored order is kept and must "
+                "run from the surface to the seabed.",
+                UserWarning,
+                stacklevel=2,
+            )
+        depth = np.linspace(0.0, 1.0, n_level)
+        depth_name = "normalized model level index"
+    lazy = sigma_da.chunk({}).variable
+    ds = ds.drop_vars([v for v in {sigma, vertical_dim, "depth"} if v in ds.variables])
+    if vertical_dim != "depth":
+        ds = ds.rename({vertical_dim: "depth"})
+    return ds.assign_coords(
+        depth=(
+            "depth",
+            depth,
+            {"long_name": depth_name, "units": "1"},
+        ),
+        sigma=xr.Variable(("depth", "lat", "lon"), lazy.data, sigma_da.attrs),
+    )
 
 
 def regular_grid_from_2d_lat_lon(
@@ -1516,6 +1617,7 @@ def _open_zarr_model(
     variable_names=None,
     variables=None,
     vertical_coordinate=None,
+    area: dict[str, slice] | None = None,
 ):
     """Open a ``.zarr`` store holding a reference model on a regular lat/lon grid.
 
@@ -1558,6 +1660,7 @@ def _open_zarr_model(
         f"The zarr store {zarr_url!r}",
         variable_names=variable_names,
         vertical_coordinate=vertical_coordinate,
+        area=area,
     )
 
 
@@ -1567,6 +1670,7 @@ def _prepare_store_model(
     *,
     variable_names=None,
     vertical_coordinate: str | None = None,
+    area: dict[str, slice] | None = None,
 ):
     """Shared preparation of a model opened from a zarr store or an Icechunk repository.
 
@@ -1607,6 +1711,14 @@ def _prepare_store_model(
     # regular grid stored with 2-D separable latitude / longitude (MARS3D: nj, ni)
     ds = regular_grid_from_2d_lat_lon(ds)
 
+    # dimension names used by the rest of the pipeline
+    aliases = {}
+    for wanted, other in (("lat", "latitude"), ("lon", "longitude")):
+        if wanted not in ds.dims and other in ds.dims:
+            aliases[other] = wanted
+    if aliases:
+        ds = ds.rename(aliases)
+
     sigma = None
     if temperature in ds.variables:
         sigma = _find_sigma_coordinate(
@@ -1640,15 +1752,9 @@ def _prepare_store_model(
             "it the CF ``standard_name`` of a sigma coordinate."
         )
 
-    # dimension names used by the rest of the pipeline
-    aliases = {}
-    for wanted, other in (("lat", "latitude"), ("lon", "longitude")):
-        if wanted not in ds.dims and other in ds.dims:
-            aliases[other] = wanted
-    if aliases:
-        ds = ds.rename(aliases)
-
-    if sigma is not None:
+    if sigma is not None and ds[sigma].ndim == 3:
+        ds = _with_per_column_sigma(ds, sigma, area)
+    elif sigma is not None:
         vertical_dim = ds[sigma].dims[0]
         sigma_values = ds[sigma].values
         sigma_attrs = ds[sigma].attrs
@@ -1683,7 +1789,10 @@ def _prepare_store_model(
 
 def _add_mask_from_temperature(model: xr.Dataset) -> xr.Dataset:
     """Keep cells with valid bathymetry and temperature during the selected period."""
-    sea = model["H0"].notnull() & model["TEMP"].notnull().any(("time", "depth"))
+    valid = model["TEMP"].notnull()
+    if model["sigma"].ndim == 3:
+        valid = valid & model["sigma"].notnull()
+    sea = model["H0"].notnull() & valid.any(("time", "depth"))
     return model.assign(
         mask=sea.astype("int8").transpose("lat", "lon"),
         H0=model["H0"].where(sea),
@@ -1751,6 +1860,7 @@ def _open_icechunk_model(
     variable_names=None,
     variables=None,
     vertical_coordinate: str | None = None,
+    area: dict[str, slice] | None = None,
 ):
     """Open a model stored in an Icechunk repository (read-only).
 
@@ -1795,6 +1905,7 @@ def _open_icechunk_model(
         source,
         variable_names=variable_names,
         vertical_coordinate=vertical_coordinate,
+        area=area,
     )
 
 
@@ -1934,6 +2045,7 @@ def load_model(
             "repositories (Copernicus Marine products have their own)."
         )
 
+    area = {"lat": slice(*bbox["latitude"]), "lon": slice(*bbox["longitude"])}
     if uri is None:
         model = _open_copernicus_model(
             copernicus_model_name,
@@ -1954,6 +2066,7 @@ def load_model(
             variable_names=variable_names,
             variables=extra,
             vertical_coordinate=vertical_coordinate,
+            area=area,
         )
     elif is_zarr:
         model = _open_zarr_model(
@@ -1962,6 +2075,7 @@ def load_model(
             variable_names=variable_names,
             variables=extra,
             vertical_coordinate=vertical_coordinate,
+            area=area,
         )
     elif uri.endswith(".yaml"):
         if extra:
@@ -2000,9 +2114,7 @@ def load_model(
         except TimeStepError:
             # the label convention is unknown: the earlier selection on the labels
             model = model.sel(time=adapt_model_time(time_slice))
-    reference_model = model.sel(
-        lat=slice(*bbox["latitude"]), lon=slice(*bbox["longitude"])
-    )
+    reference_model = model.sel(area)
     if (is_icechunk or is_zarr) and model["dynamic_depth"].attrs.get(
         "vertical_coordinate"
     ) == "sigma":
