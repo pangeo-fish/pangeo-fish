@@ -15,6 +15,7 @@ Welcome to pangeo-fish's documentation!
     copernicus-models
     choosing-conv-method
     leaf-grid
+    gauges
     depth-diagnostics
     credible-region
     notebook
