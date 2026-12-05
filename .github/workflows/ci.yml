@@ -108,19 +108,64 @@ jobs:
         run: |
           if [ '${{ runner.os }}' = macOS ]; then
             # The unchanged release also crashes in native PyTorch after
-            # earlier test modules on macOS. Isolate native library state while
-            # retaining every test and accumulating coverage across processes.
-            # Fail the job if ANY test file fails or aborts, not only the last one.
-            python -m coverage erase
-            failed=""
-            for test_file in pangeo_fish/tests/test_*.py; do
-              python -m pytest --cov=pangeo_fish --cov-append "$test_file" \
-                || failed="$failed $test_file"
-            done
-            if [ -n "$failed" ]; then
-              echo "::error::test files failed or aborted:$failed"
-              exit 1
+            # earlier test modules on macOS. Keep one fresh process per test
+            # file (isolates native library state, retains every test and
+            # accumulates coverage across processes), but run several of
+            # them at once: the import of torch and friends (~15 s per
+            # process) dominated the 30 minutes of the serial loop.
+            set -o pipefail
+            python -m coverage erase || exit 1
+            rm -rf .ci-logs && mkdir -p .ci-logs || exit 1
+            run_one() {
+              local f="$1" name="${1##*/}"
+              if COVERAGE_FILE="$PWD/.ci-logs/.coverage.$name" \
+                  python -m pytest --cov=pangeo_fish "$f" > ".ci-logs/$name.log" 2>&1; then
+                printf 'ok      %s\n' "$f"
+              else
+                printf 'FAILED  %s\n' "$f"
+                touch ".ci-logs/$name.failed"
+                return 1
+              fi
+            }
+            export -f run_one
+            # One thread per process avoids oversubscription. Schedule larger files first.
+            failed=0
+            python - <<'PY' | OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 xargs -0 -P 3 -n 1 bash -c 'run_one "$1"' _ || failed=1
+          import os
+          import sys
+          from pathlib import Path
+
+          files = sorted(
+              Path("pangeo_fish/tests").glob("test_*.py"),
+              key=lambda path: path.stat().st_size,
+              reverse=True,
+          )
+          if not files:
+              sys.exit("No test files found")
+          for path in files:
+              sys.stdout.buffer.write(os.fsencode(path) + b"\0")
+          PY
+            if [ "$failed" -ne 0 ]; then
+              # Print failed tests serially so GitHub log groups stay together.
+              for marker in .ci-logs/*.failed; do
+                [ -f "$marker" ] || continue
+                name="${marker##*/}"
+                name="${name%.failed}"
+                printf '::group::log of failed %s\n' "$name"
+                cat ".ci-logs/$name.log"
+                echo "::endgroup::"
+              done
+              echo "::error::Failed to run or pass all test files"
             fi
+            if ! python -m coverage combine .ci-logs/.coverage.* ||
+               ! python -m coverage report; then
+              echo "::error::Failed to combine or report test coverage"
+              failed=1
+            fi
+            exit "$failed"
           else
-            python -m pytest --cov=pangeo_fish
+            # One process, tests spread over the runner's cores. Whole files go
+            # to one worker (--dist loadfile) so module-level fixtures and
+            # shared files are not split between workers.
+            python -m pytest -n auto --dist loadfile --cov=pangeo_fish
           fi
