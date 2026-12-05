@@ -396,6 +396,17 @@ def test_load_model_icechunk_virtual_chunks(virtual_repo, repo_path):
         helpers.load_model(uri=path, virtual_chunks={"data": "s3://b/p"}, **kwargs)
 
 
+@pytest.mark.parametrize("old", ["1.1.0", "2.3.2"])
+def test_virtual_chunks_need_icechunk_2_4(monkeypatch, old):
+    icechunk = pytest.importorskip("icechunk")
+    monkeypatch.setattr(icechunk, "__version__", old)
+    storage = icechunk.in_memory_storage()
+    with pytest.raises(ImportError, match=f"icechunk >= 2.4.*{old}"):
+        helpers._virtual_chunk_access(icechunk, storage, {"data": None})
+    # nothing named: no version needed
+    assert helpers._virtual_chunk_access(icechunk, storage) == (None, {})
+
+
 def test_virtual_chunks_only_for_icechunk(tmp_path):
     with pytest.raises(ValueError, match="only for Icechunk"):
         helpers.load_model(
