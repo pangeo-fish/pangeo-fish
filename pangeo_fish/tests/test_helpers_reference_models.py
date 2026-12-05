@@ -1,8 +1,12 @@
+import json
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
+import numpy as np
 import pandas as pd
+import pyproj
 import pytest
+from shapely.geometry import Polygon, box, mapping
 
 from pangeo_fish import helpers
 
@@ -97,7 +101,7 @@ def catalogue(*datasets):
             {"longitude": (0, 1), "latitude": (0, 60)},
             (-10, 10),
             (0, 30),
-            0.5 / 0.866025,  # sin(30) / sin(60): area-weighted, not 0.5
+            0.5 / 0.866025,  # about sin(30) / sin(60) (sphere): area-weighted, not 0.5
             id="area-weighted-latitude",
         ),
         pytest.param(
@@ -117,9 +121,59 @@ def catalogue(*datasets):
     ],
 )
 def test_bbox_share(bbox, lon_range, lat_range, expected):
+    # the ellipsoid differs from the sphere by ~2e-3 in area ratios
     assert helpers._bbox_share(bbox, lon_range, lat_range) == pytest.approx(
-        expected, rel=1e-5
+        expected, rel=4e-3
     )
+
+
+def test_bbox_share_polygon():
+    # triangle with half of the bbox area; the model covers the western half
+    triangle = Polygon([(0, 50), (4, 50), (0, 54)])
+    assert helpers._bbox_share(triangle, (-10, 2), (40, 60)) == pytest.approx(
+        0.75, rel=4e-2
+    )
+    assert helpers._bbox_share(triangle, (-10, 10), (40, 60)) == pytest.approx(1.0)
+    assert helpers._bbox_share(triangle, (10, 20), (40, 60)) == 0.0
+    # the share of the polygon, not of its bounding box
+    bbox_share = helpers._bbox_share(
+        {"longitude": (0, 4), "latitude": (50, 54)}, (-10, 2), (40, 60)
+    )
+    assert bbox_share == pytest.approx(0.5, rel=2e-2)
+
+
+def _authalic_q(lat):
+    """Authalic function q(lat) of the WGS84 ellipsoid (Snyder, eq. 3-12)."""
+    e = np.sqrt(pyproj.Geod(ellps="WGS84").es)
+    s = np.sin(np.deg2rad(lat))
+    return (1 - e**2) * (s / (1 - e**2 * s**2) + np.arctanh(e * s) / e)
+
+
+def test_geodesic_area_of_lonlat_rectangle():
+    # exact area between two parallels and two meridians on the ellipsoid
+    geod = pyproj.Geod(ellps="WGS84")
+    lon0, lon1, lat0, lat1 = 1.5, 5.08, 50.7, 53.0
+    expected = (
+        geod.a**2 / 2 * np.deg2rad(lon1 - lon0) * (_authalic_q(lat1) - _authalic_q(lat0))
+    )
+    assert helpers._geodesic_area(box(lon0, lat0, lon1, lat1)) == pytest.approx(
+        abs(expected), rel=1e-4
+    )
+
+
+@pytest.mark.parametrize("lat", [0.0, 45.0, 52.0, 70.0])
+def test_grid_spacing_km_wgs84(lat):
+    dx, dy = helpers._grid_spacing_km(0.0833, 0.0833, 3.0, lat)
+    geod = pyproj.Geod(ellps="WGS84")
+    *_, expected_dx = geod.inv(3.0 - 0.04165, lat, 3.0 + 0.04165, lat)
+    *_, expected_dy = geod.inv(3.0, lat - 0.04165, 3.0, lat + 0.04165)
+    assert dx == pytest.approx(expected_dx / 1000)
+    assert dy == pytest.approx(expected_dy / 1000)
+    if lat == 0.0:
+        # 1 degree of longitude on the equator is a * pi / 180 = 111.3195 km
+        assert dx / 0.0833 == pytest.approx(111.3195, rel=1e-4)
+        # 1 degree of latitude on the equator is 110.574 km
+        assert dy / 0.0833 == pytest.approx(110.574, rel=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -312,7 +366,10 @@ def test_list_reference_models(fake_describe):
     assert ibi["time_start"] == pd.Timestamp("1993-01-01")
     assert ibi["time_end"] == pd.Timestamp("2026-07-21")
     assert ibi["covers_bbox"] and ibi["covers_period"] and ibi["load_model"]
-    assert ibi["dy_km"] == pytest.approx(0.0278 * 111.32)
+    expected_dx, expected_dy = helpers._grid_spacing_km(0.0278, 0.0278, 3.29, 51.85)
+    assert ibi["dx_km"] == pytest.approx(expected_dx)
+    assert ibi["dy_km"] == pytest.approx(expected_dy)
+    assert ibi["dy_km"] == pytest.approx(0.0278 * 111.3, rel=5e-3)  # ~3.09 km
     assert ibi["dx_km"] < ibi["dy_km"]
 
     nws = table.loc[NWS]
@@ -335,4 +392,67 @@ def test_unexpected_describe_response_is_raised(fake_describe):
     with pytest.raises(AttributeError):
         helpers.list_reference_models(
             bbox=BBOX, time_slice=PERIOD, candidates={IBI: "IBI_MY"}
+        )
+
+
+def _two_models(fake_describe):
+    fake_describe(
+        {
+            "IBI_MY": [
+                dataset(IBI, {"default": [variable("thetao")]}),
+                dataset(IBI_SSH, {"default": [variable("zos")]}),
+                static(IBI_STATIC),
+            ]
+        }
+    )
+
+
+def test_list_reference_models_bbox_keyword_and_area_agree(fake_describe):
+    _two_models(fake_describe)
+    kwargs = {"time_slice": PERIOD, "candidates": {IBI: "IBI_MY"}}
+    by_area = helpers.list_reference_models(area=BBOX, **kwargs)
+    by_bbox = helpers.list_reference_models(bbox=BBOX, **kwargs)
+    pd.testing.assert_frame_equal(by_area, by_bbox)
+    with pytest.raises(ValueError, match="exactly one"):
+        helpers.list_reference_models(**kwargs)
+    with pytest.raises(ValueError, match="exactly one"):
+        helpers.list_reference_models(area=BBOX, bbox=BBOX, **kwargs)
+
+
+def test_list_reference_models_polygon(fake_describe, tmp_path):
+    _two_models(fake_describe)
+    # triangle in the western part of the model extent, crossing its eastern edge
+    polygon = Polygon([(3.08, 50.0), (7.08, 50.0), (3.08, 54.0)])
+    kwargs = {"time_slice": PERIOD, "candidates": {IBI: "IBI_MY"}}
+    path = tmp_path / "area.geojson"
+    path.write_text(json.dumps(mapping(polygon)))
+
+    tables = [
+        helpers.list_reference_models(area=area, **kwargs)
+        for area in (polygon, mapping(polygon), path, str(path))
+    ]
+    for other in tables[1:]:
+        pd.testing.assert_frame_equal(tables[0], other)
+    row = tables[0].iloc[0]
+    # the model extent ends at 5.08: half of the polygon's width, 3/4 of its area
+    assert row["bbox_share"] == pytest.approx(0.75, rel=4e-2)
+    assert not row["covers_bbox"]
+    # spacing is taken at the centre of the bounding box
+    dx, dy = helpers._grid_spacing_km(0.0278, 0.0278, 5.08, 52.0)
+    assert row["dx_km"] == pytest.approx(dx)
+    assert row["dy_km"] == pytest.approx(dy)
+
+    # a polygon inside the model extent is fully covered
+    inside = Polygon([(1.5, 51.0), (3.0, 51.0), (2.0, 52.0)])
+    row = helpers.list_reference_models(area=inside, **kwargs).iloc[0]
+    assert row["covers_bbox"] and row["bbox_share"] == pytest.approx(1.0)
+
+
+def test_list_reference_models_rejects_bad_area(fake_describe):
+    _two_models(fake_describe)
+    with pytest.raises(ValueError, match="study_area"):
+        helpers.list_reference_models(
+            area={"type": "Point", "coordinates": [1, 2]},
+            time_slice=PERIOD,
+            candidates={IBI: "IBI_MY"},
         )

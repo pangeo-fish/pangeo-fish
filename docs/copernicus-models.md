@@ -132,6 +132,44 @@ vertical coordinate has not been checked against their documentation.
 
   Keep this in mind when choosing the temperature tolerance (`differences_std`).
 
+## Which models cover my study area and period?
+
+{py:func}`pangeo_fish.helpers.list_reference_models` reads only the catalogue
+(`copernicusmarine.describe`, no login, no download) and tells which candidate
+models cover a study area and a period, so the choice of `copernicus_model_name`
+does not have to be guessed.
+
+```python
+from pangeo_fish.helpers import list_reference_models
+
+table = list_reference_models(
+    area={"longitude": (2.0, 4.0), "latitude": (51.0, 52.0)},
+    time_slice=slice("2023-05-03", "2023-06-08"),
+)
+```
+
+`area` is a bbox dict (as above), or a shapely (Multi)Polygon, a GeoJSON mapping
+or the path of a GeoJSON file (read like the `study_area` of the leaf grid,
+{py:func}`pangeo_fish.leaf_grid._read_geometry`). The older keyword `bbox=` is
+still accepted for a bbox dict.
+
+The Copernicus Marine requests and the extents of the catalogue are
+**rectangles**, so a polygon is checked through its bounding box (`covers_bbox`,
+the grid spacing). The polygon itself only enters `bbox_share`, the share of the
+study area, not of its bounding box, that lies inside the model extent.
+
+Everything geometric is computed on the WGS84 ellipsoid: `dx_km` and `dy_km` are
+the geodesic lengths of one longitude and one latitude step at the centre of the
+bounding box, and `bbox_share` is a ratio of geodesic areas. There is no
+kilometres-per-degree constant.
+
+The table has one row per candidate (default version, grid spacing, time
+coverage, `covers_bbox`, `covers_period`, `load_model`, `note`), with models that
+cover the area and the period and have the finest grid first. A model that
+covers the bounding box can still have few ocean cells in a polygon or near the
+coast: the check does not look at land. `load_model` says whether
+`copernicus_model_name` can open the dataset directly.
+
 ## Using a model from a `.zarr` store
 
 A model that is not on Copernicus Marine (for example a regional model run by a

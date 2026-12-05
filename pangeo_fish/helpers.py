@@ -1498,8 +1498,6 @@ _REFERENCE_MODEL_CANDIDATES = {
     "cmems_mod_nws_phy-tem_anfc_1.5km-3D_P1D-m": "NWSHELF_ANALYSISFORECAST_PHY_004_013",
 }
 
-_KM_PER_DEGREE = 111.32
-
 _REFERENCE_MODEL_COLUMNS = [
     "dataset_id",
     "product_id",
@@ -1575,22 +1573,66 @@ def _describe_time(value, unit):
     return epoch + pd.to_timedelta(value, unit=units.get(name.strip(), "ms"))
 
 
-def _bbox_share(bbox, lon_range, lat_range):
-    """Area-weighted share of ``bbox`` inside the model lon/lat extent."""
+def _bbox_geometry(bbox):
+    """Shapely rectangle of a ``{"longitude", "latitude"}`` bbox."""
+    from shapely.geometry import box
+
     (lon0, lon1), (lat0, lat1) = bbox["longitude"], bbox["latitude"]
-    if lon_range[1] - lon_range[0] >= 359:  # global grid: any longitude
-        lon_overlap = lon1 - lon0
-    else:
-        lon_overlap = max(0.0, min(lon1, lon_range[1]) - max(lon0, lon_range[0]))
-    lat_low, lat_high = max(lat0, lat_range[0]), min(lat1, lat_range[1])
-    if lat_high <= lat_low or lon1 <= lon0 or lat1 <= lat0:
+    return box(lon0, lat0, lon1, lat1)
+
+
+def _geodesic_area(geometry):
+    """Area (m2) of a lon/lat shapely geometry on the WGS84 ellipsoid.
+
+    ``pyproj`` joins vertices by geodesics, whereas the edges of a lon/lat
+    rectangle follow parallels and meridians: segments are first densified
+    to 0.05 degrees so that the edges keep their lon/lat shape.
+    """
+    import pyproj
+    import shapely
+
+    area, _ = pyproj.Geod(ellps="WGS84").geometry_area_perimeter(
+        shapely.segmentize(geometry, 0.05)
+    )
+    return abs(area)
+
+
+def _bbox_share(area, lon_range, lat_range):
+    """Share of ``area`` inside the model lon/lat extent.
+
+    ``area`` is a bbox dict or a shapely (Multi)Polygon. Areas are geodesic
+    areas on the WGS84 ellipsoid, so the share is the fraction of the study
+    area (the rectangle of the bbox, or the polygon itself) covered by the
+    rectangular extent of the model.
+    """
+    from shapely.geometry import box
+
+    geometry = _bbox_geometry(area) if isinstance(area, Mapping) else area
+    if not geometry.area > 0:
         return 0.0
-
-    def band(low, high):
-        return np.sin(np.deg2rad(high)) - np.sin(np.deg2rad(low))
-
-    share = lon_overlap / (lon1 - lon0) * band(lat_low, lat_high) / band(lat0, lat1)
+    if lon_range[1] - lon_range[0] >= 359:  # global grid: any longitude
+        lon_range = (-180.0, 180.0)
+    inside = geometry.intersection(
+        box(lon_range[0], lat_range[0], lon_range[1], lat_range[1])
+    )
+    if inside.is_empty:
+        return 0.0
+    share = _geodesic_area(inside) / _geodesic_area(geometry)
     return float(np.clip(share, 0, 1))
+
+
+def _grid_spacing_km(lon_step, lat_step, lon, lat):
+    """Grid spacing ``(dx_km, dy_km)`` at ``(lon, lat)`` on the WGS84 ellipsoid.
+
+    Geodesic length of one longitude step along the parallel and of one
+    latitude step along the meridian, centred on the point.
+    """
+    import pyproj
+
+    geod = pyproj.Geod(ellps="WGS84")
+    *_, dx = geod.inv(lon - lon_step / 2, lat, lon + lon_step / 2, lat)
+    *_, dy = geod.inv(lon, lat - lat_step / 2, lon, lat + lat_step / 2)
+    return dx / 1000.0, dy / 1000.0
 
 
 def _load_model_support(dataset_id, catalogue):
@@ -1618,8 +1660,8 @@ def _load_model_support(dataset_id, catalogue):
     return True, ""
 
 
-def _reference_model_row(dataset_id, catalogue, bbox, start, stop):
-    """Coverage of ``bbox`` and ``[start, stop]`` by one described dataset.
+def _reference_model_row(dataset_id, catalogue, area, bbox, start, stop):
+    """Coverage of ``area`` (bbox dict or polygon; ``bbox`` is its bounding box) and ``[start, stop]`` by one described dataset.
 
     ``catalogue`` maps ``dataset_id`` to described datasets of its product.
     Returns the table columns other than ``dataset_id`` and ``product_id``.
@@ -1637,15 +1679,17 @@ def _reference_model_row(dataset_id, catalogue, bbox, start, stop):
     unit = coords["time"].coordinate_unit
     time_start = _describe_time(time_min, unit)
     time_end = _describe_time(time_max, unit)
-    share = _bbox_share(bbox, (lon_min, lon_max), (lat_min, lat_max))
+    share = _bbox_share(area, (lon_min, lon_max), (lat_min, lat_max))
     supported, note = _load_model_support(dataset_id, catalogue)
-    mid_lat = np.deg2rad(np.mean(bbox["latitude"]))
+    dx_km, dy_km = _grid_spacing_km(
+        lon_step, lat_step, np.mean(bbox["longitude"]), np.mean(bbox["latitude"])
+    )
     return {
         "version": version.label,
         "lon_step": lon_step,
         "lat_step": lat_step,
-        "dx_km": lon_step * _KM_PER_DEGREE * np.cos(mid_lat),
-        "dy_km": lat_step * _KM_PER_DEGREE,
+        "dx_km": dx_km,
+        "dy_km": dy_km,
         "lon_range": (lon_min, lon_max),
         "lat_range": (lat_min, lat_max),
         "time_start": time_start.normalize(),
@@ -1680,9 +1724,10 @@ def _describe_product(product_id):
 
 def list_reference_models(
     *,
-    bbox: dict[str, tuple[float, float]],
+    area=None,
     time_slice: slice,
     candidates: dict[str, str] = None,
+    bbox: dict[str, tuple[float, float]] = None,
 ) -> pd.DataFrame:
     """List Copernicus Marine reference models covering a bbox and a period.
 
@@ -1691,9 +1736,18 @@ def list_reference_models(
 
     Parameters
     ----------
-    bbox : dict
-        Spatial boundaries with keys ``longitude`` and ``latitude`` (degrees,
-        longitudes in ``[-180, 180]``). Other keys (``max_depth``) are ignored.
+    area : dict, shapely.Polygon, mapping or path
+        Study area. Either a bbox dict with keys ``longitude`` and
+        ``latitude`` (degrees, longitudes in ``[-180, 180]``; other keys such
+        as ``max_depth`` are ignored), or a shapely (Multi)Polygon, a GeoJSON
+        mapping or the path of a GeoJSON file (read with
+        :func:`pangeo_fish.leaf_grid._read_geometry`). Copernicus Marine
+        requests and catalogue extents are rectangles, so a polygon is
+        reduced to its bounding box for the coverage check; only
+        ``bbox_share`` uses the polygon itself.
+    bbox : dict, optional
+        Alias of ``area`` for a bbox dict, kept for backward compatibility.
+        Give ``area`` or ``bbox``, not both.
     time_slice : slice
         Period of the tag, e.g. ``slice("2023-05-03", "2023-06-08")``.
     candidates : dict, optional
@@ -1706,9 +1760,11 @@ def list_reference_models(
     table : pandas.DataFrame
         One row per dataset with the default ``version`` (the one
         ``copernicusmarine.open_dataset`` opens), the grid spacing
-        (``lon_step``/``lat_step`` in degrees, ``dx_km``/``dy_km`` at the bbox
-        centre latitude), the time coverage, ``bbox_share`` (area-weighted
-        share of the bbox inside the model extent), ``covers_bbox``,
+        (``lon_step``/``lat_step`` in degrees, ``dx_km``/``dy_km``: geodesic
+        lengths on the WGS84 ellipsoid at the centre of the bounding box), the
+        time coverage, ``bbox_share`` (share of the study area, the bbox
+        rectangle or the polygon, that lies inside the model extent, from
+        WGS84 geodesic areas), ``covers_bbox``,
         ``covers_period``, ``load_model`` (whether :func:`load_model` can open
         it directly with ``copernicus_model_name``) and a ``note``. Rows are
         sorted with full coverage and finest grids first.
@@ -1717,9 +1773,24 @@ def list_reference_models(
     -----
     Coverage uses the rectangular lon/lat extent of the grid cell centres. It
     does not account for land, so a fully "covered" bbox can still contain
-    few ocean cells. ``load_model`` support is a catalogue check (companion
+    few ocean cells. The Copernicus Marine API only takes rectangles: a
+    polygon ``area`` is checked through its bounding box, and its exact shape
+    only enters ``bbox_share``. ``load_model`` support is a catalogue check (companion
     SSH and static datasets and required variables exist), not a test open.
     """
+    if (area is None) == (bbox is None):
+        raise ValueError("give exactly one of `area` and `bbox`")
+    if area is None:
+        area = bbox
+    if isinstance(area, Mapping) and {"longitude", "latitude"} <= set(area):
+        bbox = {"longitude": area["longitude"], "latitude": area["latitude"]}
+        area = bbox
+    else:
+        from pangeo_fish.leaf_grid import _read_geometry
+
+        area = _read_geometry(area)
+        lon0, lat0, lon1, lat1 = area.bounds
+        bbox = {"longitude": (lon0, lon1), "latitude": (lat0, lat1)}
     if candidates is None:
         candidates = _REFERENCE_MODEL_CANDIDATES
     start = pd.Timestamp(time_slice.start).normalize()
@@ -1734,7 +1805,9 @@ def list_reference_models(
         if isinstance(catalogue, Exception):
             details = {"note": f"describe failed: {catalogue}"}
         else:
-            details = _reference_model_row(dataset_id, catalogue, bbox, start, stop)
+            details = _reference_model_row(
+                dataset_id, catalogue, area, bbox, start, stop
+            )
         rows.append({"dataset_id": dataset_id, "product_id": product_id} | details)
 
     table = pd.DataFrame(rows).reindex(columns=_REFERENCE_MODEL_COLUMNS)
