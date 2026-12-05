@@ -130,7 +130,6 @@ dask.config.set(scheduler="synchronous")
 
 The synchronous scheduler runs the step without parallelism, so it is slower.
 
-
 ## Help and Troubleshooting
 
 In case of errors or difficulties upon installing `pangeo-fish`, you can report the issue [here](https://github.com/pangeo-fish/pangeo-fish/issues).
