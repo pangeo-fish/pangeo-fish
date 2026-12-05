@@ -724,15 +724,47 @@ def _viterbi_csr_step(
             best[target] = -np.inf
 
 
+def _log_water_area(leaf_set, blocked):
+    """Log of the water area of each leaf (km2): leaf area times ``wet_fraction``.
+
+    The same weight as the one the movement kernel gives a target leaf
+    (``healpix_analyse``, ``area_weights`` with ``wet_fraction``). Blocked leaves
+    are never visited and get 0 (their water fraction may be zero).
+    """
+    from pangeo_fish.mixed import leaf_area_km2
+
+    area = leaf_area_km2(leaf_set)
+    if leaf_set.wet_fraction is not None:
+        area = area * np.asarray(leaf_set.wet_fraction, dtype=np.float64)
+    free = ~blocked
+    if not (np.isfinite(area[free]).all() and (area[free] > 0).all()):
+        raise ValueError(
+            "every leaf that is not blocked needs a positive water area (leaf area"
+            " times wet_fraction) to decode on densities"
+        )
+    return np.where(free, np.log(np.where(free, area, 1.0)), 0.0)
+
+
 def viterbi_mixed_healpix(emission, kernels, sigmas):
     """
     Viterbi decoding on a mixed-level grid, with a sigma that may change per step.
 
     The transitions are the rows of ``kernels.csr_arrays(sigma)``: the weight of
     moving from leaf ``j`` to leaf ``i`` is ``A[i, j]``, as in the forward pass of
-    the HMM, so the path that is returned is the most probable one of that model.
-    A zero weight is not a transition. Nothing is built here: no neighbour search,
-    no second operator.
+    the HMM. A zero weight is not a transition. Nothing is built here: no neighbour
+    search, no second operator.
+
+    The path is decoded on **densities**, not on masses: ``A[i, j]`` (the share of
+    the mass of ``j`` that goes to ``i``) and ``initial[i]`` (a mass) are divided by
+    the water area ``w[i]`` of the target leaf, the leaf area times its
+    ``wet_fraction`` (the weight that the kernel gives a target leaf). The score of a
+    path is then ``initial[i0] / w[i0] * prod A[i_t, i_t-1] / w[i_t] * pdf[t, i_t]``.
+    With masses, a coarse leaf collects the mass of its whole area at every step and
+    wins over the fine leaves that share the same mass: a level-11 leaf beats a
+    level-15 one by up to a factor 256 per step, and the track runs where the
+    posterior is negligible. On a grid with equal water areas the division is the
+    same for every path and the track is unchanged. ``pdf`` is a likelihood (no
+    area) and is used as it is.
 
     Parameters
     ----------
@@ -808,13 +840,18 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     # a second operator and decode with a model that is not the one of the filter.
     # Only the sigmas of a transition are built.
     unique_vals, sig_idx_u = np.unique(sigmas[sig_idx], return_inverse=True)
+    # decode on densities: divide the mass that reaches a leaf by its water area
+    log_area = _log_water_area(leaf_set, blocked)
     transitions = []
     for sigma in unique_vals:
         operator = kernels.csr_arrays(float(sigma))
         if operator.n_columns != n or len(operator.row_offsets) != n + 1:
             raise ValueError("the operator does not have one row and column per leaf")
+        row_offsets = np.asarray(operator.row_offsets)
+        target = np.repeat(np.arange(n), np.diff(row_offsets))  # the row of each weight
         with np.errstate(divide="ignore"):
             log_weights = np.log(np.asarray(operator.weights, dtype=np.float64))
+        log_weights = log_weights - log_area[target]
         transitions.append((operator.row_offsets, operator.column_indices, log_weights))
 
     def log_of(values, what):
@@ -823,7 +860,7 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     # the first step uses the initial distribution; as in the forward filter it is
     # not masked by ``mask`` (the filter masks what it predicts), only blocked
     # leaves are out
-    score = np.where(~blocked, log_of(initial, "initial"), -np.inf)
+    score = np.where(~blocked, log_of(initial, "initial") - log_area, -np.inf)
     # back[t - 1] holds the sources of step t; step 0 has none
     back = np.zeros((max(T - 1, 0), n), dtype=np.min_scalar_type(max(n - 1, 0)))
     best = np.empty(n, dtype=np.float64)
