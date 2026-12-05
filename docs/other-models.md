@@ -44,7 +44,7 @@ reference_model = load_model(
 
 Some files store a regular lat/lon grid with 2-D coordinate variables `latitude(nj, ni)`
 and `longitude(nj, ni)`, MARS3D for example. `load_model` converts such a dataset to 1-D
-`lat` and `lon` when the grid is *separable* (the latitude is constant along the second
+`lat` and `lon` when the grid is _separable_ (the latitude is constant along the second
 dimension and the longitude along the first, to 1e-6 degrees): the fill values of the
 coordinates are ignored and the axes are sorted increasingly. The same conversion is
 available as `pangeo_fish.helpers.regular_grid_from_2d_lat_lon(ds)`. A rotated or

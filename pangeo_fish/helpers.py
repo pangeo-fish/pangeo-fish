@@ -1042,8 +1042,16 @@ def regular_grid_from_2d_lat_lon(
         )
     ds = ds.drop_vars([latitude, longitude])
     ds = ds.rename({dim_lat: "lat", dim_lon: "lon"}).assign_coords(
-        lat=("lat", lat1d.values, {"standard_name": "latitude", "units": "degrees_north"}),
-        lon=("lon", lon1d.values, {"standard_name": "longitude", "units": "degrees_east"}),
+        lat=(
+            "lat",
+            lat1d.values,
+            {"standard_name": "latitude", "units": "degrees_north"},
+        ),
+        lon=(
+            "lon",
+            lon1d.values,
+            {"standard_name": "longitude", "units": "degrees_east"},
+        ),
     )
     return ds.sortby(["lat", "lon"])
 
@@ -1574,7 +1582,7 @@ def _prepare_store_model(
     if vertical_coordinate == "sigma" and sigma is None:
         raise ValueError(
             f'{source}: vertical_coordinate="sigma" needs a sigma coordinate '
-            '(``standard_name`` ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``, or '
+            "(``standard_name`` ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``, or "
             "values in [-1, 0] along the vertical dimension of the temperature), "
             "none was found."
         )
@@ -1587,7 +1595,7 @@ def _prepare_store_model(
         raise ValueError(
             f"{source}: the temperature {temperature!r} has dimensions "
             f"{ds[temperature].dims} and no ``depth`` dimension, and no sigma "
-            '(``standard_name`` ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``) '
+            "(``standard_name`` ``ocean_sigma_coordinate`` or ``ocean_s_coordinate``) "
             "coordinate was found. Rename the vertical dimension to ``depth`` or give "
             "it the CF ``standard_name`` of a sigma coordinate."
         )
@@ -1609,14 +1617,19 @@ def _prepare_store_model(
         # ``depth`` holds the fraction of the water column below the surface
         # (0 at the surface, 1 at the seabed), surface first; the sigma values
         # stay in the coordinate ``sigma`` along ``depth``
-        ds = ds.drop_vars([v for v in {sigma, vertical_dim, "depth"} if v in ds.variables])
+        ds = ds.drop_vars(
+            [v for v in {sigma, vertical_dim, "depth"} if v in ds.variables]
+        )
         if vertical_dim != "depth":
             ds = ds.rename({vertical_dim: "depth"})
         ds = ds.assign_coords(
             depth=(
                 "depth",
                 -sigma_values,
-                {"long_name": "fraction of the water column below the surface", "units": "1"},
+                {
+                    "long_name": "fraction of the water column below the surface",
+                    "units": "1",
+                },
             ),
             sigma=("depth", sigma_values, sigma_attrs),
         ).sortby("depth")
@@ -1743,7 +1756,10 @@ def _open_icechunk_model(
     source = f"The Icechunk repository {uri!r}"
     _require_variables(ds, extra, source)
     return _prepare_store_model(
-        ds, source, variable_names=variable_names, vertical_coordinate=vertical_coordinate
+        ds,
+        source,
+        variable_names=variable_names,
+        vertical_coordinate=vertical_coordinate,
     )
 
 
@@ -1856,7 +1872,9 @@ def load_model(
     """
     extra = _check_extra_variables(variables)
     if uri_format not in (None, "icechunk", "zarr"):
-        raise ValueError(f'uri_format must be "icechunk" or "zarr", got {uri_format!r}.')
+        raise ValueError(
+            f'uri_format must be "icechunk" or "zarr", got {uri_format!r}.'
+        )
     is_icechunk = uri is not None and (
         uri_format == "icechunk"
         or (
@@ -1955,7 +1973,9 @@ def load_model(
                 None, (bbox["max_depth"] - reference_model["XE"].min()).compute()
             )
         )
-    reference_model = reference_model.chunk({"time": chunk_time, "lat": -1, "lon": -1, "depth": -1})
+    reference_model = reference_model.chunk(
+        {"time": chunk_time, "lat": -1, "lon": -1, "depth": -1}
+    )
     if uri is None:
         reference_model = reference_model.assign_attrs(
             copernicus_model_name=copernicus_model_name

@@ -361,9 +361,7 @@ def _load_native(tmp_path, ds, **kwargs):
     path = str(tmp_path / "native.zarr")
     ds.to_zarr(path, mode="w", zarr_format=3)
     bbox = {"latitude": [50.9, 51.1], "longitude": [1.9, 2.2], "max_depth": 20}
-    tag = xr.Dataset(
-        {"temperature": ("time", [12.0, 12.0])}, coords={"time": ds.time}
-    )
+    tag = xr.Dataset({"temperature": ("time", [12.0, 12.0])}, coords={"time": ds.time})
     return helpers.load_model(
         uri=path,
         tag_log=tag,
@@ -404,7 +402,10 @@ def test_s_coordinate_cf_formula(tmp_path, csu, b):
     assert bool((dyn.diff("depth").fillna(0) >= 0).all())
     # the CF formula differs from the plain sigma rule (hc and C are not linear)
     plain = (-model["sigma"]) * (model["H0"] + model["XE"]).clip(min=0)
-    assert float(abs(plain.isel(time=0) - dyn.transpose(*plain.isel(time=0).dims)).max()) > 0.01
+    assert (
+        float(abs(plain.isel(time=0) - dyn.transpose(*plain.isel(time=0).dims)).max())
+        > 0.01
+    )
 
 
 def test_s_coordinate_uses_the_function_variable(tmp_path):
@@ -418,9 +419,9 @@ def test_s_coordinate_uses_the_function_variable(tmp_path):
 
 def test_s_coordinate_terms_from_formula_terms(tmp_path):
     ds = _native(csu=False).rename(theta="my_a", hc="my_hc")
-    ds["level"].attrs["formula_terms"] = (
-        "s: level eta: XE depth: H0 a: my_a b: b depth_c: my_hc"
-    )
+    ds["level"].attrs[
+        "formula_terms"
+    ] = "s: level eta: XE depth: H0 a: my_a b: b depth_c: my_hc"
     model = _load_native(tmp_path, ds)
     dyn = model["dynamic_depth"].isel(time=0).transpose("depth", "lat", "lon")
     np.testing.assert_allclose(dyn.values, _expected_native(), atol=1e-9)
