@@ -42,6 +42,7 @@ import dask.array as da
 import numpy as np
 import pandas as pd
 import xarray as xr
+from dask import delayed
 
 from pangeo_fish.dggs import resolve_ellipsoid
 from pangeo_fish.time_steps import (
@@ -628,18 +629,16 @@ def _per_cell(values, constants, name, dtype):
     return out
 
 
-def _cell_blocks(kernel, arrays, lead, cell_chunks):
-    """Run ``kernel`` once per cell chunk, whatever the number of windows.
+def _cell_blocks(kernel, arrays, lead, cell_chunks, **kwargs):
+    """Run ``kernel`` once per cell chunk for the given batch of windows.
 
     ``arrays`` are ``(array, dims)`` pairs: ``dims`` is ``"kc"`` (constituent, cell)
     or ``"c"`` (cell). ``kernel`` gets the blocks (constituents in one block) and
-    returns an array of shape ``(*lead, n_cells_of_block)``. All the windows of a
-    block are computed inside the kernel, so the Dask graph holds one task per cell
-    chunk (instead of about 70 to 170 per window and chunk). Without chunks
+    returns an array of shape ``(*lead, n_cells_of_block)``. Without chunks
     (``cell_chunks`` None) the kernel runs once on the whole arrays.
     """
     if cell_chunks is None:
-        return kernel(*[np.asarray(a) for a, _ in arrays])
+        return kernel(*[np.asarray(a) for a, _ in arrays], **kwargs)
     args = []
     for a, dims in arrays:
         if isinstance(a, da.Array):
@@ -659,6 +658,7 @@ def _cell_blocks(kernel, arrays, lead, cell_chunks):
         concatenate=True,
         dtype=float,
         meta=np.empty((0,) * (len(lead) + 1), dtype=float),
+        **kwargs,
     )
 
 
@@ -687,8 +687,8 @@ def _tide_windows_array(data, starts, constants):
 def _split_steps(ds):
     """One chunk per step (the cell chunks are kept) for the lazy variables.
 
-    The likelihood is computed with all the steps in one block per cell chunk, which
-    keeps the graph small; the steps stay the unit of the results (and of the HMM),
+    The likelihood is computed with multiple steps per cell chunk to keep the graph
+    small; the steps stay the unit of the results (and of the HMM),
     and splitting costs one slicing task per output, step and cell chunk, at the end.
     """
     return ds.assign(
@@ -718,26 +718,101 @@ def _still_kernel(real, imag, *wc, plan):
     return out
 
 
-def _pedersen_kernel(real, imag, wc, allowed, bathy_sd, *, plan):
-    """Log-likelihood of all windows (and bathymetry-only steps) on one block."""
-    out = np.full((plan["n_win"], real.shape[1]), np.nan)
-    seen = set()
-    for w, i0, i1, values, chol, temper in plan["windows"]:
+def _pedersen_kernel(real, imag, wc, allowed, bathy_sd, *, plan, windows):
+    """Log-likelihood of a batch of windows on one block of cells."""
+    out = np.full((plan["stop"] - plan["start"], real.shape[1]), np.nan)
+    for w, i0, i1, values, chol, temper in windows:
         eta = plan["fcos"][i0:i1] @ real + plan["fsin"][i0:i1] @ imag
         resid = np.where(allowed, values[:, None] - (eta + wc), 0.0)
         ll = np.where(allowed, _log_gaussian_columns(resid.T, chol), np.nan)
-        if temper is not None:
-            ll = ll * temper
-        out[w] = out[w] + ll if w in seen else ll
-        seen.add(w)
+        out[w - plan["start"]] = ll * temper
     for w, d_max, fcos, fsin in plan["bathymetry"]:
         eta = fcos @ real + fsin @ imag
-        out[w] = np.where(
+        out[w - plan["start"]] = np.where(
             allowed,
             _bathymetry_only_loglik(d_max, eta, wc, bathy_sd, plan["z_off_bottom"]),
             np.nan,
         )
     return out
+
+
+# Leave room for the covariance work arrays, and always allow at least one factor.
+_PEDERSEN_FACTOR_BATCH_BYTES = 64 * 1024**2
+
+
+def _pedersen_window_batches(windows, n_win):
+    """Assign consecutive output steps to batches by the size of their factors."""
+    starts, batches = [0], [[]]
+    batch_bytes = 0
+    for window in windows:
+        factor_bytes = np.dtype(float).itemsize * window[4].size ** 2
+        if batch_bytes and batch_bytes + factor_bytes > _PEDERSEN_FACTOR_BATCH_BYTES:
+            starts.append(window[0])
+            batches.append([])
+            batch_bytes = 0
+        batches[-1].append(window)
+        batch_bytes += factor_bytes
+    return np.array([*starts, n_win]), batches
+
+
+def _factor_pedersen_windows(windows, basis_start, covariance):
+    """Factor each window once for all cell chunks in its batch."""
+    return [
+        (
+            w,
+            i0 - basis_start,
+            i1 - basis_start,
+            values,
+            _pedersen_cholesky(hours, epsilon=epsilon, **covariance),
+            temper,
+        )
+        for w, i0, i1, values, hours, epsilon, temper in windows
+    ]
+
+
+def _pedersen_blocks(arrays, cell_chunks, plan, covariance):
+    """Evaluate one batch at a time eagerly, or share its factors through Dask."""
+    edges, batches = _pedersen_window_batches(plan["windows"], plan["n_win"])
+    bathymetry = [[] for _ in batches]
+    for item in plan["bathymetry"]:
+        batch_index = np.searchsorted(edges, item[0], side="right") - 1
+        bathymetry[batch_index].append(item)
+
+    if cell_chunks is None:
+        result = np.empty((plan["n_win"], arrays[0][0].shape[-1]), dtype=float)
+        factor = _factor_pedersen_windows
+    else:
+        result = []
+        factor = delayed(_factor_pedersen_windows)
+    for start, stop, batch, bathy in zip(edges, edges[1:], batches, bathymetry):
+        batch_plan = {
+            "start": start,
+            "stop": stop,
+            "bathymetry": bathy,
+            "z_off_bottom": plan["z_off_bottom"],
+        }
+        if batch:
+            i0 = min(item[1] for item in batch)
+            i1 = max(item[2] for item in batch)
+            batch_plan["fcos"] = plan["fcos"][i0:i1]
+            batch_plan["fsin"] = plan["fsin"][i0:i1]
+            windows = factor(batch, i0, covariance)
+        else:
+            windows = []
+        values = _cell_blocks(
+            _pedersen_kernel,
+            arrays,
+            (stop - start,),
+            cell_chunks,
+            plan=batch_plan,
+            windows=windows,
+        )
+        del windows
+        if cell_chunks is None:
+            result[start:stop] = values
+        else:
+            result.append(values)
+    return result if cell_chunks is None else da.concatenate(result, axis=0)
 
 
 def _normalize_tide_windows(loglik, allowed, used):
@@ -1471,8 +1546,9 @@ def pedersen_tide_likelihood(
         Pressure depth of the tag (m, positive down), indexed by UTC time.
     constants : xarray.Dataset
         Harmonic constants on the HMM cells. With Dask-backed constants, likelihood
-        fields are lazy by output window and cell chunk. Each covariance factor is shared by the
-        spatial chunks of its window.
+        fields are lazy by output window and cell chunk. The windows are evaluated in
+        batches sized by the memory needed for the covariance factors. Each factor
+        is computed on demand and shared by the spatial chunks of its batch.
     water_column : array-like or xarray.DataArray
         Mean water depth ``D_c`` (m, positive), same conventions as in
         :func:`still_tag_tide_likelihood` (aligned on ``cell_ids`` when a DataArray;
@@ -1740,26 +1816,25 @@ def pedersen_tide_likelihood(
             fcos = basis_all["fcos"].values[lo_i:hi_i]
             fsin = basis_all["fsin"].values[lo_i:hi_i]
         plan["fcos"], plan["fsin"] = fcos, fsin
+    covariance = dict(
+        white_noise_sd=white_noise_sd,
+        ar_decay_hours=ar_decay_hours,
+        ar_level=ar_level,
+        tidal_roughness_sd=tidal_roughness_sd,
+        depth_offset_sd=depth_offset_sd,
+    )
     for w, i0, i1, row, used in selected:
         hours = _seconds_since(used.index, used.index[0]) / 3600.0
         eps_w = epsilon if not np.isfinite(row.rmse) else float(row.rmse)
-        chol = _pedersen_cholesky(
-            hours,
-            white_noise_sd=white_noise_sd,
-            epsilon=eps_w,
-            ar_decay_hours=ar_decay_hours,
-            ar_level=ar_level,
-            tidal_roughness_sd=tidal_roughness_sd,
-            depth_offset_sd=depth_offset_sd,
-        )
         plan["windows"].append(
             (
                 w,
                 i0 - lo_i,
                 i1 - lo_i,
                 used.values,
-                chol,
-                float(temper[w]) if per_step else None,
+                hours,
+                eps_w,
+                float(temper[w]) if per_step else 1.0,
             )
         )
         n_windows[w] += 1
@@ -1774,12 +1849,12 @@ def pedersen_tide_likelihood(
 
     blocks = _constants_blocks(constants)
     loglik = _tide_windows_array(
-        _cell_blocks(
-            partial(_pedersen_kernel, plan=plan),
+        _pedersen_blocks(
             [(blocks[0], "kc"), (blocks[1], "kc")]
             + [(a, "c") for a in (wc, allowed_np, bathy_sd)],
-            (n_win,),
             _cell_chunks_of(constants),
+            plan,
+            covariance,
         ),
         starts,
         constants,

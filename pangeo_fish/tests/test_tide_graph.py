@@ -103,3 +103,44 @@ def test_pedersen_dask_equals_memory_with_a_small_graph(setup, freq):
     assert _tasks_per_block(lazy, 3) < 20
     assert lazy["n_windows"].sum() > 20
     _same(lazy.compute(), th.pedersen_tide_likelihood(depth, const, wc, **kw))
+
+
+def test_pedersen_factors_are_lazy_shared_and_culled_by_time_batch(setup, monkeypatch):
+    const, depth, wc = setup
+    found = pd.Series(
+        True, index=pd.date_range("2023-08-01 13:00", periods=60, freq="1h")
+    )
+    kw = dict(
+        tide_found=found,
+        time_step="1h",
+        window="25h",
+        tide_found_at="step",
+        non_tidal="bathymetry",
+    )
+    expected = th.pedersen_tide_likelihood(depth, const, wc, **kw)
+    factors = []
+    cholesky = th._pedersen_cholesky
+
+    def record(hours, **kwargs):
+        factors.append(len(hours))
+        return cholesky(hours, **kwargs)
+
+    monkeypatch.setattr(th, "_pedersen_cholesky", record)
+    # Windows have 25 samples. Lower the budget so only two factors fit per batch.
+    monkeypatch.setattr(
+        th, "_PEDERSEN_FACTOR_BATCH_BYTES", 2 * 25**2 * 8, raising=False
+    )
+    lazy = th.pedersen_tide_likelihood(depth, const.chunk({"cells": CHUNK}), wc, **kw)
+    assert factors == []
+
+    step = np.flatnonzero(expected["n_windows"].values)[0]
+    actual = lazy.isel(time=[step]).compute(scheduler="synchronous")
+    _same(actual, expected.isel(time=[step]))
+    assert factors == [25, 25]
+
+    factors.clear()
+    _same(lazy.compute(scheduler="synchronous"), expected)
+    assert len(factors) == expected["n_windows"].sum().item()
+
+    eager = th.pedersen_tide_likelihood(depth, const, wc, **kw)
+    _same(eager, expected)

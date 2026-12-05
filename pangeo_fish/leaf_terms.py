@@ -475,8 +475,9 @@ def tide_term(
     exactly).
 
     Computation uses one task per Dask chunk of ``cell_chunk`` cells (4096 by
-    default) for all the observation windows; the result has one chunk per step in
-    time. Detection and normalisation reduce over the full cell axis. At the steps
+    default) for all the observation windows in a batch. Pedersen batches the
+    windows by covariance factor size. The result has one chunk per step in time.
+    Detection and normalisation reduce over the full cell axis. At the steps
     with evidence, allowed water leaves without usable tide data (no constants or
     no depth) get the water-area-weighted mean likelihood of the evaluated water
     leaves of that step (weight = leaf area times wet fraction), before
