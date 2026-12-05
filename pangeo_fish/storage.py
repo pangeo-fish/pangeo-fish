@@ -744,6 +744,15 @@ def rechunk_time_series(store, group=None, storage_options=None, *, recursive=Tr
                 dims = tuple(arr.metadata.dimension_names or ())
                 rewrite(node, original, arr, tmp[...], dims, tmp.chunks, name)
                 done.append(f"{prefix}{original}")
+            elif tmp.attrs.get(_RECHUNK_VERIFIED):
+                # verified copy, original gone (interrupted while replacing it):
+                # keep the copy, it holds the only data
+                warnings.warn(
+                    f"{prefix}{original} is missing; its verified rechunked copy is"
+                    f" kept as {prefix}{name}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             else:  # the copy was not verified: the original is intact
                 del node[name]
         for name, arr in list(node.arrays()):

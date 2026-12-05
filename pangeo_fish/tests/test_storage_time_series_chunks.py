@@ -377,6 +377,28 @@ def test_rechunk_drops_an_unverified_copy(tmp_path):
     assert "a" + storage._RECHUNK_TMP not in node
 
 
+def test_rechunk_keeps_a_verified_copy_whose_original_is_gone(tmp_path):
+    path = tmp_path / "c.zarr"
+    _consolidated_tree(path, [""])
+    node = zarr.open_group(str(path), mode="r+", use_consolidated=False)
+    good = node["a"][...]
+    tmp = node.create_array(
+        "a" + storage._RECHUNK_TMP,
+        shape=good.shape,
+        chunks=(N_TIME,),
+        dtype=good.dtype,
+        fill_value=node["a"].fill_value,
+        dimension_names=("time",),
+        attributes={storage._RECHUNK_MARK: "a", storage._RECHUNK_VERIFIED: True},
+    )
+    tmp[...] = good
+    del node["a"]  # interrupted while the original was being replaced
+    with pytest.warns(RuntimeWarning, match="verified rechunked copy is kept"):
+        storage.rechunk_time_series(path)
+    node = zarr.open_group(str(path), mode="r", use_consolidated=False)
+    np.testing.assert_array_equal(node["a" + storage._RECHUNK_TMP][...], good)
+
+
 def test_rechunk_never_touches_a_variable_named_like_a_copy(tmp_path):
     path = tmp_path / "e.zarr"
     t = pd.date_range("2020", periods=N_TIME, freq="h")
