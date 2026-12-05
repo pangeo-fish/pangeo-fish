@@ -8,7 +8,14 @@ class Accessor:
     def __init__(self, xarray_obj):
         self._obj = xarray_obj
 
-    def plot(self, var="pdf", refinement_level=None, alpha=0.8, ellipsoid=None):
+    def plot(
+        self,
+        var="pdf",
+        refinement_level=None,
+        alpha=0.8,
+        ellipsoid=None,
+        cmap="viridis",
+    ):
         """Return a interactive representation of healpix data contained on a xarray.
 
         Parameters
@@ -18,12 +25,17 @@ class Accessor:
         refinement_level : int, optional
             the level of resolution of healpix. Defaults to the ``level`` stored
             in the DGGS attributes of ``cell_ids``.
-        alpha : bool
+        alpha : float
             determine the transparence of the representation 0 is totally transparent, 1 is the max. Allows to see the chart
         ellipsoid : str, optional
             The model for the healpix representation : "sphere" or "WGS84".
             Defaults to the ``ellipsoid`` stored in the DGGS attributes of
             ``cell_ids`` (``"WGS84"`` if absent).
+        cmap : str or matplotlib.colors.Colormap, default: "viridis"
+            The colormap used to colour the cells, passed to ``explore``. For sparse
+            data (e.g. acoustic detections) a colormap whose lowest value is white,
+            such as ``"Reds"``, makes the empty cells disappear.
+
         Returns
         -------
         an interactive map
@@ -52,4 +64,4 @@ class Accessor:
                 }
             )
         )
-        return for_explore(decoded).dggs.explore(alpha=alpha, cmap="viridis")
+        return for_explore(decoded).dggs.explore(alpha=alpha, cmap=cmap)
