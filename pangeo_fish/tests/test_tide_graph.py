@@ -33,7 +33,9 @@ def synthetic_astronomy(monkeypatch):
 def setup(synthetic_astronomy):
     rng = np.random.default_rng(4)
     cells = th.make_cell_ids(np.arange(N_CELLS) + 500, 12, "WGS84")
-    values = rng.uniform(0.05, 2.0, (4, N_CELLS)) * np.exp(1j * rng.uniform(0, 6.28, (4, N_CELLS)))
+    values = rng.uniform(0.05, 2.0, (4, N_CELLS)) * np.exp(
+        1j * rng.uniform(0, 6.28, (4, N_CELLS))
+    )
     values[:, [3, 40]] = np.nan  # cells without constants
     const = th.harmonic_constants_dataset(values, list(OMEGA), cells)
     index = pd.date_range("2023-08-01 00:30", periods=96, freq="1h")
@@ -47,7 +49,9 @@ def _same(a, b):
     assert set(a.variables) == set(b.variables)
     for name in a.data_vars:
         if a[name].dtype.kind == "f":
-            np.testing.assert_allclose(a[name].values, b[name].values, rtol=1e-12, atol=1e-300)
+            np.testing.assert_allclose(
+                a[name].values, b[name].values, rtol=1e-12, atol=1e-300
+            )
         else:
             np.testing.assert_array_equal(a[name].values, b[name].values)
 
@@ -81,7 +85,9 @@ def test_still_dask_equals_memory_with_a_small_graph(setup):
 @pytest.mark.parametrize("freq", ["1h", None])
 def test_pedersen_dask_equals_memory_with_a_small_graph(setup, freq):
     const, depth, wc = setup
-    found = pd.Series(True, index=pd.date_range("2023-08-01 13:00", periods=60, freq="1h"))
+    found = pd.Series(
+        True, index=pd.date_range("2023-08-01 13:00", periods=60, freq="1h")
+    )
     kw = dict(
         tide_found=found,
         time_step="1h",
