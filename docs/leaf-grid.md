@@ -86,7 +86,7 @@ grid = build_leaf_set(
 )
 ```
 
-- **Cells.** The cells of `force_level` that touch the polygons come from `healpix_geo.nested.polygon_coverage` (WGS84), with the same code as `study_area` (the cells wholly inside a hole are taken out, so a hole is not forced). The refinement itself is `healpix_analyse` (the `force` of `optimal_leaves`), and the 2:1 balance is applied after it, so leaves next to the forced ones are at most one level coarser.
+- **Cells.** The cells of `force_level` that touch the polygons come from `healpix_geo.nested.polygon_coverage` (WGS84), with the same code as `study_area` (the cells wholly inside a hole are taken out, so a hole is not forced). Only cells within the selected start region are forced. The refinement itself is `healpix_analyse` (the `force` of `optimal_leaves`), and the 2:1 balance is applied after it, so leaves next to the forced ones are at most one level coarser.
 - **Not with `force=`.** Give `force=` or `force_polygons=`, not both. `force_level` must lie between `min_level` and `max_level`.
 - **Record.** The attribute `leaf_grid` holds `force_polygons`: the WKT, the level and the number of forced cells.
 

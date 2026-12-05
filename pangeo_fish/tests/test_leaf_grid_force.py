@@ -160,6 +160,49 @@ def test_balance_holds_and_polygons_may_be_a_geojson_or_several(
     )
 
 
+def test_force_polygon_is_clipped_to_start_cells_before_expansion():
+    """Only materialize fine forcing cells under the chosen start cell."""
+    start = healpix_geo.nested.lonlat_to_healpix(
+        np.array([3.2]), np.array([51.25]), MIN_LEVEL, ellipsoid="WGS84"
+    )
+    grid = build_leaf_set(
+        region_cells=start,
+        min_level=MIN_LEVEL,
+        max_level=FORCE_LEVEL,
+        polygons=OUTER,
+        force_polygons=OUTER,
+        force_level=FORCE_LEVEL,
+    )
+    forced_count = 4 ** (FORCE_LEVEL - MIN_LEVEL)
+    assert grid.sizes["cells"] == forced_count
+    record = json.loads(grid.attrs[LEAF_GRID_ATTR])["force_polygons"]
+    assert record["n_cells"] == forced_count
+
+
+def test_study_area_list_preserves_depth_in_both_longitude_conventions():
+    lons, lats = np.array([-0.8, -0.2]), np.array([51.25, 51.25])
+    cells = healpix_geo.nested.lonlat_to_healpix(
+        lons, lats, DEPTH_LEVEL, ellipsoid="WGS84"
+    )
+    depth = xr.DataArray(
+        [25.0, 40.0],
+        dims="cells",
+        coords={"cell_ids": ("cells", cells, {"level": DEPTH_LEVEL})},
+    )
+    grid = build_leaf_set(
+        study_area=[
+            shapely.box(-0.82, 51.23, -0.78, 51.27),
+            shapely.box(359.78, 51.23, 359.82, 51.27),
+        ],
+        min_level=DEPTH_LEVEL,
+        max_level=DEPTH_LEVEL,
+        depth=depth,
+        penalty=1e12,
+        drop_land=True,
+    )
+    np.testing.assert_array_equal(np.sort(grid["depth_mean"].values), [25.0, 40.0])
+
+
 def test_the_forcing_is_recorded(forced, plain):
     params = json.loads(forced.attrs[LEAF_GRID_ATTR])
     record = params["force_polygons"]

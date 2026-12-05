@@ -139,8 +139,6 @@ class _Area:
         self.geometry = _read_geometry(study_area)
         self.cover_level = int(cover_level)
         self.ellipsoid = ellipsoid
-        # a polygon east of 180 is given in [0, 360), any other in [-180, 180]
-        self.east_of_180 = self.geometry.bounds[2] > 180.0
         polygons = (
             [self.geometry]
             if self.geometry.geom_type == "Polygon"
@@ -168,9 +166,20 @@ class _Area:
         self.lo, self.hi = _merge(np.concatenate(lows), np.concatenate(highs))
         self.wkt = shapely.to_wkt(self.geometry)
 
-    def start_cells(self, level):
+    def start_cells(self, level, *, within=None):
+        """Expand the cover, optionally within NESTED cells at a coarser level."""
+        lo, hi = self.lo, self.hi
+        if within is not None and lo.size:
+            ids, region_level = within
+            region_shift = 2 * (self.cover_level - region_level)
+            ids = ids.astype("int64")
+            region_lo, region_hi = ids << region_shift, (ids + 1) << region_shift
+            edges = np.unique(np.concatenate([lo, hi, region_lo, region_hi]))
+            start, stop = edges[:-1], edges[1:]
+            keep = _inside(lo, hi, start) & _inside(region_lo, region_hi, start)
+            lo, hi = _merge(start[keep], stop[keep])
         shift = 2 * (self.cover_level - level)
-        first, last = self.lo >> shift, (self.hi - 1) >> shift
+        first, last = lo >> shift, (hi - 1) >> shift
         count = last - first + 1
         run = np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)
         return np.unique(np.repeat(first, count) + run).astype("uint64")
@@ -188,18 +197,22 @@ class _Area:
     def inside_points(self, lon, lat):
         """Points on or inside the polygon (planar, in lon/lat degrees).
 
-        ``healpix_geo`` and rasters may give the longitude in [0, 360) where the
-        polygon uses [-180, 180]: the points are put in the polygon's convention.
+        A geometry can contain polygons using different longitude conventions.
+        Test the point in both conventions when the coordinates span both.
         """
         import shapely
 
         lon = np.asarray(lon, dtype="float64")
-        if self.east_of_180:
-            lon = np.mod(lon, 360.0)
-        else:
-            lon = np.mod(lon + 180.0, 360.0) - 180.0
+        west, _, east, _ = self.geometry.bounds
         shapely.prepare(self.geometry)
-        return shapely.intersects_xy(self.geometry, lon, lat)
+        if east <= 180.0:
+            signed_lon = np.mod(lon + 180.0, 360.0) - 180.0
+            return shapely.intersects_xy(self.geometry, signed_lon, lat)
+        inside = shapely.intersects_xy(self.geometry, np.mod(lon, 360.0), lat)
+        if west < 0.0:
+            signed_lon = np.mod(lon + 180.0, 360.0) - 180.0
+            inside |= shapely.intersects_xy(self.geometry, signed_lon, lat)
+        return inside
 
 
 def _overlap(levels, ids, level, cells):
@@ -529,9 +542,10 @@ def build_leaf_set(
         cells wholly inside a hole are not forced), read as ``study_area``. With
         ``force_level``: every leaf that touches them is at least ``force_level``
         fine (for example river polygons that the depth cannot see). The cells come
-        from ``healpix_geo`` ``polygon_coverage`` at ``force_level`` (WGS84), the
-        refinement from ``healpix_analyse``; 2:1 balance holds afterwards. Cannot be
-        combined with ``force=``. Recorded in the ``leaf_grid`` attribute.
+        from ``healpix_geo`` ``polygon_coverage`` at ``force_level`` (WGS84), clipped
+        to the start cells. Refinement is from ``healpix_analyse`` and 2:1 balance
+        holds afterwards. Cannot be combined with ``force=``. Recorded in the
+        ``leaf_grid`` attribute.
     force_level : int, optional
         Level for ``force_polygons``, between ``min_level`` and ``max_level``.
     coast_level : int, optional
@@ -658,7 +672,7 @@ def build_leaf_set(
     if force_polygons is not None:
         forced = _Area(force_polygons, int(force_level), ellipsoid)
         force = (
-            forced.start_cells(int(force_level)).astype("int64"),
+            forced.start_cells(int(force_level), within=(start, min_level)),
             int(force_level),
             int(force_level),
         )
