@@ -38,6 +38,7 @@ _likelihood_gu_signatures = [
     _likelihood_gu_signatures,
     "(z),(z),(o),(o),(o)->()",
     nopython=True,
+    cache=True,
 )
 def likelihood_fast_gu(
     model_temp, model_depth, tag_temp, tag_depth, var_at_depth, result
@@ -86,7 +87,7 @@ _diff_z_signatures = [
 ]
 
 
-@numba.njit(cache=False)
+@numba.njit(cache=True)
 def _record_differences(model_temp, model_depth, tag_temp, tag_depth):
     """Tag minus nearest model level, per record (NaN: no record or no level)."""
     diff_temp = np.full_like(tag_depth, fill_value=np.nan)
@@ -109,14 +110,18 @@ def _record_differences(model_temp, model_depth, tag_temp, tag_depth):
     return diff_temp
 
 
-@numba.guvectorize(_diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True)
+@numba.guvectorize(
+    _diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True, cache=True
+)
 def _diff_z(model_temp, model_depth, tag_temp, tag_depth, result):
     diff_temp = _record_differences(model_temp, model_depth, tag_temp, tag_depth)
     valid = diff_temp[~np.isnan(diff_temp)]
     result[0] = np.mean(valid) if valid.size else np.nan
 
 
-@numba.guvectorize(_diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True)
+@numba.guvectorize(
+    _diff_z_signatures, "(z),(z),(o),(o)->()", nopython=True, cache=True
+)
 def _diff_z_median(model_temp, model_depth, tag_temp, tag_depth, result):
     diff_temp = _record_differences(model_temp, model_depth, tag_temp, tag_depth)
     valid = diff_temp[~np.isnan(diff_temp)]

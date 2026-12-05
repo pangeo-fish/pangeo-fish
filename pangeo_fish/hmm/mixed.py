@@ -23,11 +23,13 @@ import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 
-import healpix_analyse
 import numpy as np
 
+from pangeo_fish._lazy import lazy_import
 from pangeo_fish.lengths import length_to_km
 from pangeo_fish.mixed import ELLIPSOIDS, LeafSet
+
+healpix_analyse = lazy_import("healpix_analyse")
 
 __all__ = ["MixedWaterKernels"]
 

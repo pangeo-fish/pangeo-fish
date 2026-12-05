@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from functools import partial
 
 import dask
-import healpix_analyse.healpix_interp as hpa_hpi
 import healpix_geo as hpg
 import healpy as hp
 import numba
@@ -210,6 +209,8 @@ def _get_interp_weights_geo(lon, lat, depth, ellipsoid):
     lon = np.asarray(lon)
     lat = np.asarray(lat)
     shape = lon.shape  # original shape - can be () for a scalar
+
+    import healpix_analyse.healpix_interp as hpa_hpi
 
     pix, weights = hpa_hpi.get_interp_weights(
         lon.ravel(), lat.ravel(), depth, ellipsoid=ellipsoid

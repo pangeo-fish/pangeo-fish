@@ -1,17 +1,21 @@
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import dask.array as da
 import numpy as np
 import scipy.ndimage
-import torch
 from xarray.namedarray._typing import _arrayfunction_or_api as _ArrayLike
 from xdggs.grid import DGGSInfo
 
 from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
 from pangeo_fish.hmm.legacy_radians import legacy_km_to_radians
 from pangeo_fish.lengths import length_to_km
+
+if TYPE_CHECKING:
+    import torch
 
 
 def _predictor_ellipsoid(ellipsoid, cell_ids, grid_info):
@@ -56,6 +60,18 @@ def gaussian_filter(X, sigma, **kwargs):
         return scipy.ndimage.gaussian_filter(X, sigma=sigma, **kwargs)
 
 
+def _float32():
+    import torch
+
+    return torch.float32
+
+
+def _float64():
+    import torch
+
+    return torch.float64
+
+
 def _layer_adjoint(layer, values):
     """Apply the transpose of a linear torch layer to ``values``.
 
@@ -63,6 +79,8 @@ def _layer_adjoint(layer, values):
     vector-Jacobian product of the layer, so it is exact for every linear layer
     (the layers used here have no bias and no normalisation).
     """
+    import torch
+
     values = np.asarray(values)
     with torch.inference_mode(False), torch.enable_grad():
         x = torch.zeros(
@@ -285,7 +303,6 @@ class GaussianMixedHealpixAnalyse(Predictor):
 
 
 @dataclass
-@dataclass
 class OldUpDownGaussian1DHealpix(Predictor):
     """Previous Down/Up predictor, kept for comparison.
 
@@ -306,7 +323,7 @@ class OldUpDownGaussian1DHealpix(Predictor):
     )
     ellipsoid: str = None
     device: str = "cpu"
-    dtype: any = torch.float32
+    dtype: any = field(default_factory=_float32)
 
     def __post_init__(self):
         self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
@@ -498,8 +515,6 @@ class OldUpDownGaussian1DHealpix(Predictor):
         }
 
 
-from healpix_analyse import LargeConv
-
 
 @dataclass
 class UpDownGaussian1DHealpix(Predictor):
@@ -531,7 +546,7 @@ class UpDownGaussian1DHealpix(Predictor):
     max_compact_kernel_sz_cap: int = 15  # upper bound for the cap search
     ellipsoid: str | None = None
     device: str = "cpu"
-    dtype: torch.dtype = torch.float32
+    dtype: torch.dtype = field(default_factory=_float32)
 
     # Single place for the radians -> pixels conversion.
     # To be validated against the step actually used by HealPixConv.
@@ -540,6 +555,7 @@ class UpDownGaussian1DHealpix(Predictor):
         return x_rad * nside / np.sqrt(np.pi / 3)
 
     def _build_layer(self, max_k):
+        from healpix_analyse import LargeConv
 
         return LargeConv(
             level=self.grid_info.level,
@@ -778,7 +794,7 @@ class FFTGaussian1DHealpix(Predictor):
     ellipsoid: str | None = None
     max_patch_radius_deg: float = 10.0
     device: str = "cpu"
-    dtype: torch.dtype = torch.float64
+    dtype: torch.dtype = field(default_factory=_float64)
     # "conservative" (default: a normalised kernel keeps the sum over the
     # cells) or "average"; passed to HealPixFFTConv.
     projection: str = "conservative"
@@ -797,6 +813,8 @@ class FFTGaussian1DHealpix(Predictor):
 
         level = self.grid_info.level
         nside = 2**level
+        import torch
+
         np_dtype = np.float64 if self.dtype == torch.float64 else np.float32
         self.ellipsoid = _predictor_ellipsoid(
             self.ellipsoid, self.cell_ids, self.grid_info
@@ -921,6 +939,8 @@ class FFTGaussian1DHealpix(Predictor):
     #     return filtered
     def predict(self, X, mask=None):
         bcp, original_info = self._ensure_bcp(X)
+        import torch
+
         with torch.no_grad():
             out = self.layer(bcp)  # pas de cast float32
         out_np = out if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
@@ -973,7 +993,7 @@ class LargeGaussianHealpixAnalyse(Predictor):
     max_levels: int | None = None
     patch_depth: int = 8
     device: str = "cpu"
-    dtype: torch.dtype = torch.float32
+    dtype: torch.dtype = field(default_factory=_float32)
 
     def __post_init__(self):
         self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
@@ -1019,6 +1039,8 @@ class LargeGaussianHealpixAnalyse(Predictor):
         if hasattr(X, "compute"):
             X = X.compute()
         X = np.asarray(X)
+        import torch
+
         with torch.no_grad():
             out = self.layer(X.reshape(1, 1, -1))
         out = out if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
