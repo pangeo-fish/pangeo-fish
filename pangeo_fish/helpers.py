@@ -776,6 +776,13 @@ _COPERNICUS_SPLIT_PRODUCTS = {
         "cmems_mod_ibi_phy_anfc_0.027deg-3D_static",
         "bathy",
     ),
+    # North-West European Shelf reanalysis (7 km), daily mean 3D
+    # (NWSHELF_MULTIYEAR_PHY_004_009; static ``bathy`` part: deptho, mask)
+    "cmems_mod_nws_phy-t_my_7km-3D_P1D-m": (
+        "cmems_mod_nws_phy-ssh_my_7km-2D_P1D-m",
+        "cmems_mod_nws_phy_my_7km-3D_static",
+        "bathy",
+    ),
     # North-West European Shelf analysis/forecast, hourly 3D
     "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i": (
         "cmems_mod_nws_phy-ssh_anfc_1.5km-2D_PT1H-i",
@@ -807,7 +814,8 @@ def _vertical_coordinate(dataset_id: str) -> str:
       "geopotential levels"), so a level never lies above the surface.
     - ``"nws"``: North-West Shelf. The first level (``depth = 0``) is the
       model's surface layer; the deeper levels are interpolated to fixed
-      depths below mean sea level (NWS PUM 3.0).
+      depths below mean sea level (NWS analysis/forecast PUM 3.0 and
+      reanalysis PUM 1.4, section II.4).
     - ``"geopotential"``: all other products (fixed depths below mean sea level).
     """
     if "_ibi_" in dataset_id:
@@ -1105,9 +1113,9 @@ def _open_copernicus_model(
     copernicus_model_name : str
         Copernicus Marine ``dataset_id`` for the physics product (e.g.
         ``"cmems_mod_glo_phy_my_0.083deg_P1D-m"``). The matching static
-        product is opened to retrieve ``deptho`` and ``mask``. The IBI daily
-        reanalysis, the hourly (``PT1H``) 3D IBI and North-West European
-        Shelf analysis/forecast products and the global analysis/forecast
+        product is opened to retrieve ``deptho`` and ``mask``. The IBI and
+        North-West European Shelf daily reanalysis and hourly (``PT1H``) 3D
+        analysis/forecast products, and the global analysis/forecast
         daily (``P1D-m``) and 6-hourly (``PT6H-i``) temperature products
         resolve separate temperature/SSH IDs and static ``bathy`` fields
         internally; callers still provide just the temperature ID. Sub-daily

@@ -22,12 +22,13 @@ The run records `hmm_time_step` (ISO 8601 duration, or `"irregular"`), `time_lab
 
 ## Conventions of the Copernicus Marine products
 
-The suffix of a dataset id (`P1D-m`) gives the averaging period and type, not where the label sits in it. The product manuals (GLORYS12 and IBI reanalysis PUMs) describe midnight-to-midnight daily means centred at noon: a service can serve them labelled 00:00 or 12:00. So `auto` only knows the datasets whose served labels were **checked against the actual coordinates**, and uses an entry only when the axis it is given has the checked step and phase (daily means at 00:00; a noon axis of the same id raises and asks for `time_label` or `time_bnds`) (`copernicusmarine.open_dataset`, 2026-12-04; the datasets carry no `time_bnds` and no time `cell_methods`):
+The suffix of a dataset id (`P1D-m`) gives the averaging period and type, not where the label sits in it. The product manuals (GLORYS12, IBI and North-West Shelf reanalysis PUMs) describe midnight-to-midnight daily means centred at noon: a service can serve them labelled 00:00 or 12:00. So `auto` only knows the datasets whose served labels were **checked against the actual coordinates**, and uses an entry only when the axis it is given has the checked step and phase (daily means at 00:00; a noon axis of the same id raises and asks for `time_label` or `time_bnds`) (`copernicusmarine.open_dataset`, 2026-12-04–05; the datasets carry no `time_bnds` and no time `cell_methods`):
 
 | Dataset id                                      | `time_label` | Checked                                                       |
 | ----------------------------------------------- | ------------ | ------------------------------------------------------------- |
 | `cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m`      | `start`      | daily mean served at 00:00                                    |
 | `cmems_mod_glo_phy_my_0.083deg_P1D-m`           | `start`      | daily mean served at 00:00                                    |
+| `cmems_mod_nws_phy-t_my_7km-3D_P1D-m`           | `start`      | daily mean served at 00:00                                    |
 | `cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i`    | `center`     | hourly instants on the hour (window centred on the instant)   |
 | `cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i` | `center`     | 6-hourly instants on the hour (window centred on the instant) |
 

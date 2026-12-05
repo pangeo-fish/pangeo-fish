@@ -17,6 +17,9 @@ IBI_HOURLY_STATIC = "cmems_mod_ibi_phy_anfc_0.027deg-3D_static"
 NWS_HOURLY = "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i"
 NWS_HOURLY_SSH = "cmems_mod_nws_phy-ssh_anfc_1.5km-2D_PT1H-i"
 NWS_HOURLY_STATIC = "cmems_mod_nws_phy_anfc_1.5km_static"
+NWS_MY = "cmems_mod_nws_phy-t_my_7km-3D_P1D-m"
+NWS_MY_SSH = "cmems_mod_nws_phy-ssh_my_7km-2D_P1D-m"
+NWS_MY_STATIC = "cmems_mod_nws_phy_my_7km-3D_static"
 GLO_6H = "cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i"
 GLO_6H_SSH = "cmems_mod_glo_phy_anfc_0.083deg_PT1H-m"
 GLO_DAILY = "cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m"
@@ -77,6 +80,7 @@ def client(monkeypatch, fields):
         (GLOBAL, (GLOBAL, GLOBAL, "cmems_mod_glo_phy_my_0.083deg_static", None)),
         (IBI_HOURLY, (IBI_HOURLY, IBI_HOURLY_SSH, IBI_HOURLY_STATIC, "bathy")),
         (NWS_HOURLY, (NWS_HOURLY, NWS_HOURLY_SSH, NWS_HOURLY_STATIC, "bathy")),
+        (NWS_MY, (NWS_MY, NWS_MY_SSH, NWS_MY_STATIC, "bathy")),
         (GLO_6H, (GLO_6H, GLO_6H_SSH, GLO_STATIC, "bathy")),
         (GLO_DAILY, (GLO_DAILY, GLO_DAILY_SSH, GLO_STATIC, "bathy")),
         # Do not invent companions for other temperature products.
@@ -122,6 +126,45 @@ def test_ibi_requests_and_preparation(client, fields):
     assert "start_datetime" not in calls[2]
     assert "end_datetime" not in calls[2]
     assert actual["mask"].dims == ("depth", "lat", "lon")
+
+
+def test_nws_reanalysis_requests(client, fields):
+    """Daily NWS reanalysis: separate SSH and static datasets, daily bounds."""
+    mock, datasets = client
+    datasets[NWS_MY] = fields[["thetao"]]
+    datasets[NWS_MY_SSH] = fields[["zos"]]
+    datasets[NWS_MY_STATIC] = fields[["deptho", "mask"]]
+    actual = open_model(NWS_MY)
+    expected = helpers._set_dynamic_depth(
+        prepare_dataset(fields.rename(latitude="lat", longitude="lon")), "nws"
+    )
+    xr.testing.assert_identical(actual, expected)
+    calls = [c.kwargs for c in mock.call_args_list]
+    assert [(c["dataset_id"], c["variables"]) for c in calls] == [
+        (NWS_MY, ["thetao"]),
+        (NWS_MY_SSH, ["zos"]),
+        (NWS_MY_STATIC, ["deptho", "mask"]),
+    ]
+    assert calls[2]["dataset_part"] == "bathy"
+    for call in calls[:2]:
+        assert call["start_datetime"] == "2021-06-01"
+        assert call["end_datetime"] == "2021-06-03"
+
+
+def test_nws_reanalysis_keeps_the_day_of_an_afternoon_release(client, fields):
+    _, datasets = client
+    datasets[NWS_MY] = fields[["thetao"]]
+    datasets[NWS_MY_SSH] = fields[["zos"]]
+    datasets[NWS_MY_STATIC] = fields[["deptho", "mask"]]
+
+    model = helpers.load_model(
+        copernicus_model_name=NWS_MY,
+        time_slice=slice("2021-06-01T13:07", "2021-06-03T10:00"),
+        tag_log=None,
+        bbox=BBOX,
+    )
+
+    np.testing.assert_array_equal(model.time.values, fields.time.values)
 
 
 def test_legacy_combined_product(client, fields):
@@ -529,6 +572,7 @@ def _vertical_model():
         (IBI, "zstar"),
         (IBI_HOURLY, "zstar"),
         (NWS_HOURLY, "nws"),
+        (NWS_MY, "nws"),
         (GLOBAL, "geopotential"),
         ("cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i", "geopotential"),
     ],
