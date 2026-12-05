@@ -1893,6 +1893,12 @@ def _virtual_chunk_access(icechunk, storage, virtual_chunks=None):
     virtual_chunks = dict(virtual_chunks or {})
     if not virtual_chunks:
         return None, {}
+    installed = getattr(icechunk, "__version__", None) or version("icechunk")
+    if tuple(int(part) for part in re.findall(r"\d+", installed)[:2]) < (2, 4):
+        raise ImportError(
+            "``virtual_chunks`` needs icechunk >= 2.4 (named virtual chunk "
+            f"containers); icechunk {installed} is installed."
+        )
     stored = icechunk.Repository.fetch_config(storage)
     containers = (
         list((stored.virtual_chunk_containers or {}).values()) if stored else []
@@ -2103,6 +2109,9 @@ def load_model(
         them from disk on the machine that holds them. Containers that are not named
         are not authorized: reading their chunks fails. ``headers`` of
         ``remote_options`` are used for the repository only, not for the chunks.
+        Naming a container trusts the repository to read anything under that
+        prefix: name only the containers you need, and give the narrowest
+        directory or URL that holds the files, not ``"/"`` or a whole host.
     vertical_coordinate : {"geopotential", "zstar", "nws", "sigma"}, optional
         Only for ``.zarr`` stores and Icechunk repositories: how ``dynamic_depth``
         (depth of each level below the instantaneous surface) is derived. By default

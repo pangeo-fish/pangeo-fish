@@ -82,6 +82,12 @@ Without `virtual_chunks`, reading a virtual chunk fails with an Icechunk error t
 asks to authorize its container. `remote_options={"headers": {...}}` is sent with the
 requests for the repository only, not for the virtual chunks.
 
+Naming a container is a grant of trust: the repository may then make pangeo-fish read
+any file or URL under that prefix. Name only the containers you need, and give the
+narrowest directory or URL that holds the files (as above), never `"/"`, a home
+directory or a whole host such as `"https://"`. `virtual_chunks` needs Icechunk 2.4 or
+later; with an older Icechunk it raises an `ImportError`.
+
 ## Regular grids stored with 2-D latitude and longitude
 
 Some files store a regular lat/lon grid with 2-D coordinate variables `latitude(nj, ni)`
