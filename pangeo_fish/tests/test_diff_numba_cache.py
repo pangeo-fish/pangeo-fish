@@ -7,7 +7,7 @@ import numpy as np
 from pangeo_fish import diff
 
 SCRIPT = textwrap.dedent("""
-    import numba, numpy as np, sys
+    import numba, numpy as np, sys, warnings
 
     real_njit = numba.njit
 
@@ -29,7 +29,17 @@ SCRIPT = textwrap.dedent("""
 
     numba.njit = refuse
     numba.guvectorize = refuse_gu
-    from pangeo_fish import diff
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        from pangeo_fish import diff
+    bad = [
+        str(w.message)
+        for w in caught
+        if "cache" in str(w.message).lower()
+        or "locator" in str(w.message).lower()
+        or w.filename.endswith("pangeo_fish/diff.py")
+    ]
+    assert not bad, bad
 
     rng = np.random.default_rng(0)
     z = np.sort(rng.uniform(0, 100, 8))
@@ -42,10 +52,12 @@ SCRIPT = textwrap.dedent("""
 
 def test_import_without_numba_cache_locator(tmp_path):
     out = tmp_path / "out.npy"
-    subprocess.run(
-        [sys.executable, "-W", "error::DeprecationWarning", "-c", SCRIPT, str(out)],
-        check=True,
+    result = subprocess.run(
+        [sys.executable, "-c", SCRIPT, str(out)],
+        capture_output=True,
+        text=True,
     )
+    assert result.returncode == 0, result.stderr
     rng = np.random.default_rng(0)
     z = np.sort(rng.uniform(0, 100, 8))
     expected = diff._diff_z(
