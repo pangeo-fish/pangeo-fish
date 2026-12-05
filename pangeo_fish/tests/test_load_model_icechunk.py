@@ -292,8 +292,119 @@ def test_icechunk_s3_options():
         {"anon": True, "client_kwargs": {"endpoint_url": "https://s3.example.org"}},
     )
     assert isinstance(storage, icechunk.Storage)
-    with pytest.raises(ValueError, match="local path or an s3"):
+    with pytest.raises(ValueError, match="local path, an s3"):
         helpers._icechunk_storage("ftp://host/x")
+
+
+def test_icechunk_http_storage():
+    icechunk = pytest.importorskip("icechunk")
+    if not hasattr(icechunk, "http_storage"):
+        pytest.skip("icechunk without http_storage")
+    storage = helpers._icechunk_storage(
+        "https://data.example.org/models/x.icechunk/", {"headers": {"X-Test": "1"}}
+    )
+    assert isinstance(storage, icechunk.Storage)
+    with pytest.raises(ValueError, match="Only ``headers``"):
+        helpers._icechunk_storage("https://data.example.org/x.icechunk", {"anon": True})
+
+
+@pytest.fixture
+def virtual_repo(tmp_path):
+    """A repository whose TEMP chunk is a reference to a file (Icechunk >= 2.4).
+
+    The container ``data`` is recorded with an HTTPS prefix that does not resolve;
+    the chunk is read from the local copy through ``virtual_chunks``.
+    """
+    icechunk = pytest.importorskip("icechunk")
+    import asyncio
+
+    import zarr
+    from zarr.core.buffer import default_buffer_prototype
+
+    try:
+        container = icechunk.VirtualChunkContainer(
+            "https://data.invalid/models/", icechunk.http_store(), name="data"
+        )
+    except TypeError:
+        pytest.skip("icechunk without named virtual chunk containers")
+    config = icechunk.RepositoryConfig.default()
+    config.set_virtual_chunk_container(container)
+    path = str(tmp_path / "virtual.icechunk")
+    repo = icechunk.Repository.create(
+        icechunk.local_filesystem_storage(path), config=config
+    )
+    session = repo.writable_session("main")
+    _mars_like().to_zarr(session.store, mode="w", zarr_format=3, consolidated=False)
+    store = session.store
+
+    async def chunk_keys():
+        return [k async for k in store.list_prefix("TEMP") if "/c/" in k]
+
+    files = tmp_path / "files"
+    (files / "2021").mkdir(parents=True)
+    keys = asyncio.run(chunk_keys())
+    assert keys
+    for number, key in enumerate(keys):
+        raw = asyncio.run(store.get(key, prototype=default_buffer_prototype()))
+        raw = raw.to_bytes()
+        name = f"2021/temp_{number}.bin"
+        (files / name).write_bytes(b"head" + raw)  # offset 4
+        store.set_virtual_ref(
+            key,
+            f"vcc://data/{name}",
+            offset=4,
+            length=len(raw),
+            validate_container=False,
+        )
+    session.commit("TEMP as references to files")
+    assert zarr is not None
+    return path, files
+
+
+def test_load_model_icechunk_virtual_chunks(virtual_repo, repo_path):
+    icechunk = pytest.importorskip("icechunk")
+    path, files = virtual_repo
+    time = _mars_like().time
+    kwargs = dict(tag_log=_tag(time), time_slice=PERIOD, bbox=BBOX)
+    model = helpers.load_model(uri=path, virtual_chunks={"data": str(files)}, **kwargs)
+    expected = helpers.load_model(uri=repo_path[0], uri_format="icechunk", **kwargs)
+    xr.testing.assert_identical(model.TEMP.compute(), expected.TEMP.compute())
+    _check_sigma_model(model)
+
+    # the replacement is not written to the repository
+    storage = icechunk.local_filesystem_storage(path)
+    stored = icechunk.Repository.fetch_config(storage).virtual_chunk_containers
+    assert list(stored) == ["https://data.invalid/models/"]
+
+    # nothing is authorized unless named; None keeps the recorded HTTP(S) prefix
+    assert helpers._virtual_chunk_access(icechunk, storage) == (None, {})
+    config, auth = helpers._virtual_chunk_access(icechunk, storage, {"data": None})
+    assert config is None
+    assert list(auth) == ["https://data.invalid/models/"]
+    unauthorized = helpers.load_model(uri=path, **kwargs)
+    with pytest.raises(Exception, match="authorize"):
+        unauthorized.TEMP.compute()
+    config, auth = helpers._virtual_chunk_access(
+        icechunk, storage, {"data": "https://mirror.example.org/m"}
+    )
+    assert list(auth) == ["https://mirror.example.org/m/"]
+    assert list(config.virtual_chunk_containers) == ["https://mirror.example.org/m/"]
+
+    with pytest.raises(ValueError, match="named containers are \\['data'\\]"):
+        helpers.load_model(uri=path, virtual_chunks={"marc": str(files)}, **kwargs)
+    with pytest.raises(ValueError, match="None, a local directory or an http"):
+        helpers.load_model(uri=path, virtual_chunks={"data": "s3://b/p"}, **kwargs)
+
+
+def test_virtual_chunks_only_for_icechunk(tmp_path):
+    with pytest.raises(ValueError, match="only for Icechunk"):
+        helpers.load_model(
+            uri=str(tmp_path / "x.zarr"),
+            tag_log=_tag(_mars_like().time),
+            time_slice=PERIOD,
+            bbox=BBOX,
+            virtual_chunks={"data": str(tmp_path)},
+        )
 
 
 # --- native MARS3D layout: ocean_s_coordinate, nj/ni, 2-D separable lat/lon -------

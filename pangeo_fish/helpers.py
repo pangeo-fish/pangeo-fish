@@ -1812,11 +1812,14 @@ def _is_icechunk_repository(uri: str) -> bool:
 
 
 def _icechunk_storage(uri: str, storage_options=None):
-    """Icechunk storage for a local path or an ``s3://bucket/prefix`` URL.
+    """Icechunk storage for a local path, an ``s3://bucket/prefix`` URL or an
+    ``http(s)://`` URL (read-only).
 
     ``storage_options`` follows the other readers (s3fs names): ``anon``, ``key``,
     ``secret``, ``token``, ``endpoint_url`` and ``region_name`` (also inside
-    ``client_kwargs``). Without credentials, they come from the environment.
+    ``client_kwargs``). Without credentials, they come from the environment. For an
+    ``http(s)://`` URL, ``headers`` (a mapping) is sent with every request for the
+    repository (not for its virtual chunks).
     """
     import icechunk
 
@@ -1826,9 +1829,23 @@ def _icechunk_storage(uri: str, storage_options=None):
         path = uri[len("file://") :] if uri.startswith("file://") else uri
         return icechunk.local_filesystem_storage(path)
     scheme, _, rest = uri.partition("://")
+    if scheme in ("http", "https"):
+        if not hasattr(icechunk, "http_storage"):
+            raise ImportError(
+                "Opening an Icechunk repository over HTTP(S) needs a newer "
+                "``icechunk`` (with ``icechunk.http_storage``)."
+            )
+        unknown = set(options) - {"headers"}
+        if unknown or client_kwargs:
+            raise ValueError(
+                "Only ``headers`` can be given for an Icechunk repository opened "
+                f"over HTTP(S), got {sorted(unknown | set(client_kwargs))}."
+            )
+        return icechunk.http_storage(uri.rstrip("/"), headers=options.get("headers"))
     if scheme not in ("s3", "s3a"):
         raise ValueError(
-            f"Icechunk repositories can be opened from a local path or an s3:// URL, got {uri!r}."
+            "Icechunk repositories can be opened from a local path, an s3:// URL "
+            f"or an http(s):// URL, got {uri!r}."
         )
     bucket, _, prefix = rest.partition("/")
     endpoint = options.get("endpoint_url") or client_kwargs.get("endpoint_url")
@@ -1850,10 +1867,92 @@ def _icechunk_storage(uri: str, storage_options=None):
     )
 
 
+def _virtual_chunk_access(icechunk, storage, virtual_chunks=None):
+    """Config and authorizations to read the virtual chunks of a repository.
+
+    Nothing is authorized unless the caller names it: ``virtual_chunks`` maps the
+    name of a virtual chunk container recorded in the repository (Icechunk >= 2.4)
+    to
+
+    - ``None``: read it at its recorded prefix, which must be an ``http(s)://`` URL
+      (anonymous reads);
+    - a local directory or an ``http(s)://`` URL: read it there instead, for this
+      reading only (nothing is saved), e.g. from disk on the machine that holds the
+      files and over HTTPS elsewhere.
+
+    Containers that are not named stay unauthorized: reading their chunks fails
+    with the error of Icechunk.
+
+    Returns ``(config, authorizations)`` for :meth:`icechunk.Repository.open`;
+    ``config`` is ``None`` when no prefix is replaced.
+    """
+
+    def access(cls):
+        return cls() if isinstance(cls, type) else cls
+
+    virtual_chunks = dict(virtual_chunks or {})
+    if not virtual_chunks:
+        return None, {}
+    stored = icechunk.Repository.fetch_config(storage)
+    containers = (
+        list((stored.virtual_chunk_containers or {}).values()) if stored else []
+    )
+    by_name = {getattr(c, "name", None): c for c in containers}
+    by_name.pop(None, None)
+    unknown = set(virtual_chunks) - set(by_name)
+    if unknown:
+        raise ValueError(
+            f"No virtual chunk container named {sorted(unknown)} in the repository; "
+            f"its named containers are {sorted(by_name)} (named containers need "
+            "icechunk >= 2.4)."
+        )
+
+    auth = {}
+    config = None
+    for name, location in virtual_chunks.items():
+        if location is None:
+            prefix = by_name[name].url_prefix
+            if not prefix.startswith(("http://", "https://")):
+                raise ValueError(
+                    f"The container {name!r} is recorded with the prefix {prefix!r}; "
+                    "only http(s):// prefixes can be read as recorded. Give a local "
+                    "directory or an http(s):// URL for it instead."
+                )
+            auth[prefix] = access(icechunk.credentials.HttpAccess)
+            continue
+        location = os.fspath(location)
+        if location.startswith(("http://", "https://")):
+            prefix = location.rstrip("/") + "/"
+            store = icechunk.http_store()
+            auth[prefix] = access(icechunk.credentials.HttpAccess)
+        elif "://" not in location or location.startswith("file://"):
+            path = (
+                location[len("file://") :]
+                if location.startswith("file://")
+                else location
+            )
+            path = os.path.abspath(os.path.expanduser(path))
+            prefix = "file://" + path.rstrip("/") + "/"
+            store = icechunk.local_filesystem_store(path)
+            auth[prefix] = access(icechunk.credentials.LocalFileSystemAccess)
+        else:
+            raise ValueError(
+                "virtual_chunks values must be None, a local directory or an "
+                f"http(s):// URL, got {location!r} for {name!r}."
+            )
+        if config is None:
+            config = icechunk.RepositoryConfig.default()
+        config.set_virtual_chunk_container(
+            icechunk.VirtualChunkContainer(prefix, store, name=name)
+        )
+    return config, auth
+
+
 def _open_icechunk_model(
     uri: str,
     remote_options=None,
     *,
+    virtual_chunks=None,
     branch: str | None = None,
     tag: str | None = None,
     snapshot_id: str | None = None,
@@ -1867,9 +1966,12 @@ def _open_icechunk_model(
     Parameters
     ----------
     uri : str
-        Local path or ``s3://bucket/prefix`` URL of the repository.
+        Local path, ``s3://bucket/prefix`` URL or ``http(s)://`` URL of the
+        repository.
     remote_options : dict, optional
         Storage options for an object store (see :func:`_icechunk_storage`).
+    virtual_chunks : mapping of str to str or None, optional
+        See :func:`_virtual_chunk_access` and :func:`load_model`.
     branch, tag, snapshot_id : str, optional
         The version to read; at most one. Default: the branch ``"main"``.
     variable_names, variables
@@ -1890,7 +1992,11 @@ def _open_icechunk_model(
             "or ``conda install -c conda-forge icechunk``."
         ) from error
     extra = _check_extra_variables(variables, dropped=["land", *(variable_names or {})])
-    repo = icechunk.Repository.open(_icechunk_storage(uri, remote_options))
+    storage = _icechunk_storage(uri, remote_options)
+    config, auth = _virtual_chunk_access(icechunk, storage, virtual_chunks)
+    repo = icechunk.Repository.open(
+        storage, config=config, authorize_virtual_chunk_access=auth or None
+    )
     if tag is not None:
         session = repo.readonly_session(tag=tag)
     elif snapshot_id is not None:
@@ -1928,6 +2034,7 @@ def load_model(
     tag: str | None = None,
     snapshot_id: str | None = None,
     vertical_coordinate: str | None = None,
+    virtual_chunks: dict[str, str] | None = None,
 ) -> xr.Dataset:
     """Load and prepare a reference model.
 
@@ -1936,8 +2043,8 @@ def load_model(
     uri : str or os.PathLike, optional
         Path or URL to the data — an intake catalog (ending with ``.yaml``), a
         parquet array (ending with ``.parq``), a ``.zarr`` store or an Icechunk
-        repository (local path or ``s3://bucket/prefix``, with ``remote_options`` for
-        the endpoint and credentials). If ``None``, the model is fetched directly from
+        repository (local path, ``s3://bucket/prefix`` with ``remote_options`` for
+        the endpoint and credentials, or ``http(s)://`` URL, read-only). If ``None``, the model is fetched directly from
         the Copernicus Marine Service using ``copernicus_model_name``.
     tag_log : xarray.Dataset
         The DST data
@@ -1984,6 +2091,18 @@ def load_model(
     branch, tag, snapshot_id : str, optional
         Only for an Icechunk repository: the version to read (at most one; default:
         the branch ``"main"``). The repository is opened read-only.
+    virtual_chunks : mapping of str to str or None, optional
+        Only for an Icechunk repository whose chunks are references to other files
+        (virtual chunks, e.g. NetCDF files written by VirtualiZarr). Maps the name of
+        a virtual chunk container recorded in the repository (Icechunk >= 2.4,
+        locations ``vcc://<name>/...``) to ``None``, to read it at its recorded
+        ``http(s)://`` prefix (anonymous reads), or to a local directory or an
+        ``http(s)://`` URL that replaces its prefix for this reading only (nothing
+        is written to the repository). For example ``{"marc": None}`` reads the
+        files over HTTPS as recorded, and ``{"marc": "/path/to/the/files/"}`` reads
+        them from disk on the machine that holds them. Containers that are not named
+        are not authorized: reading their chunks fails. ``headers`` of
+        ``remote_options`` are used for the repository only, not for the chunks.
     vertical_coordinate : {"geopotential", "zstar", "nws", "sigma"}, optional
         Only for ``.zarr`` stores and Icechunk repositories: how ``dynamic_depth``
         (depth of each level below the instantaneous surface) is derived. By default
@@ -2039,6 +2158,8 @@ def load_model(
     is_zarr = uri is not None and (
         uri_format == "zarr" or (not is_icechunk and uri.rstrip("/").endswith(".zarr"))
     )
+    if virtual_chunks is not None and not is_icechunk:
+        raise ValueError("``virtual_chunks`` is only for Icechunk repositories.")
     if vertical_coordinate is not None and not (is_icechunk or is_zarr):
         raise ValueError(
             "``vertical_coordinate`` is only for ``.zarr`` stores and Icechunk "
@@ -2060,6 +2181,7 @@ def load_model(
         model = _open_icechunk_model(
             uri,
             remote_options=remote_options,
+            virtual_chunks=virtual_chunks,
             branch=branch,
             tag=tag,
             snapshot_id=snapshot_id,
