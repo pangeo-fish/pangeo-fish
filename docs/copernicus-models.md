@@ -45,6 +45,7 @@ their start date moves forward over time.
 | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------ | --------------------------------- | --- | --------------------------------- | -------------------------------------------------------------------------- | -------------------- |
 | [IBI reanalysis](https://data.marine.copernicus.eu/product/IBI_MULTIYEAR_PHY_005_002/description) (base demo default)                   | `cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m`      | 1/36° (~3 km), Iberia–Biscay–Ireland | daily mean (`P1D-m`)              | yes | 1993-01-01 → 2026-08-25           | `cmems_mod_ibi_phy-ssh_my_0.027deg_P1D-m`                                  | averaged out (daily) |
 | [IBI analysis/forecast](https://data.marine.copernicus.eu/product/IBI_ANALYSISFORECAST_PHY_005_001/description)                         | `cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m`     | 1/36° (~3 km), Iberia–Biscay–Ireland | hourly mean (`PT1H-m`)            | yes | 2024-11-25 → 2026-11-28 (rolling) | `cmems_mod_ibi_phy_anfc_0.027deg-2D_PT1H-m`                                | yes                  |
+| [North-West Shelf reanalysis](https://data.marine.copernicus.eu/product/NWSHELF_MULTIYEAR_PHY_004_009/description)                    | `cmems_mod_nws_phy-t_my_7km-3D_P1D-m`           | 7 km, North-West European Shelf (19.9° W–13.0° E, 40.1–65.0° N) | daily mean (`P1D-m`)              | yes | 1993-01-01 → 2026-09-30 (catalogue, 2026-12-05) | `cmems_mod_nws_phy-ssh_my_7km-2D_P1D-m` | averaged out (daily) |
 | [North-West Shelf analysis/forecast](https://data.marine.copernicus.eu/product/NWSHELF_ANALYSISFORECAST_PHY_004_013/description)        | `cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i`    | 1.5 km, North-West European Shelf    | hourly instantaneous (`PT1H-i`)   | yes | 2024-11-15 → 2026-11-26 (rolling) | `cmems_mod_nws_phy-ssh_anfc_1.5km-2D_PT1H-i`                               | yes                  |
 | [GLORYS12 global reanalysis](https://data.marine.copernicus.eu/product/GLOBAL_MULTIYEAR_PHY_001_030/description) (`load_model` default) | `cmems_mod_glo_phy_my_0.083deg_P1D-m`           | 1/12° (~9 km), global                | daily mean (`P1D-m`)              | yes | 1993-01-01 → 2026-10-06           | same dataset                                                               | averaged out (daily) |
 | [Global analysis/forecast](https://data.marine.copernicus.eu/product/GLOBAL_ANALYSISFORECAST_PHY_001_024/description)                   | `cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m`  | 1/12° (~9 km), global                | daily mean (`P1D-m`)              | yes | 2022-06-01 → 2026-11-28           | `cmems_mod_glo_phy_anfc_0.083deg_P1D-m`                                    | averaged out (daily) |
@@ -66,7 +67,7 @@ model's vertical coordinate, and is chosen automatically from
 | Model                                   | Vertical coordinate                                                                  | `dynamic_depth`                           |
 | --------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------- |
 | IBI (reanalysis and hourly)             | z\* levels that stretch with the sea surface                                         | `depth * (H0 + XE) / H0`                  |
-| North-West Shelf (hourly)               | first level is the surface layer, deeper levels at fixed depths below mean sea level | 0 for the first level, `depth + XE` below |
+| North-West Shelf (hourly and reanalysis) | first level is the surface layer, deeper levels at fixed depths below mean sea level | 0 for the first level, `depth + XE` below |
 | Global (GLORYS12 and analysis/forecast) | fixed depths below mean sea level                                                    | `depth + XE`                              |
 
 Levels that would still lie above the surface are treated as being at the
@@ -75,7 +76,8 @@ models opened from an intake catalogue, a parquet file or a `.zarr` store (`uri`
 keep `depth + XE`. The chosen coordinate is stored in `model.attrs["vertical_coordinate"]`.
 Sources: IBI QUIDs (CMEMS-IBI-QUID-005-001 and 005-002) describe z\* levels,
 while the IBI PUM speaks of geopotential levels; NWS PUM 3.0 describes the
-surface layer and the interpolation to fixed depths. The global products'
+surface layer and the interpolation to fixed depths (the same rule is applied to
+the 7 km reanalysis by name; its own documentation has not been checked). The global products'
 vertical coordinate has not been checked against their documentation.
 
 ### Which model to use

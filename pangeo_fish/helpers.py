@@ -776,6 +776,13 @@ _COPERNICUS_SPLIT_PRODUCTS = {
         "cmems_mod_ibi_phy_anfc_0.027deg-3D_static",
         "bathy",
     ),
+    # North-West European Shelf reanalysis (7 km), daily mean 3D
+    # (NWSHELF_MULTIYEAR_PHY_004_009; static ``bathy`` part: deptho, mask)
+    "cmems_mod_nws_phy-t_my_7km-3D_P1D-m": (
+        "cmems_mod_nws_phy-ssh_my_7km-2D_P1D-m",
+        "cmems_mod_nws_phy_my_7km-3D_static",
+        "bathy",
+    ),
     # North-West European Shelf analysis/forecast, hourly 3D
     "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i": (
         "cmems_mod_nws_phy-ssh_anfc_1.5km-2D_PT1H-i",
