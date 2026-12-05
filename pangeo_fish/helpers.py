@@ -39,6 +39,13 @@ from xhealpixify import HealpyGridInfo, HealpyRegridder
 import pangeo_fish.distributions as distrib
 from pangeo_fish import runstore, storage
 from pangeo_fish.acoustic import emission_probability
+from pangeo_fish.credible_region import (
+    cell_areas_km2,
+    credible_region,
+    credible_region_table,
+    plot_credible_sheet,
+    plot_credible_track,
+)
 from pangeo_fish.dggs import for_explore, resolve_ellipsoid, zuniq_ellipsoid
 from pangeo_fish.diff import check_aggregate, diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
@@ -146,6 +153,11 @@ __all__ = [
     "plot_distributions",
     "render_frames",
     "render_distributions",
+    "credible_region",
+    "credible_region_table",
+    "cell_areas_km2",
+    "plot_credible_track",
+    "plot_credible_sheet",
 ]
 
 

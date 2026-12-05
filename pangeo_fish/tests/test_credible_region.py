@@ -1,0 +1,419 @@
+"""Credible regions: synthetic grids only."""
+
+import healpix_geo.nested
+import matplotlib
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from pangeo_fish import credible_region as cr
+from pangeo_fish import helpers
+
+matplotlib.use("Agg")
+
+TIMES = pd.date_range("2020-06-01", periods=6, freq="D")
+
+
+def mixed_ds(states=None):
+    # four level-3 leaves (children of level-2 cell 0), then level-2 cells 1 to 3
+    ids = np.array([0, 1, 2, 3, 1, 2, 3], dtype="uint64")
+    levels = np.array([3, 3, 3, 3, 2, 2, 2])
+    zuniq = healpix_geo.nested.to_zuniq(ids, levels)
+    order = np.argsort(zuniq)
+    rng = np.random.default_rng(0)
+    if states is None:
+        states = rng.random((len(TIMES), 7))
+        states /= states.sum(axis=1, keepdims=True)
+    ds = xr.Dataset(
+        {"states": (("time", "cells"), states)},
+        coords={
+            "time": TIMES[: len(states)],
+            "zuniq": ("cells", zuniq[order], {"ellipsoid": "WGS84"}),
+        },
+    )
+    return ds, order
+
+
+def uniform_ds(n=12, level=4):
+    ids = np.arange(100, 100 + n, dtype="uint64")
+    rng = np.random.default_rng(1)
+    states = rng.random((len(TIMES), n))
+    states /= states.sum(axis=1, keepdims=True)
+    return xr.Dataset(
+        {"states": (("time", "cells"), states)},
+        coords={
+            "time": TIMES,
+            "cell_ids": (
+                "cells",
+                ids,
+                {"level": level, "indexing_scheme": "nested", "ellipsoid": "WGS84"},
+            ),
+        },
+    )
+
+
+def check_density_prefix(states, density, region, mass):
+    for t in range(states.shape[0]):
+        member = np.where(region[t])[0]
+        assert states[t, member].sum() >= mass - 1e-12
+        lowest = member[np.argmin(density[t, member])]
+        rest = states[t, member].sum() - states[t, lowest]
+        assert rest < mass
+        # nothing outside has a higher density than something inside
+        outside = np.where(~region[t] & (states[t] > 0))[0]
+        if outside.size:
+            assert density[t, outside].max() <= density[t, member].min() + 1e-15
+
+
+@pytest.mark.parametrize("mass", [0.5, 0.8, 0.95, 1.0])
+def test_mixed_region_reaches_mass_in_density_order(mass):
+    ds, _ = mixed_ds()
+    area = cr.cell_areas_km2(ds)
+    assert area.shape == (7,) and area.max() / area.min() == pytest.approx(4, rel=0.05)
+    out = cr.credible_region(ds["states"], mass=mass, area=area)
+    s = ds["states"].values
+    check_density_prefix(s, s / area, out["region"].values, mass)
+    assert (out["mass"].values >= mass - 1e-12).all()
+    assert (out["n_cells"].values == out["region"].values.sum(axis=1)).all()
+    np.testing.assert_allclose(
+        out["area_km2"].values, (out["region"].values * area).sum(axis=1)
+    )
+
+
+def test_order_is_by_density_not_by_mass():
+    # in the order of the leaves of the dataset: 4 small, 3 big (about 4 times larger)
+    small = np.array([0.15, 0.15, 0.10, 0.10])
+    big = np.array([0.30, 0.10, 0.10])
+    ds, order = mixed_ds(np.concatenate([small, big])[None, :])
+    levels = np.array([3, 3, 3, 3, 2, 2, 2])[order]
+    # states of the dataset are in zuniq order: put the values on the right leaves
+    values = np.empty(7)
+    values[order] = np.concatenate([small, big])
+    ds["states"] = (("time", "cells"), values[None, :])
+    area = cr.cell_areas_km2(ds)
+    out = cr.credible_region(ds["states"], mass=0.44, area=area)
+    region = out["region"].values[0]
+    assert (levels[region] == 3).all() and region.sum() == 4  # four small leaves
+    # the largest mass is the big leaf with 0.30: it is not in the region
+    assert not region[np.argmax(ds["states"].values[0])]
+    # ordered by mass, two cells would have been enough
+    by_mass = cr.credible_region(ds["states"], mass=0.44)
+    assert by_mass["n_cells"].item() == 2
+    assert "area_km2" not in by_mass
+
+
+def test_uniform_grid_orders_by_probability():
+    ds = uniform_ds()
+    out = cr.credible_region(ds["states"], mass=0.7)
+    s = ds["states"].values
+    check_density_prefix(s, s, out["region"].values, 0.7)
+    area = cr.cell_areas_km2(ds)
+    assert isinstance(area, float) and area > 0
+    same = cr.credible_region(ds["states"], mass=0.7, area=area)
+    assert (same["region"].values == out["region"].values).all()
+    np.testing.assert_allclose(same["area_km2"], out["n_cells"] * area)
+
+
+def test_water_area_uses_wet_fraction():
+    ds, _ = mixed_ds()
+    ds["wet_fraction"] = ("cells", np.linspace(0.2, 1.0, 7))
+    full = cr.cell_areas_km2(ds, water=False)
+    water = cr.cell_areas_km2(ds)  # default: water area
+    np.testing.assert_allclose(water, full * ds["wet_fraction"].values)
+
+
+def test_zero_water_area():
+    area = np.array([0.0, 1.0, 2.0])
+    out = cr.credible_region(np.array([[0.0, 0.5, 0.5]]), mass=0.9, area=area)
+    assert out["region"].values.tolist() == [[False, True, True]]
+    with pytest.raises(ValueError, match="zero area"):
+        cr.credible_region(np.array([[0.2, 0.4, 0.4]]), area=area)
+
+
+def test_nan_ties_and_empty_steps():
+    s = np.array(
+        [
+            [np.nan, 0.5, 0.5, 0.0],
+            [0.25, 0.25, 0.25, 0.25],
+            [0.0, 0.0, 0.0, 0.0],
+        ]
+    )
+    out = cr.credible_region(s, mass=0.5)
+    r = out["region"].values
+    assert r[0].tolist() == [False, True, False, False]  # ties: array order, nan = 0
+    assert r[1].sum() == 2
+    assert not r[2].any() and np.isnan(out["mass"].values[2])
+    assert out["mass"].values[0] == pytest.approx(0.5)
+    # a sum that is not one is normalised
+    assert cr.credible_region(s * 3, mass=0.5)["n_cells"].values.tolist() == [1, 2, 0]
+
+
+def test_credible_region_errors():
+    s = np.full((2, 4), 0.25)
+    with pytest.raises(ValueError, match="mass"):
+        cr.credible_region(s, mass=0)
+    with pytest.raises(ValueError, match="mass"):
+        cr.credible_region(s, mass=1.5)
+    with pytest.raises(ValueError, match="negative"):
+        cr.credible_region(-s)
+    with pytest.raises(ValueError, match="area"):
+        cr.credible_region(s, area=[1, 1, 0, 1])
+    with pytest.raises(ValueError, match="time, cells"):
+        cr.credible_region(s[0])
+
+
+def test_keeps_coordinates():
+    ds, _ = mixed_ds()
+    out = cr.credible_region(ds["states"])
+    assert (out["time"].values == ds["time"].values).all()
+    assert (out["zuniq"].values == ds["zuniq"].values).all()
+
+
+def test_label_groups_merge_consecutive_days_at_one_point():
+    lon = np.array([1.0, 1.001, 1.002, 2.0, 2.0, 1.0])
+    lat = np.zeros(6)
+    shown = [0, 1, 2, 3, 4, 5]
+    groups = cr._label_groups(lon, lat, shown)
+    assert groups == [[0, 1, 2], [3, 4], [5]]  # day 5 returns to the first point
+    assert [cr._day_label(TIMES, g) for g in groups] == [
+        "06/01-06/03",
+        "06/04-06/05",
+        "06/06",
+    ]
+    # Intervening positions agree in the first case and break the run in the second.
+    assert cr._label_groups(lon, lat, [0, 2, 4]) == [[0, 2], [4]]
+    assert cr._label_groups(lon, lat, [0, 2, 5]) == [[0, 2], [5]]
+
+
+def track_cells(ds, cells):
+    onehot = np.zeros(ds["states"].shape)
+    onehot[np.arange(len(cells)), cells] = 1.0
+    return xr.DataArray(onehot, dims=("time", "cells"))
+
+
+@pytest.mark.parametrize("grid", ["mixed", "uniform"])
+def test_table_counts_track_inside_region(grid):
+    ds = mixed_ds()[0] if grid == "mixed" else uniform_ds()
+    n = ds.sizes["cells"]
+    region = cr.credible_region(ds["states"], mass=0.6, area=cr.cell_areas_km2(ds))
+    mask = region["region"].values
+    # the track is in the region on days 0, 2, 4 and outside on days 1, 3, 5
+    cells = []
+    for t in range(len(TIMES)):
+        inside = np.where(mask[t])[0]
+        outside = np.where(~mask[t])[0]
+        assert outside.size
+        cells.append(inside[0] if t % 2 == 0 else outside[0])
+    track = track_cells(ds, cells)
+    table = helpers.credible_region_table(ds, region, track)
+    assert table["track_in_region"].tolist() == [True, False] * 3
+    assert table["track_in_region"].sum() == 3
+    assert list(table.index) == list(TIMES)
+    assert n == mask.shape[1]
+    # the same track given as longitudes and latitudes
+    grid_ = cr._Grid(ds)
+    clon, clat = grid_.centres()
+    cells = np.asarray(cells)
+    by_position = helpers.credible_region_table(ds, region, (clon[cells], clat[cells]))
+    assert by_position["track_in_region"].tolist() == table["track_in_region"].tolist()
+    frame = pd.DataFrame(
+        {"longitude": clon[cells], "latitude": clat[cells]}, index=TIMES
+    )
+    by_frame = cr.credible_region_table(ds, region, frame)
+    assert by_frame["track_in_region"].sum() == 3
+
+
+def test_locate_is_inverse_of_centres():
+    for ds in (mixed_ds()[0], uniform_ds()):
+        grid = cr._Grid(ds)
+        lon, lat = grid.centres()
+        assert (grid.locate(lon, lat) == np.arange(grid.size)).all()
+        assert grid.locate([np.nan, 0.0], [0.0, -89.9]).tolist()[0] == -1
+
+
+def test_vertices_follow_the_recorded_ellipsoid():
+    ds, _ = mixed_ds()
+    wgs = cr._Grid(ds).vertices([0])
+    ds["zuniq"].attrs["ellipsoid"] = "sphere"
+    sphere = cr._Grid(ds).vertices([0])
+    assert wgs.shape == (1, 4, 2) and not np.allclose(wgs, sphere)
+
+
+@pytest.mark.parametrize("grid", ["mixed", "uniform"])
+def test_plots_smoke(grid):
+    import matplotlib.pyplot as plt
+
+    ds = mixed_ds()[0] if grid == "mixed" else uniform_ds()
+    region = helpers.credible_region(ds["states"], mass=0.9)
+    cells = np.arange(len(TIMES)) % ds.sizes["cells"]
+    track = track_cells(ds, cells)
+    lon, lat = cr._Grid(ds).centres()
+    kw = dict(release=(lon[0], lat[0]), recapture=(lon[-1], lat[-1]))
+    figs = [
+        helpers.plot_credible_track(ds, region, track, every=2, **kw),
+        helpers.plot_credible_track(
+            ds, region, track, every=1, start="2020-06-03", end=5, **kw
+        ),
+        helpers.plot_credible_track(
+            ds, region, track, every=3, colour_from="2020-06-04"
+        ),
+        helpers.plot_credible_sheet(ds, region, track, ncol=3, **kw),
+    ]
+    assert all(len(f.axes) >= 1 for f in figs)
+    assert len(figs[3].axes) == 6
+    for f in figs:
+        plt.close(f)
+
+
+def test_coastline_argument_and_land_leaves():
+    import matplotlib.pyplot as plt
+    from shapely.geometry import LineString, box
+
+    ds, _ = mixed_ds()
+    ds["mask"] = ("cells", np.array([True] * 5 + [False] * 2))
+    region = cr.credible_region(ds["states"])
+    track = track_cells(ds, np.zeros(len(TIMES), dtype=int))
+    lon, lat = cr._Grid(ds).centres()
+    land = box(lon.min(), lat.min(), lon.mean(), lat.mean())
+    for coast in (
+        None,
+        land,
+        [land, LineString([(0, 0), (1, 1)])],
+        [np.array([[0, 0], [1, 1.0]])],
+    ):
+        fig = cr.plot_credible_track(ds, region, track, coastline=coast)
+        plt.close(fig)
+
+
+def test_one_hot_track_with_missing_days():
+    import matplotlib.pyplot as plt
+
+    ds, _ = mixed_ds()
+    region = cr.credible_region(ds["states"])
+    track = track_cells(ds, np.zeros(len(TIMES), dtype=int)).copy()
+    track[2] = 0.0  # no cell
+    track[4] = np.nan
+    table = cr.credible_region_table(ds, region, track)
+    assert table["track_valid"].tolist() == [True, True, False, True, False, True]
+    assert table["longitude"].isna().tolist() == [
+        False,
+        False,
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert not table["track_in_region"].iloc[[2, 4]].any()
+    # (cells, time) is read as (time, cells)
+    flipped = cr.credible_region_table(ds, region, track.transpose("cells", "time"))
+    assert flipped["track_valid"].tolist() == table["track_valid"].tolist()
+    plt.close(cr.plot_credible_track(ds, region, track, every=1))
+    plt.close(cr.plot_credible_sheet(ds, region, track, ncol=3))
+    # a plain boolean array is a region too
+    plt.close(cr.plot_credible_sheet(ds, region["region"].values, track, ncol=3))
+    # a list is a (lon, lat) pair
+    lon, lat = cr._Grid(ds).centres()
+    pair = cr.credible_region_table(ds, region, [[lon[0]] * 6, [lat[0]] * 6])
+    assert pair["track_valid"].all()
+    with pytest.raises(ValueError, match="neither"):
+        cr._Grid(xr.Dataset())
+
+
+def test_colours_follow_dates():
+    n = 10
+    zoom = cr._colours(n, 4, None, 9)
+    overview = cr._colours(n, 0, 4, 9)
+    assert zoom[4:] == overview[4:]  # same date, same colour
+    from matplotlib.colors import to_rgba
+
+    assert zoom[4] == pytest.approx(to_rgba(cr.NAVY))
+    assert zoom[9] == pytest.approx(to_rgba(cr.ORANGE))
+    assert overview[0] == pytest.approx(to_rgba(cr.LIGHT_BLUE))
+    # a zoom that ends before the last day: the overview needs colour_to
+    zoom = cr._colours(10, 3, None, 6)
+    assert cr._colours(10, 0, 3, 9)[5] != zoom[5]
+    overview = cr._colours(10, 0, 3, 9, 6)
+    assert overview[3:7] == zoom[3:7]
+    assert overview[6] == pytest.approx(to_rgba(cr.ORANGE))
+
+
+def test_plot_colour_to_matches_the_zoom():
+    import matplotlib.pyplot as plt
+
+    ds, _ = mixed_ds()
+    region = cr.credible_region(ds["states"])
+    track = track_cells(ds, np.arange(6) % 7)
+    fig = cr.plot_credible_track(
+        ds, region, track, every=1, colour_from=2, colour_to="2021-02-05"
+    )
+    plt.close(fig)
+
+
+def test_table_keeps_missing_track_dates():
+    ds = uniform_ds(n=1)
+    region = cr.credible_region(ds["states"])
+    lon, lat = cr._Grid(ds).centres()
+    frame = pd.DataFrame({"longitude": lon, "latitude": lat}, index=TIMES[1:2])
+    table = cr.credible_region_table(ds, region, frame)
+    assert table["longitude"].notna().tolist() == [
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert table["track_in_region"].tolist() == [
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+
+
+def test_track_map_keeps_hole_in_credible_region():
+    import matplotlib.pyplot as plt
+    from shapely.geometry import LinearRing
+
+    level = 8
+    cell = healpix_geo.nested.lonlat_to_healpix(3, 50, level, ellipsoid="WGS84")
+    neighbours = healpix_geo.nested.neighbours(cell, level)[0].astype("uint64")
+    ds = xr.Dataset(
+        coords={
+            "time": TIMES[:1],
+            "cell_ids": (
+                "cells",
+                np.concatenate([cell, neighbours]),
+                {"level": level, "indexing_scheme": "nested", "ellipsoid": "WGS84"},
+            ),
+        }
+    )
+    mask = np.array([[False] + [True] * 8])
+    track = healpix_geo.nested.healpix_to_lonlat(cell, level, ellipsoid="WGS84")
+    fig = cr.plot_credible_track(ds, mask, track)
+    try:
+        (patch,) = fig.axes[0].patches
+        exterior, interior = patch.get_path().to_polygons()
+        assert LinearRing(exterior).is_ccw
+        assert not LinearRing(interior).is_ccw
+    finally:
+        plt.close(fig)
+
+
+def test_credible_sheet_includes_track_outside_region():
+    import matplotlib.pyplot as plt
+
+    ds = uniform_ds(n=1)
+    region = cr.credible_region(ds["states"])
+    lon, lat = cr._Grid(ds).centres()
+    track = (np.full(len(TIMES), lon.item() + 10), np.full(len(TIMES), lat.item() + 5))
+    fig = cr.plot_credible_sheet(ds, region, track)
+    try:
+        for index, ax in enumerate(fig.axes[: len(TIMES)]):
+            assert ax.get_xlim()[0] < track[0][index] < ax.get_xlim()[1]
+            assert ax.get_ylim()[0] < track[1][index] < ax.get_ylim()[1]
+    finally:
+        plt.close(fig)
