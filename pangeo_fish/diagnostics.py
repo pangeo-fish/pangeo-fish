@@ -407,31 +407,68 @@ def _uniform_edges(cell_ids, water):
     in the grid but not water is land (the coast).
     """
     import healpix_geo.nested
+    import healpix_geo.ring
 
     level = int(cell_ids.attrs["level"])
-    ids = np.asarray(cell_ids.values, dtype="int64")
+    scheme = cell_ids.attrs.get("indexing_scheme") or "nested"
+    ids = cell_ids.values.astype("uint64")
+    if scheme == "ring":
+        ids = healpix_geo.ring.to_nested(ids, level)
+    elif scheme != "nested":
+        raise ValueError(f"unsupported HEALPix indexing_scheme {scheme!r}")
     order = np.argsort(ids)
-    sorted_ids = ids[order]
-    around = np.asarray(
-        healpix_geo.nested.neighbours(ids.astype("uint64"), level, connectivity="all")
-    )
+    sorted_ids = ids[order].astype("int64")
+    around = healpix_geo.nested.neighbours(ids, level, connectivity="all")
+    valid = around >= 0
     where = np.searchsorted(sorted_ids, np.maximum(around, 0))
     where = np.minimum(where, ids.size - 1)
-    present = (around >= 0) & (sorted_ids[where] == around)
-    position = np.where(present, order[where], -1)
-    open_edge = water & (position < 0).any(axis=1)
-    first = np.repeat(np.arange(ids.size), 8)[present.ravel()]
-    second = position.ravel()[present.ravel()]
+    present = valid & (sorted_ids[where] == around)
+    open_edge = water & (valid & ~present).any(axis=1)
+    first = np.nonzero(present)[0]
+    second = order[where[present]]
     return open_edge, first, second, True, "cells absent from the grid are outside"
+
+
+def _uncovered_neighbours(levels, ids):
+    """Yield uncovered cells that touch each leaf of a 2:1 balanced set."""
+    import healpix_geo.nested
+
+    from pangeo_fish.leaf_grid import _overlap
+
+    for level in np.unique(levels):
+        member = np.flatnonzero(levels == level)
+        around = healpix_geo.nested.neighbours(ids[member].astype("uint64"), int(level))
+        owner, slot = np.nonzero(around >= 0)
+        owner, cells = member[owner], around[owner, slot]
+        covered, partial = _overlap(levels, ids, int(level), cells)
+        free = ~covered & ~partial
+        if free.any():
+            yield level, owner[free], cells[free]
+
+        # A partly covered neighbour can leave a gap where it touches this
+        # leaf. Under 2:1 balance, one more level resolves the touching part.
+        if partial.any():
+            parents = owner[partial]
+            parent_cells = cells[partial]
+            children = 4 * ids[parents, None] + np.arange(4)
+            adjacent = healpix_geo.nested.neighbours(
+                children.ravel().astype("uint64"), int(level + 1)
+            ).reshape(parents.size, -1)
+            touching = (adjacent >= 0) & ((adjacent >> 2) == parent_cells[:, None])
+            row, slot = np.nonzero(touching)
+            fine = adjacent[row, slot]
+            covered_fine, partial_fine = _overlap(levels, ids, int(level + 1), fine)
+            free = ~covered_fine & ~partial_fine
+            if free.any():
+                yield level + 1, parents[row[free]], fine[free]
 
 
 def _leaf_edges(ds, water):
     """Open-edge leaves and adjacent pairs of a mixed-level leaf set (zuniq)."""
     import healpix_analyse as ha
-    import healpix_geo.nested
     import shapely
 
-    from pangeo_fish.leaf_grid import LEAF_GRID_ATTR, _Area, _overlap
+    from pangeo_fish.leaf_grid import LEAF_GRID_ATTR, _Area
     from pangeo_fish.mixed import read_leaf_set
 
     leaves = read_leaf_set(ds)
@@ -458,24 +495,11 @@ def _leaf_edges(ds, water):
     # ... and places that no leaf covers (the rim of the set, or removed land)
     free_any = np.zeros(levels.size, dtype=bool)
     free_outside = np.zeros(levels.size, dtype=bool)
-    for level in np.unique(levels):
-        member = np.flatnonzero(levels == level)
-        around = np.asarray(
-            healpix_geo.nested.neighbours(
-                ids[member].astype("uint64"), int(level), connectivity="all"
-            )
-        ).astype("int64")
-        cells = around.ravel()
-        valid = cells >= 0
-        covered, partial = _overlap(levels, ids, int(level), cells[valid])
-        free = np.zeros(cells.size, dtype=bool)
-        free[valid] = ~covered & ~partial
-        out = free.copy()
-        if area is not None and free.any():
-            out[free] = ~area.touching(np.full(int(free.sum()), level), cells[free])
-        owner = np.repeat(member, 8)
-        free_any[owner[free]] = True
-        free_outside[owner[out]] = True
+    for level, owner, cells in _uncovered_neighbours(levels, ids):
+        free_any[owner] = True
+        if area is not None:
+            outside_study = ~area.touching(np.full(cells.size, level), cells)
+            free_outside[owner[outside_study]] = True
     if area is not None:
         open_edge |= water & free_outside
         separated, note = True, "outside = not touching the study polygon"
@@ -513,13 +537,14 @@ def check_boundary_mass(
 
     Where the domain edge is only a line that was drawn on the sea (a box, a
     study polygon), the fish may really be beyond it: the edge then acts as a sink
-    and the run is wrong near it. Mass at the coast is normal and is not counted.
+    and the run is wrong near it. Coastline represented by land cells is
+    excluded from the edge.
     The check is a report on the final result, after the run.
 
-    The edge band is the water cells (leaves) that touch the outside of the domain
-    (by edge or vertex) and, with ``width > 1``, the water cells within ``width``
-    rings of neighbours of them (counted in cells of the grid: on a mixed-level
-    grid the rings of coarse leaves are wider in distance; no distance is used).
+    The first ring of the edge band contains water cells (leaves) that touch the
+    outside of the domain by an edge or vertex. Each additional ring extends the
+    band by one neighbouring water cell. Width is counted in cells: on a
+    mixed-level grid a ring of coarse leaves covers more distance.
     For each time step the share of the probability mass in the band is compared
     with the share of the water area of the band, so that a band that is a large
     part of a small domain is not flagged by itself.
@@ -532,8 +557,10 @@ def check_boundary_mass(
         ``states_density``). May be dask-backed: one pass is made, and the result
         is the only thing computed. A Dataset must hold ``states``.
     grid : xarray.Dataset, optional
-        The grid: ``states`` itself if it is a Dataset, or the coordinates and
-        ``mask`` of the run (``True`` is water; all cells are water without it).
+        The grid, in the same cell order as the posterior. By default uses
+        the grid coordinates and any ``mask`` carried by ``states``. Pass the
+        run grid when the posterior does not carry its land mask (``True``
+        is water; without a mask every cell is treated as water).
 
         * Fixed-level HEALPix (coordinate ``cell_ids`` with the ``level``
           attribute): the cells of the grid are the domain. A cell that is not in
@@ -557,7 +584,8 @@ def check_boundary_mass(
     area_factor : float, default: 2
         ... and above ``area_factor`` times the share of the water area of the band.
     warn : bool, default: True
-        Emit a :py:class:`UserWarning` when the run is flagged.
+        Emit a :py:class:`UserWarning` when the run is flagged or when land and
+        the open edge cannot be distinguished.
 
     Returns
     -------
@@ -575,20 +603,28 @@ def check_boundary_mass(
         states = states["states"]
     if grid is None:
         grid = states.to_dataset(name="states")
-    if "cells" not in states.dims or "time" not in states.dims:
+    if set(states.dims) != {"cells", "time"}:
         raise ValueError(
             f"states needs the dimensions time and cells, got {states.dims}"
         )
+    if states.sizes["time"] == 0:
+        raise ValueError("states has no time steps")
     if width < 1:
         raise ValueError(f"width must be at least 1, got {width}")
-    if "mask" in grid.variables:
-        water = np.asarray(grid["mask"].values, dtype=bool)
-    else:
-        water = np.ones(states.sizes["cells"], dtype=bool)
-    if water.size != states.sizes["cells"]:
+    if grid.sizes.get("cells") != states.sizes["cells"]:
         raise ValueError(
-            f"the grid has {water.size} cells and states {states.sizes['cells']}"
+            f"the grid has {grid.sizes.get('cells', 0)} cells and states "
+            f"{states.sizes['cells']}"
         )
+    if "mask" in grid.variables:
+        mask = grid["mask"]
+        if mask.dims != ("cells",):
+            raise ValueError(f"mask must be on 'cells', got {mask.dims}")
+        water = np.asarray(mask.values, dtype=bool)
+    else:
+        water = np.ones(grid.sizes["cells"], dtype=bool)
+    if not water.any():
+        raise ValueError("the grid has no water cells")
 
     if "zuniq" in grid.coords:
         if "zuniq" in states.coords and not np.array_equal(
@@ -603,7 +639,23 @@ def check_boundary_mass(
         if leaves.wet_fraction is not None:
             area = area * leaves.wet_fraction
     elif "cell_ids" in grid.coords and "level" in grid["cell_ids"].attrs:
-        seed, first, second, separated, note = _uniform_edges(grid["cell_ids"], water)
+        cell_ids = grid["cell_ids"]
+        if cell_ids.dims != ("cells",):
+            raise ValueError("cell_ids must be on 'cells'")
+        if "cell_ids" in states.coords:
+            state_ids = states["cell_ids"]
+            if not np.array_equal(state_ids.values, cell_ids.values) or any(
+                state_ids.attrs.get(key) is not None and state_ids.attrs[key] != value
+                for key, value in (
+                    ("level", cell_ids.attrs["level"]),
+                    (
+                        "indexing_scheme",
+                        cell_ids.attrs.get("indexing_scheme") or "nested",
+                    ),
+                )
+            ):
+                raise ValueError("states and grid do not have the same HEALPix cells")
+        seed, first, second, separated, note = _uniform_edges(cell_ids, water)
         area = np.ones(water.size)  # HEALPix cells have equal areas
     else:
         raise ValueError(
@@ -620,7 +672,9 @@ def check_boundary_mass(
     both = xr.Dataset({"t": total, "b": in_band}).compute()
     total, in_band = both["t"].values, both["b"].values
     share = xr.DataArray(
-        np.divide(in_band, total, out=np.zeros_like(in_band), where=total > 0),
+        np.divide(
+            in_band, total, out=np.zeros_like(in_band, dtype=float), where=total > 0
+        ),
         dims="time",
         coords={"time": states["time"].values},
         name="edge_mass",

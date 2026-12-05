@@ -160,6 +160,64 @@ def test_errors(uniform):
         check_boundary_mass(states_on(edge), ds.drop_vars("cell_ids"))
 
 
+def test_one_hot_integer_states(uniform):
+    ds, edge, _ = uniform
+    weights = np.zeros(edge.size, dtype="int64")
+    weights[np.flatnonzero(edge)[0]] = 1
+    states = states_on(weights).astype("int64")
+    report = check_boundary_mass(states, ds, warn=False)
+    assert float(report["max_edge_mass"]) == 1.0
+
+
+def test_full_sky_has_no_open_edges():
+    level = 1
+    ids = np.arange(12 * 4**level, dtype="uint64")
+    grid = xr.Dataset(coords={"cell_ids": ("cells", ids, {"level": level})})
+    neighbours = healpix_geo.nested.neighbours(ids, level)
+    # HEALPix has vertices with only three touching cells, hence seven
+    # actual neighbours for some cells. They are still surrounded on this grid.
+    weights = (neighbours < 0).any(axis=1)
+    report = check_boundary_mass(states_on(weights), grid, warn=False)
+    assert int(report["n_edge_cells"]) == 0
+    assert float(report["max_edge_mass"]) == 0.0
+
+
+def test_ring_and_nested_grids_have_the_same_edges(uniform):
+    ds, edge, _ = uniform
+    nested = ds["cell_ids"]
+    ring = ds.assign_coords(
+        cell_ids=(
+            "cells",
+            healpix_geo.nested.to_ring(nested.values.astype("uint64"), LEVEL),
+        )
+    )
+    ring["cell_ids"].attrs = nested.attrs | {"indexing_scheme": "ring"}
+    states = states_on(edge)
+    expected = check_boundary_mass(states, ds, warn=False)
+    actual = check_boundary_mass(states, ring, warn=False)
+    xr.testing.assert_identical(actual, expected)
+
+
+def test_uniform_grid_must_match_states_by_cell_id(uniform):
+    ds, edge, _ = uniform
+    states = states_on(edge).assign_coords(cell_ids=ds["cell_ids"])
+    with pytest.raises(ValueError, match="same|match"):
+        check_boundary_mass(states, ds.isel(cells=slice(None, None, -1)))
+
+
+def test_uniform_grid_without_mask_must_match_states_size(uniform):
+    ds, edge, _ = uniform
+    with pytest.raises(ValueError, match="cells"):
+        check_boundary_mass(states_on(edge[:-1]), ds.drop_vars("mask"))
+
+
+def test_all_land_has_no_water_area(uniform):
+    ds, edge, _ = uniform
+    dry = ds.assign(mask=xr.zeros_like(ds["mask"]))
+    with pytest.raises(ValueError, match="water"):
+        check_boundary_mass(states_on(edge), dry)
+
+
 # --- mixed-level leaf sets -------------------------------------------------------
 
 BBOX = (2.9, 51.0, 3.5, 51.5)
@@ -282,3 +340,17 @@ def test_mixed_drop_land_without_polygon_cannot_separate():
 def test_mixed_grid_must_match_states(mixed):
     with pytest.raises(ValueError, match="cells"):
         check_boundary_mass(states_on(np.ones(mixed.sizes["cells"] - 1)), mixed)
+
+
+@pytest.mark.parametrize(("missing", "expected"), [(11, 1.0), (10, 0.0)])
+def test_mixed_coarse_leaf_sees_only_touching_gaps(missing, expected):
+    # A full-sky level-1 set with level-1 cell 2 refined to its level-2
+    # children. Child 11 touches level-1 cell 3, while 10 lies away from it.
+    coarse = np.delete(np.arange(48, dtype="uint64"), 2)
+    fine = np.delete(np.arange(8, 12, dtype="uint64"), missing - 8)
+    levels = np.repeat([1, 2], [coarse.size, fine.size])
+    codes = np.sort(healpix_geo.nested.to_zuniq(np.concatenate([coarse, fine]), levels))
+    grid = xr.Dataset(coords={"zuniq": ("cells", codes, {"ellipsoid": "WGS84"})})
+    owner = healpix_geo.nested.to_zuniq(np.array([3], dtype="uint64"), 1)[0]
+    report = check_boundary_mass(states_on(codes == owner), grid, warn=False)
+    assert float(report["max_edge_mass"]) == expected

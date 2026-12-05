@@ -27,15 +27,15 @@ report[["max_edge_mass", "max_edge_mass_time", "edge_area_share", "flagged"]]
 `states` is the probability **mass** per cell or leaf (`states`, not
 `states_density`; on a mixed grid the leaves have different areas). It may be dask
 backed: the sums over the cells are made in one pass and only the series over time
-is held in memory.
+is held in memory. Pass the original grid in the same cell order when the
+posterior does not carry its land mask.
 
 ### The edge band
 
-- The band is the water cells that touch the outside of the domain, by an edge or
-  a vertex. With `width=n` it also holds the water cells within `n` rings of
-  neighbours of them (`width=1`, the default, is the cells at the edge). The rings
-  are counted in cells of the grid, not in metres: on a mixed grid a ring of coarse
-  leaves is wider than a ring of fine ones. No distance is computed.
+- The first ring of the band contains water cells that touch the outside of the
+  domain by an edge or a vertex (`width=1`, the default). Each additional ring
+  extends the band by one neighbouring water cell. On a mixed grid a ring of
+  coarse leaves covers more distance than a ring of fine ones.
 - **Uniform HEALPix grid** (`cell_ids` with the `level` attribute): the cells of the
   grid are the domain. A cell that is not in the grid is outside; a cell of the grid
   with `mask` False is land. Keep the land cells in the grid (with `mask` False):
@@ -47,9 +47,9 @@ is held in memory.
   land and the outside cannot be told apart: the result says so
   (`separated=False`), the band then includes the coast, and the run is **not**
   flagged (a warning says that the check was not applied).
-- A study polygon that follows the coast has no open edge there; the check
-  only counts water that touches the polygon's outside. A drawn line along the
-  coast that cuts a water body (a river mouth) is an open edge.
+- With a study polygon, water touching its outside is counted as being at the
+  edge. Where the polygon follows the shoreline, inspect the flagged leaves
+  against the shoreline to distinguish coast from a boundary across water.
 
 ### The result
 
