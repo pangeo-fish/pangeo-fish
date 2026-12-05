@@ -6,7 +6,8 @@ import numpy as np
 import pandas as pd
 import pyproj
 import pytest
-from shapely.geometry import Polygon, box, mapping
+from shapely.geometry import MultiPolygon, Polygon, box, mapping
+from shapely.geometry.polygon import orient
 
 from pangeo_fish import helpers
 
@@ -142,6 +143,25 @@ def test_bbox_share_polygon():
     assert bbox_share == pytest.approx(0.5, rel=2e-2)
 
 
+def test_bbox_share_counts_polygon_area_independently_of_ring_direction():
+    first = box(0.0, 0.0, 1.0, 1.0)
+    second = orient(box(2.0, 0.0, 3.0, 1.0), sign=-1.0)
+    area = MultiPolygon([first, second])
+    assert helpers._bbox_share(area, (-1.0, 1.5), (-1.0, 2.0)) == pytest.approx(0.5)
+
+
+def test_bbox_share_of_world():
+    area = {"longitude": (-180.0, 180.0), "latitude": (-90.0, 90.0)}
+    assert helpers._bbox_share(area, (-180.0, 179.92), (-90.0, 0.0)) == pytest.approx(
+        0.5
+    )
+
+
+def test_bbox_share_accepts_polygon_in_zero_to_360_longitudes():
+    area = box(350.0, 50.0, 355.0, 51.0)
+    assert helpers._bbox_share(area, (-19.0, 5.0), (40.0, 60.0)) == pytest.approx(1.0)
+
+
 def _authalic_q(lat):
     """Authalic function q(lat) of the WGS84 ellipsoid (Snyder, eq. 3-12)."""
     e = np.sqrt(pyproj.Geod(ellps="WGS84").es)
@@ -269,10 +289,9 @@ def test_copernicus_requests(dataset_id, expected):
             id="missing-static-part",
         ),
         pytest.param(
-            [dataset(NWS, {"default": [variable("thetao")]}), static(NWS_STATIC)],
+            [dataset(GLO, {"default": [variable("thetao")]}), static(GLO_STATIC)],
             False,
-            "no zos in this dataset (load_model maps a separate SSH dataset "
-            "only for the IBI reanalysis)",
+            f"{GLO!r} lacks zos",
             id="no-zos",
         ),
     ],
@@ -378,7 +397,7 @@ def test_list_reference_models(fake_describe):
     nws = table.loc[NWS]
     assert nws["covers_bbox"] and nws["covers_period"]
     assert not nws["load_model"]
-    assert nws["note"].startswith("no zos in this dataset")
+    assert nws["note"]  # this fixture has no SSH, even if a companion is mapped
 
     glo = table.loc[GLO]
     assert glo["covers_bbox"] and glo["load_model"]
@@ -449,6 +468,17 @@ def test_list_reference_models_polygon(fake_describe, tmp_path):
     inside = Polygon([(1.5, 51.0), (3.0, 51.0), (2.0, 52.0)])
     row = helpers.list_reference_models(area=inside, **kwargs).iloc[0]
     assert row["covers_bbox"] and row["bbox_share"] == pytest.approx(1.0)
+
+
+def test_bbox_coverage_is_separate_from_a_polygon_area_share(fake_describe):
+    _two_models(fake_describe)
+    # A thin tip extends beyond the model's easternmost grid-cell centres.
+    polygon = Polygon([(1.0, 50.0), (5.1, 50.0), (1.0, 54.0)])
+    row = helpers.list_reference_models(
+        area=polygon, time_slice=PERIOD, candidates={IBI: "IBI_MY"}
+    ).iloc[0]
+    assert 0.999 < row["bbox_share"] < 1.0
+    assert not row["covers_bbox"]
 
 
 def test_list_reference_models_rejects_bad_area(fake_describe):

@@ -15,8 +15,8 @@ High-level Functions
    load_tag
    update_stations
    plot_tag
-   load_model
    list_reference_models
+   load_model
    compute_diff
    open_diff_dataset
    regrid_dataset

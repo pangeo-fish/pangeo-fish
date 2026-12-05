@@ -1590,32 +1590,59 @@ def _geodesic_area(geometry):
     """
     import pyproj
     import shapely
+    from shapely.geometry import box
+    from shapely.ops import orient
 
-    area, _ = pyproj.Geod(ellps="WGS84").geometry_area_perimeter(
-        shapely.segmentize(geometry, 0.05)
+    geod = pyproj.Geod(ellps="WGS84")
+
+    def piece_area(piece):
+        # Exterior rings and holes must contribute opposite signed areas.
+        piece = orient(shapely.segmentize(piece, 0.05))
+        area, _ = geod.geometry_area_perimeter(piece)
+        return abs(area)
+
+    west, south, east, north = geometry.bounds
+    if east - west <= 90:
+        return piece_area(geometry)
+    # Geod reports a signed area up to half the globe. Longitude strips
+    # keep large areas on the intended side of that limit.
+    cuts = [*np.arange(west, east, 90), east]
+    return sum(
+        piece_area(geometry.intersection(box(left, south, right, north)))
+        for left, right in zip(cuts[:-1], cuts[1:], strict=True)
     )
-    return abs(area)
+
+
+def _model_extent(lon_range, lat_range, bounds):
+    """Rectangular model extent in the longitude convention of the study area."""
+    import shapely
+    from shapely.geometry import box
+
+    west, _, east, _ = bounds
+    south, north = lat_range
+    lon0, lon1 = lon_range
+    if lon1 - lon0 >= 359:  # global grid: any longitude
+        return box(west, south, east, north)
+    first = int(np.ceil((west - lon1) / 360))
+    last = int(np.floor((east - lon0) / 360))
+    return shapely.union_all(
+        [
+            box(lon0 + 360 * shift, south, lon1 + 360 * shift, north)
+            for shift in range(first, last + 1)
+        ]
+    )
 
 
 def _bbox_share(area, lon_range, lat_range):
-    """Share of ``area`` inside the model lon/lat extent.
-
-    ``area`` is a bbox dict or a shapely (Multi)Polygon. Areas are geodesic
-    areas on the WGS84 ellipsoid, so the share is the fraction of the study
-    area (the rectangle of the bbox, or the polygon itself) covered by the
-    rectangular extent of the model.
-    """
-    from shapely.geometry import box
-
+    """Share of a bbox rectangle or polygon inside the model's WGS84 extent."""
     geometry = _bbox_geometry(area) if isinstance(area, Mapping) else area
     if not geometry.area > 0:
         return 0.0
-    if lon_range[1] - lon_range[0] >= 359:  # global grid: any longitude
-        lon_range = (-180.0, 180.0)
-    inside = geometry.intersection(
-        box(lon_range[0], lat_range[0], lon_range[1], lat_range[1])
-    )
-    if inside.is_empty:
+    extent = _model_extent(lon_range, lat_range, geometry.bounds)
+    if extent.covers(geometry):
+        return 1.0
+    inside = geometry.intersection(extent)
+    if not inside.area > 0:
         return 0.0
     share = _geodesic_area(inside) / _geodesic_area(geometry)
     return float(np.clip(share, 0, 1))
@@ -1642,7 +1669,6 @@ def _load_model_support(dataset_id, catalogue):
     product. Returns ``(supported, note)``.
     """
     requests = _copernicus_requests(dataset_id)
-    temperature_id = requests[0][0]
     for required_id, part_name, variables in requests:
         if required_id not in catalogue:
             return False, f"companion dataset {required_id!r} not found"
@@ -1650,11 +1676,6 @@ def _load_model_support(dataset_id, catalogue):
         if part is None:
             return False, f"{required_id!r} has no part {part_name!r}"
         missing = sorted(set(variables) - set(_describe_variables(part)))
-        if missing == ["zos"] and required_id == temperature_id:
-            return False, (
-                "no zos in this dataset (load_model maps a separate SSH dataset "
-                "only for the IBI reanalysis)"
-            )
         if missing:
             return False, f"{required_id!r} lacks {', '.join(missing)}"
     return True, ""
@@ -1681,6 +1702,8 @@ def _reference_model_row(dataset_id, catalogue, area, bbox, start, stop):
     time_end = _describe_time(time_max, unit)
     share = _bbox_share(area, (lon_min, lon_max), (lat_min, lat_max))
     supported, note = _load_model_support(dataset_id, catalogue)
+    rectangle = _bbox_geometry(bbox)
+    extent = _model_extent((lon_min, lon_max), (lat_min, lat_max), rectangle.bounds)
     dx_km, dy_km = _grid_spacing_km(
         lon_step, lat_step, np.mean(bbox["longitude"]), np.mean(bbox["latitude"])
     )
@@ -1695,7 +1718,7 @@ def _reference_model_row(dataset_id, catalogue, area, bbox, start, stop):
         "time_start": time_start.normalize(),
         "time_end": time_end.normalize(),
         "bbox_share": share,
-        "covers_bbox": share >= 0.999,
+        "covers_bbox": bool(extent.covers(rectangle)),
         "covers_period": bool(time_start <= start and time_end >= stop),
         "load_model": supported,
         "note": note,
