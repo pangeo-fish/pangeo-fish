@@ -346,7 +346,10 @@ def test_rechunk_finishes_from_a_verified_copy(tmp_path):
         dtype=good.dtype,
         fill_value=node["a"].fill_value,
         dimension_names=("time",),
-        attributes={storage._RECHUNK_VERIFIED: True},
+        attributes={
+            storage._RECHUNK_MARK: "a",
+            storage._RECHUNK_VERIFIED: True,
+        },
     )
     tmp[...] = good
     node["a"][...] = np.full(good.shape, np.nan)
@@ -366,8 +369,41 @@ def test_rechunk_drops_an_unverified_copy(tmp_path):
         chunks=(N_TIME,),
         dtype="float64",
         dimension_names=("time",),
+        attributes={storage._RECHUNK_MARK: "a"},
     )
     assert storage.rechunk_time_series(path) == ["a"]
     node = zarr.open_group(str(path), mode="r", use_consolidated=False)
     np.testing.assert_array_equal(node["a"][...], np.arange(N_TIME, dtype=float))
     assert "a" + storage._RECHUNK_TMP not in node
+
+
+def test_rechunk_never_touches_a_variable_named_like_a_copy(tmp_path):
+    path = tmp_path / "e.zarr"
+    t = pd.date_range("2020", periods=N_TIME, freq="h")
+    a = np.arange(N_TIME, dtype=float)
+    a[3] = np.nan
+    ds = xr.Dataset(
+        {
+            "a": ("time", a),
+            "a__rechunk_tmp": ("time", a + 100),  # the name of a's copy
+            "b__rechunk_tmp": ("time", a * 2),  # looks like an orphan copy
+        },
+        coords={"time": t},
+    ).chunk({"time": 1})
+    for var in ds.variables.values():
+        var.encoding = {}
+    ds.to_zarr(path, zarr_format=3, mode="w", consolidated=True)
+
+    done = storage.rechunk_time_series(path)
+
+    assert sorted(done) == ["a", "a__rechunk_tmp", "b__rechunk_tmp"]
+    back = xr.open_zarr(path, consolidated=True).load()
+    for name in ("a", "a__rechunk_tmp", "b__rechunk_tmp"):
+        assert _chunks(path, name) == (N_TIME,)
+        np.testing.assert_array_equal(back[name], ds[name].values)
+    assert sorted(zarr.open_group(str(path), use_consolidated=False).array_keys()) == [
+        "a",
+        "a__rechunk_tmp",
+        "b__rechunk_tmp",
+        "time",
+    ]

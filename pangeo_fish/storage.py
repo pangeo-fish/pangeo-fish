@@ -628,6 +628,7 @@ def _is_time_dim(dim):
 
 
 _RECHUNK_TMP = "__rechunk_tmp"
+_RECHUNK_MARK = "pangeo_fish_rechunk_tmp"  # attribute (the original's name) of a copy
 _RECHUNK_VERIFIED = "rechunk_verified"
 
 
@@ -697,27 +698,35 @@ def rechunk_time_series(store, group=None, storage_options=None, *, recursive=Tr
     done = []
     visited = []  # (depth, path of the group in the store)
 
-    def rewrite(node, name, arr, data, dims, chunks):
-        tmp_name = name + _RECHUNK_TMP
+    def rewrite(node, name, arr, data, dims, chunks, tmp_name=None):
         options = dict(
             shape=arr.shape,
             chunks=tuple(chunks),
             dtype=arr.dtype,
             fill_value=arr.fill_value,
             dimension_names=dims,
-            attributes=dict(arr.attrs),
             filters=arr.filters,
             serializer=arr.serializer,
             compressors=arr.compressors,
         )
-        if tmp_name not in node:
-            tmp = node.create_array(tmp_name, overwrite=True, **options)
+        if tmp_name is None:
+            tmp_name = name + _RECHUNK_TMP
+            while tmp_name in node:  # a variable of the user: never touched
+                tmp_name += "_"
+            tmp = node.create_array(
+                tmp_name,
+                overwrite=True,
+                attributes={_RECHUNK_MARK: name},
+                **options,
+            )
             tmp[...] = data
             if not _same_values(tmp[...], data):
                 del node[tmp_name]
                 raise RuntimeError(f"{name}: the rechunked copy differs; not replaced")
             tmp.attrs[_RECHUNK_VERIFIED] = True
-        new = node.create_array(name, overwrite=True, **options)
+        new = node.create_array(
+            name, overwrite=True, attributes=dict(arr.attrs), **options
+        )
         new[...] = node[tmp_name][...]
         del node[tmp_name]
 
@@ -726,16 +735,17 @@ def rechunk_time_series(store, group=None, storage_options=None, *, recursive=Tr
         spatial = (node.attrs.get("dggs") or {}).get("spatial_dimension")
         names = [n for n, _ in node.arrays()]
         for name in names:
-            if name.endswith(_RECHUNK_TMP):
-                original = name[: -len(_RECHUNK_TMP)]
-                tmp = node[name]
-                if original in names and tmp.attrs.get(_RECHUNK_VERIFIED):
-                    arr = node[original]  # finish an interrupted replacement
-                    dims = tuple(arr.metadata.dimension_names or ())
-                    rewrite(node, original, arr, tmp[...], dims, tmp.chunks)
-                    done.append(f"{prefix}{original}")
-                else:  # the copy was not verified: the original is intact
-                    del node[name]
+            tmp = node[name]
+            original = tmp.attrs.get(_RECHUNK_MARK)
+            if original is None:  # only the copies this function made
+                continue
+            if original in names and tmp.attrs.get(_RECHUNK_VERIFIED):
+                arr = node[original]  # finish an interrupted replacement
+                dims = tuple(arr.metadata.dimension_names or ())
+                rewrite(node, original, arr, tmp[...], dims, tmp.chunks, name)
+                done.append(f"{prefix}{original}")
+            else:  # the copy was not verified: the original is intact
+                del node[name]
         for name, arr in list(node.arrays()):
             dims = tuple(arr.metadata.dimension_names or ())
             time_axes = [i for i, d in enumerate(dims) if _is_time_dim(d)]
