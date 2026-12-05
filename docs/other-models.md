@@ -71,11 +71,15 @@ a model with terrain-following levels:
   with the `ocean_sigma_coordinate` `standard_name` and dimensions `level`, `lat`, `lon`
   (`lat` and `lon` in any order) is read lazily, and the depth is
   `-sigma(level, lat, lon) * (H0 + XE)`, the same rule as the 1-D case. NaN values of
-  `sigma` (land) are allowed. Only a subsample of the columns is read, to check the
-  range [-1, 0] (a warning, the values are clipped) and to order the levels (stored
-  surface first or seabed first). The `sigma` coordinate of the result keeps the
-  dimensions `(depth, lat, lon)`. The values of `depth` then only order the levels
-  (mean fraction over a subsample of the columns). A per-column `ocean_s_coordinate`
+  `sigma` are allowed. Loading samples the study area to check the range
+  [-1, 0] and determine the order from the surface to the seabed. Out-of-range
+  values in the sample raise a warning. The depth calculation clips sigma to
+  [-1, 0]. If the sampled columns disagree on level order, loading raises an
+  error. The `sigma` coordinate of the result keeps the dimensions
+  `(depth, lat, lon)`. The `depth` labels use mean fractions from the sampled
+  complete columns, or evenly spaced level fractions when the means are
+  unavailable or tied. If the level order can't be determined, loading keeps
+  the stored order and issues a warning. A per-column `ocean_s_coordinate`
   raises `NotImplementedError`.
 - `ocean_s_coordinate` with a `formula_terms` attribute: the CF formula
   `z = eta * (1 + s) + depth_c * s + (depth - depth_c) * C(s)` and a depth below the
