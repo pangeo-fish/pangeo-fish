@@ -154,7 +154,10 @@ def test_geodesic_area_of_lonlat_rectangle():
     geod = pyproj.Geod(ellps="WGS84")
     lon0, lon1, lat0, lat1 = 1.5, 5.08, 50.7, 53.0
     expected = (
-        geod.a**2 / 2 * np.deg2rad(lon1 - lon0) * (_authalic_q(lat1) - _authalic_q(lat0))
+        geod.a**2
+        / 2
+        * np.deg2rad(lon1 - lon0)
+        * (_authalic_q(lat1) - _authalic_q(lat0))
     )
     assert helpers._geodesic_area(box(lon0, lat0, lon1, lat1)) == pytest.approx(
         abs(expected), rel=1e-4
