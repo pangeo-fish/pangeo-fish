@@ -76,9 +76,10 @@ a model with terrain-following levels:
 - The vertical dimension becomes `depth` and holds `-s` (the fraction of the water
   column, not metres); the values of `s` are in the coordinate `sigma`; levels are
   sorted from the surface. The `max_depth` of `bbox` does not cut these levels.
-- `mask` (1 sea, 0 land) has dimensions `(lat, lon)`: a cell is sea if the temperature
-  of the first time step is valid at some level. `H0` is NaN on land. (For Copernicus
-  products `mask` keeps its `depth` dimension.)
+- `mask` (1 sea, 0 land) has dimensions `(lat, lon)`. A cell is sea if it has valid
+  bathymetry and valid temperature at any level and time in the selected period.
+  This preserves cells that are dry at first and wet later. Bathymetry and depth are
+  NaN on land. For Copernicus products, `mask` keeps its `depth` dimension.
 
 What a MARS3D file (`MARC_F1-MARS3D-MANGAE2500`) looks like, checked on one file
 (2025-06-01):

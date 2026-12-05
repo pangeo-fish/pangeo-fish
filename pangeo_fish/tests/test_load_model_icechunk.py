@@ -497,3 +497,85 @@ def test_non_separable_grid_is_refused(tmp_path):
     ds["latitude"] = ds["latitude"] + 0.01 * xr.DataArray(np.arange(3.0), dims="ni")
     with pytest.raises(ValueError, match="not separable"):
         helpers.regular_grid_from_2d_lat_lon(ds)
+
+
+def test_sigma_masks_land_and_keeps_cells_that_wet_after_first_step(tmp_path):
+    ds = _mars_like().copy(deep=True)
+    ds["H0"].values[0, 1] = 50.0  # finite elevation in a cell with no temperature
+    ds["TEMP"].values[0, :, 1, 0] = np.nan  # first time step only
+    path = str(tmp_path / "wet-dry.zarr")
+    ds.to_zarr(path, mode="w", zarr_format=3)
+
+    model = helpers.load_model(uri=path, tag_log=None, time_slice=PERIOD, bbox=BBOX)
+
+    np.testing.assert_array_equal(model["mask"].values, [[1, 0], [1, 1]])
+    assert model["dynamic_depth"].isel(lat=0, lon=1).isnull().all().compute().item()
+    assert model["H0"].isel(lat=1, lon=0).compute().item() == 40.0
+
+    first_day = helpers.load_model(
+        uri=path,
+        tag_log=None,
+        time_slice=slice("2021-06-01T00:00", "2021-06-01T23:59"),
+        bbox=BBOX,
+        time_label="start",
+    )
+    np.testing.assert_array_equal(first_day["mask"].values, [[1, 0], [0, 1]])
+
+
+def test_sigma_cannot_be_overridden_by_fixed_depth(tmp_path):
+    with pytest.raises(ValueError, match="requires.*sigma"):
+        _load_native(tmp_path, _native(), vertical_coordinate="geopotential")
+
+
+def test_s_coordinate_zero_stretching(tmp_path):
+    ds = _native(csu=False, b=0.3).assign(theta=0.0)
+    ds["XE"].values[0, 0, 0] = np.nan
+    model = _load_native(tmp_path, ds)
+
+    assert (
+        model["dynamic_depth"]
+        .isel(time=0, lat=0, lon=0)
+        .isnull()
+        .all()
+        .compute()
+        .item()
+    )
+    expected = (-model["sigma"]) * model["dynamic_bathymetry"].clip(min=0)
+    xr.testing.assert_allclose(
+        model["dynamic_depth"], expected.transpose(*model["dynamic_depth"].dims)
+    )
+
+
+def test_explicit_zarr_format_overrides_reference_suffix(tmp_path):
+    path = tmp_path / "model.json"
+    _mars_like().to_zarr(path, mode="w", zarr_format=3)
+
+    model = helpers.load_model(
+        uri=path,
+        uri_format="zarr",
+        tag_log=None,
+        time_slice=PERIOD,
+        bbox=BBOX,
+        vertical_coordinate="sigma",
+    )
+
+    _check_sigma_model(model)
+
+
+def test_sigma_detection_uses_temperature_dimension(tmp_path):
+    ds = _mars_like().rename(level="depth")
+    ds = ds.assign_coords(depth=[0.0, 1.0, 5.0, 30.0])
+    ds["unrelated_sigma"] = (
+        "other_levels",
+        [-1.0, 0.0],
+        {
+            "standard_name": "ocean_sigma_coordinate",
+        },
+    )
+    path = str(tmp_path / "other-sigma.zarr")
+    ds.to_zarr(path, mode="w", zarr_format=3)
+
+    model = helpers.load_model(uri=path, tag_log=None, time_slice=PERIOD, bbox=BBOX)
+
+    assert "vertical_coordinate" not in model.attrs
+    np.testing.assert_array_equal(model["depth"].values, [0.0, 1.0, 5.0])
