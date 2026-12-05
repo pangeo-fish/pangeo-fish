@@ -447,10 +447,14 @@ def _leaf_edges(ds, water):
     first, second = np.concatenate([first, second]), np.concatenate([second, first])
 
     # outside the domain: leaves of the wall (they do not touch the study polygon) ...
-    outside = np.zeros(levels.size, dtype=bool) if area is None else ~area.touching(
-        levels, ids
+    outside = (
+        np.zeros(levels.size, dtype=bool)
+        if area is None
+        else ~area.touching(levels, ids)
     )
-    open_edge = water & np.bincount(first[outside[second]], minlength=levels.size).astype(bool)
+    open_edge = water & np.bincount(
+        first[outside[second]], minlength=levels.size
+    ).astype(bool)
     # ... and places that no leaf covers (the rim of the set, or removed land)
     free_any = np.zeros(levels.size, dtype=bool)
     free_outside = np.zeros(levels.size, dtype=bool)

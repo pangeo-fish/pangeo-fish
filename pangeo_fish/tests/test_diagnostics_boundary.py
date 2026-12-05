@@ -26,7 +26,9 @@ def uniform_grid():
     """Level-9 cells under one level-3 cell; sea in the west half, land east."""
     factor = 4 ** (LEVEL - PARENT_LEVEL)
     ids = np.arange(PARENT * factor, (PARENT + 1) * factor, dtype="int64")
-    lon, lat = healpix_geo.nested.healpix_to_lonlat(ids.astype("uint64"), LEVEL, ellipsoid="WGS84")
+    lon, lat = healpix_geo.nested.healpix_to_lonlat(
+        ids.astype("uint64"), LEVEL, ellipsoid="WGS84"
+    )
     ds = xr.Dataset(
         {"mask": ("cells", lon < np.median(lon))},
         coords={"cell_ids": ("cells", ids), "longitude": ("cells", lon)},
@@ -45,7 +47,10 @@ def neighbour_flags(ds):
     mask = ds["mask"].values
     missing = np.array([[int(c) not in position for c in row] for row in around])
     land = np.array(
-        [[int(c) in position and not mask[position[int(c)]] for c in row] for row in around]
+        [
+            [int(c) in position and not mask[position[int(c)]] for c in row]
+            for row in around
+        ]
     )
     return missing.any(axis=1), land.any(axis=1)
 
@@ -76,7 +81,9 @@ def test_mass_at_the_open_edge_is_flagged(uniform):
     assert float(report["max_edge_mass"]) == pytest.approx(1.0)
     assert int(report["n_edge_cells"]) == edge.sum()
     assert report.attrs["separated"] is True
-    assert float(report["edge_area_share"]) == pytest.approx(edge.sum() / ds["mask"].values.sum())
+    assert float(report["edge_area_share"]) == pytest.approx(
+        edge.sum() / ds["mask"].values.sum()
+    )
 
 
 def test_mass_at_the_coast_only_is_not_flagged(uniform):
@@ -95,7 +102,9 @@ def test_spread_mass_is_not_flagged(uniform):
         warnings.simplefilter("error")
         report = check_boundary_mass(states_on(water), ds)
     assert not bool(report["flagged"])
-    assert float(report["max_edge_mass"]) == pytest.approx(float(report["edge_area_share"]))
+    assert float(report["max_edge_mass"]) == pytest.approx(
+        float(report["edge_area_share"])
+    )
 
 
 def test_a_band_that_is_most_of_the_domain_is_not_flagged_by_itself(uniform):
@@ -185,7 +194,8 @@ def touches_polygon(level, cell):
 
 def sets_of(ds):
     """Reference sets: water, water leaves with a neighbour cell that no leaf covers
-    and that is outside the study polygon, or a leaf of the wall (open edge), and water leaves at the coast far from the edge."""
+    and that is outside the study polygon, or a leaf of the wall (open edge), and water leaves at the coast far from the edge.
+    """
     zuniq = ds["zuniq"].values
     nested, level = healpix_geo.zuniq.to_nested(zuniq)
     water = ds["mask"].values
@@ -201,7 +211,9 @@ def sets_of(ds):
 
     edge = np.zeros(zuniq.size, dtype=bool)
     for k in np.flatnonzero(water):
-        around = healpix_geo.nested.neighbours(nested[k : k + 1].astype("uint64"), int(level[k]))[0]
+        around = healpix_geo.nested.neighbours(
+            nested[k : k + 1].astype("uint64"), int(level[k])
+        )[0]
         edge[k] = any(c >= 0 and outside(int(level[k]), int(c)) for c in around)
     lon, lat = ds["longitude"].values, ds["latitude"].values
     size = np.sqrt(ds["leaf_area"].values) / 111000.0

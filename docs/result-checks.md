@@ -18,7 +18,9 @@ small domain is not flagged by itself.
 ```python
 from pangeo_fish.diagnostics import check_boundary_mass
 
-report = check_boundary_mass(states, grid)  # grid: the dataset with mask / zuniq / cell_ids
+report = check_boundary_mass(
+    states, grid
+)  # grid: the dataset with mask / zuniq / cell_ids
 report[["max_edge_mass", "max_edge_mass_time", "edge_area_share", "flagged"]]
 ```
 
