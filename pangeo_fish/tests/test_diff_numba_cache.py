@@ -6,8 +6,7 @@ import numpy as np
 
 from pangeo_fish import diff
 
-SCRIPT = textwrap.dedent(
-    """
+SCRIPT = textwrap.dedent("""
     import numba, numpy as np, sys
 
     real_njit = numba.njit
@@ -38,8 +37,7 @@ SCRIPT = textwrap.dedent(
         rng.normal(size=8), z, rng.normal(size=3), np.array([5.0, 20.0, 50.0])
     )
     np.save(sys.argv[1], out)
-    """
-)
+    """)
 
 
 def test_import_without_numba_cache_locator(tmp_path):
