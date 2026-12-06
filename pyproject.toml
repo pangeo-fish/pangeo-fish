@@ -110,18 +110,8 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools_scm]
 fallback_version = "999"
-# Only release tags provide a version. The archive tags mark retired branches.
-git_describe_command = [
-  "git",
-  "describe",
-  "--dirty",
-  "--tags",
-  "--long",
-  "--match",
-  "[0-9]*",
-  "--match",
-  "v[0-9]*",
-]
+# version tags are dated (2026.11.2); "archive/<branch>" tags must not be read as versions
+git_describe_command = "git describe --dirty --tags --long --match '[0-9]*.[0-9]*'"
 
 [tool.coverage.run]
 source = ["pangeo_fish"]
