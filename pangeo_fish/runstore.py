@@ -1768,6 +1768,10 @@ def _track_dataset(traj, time):
     for name, units in (("longitude", "degrees_east"), ("latitude", "degrees_north")):
         if name in ds:
             ds[name].attrs.setdefault("units", units)
+    # which mode the track is (the name of the group), and what it was decoded from
+    ds.attrs["track_mode"] = str(traj.id)
+    if "track_input" in traj.df.attrs:
+        ds.attrs["track_input"] = str(traj.df.attrs["track_input"])
     return ds
 
 

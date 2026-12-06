@@ -407,9 +407,16 @@ def fitted_run(emission, tmp_path):
     return run, ds
 
 
-@pytest.mark.parametrize("function", [compute_states, decode_trajectories])
+@pytest.mark.parametrize(
+    "function, extra",
+    [
+        (compute_states, {}),
+        # "mean" and "mode" read the states only: the Viterbi modes build the estimator
+        (decode_trajectories, {"track_modes": ["viterbi_healpix"]}),
+    ],
+)
 def test_states_and_tracks_refuse_predictor_index_that_does_not_match_the_sigmas(
-    fitted_run, function
+    fitted_run, function, extra
 ):
     run, ds = fitted_run
     shifted = ds.assign(predictor_index=ds["predictor_index"] + 1)
@@ -420,6 +427,7 @@ def test_states_and_tracks_refuse_predictor_index_that_does_not_match_the_sigmas
             target_root=run,
             chunks={"time": 1, "cells": -1},
             save=False,
+            **extra,
         )
 
 
