@@ -7,31 +7,10 @@ import healpix_geo as hpg
 import numpy as np
 import pandas as pd
 import xarray as xr
-from xhealpixify.conversions import geographic_to_cartesian
 
 from pangeo_fish import utils
 from pangeo_fish.cf import bounds_to_bins
 from pangeo_fish.dggs import resolve_ellipsoid, zuniq_ellipsoid
-
-
-def _unit_vector_to_lonlat(vector, ellipsoid=None):
-    """Station unit vector -> (lon, lat) in degrees, whatever the grid ellipsoid.
-
-    The station vectors are built from the deployment longitude and latitude on the
-    unit sphere (``geographic_to_cartesian``), so their spherical longitude and
-    latitude *are* the station coordinates. They are read back directly. On an
-    ellipsoidal grid the latitude is already the geodetic latitude that
-    ``healpix_geo`` expects: converting it a second time moved the station about
-    20 km towards the pole at mid-latitudes (0 at the equator).
-
-    ``ellipsoid`` is not used; it may be a name or the dictionary of parameters
-    that xdggs 0.7 resolves it to.
-    """
-    x, y, z = (float(v) for v in vector)
-    norm = np.sqrt(x * x + y * y + z * z)
-    lon = np.degrees(np.arctan2(y, x))
-    lat = np.degrees(np.arcsin(np.clip(z / norm, -1.0, 1.0)))
-    return float(lon), float(lat)
 
 
 def count_detections(detections, by):
@@ -135,30 +114,27 @@ def deployment_reception_masks(
     key = _cells_key(grid)
     if ellipsoid is None:
         ellipsoid = _grid_ellipsoid(grid)
-    rot = {
-        "lat": grid[key].attrs.get("lat", 0),
-        "lon": grid[key].attrs.get("lon", 0),
-    }
+    # ``lat`` / ``lon`` attributes were the rotation of the legacy planar grids
+    rot = {name: grid[key].attrs.get(name, 0) for name in ("lat", "lon")}
+    if any(value != 0 for value in rot.values()):
+        raise ValueError(
+            f"the cells of the grid carry a rotation {rot}: rotated grids are not "
+            "supported, the reception masks need a HEALPix cells grid"
+        )
     if method != "keep":
         raise ValueError(
             f"method must be 'keep', got {method!r}: 'recompute' rebuilt the cell ids "
-            "from the rotated (x, y) grid of the legacy healpy grids and cannot work "
+            "from the rotated (x, y) grid of the legacy planar grids and cannot work "
             "with the HEALPix cells grids"
         )
 
     cell_ids = grid[key]
 
-    positions = geographic_to_cartesian(
-        lon=stations["deploy_longitude"],
-        lat=stations["deploy_latitude"],
-        rot=rot,
-        dim="deployment_id",
-    )
-
     if dims == ["cells"]:
         masks = buffer_points_cells(
             cell_ids,
-            positions,
+            stations["deploy_longitude"],
+            stations["deploy_latitude"],
             buffer_size=buffer_size.m_as("m"),
             # a leaf set has one level per leaf: no single nside
             nside=1 if key == "zuniq" else 2**cell_ids.dggs.grid_info.level,
@@ -174,7 +150,8 @@ def deployment_reception_masks(
 
 def buffer_points_cells(
     cell_ids,
-    positions,
+    lon,
+    lat,
     *,
     buffer_size,
     nside,
@@ -184,6 +161,9 @@ def buffer_points_cells(
     intersect=False,
 ):
     """Select the cells within a circular buffer around the given positions.
+
+    ``lon`` and ``lat`` are the geodetic longitude and latitude of the positions, in
+    degrees, as arrays that share their dimension (e.g. ``deployment_id``).
 
     ``buffer_size`` is in meters. Unless ``sphere_radius`` (meters) is given, it is
     converted to an angle with the radius implied by ``ellipsoid``: the sphere radius,
@@ -197,11 +177,18 @@ def buffer_points_cells(
         sphere_radius = utils.ellipsoid_radius(ellipsoid)
 
     def _buffer_masks(
-        cell_ids, vector, nside, radius, factor=4, intersect=False, ellipsoid=ellipsoid
+        cell_ids,
+        lon,
+        lat,
+        nside,
+        radius,
+        factor=4,
+        intersect=False,
+        ellipsoid=ellipsoid,
     ):
         radius_deg = np.degrees(radius)
         depth = int(np.log2(nside))
-        vector_ang = _unit_vector_to_lonlat(vector, ellipsoid)
+        vector_ang = (float(lon), float(lat))
         if leaf_mode:
             return _cone_leaves(
                 cell_ids, vector_ang, radius_deg, ellipsoid, radius_m=buffer_size
@@ -219,8 +206,9 @@ def buffer_points_cells(
     masks = xr.apply_ufunc(
         _buffer_masks,
         cell_ids,
-        positions,
-        input_core_dims=[["cells"], ["cartesian"]],
+        lon,
+        lat,
+        input_core_dims=[["cells"], [], []],
         kwargs={
             "radius": radius_,
             "nside": nside,

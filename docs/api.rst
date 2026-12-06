@@ -11,7 +11,7 @@ High-level Functions
    :toctree: generated
 
    to_healpix
-   reshape_to_2d
+   create_cluster
    load_tag
    update_stations
    plot_tag
@@ -20,7 +20,6 @@ High-level Functions
    regular_grid_from_2d_lat_lon
    compute_diff
    open_diff_dataset
-   regrid_dataset
    estimate_refinement_costs
    compute_emission_pdf
    compute_acoustic_pdf
@@ -144,10 +143,6 @@ Grid Manipulation
    :toctree: generated
 
    grid.center_longitude
-   healpy.geographic_to_astronomic
-   healpy.astronomic_to_cartesian
-   healpy.astronomic_to_cell_ids
-   healpy.buffer_points
 
 
 Emission Computations

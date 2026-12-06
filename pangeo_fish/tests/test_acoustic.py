@@ -321,38 +321,6 @@ def test_count_detections_keeps_sub_unit_times(bins_unit):
     assert counts == [[0, 1, 0]]
 
 
-@pytest.mark.parametrize(
-    "ellipsoid",
-    [
-        "sphere",
-        "WGS84",
-        {"name": "sphere", "radius": 6370997.0},
-        {
-            "name": "WGS84",
-            "semimajor_axis": 6378137.0,
-            "inverse_flattening": 298.257223563,
-        },
-    ],
-)
-@pytest.mark.parametrize("lon, lat", [(-4.5, 48.0), (4.0, 51.4), (150.0, -33.0)])
-def test_unit_vector_gives_back_the_station_coordinates(lon, lat, ellipsoid):
-    """The station latitude is geodetic and must not be converted a second time.
-
-    On WGS84 the position used to be moved about 20 km towards the pole at
-    mid-latitudes. The ellipsoid may be a name or the dictionary of xdggs 0.7.
-    """
-    from pangeo_fish.acoustic import _unit_vector_to_lonlat
-
-    lon_r, lat_r = np.radians(lon), np.radians(lat)
-    vector = np.array(
-        [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)]
-    )
-
-    actual = _unit_vector_to_lonlat(vector, ellipsoid)
-
-    np.testing.assert_allclose(actual, (lon, lat), rtol=0, atol=1e-9)
-
-
 @pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
 def test_reception_mask_is_centred_on_the_station(ellipsoid):
     """The cells selected around a station contain the cell of the station."""
@@ -477,6 +445,18 @@ def test_deployment_reception_masks_rejects_recompute():
         )
 
 
+def test_deployment_reception_masks_rejects_a_rotated_grid():
+    from pint_xarray import unit_registry as ureg
+
+    from pangeo_fish.acoustic import deployment_reception_masks
+
+    stations, grid = _reception_inputs()
+    grid["cell_ids"].attrs["lon"] = 10.0
+
+    with pytest.raises(ValueError, match="rotat"):
+        deployment_reception_masks(stations, grid, ureg.Quantity(5000.0, "m"))
+
+
 def _buffer_selection(ellipsoid, buffer_size, **kwargs):
     from pangeo_fish.acoustic import buffer_points_cells
 
@@ -484,10 +464,12 @@ def _buffer_selection(ellipsoid, buffer_size, **kwargs):
     cell_ids = xr.DataArray(
         np.arange(12 * 4**level, dtype="uint64"), dims="cells", name="cell_ids"
     )
-    positions = xr.DataArray([[1.0, 0.0, 0.0]], dims=["deployment_id", "cartesian"])
+    lon = xr.DataArray([0.0], dims="deployment_id")
+    lat = xr.DataArray([0.0], dims="deployment_id")
     masks = buffer_points_cells(
         cell_ids,
-        positions,
+        lon,
+        lat,
         buffer_size=buffer_size,
         nside=2**level,
         ellipsoid=ellipsoid,
@@ -507,56 +489,6 @@ def test_buffer_points_cells_explicit_radius_overrides_ellipsoid():
     a = _buffer_selection("WGS84", 500_000.0, sphere_radius=6370997.0)
     b = _buffer_selection("sphere", 500_000.0)
     assert a == b
-
-
-def test_astronomic_to_cartesian_is_unit_vector():
-    from pangeo_fish.healpy import astronomic_to_cartesian
-
-    theta = xr.DataArray([30.0, 75.0], dims="receiver_id")
-    phi = xr.DataArray([-4.0, 12.0], dims="receiver_id")
-
-    cartesian = astronomic_to_cartesian(theta, phi)
-    norm = np.sqrt((cartesian**2).sum("cartesian"))
-
-    np.testing.assert_allclose(norm, 1.0, rtol=1e-12)
-
-
-@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
-def test_buffer_points_selects_the_cells_around_the_position(ellipsoid):
-    import healpix_geo.nested as hgn
-
-    from pangeo_fish.healpy import buffer_points
-
-    level = 10
-    lon, lat = np.meshgrid(np.linspace(-5, -4, 40), np.linspace(47.5, 48.6, 40))
-    cell_ids = hgn.lonlat_to_healpix(
-        lon.ravel(), lat.ravel(), level, ellipsoid=ellipsoid
-    ).reshape(lon.shape)
-    cell_ids = xr.DataArray(
-        cell_ids, dims=["x", "y"], name="cell_ids", attrs={"ellipsoid": ellipsoid}
-    )
-
-    station_lon, station_lat = np.radians(-4.5), np.radians(48.0)
-    positions = xr.DataArray(
-        [
-            [
-                np.cos(station_lat) * np.cos(station_lon),
-                np.cos(station_lat) * np.sin(station_lon),
-                np.sin(station_lat),
-            ]
-        ],
-        dims=["deployment_id", "cartesian"],
-    )
-
-    masks = buffer_points(
-        cell_ids, positions, buffer_size=5000.0, nside=2**level
-    ).squeeze("deployment_id")
-
-    station_cell = hgn.lonlat_to_healpix(
-        np.array([-4.5]), np.array([48.0]), level, ellipsoid=ellipsoid
-    )[0]
-    assert masks.sum() > 0
-    assert station_cell in cell_ids.values[masks.values]
 
 
 def test_buffer_points_cells_without_a_recorded_ellipsoid_uses_wgs84():
