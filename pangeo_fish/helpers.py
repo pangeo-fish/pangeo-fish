@@ -5420,6 +5420,7 @@ def decode_trajectories(
     ellipsoid=None,
     additional_track_quantities=["speed", "distance"],
     save=True,
+    reuse=True,
     device: str | torch.device = "cpu",
     **kwargs,
 ):
@@ -5479,6 +5480,13 @@ def decode_trajectories(
         Additional quantities to compute from the decoded tracks.
     save : bool, default: True
         Whether to save the tracks in the run (``tracks/<mode>``).
+    reuse : bool, default: True
+        Only used with ``save=True``. The tracks are always decoded again; with
+        ``reuse=True`` they are compared with the tracks the run already has: the
+        same values and attributes are not written again (running the notebook a
+        second time changes nothing), other values raise
+        :py:class:`~pangeo_fish.runstore.RunExistsError`. ``reuse=False`` refuses
+        any track the run already has.
     device : str or torch.device, default: "cpu"
         Decoding runs on the CPU: only ``"cpu"`` is accepted, any other device
         raises a ``ValueError``.
@@ -5665,7 +5673,7 @@ def decode_trajectories(
     if save:
         try:
             runstore.write_tracks(
-                trajectories, target_root, storage_options=storage_options
+                trajectories, target_root, storage_options=storage_options, reuse=reuse
             )
         except runstore.RunStoreError:
             raise

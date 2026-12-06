@@ -145,6 +145,24 @@ def test_uniform_tracks_equal_those_of_pre_release(uniform_run):
         )
 
 
+def test_uniform_decode_with_save_twice_works(uniform_run):
+    root, _, _ = uniform_run
+    for _ in range(2):  # a second "Run All" of the notebook
+        helpers.decode_trajectories(
+            target_root=root, chunks=CHUNKS, track_modes=["mean", "mode"], save=True
+        )
+    tracks = runstore.read_tracks(["mean", "mode"], root)
+    assert [t.id for t in tracks.trajectories] == ["mean", "mode"]
+    with pytest.raises(runstore.RunExistsError):
+        helpers.decode_trajectories(
+            target_root=root,
+            chunks=CHUNKS,
+            track_modes=["mean"],
+            save=True,
+            reuse=False,
+        )
+
+
 def test_uniform_modes_in_any_order_and_alone(uniform_run):
     """Fails if the order of ``track_modes`` is not the order of the tracks, or a
     mode alone differs from the same mode with others."""

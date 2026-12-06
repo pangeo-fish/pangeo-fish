@@ -1534,7 +1534,7 @@ def _refuse_if_deleting_run(loc, target_root, storage_options):
 
 def _child_owners(loc, group):
     run_group = _group(loc)
-    return _group_owners(group[len(run_group) + 1 :])
+    return _group_owners(group[len(run_group) + 1 :] if run_group else group)
 
 
 def _check_child_free(loc, group, what, target_root, storage_options):
@@ -1789,7 +1789,37 @@ def _run_time(loc, storage_options):
         run.close()
 
 
-def write_tracks(trajectories, target_root, *, storage_options=None):
+def _same_track(stored, ds):
+    """Whether the stored track group holds the dataset ``ds``: same values and
+    the same attributes (``track_mode``, ``track_input``, ...).
+
+    The writer adds attributes of its own (``Conventions``): only the attributes
+    of ``ds`` are compared. Times are compared as nanoseconds, the unit of a
+    stored track, whatever the unit of the new one.
+    """
+    stored = stored.load()
+    for key, value in ds.attrs.items():
+        if key not in stored.attrs or stored.attrs[key] != value:
+            return False
+
+    def plain(data):
+        data = data.drop_attrs()
+        for name in list(data.variables):
+            kind = data[name].dtype.kind
+            if kind not in "mM":
+                continue
+            unit = "datetime64[ns]" if kind == "M" else "timedelta64[ns]"
+            cast = data[name].astype(unit)
+            if name in data.coords:
+                data = data.assign_coords({name: cast})
+            else:
+                data = data.assign({name: cast})
+        return data
+
+    return plain(stored).equals(plain(ds))
+
+
+def write_tracks(trajectories, target_root, *, storage_options=None, reuse=True):
     """Write decoded tracks to ``tracks/<name>`` of the run.
 
     Each track (``mean``, ``mode``, ``viterbi_healpix``, ...) is one group with
@@ -1799,10 +1829,15 @@ def write_tracks(trajectories, target_root, *, storage_options=None):
     run has no ``time`` yet) on its own dimension ``track_time``, so that the
     project still opens as a DataTree.
 
-    A track the run already has, or two tracks with the same name, are refused
-    (:py:class:`RunExistsError`) before any track is written. The tracks of one
-    call are written all or none: if one fails, those written before it are
-    deleted.
+    Two tracks with the same name in one call are refused. With ``reuse=True``
+    (the default) a track the run already has, with the same values and the same
+    attributes (``track_mode``, ``track_input``), is not written again: writing
+    the same tracks twice changes nothing. A track the run has with other values
+    or attributes is refused (:py:class:`RunExistsError`) before any track is
+    written; delete it first (:py:func:`delete_from_step` or ``prepare_run(...,
+    redo_from="tracks")``). With ``reuse=False`` any track the run already has is
+    refused. The new tracks of one call are written all or none: if one fails,
+    those written before it are deleted.
     """
     loc = run_location(target_root)
     tracks = list(getattr(trajectories, "trajectories", [trajectories]))
@@ -1814,12 +1849,41 @@ def write_tracks(trajectories, target_root, *, storage_options=None):
         )
     _refuse_if_deleting_run(loc, target_root, storage_options)
     groups = [_group(loc, f"tracks/{traj.id}") for traj in tracks]
-    for traj, group in zip(tracks, groups):
-        _check_child_free(
-            loc, group, f"the track {traj.id!r}", target_root, storage_options
-        )
-    _ensure_group(loc, _group(loc), storage_options, run=True)
     time = _run_time(loc, storage_options)
+    datasets = [_track_dataset(traj, time) for traj in tracks]
+    todo, different = [], []
+    for traj, group, ds in zip(tracks, groups, datasets):
+        stored = None
+        if (
+            reuse
+            and _group_exists(loc, group, storage_options)
+            and not _group_incomplete(loc, group, storage_options)
+        ):
+            stored = _open_group_dataset(loc, group, storage_options)
+        if stored is None:
+            _check_child_free(
+                loc, group, f"the track {traj.id!r}", target_root, storage_options
+            )
+            todo.append((group, ds))
+            continue
+        try:
+            if not _same_track(stored, ds):
+                different.append(str(traj.id))
+        finally:
+            stored.close()
+    if different:
+        raise RunExistsError(
+            f"{target_root} already has the tracks {different} stored with other"
+            " values or attributes: a run is only added to, its results are never"
+            " replaced. Delete them first with"
+            " pangeo_fish.runstore.delete_from_step(target_root, \"tracks\") (in a"
+            ' notebook: runstore.prepare_run(target_root, redo_from="tracks") in the'
+            " first cells), or write the tracks to a new run (another experiment id,"
+            " or pangeo_fish.runstore.variant_path)"
+        )
+    if not todo:
+        return
+    _ensure_group(loc, _group(loc), storage_options, run=True)
 
     def write_to(data, path):
         return storage.write_plain_zarr(
@@ -1832,15 +1896,8 @@ def write_tracks(trajectories, target_root, *, storage_options=None):
 
     done = []
     try:
-        for traj, group in zip(tracks, groups):
-            _write_child(
-                loc,
-                group,
-                _track_dataset(traj, time),
-                write_to,
-                target_root,
-                storage_options,
-            )
+        for group, ds in todo:
+            _write_child(loc, group, ds, write_to, target_root, storage_options)
             done.append(group)
     except BaseException:
         for group in done:

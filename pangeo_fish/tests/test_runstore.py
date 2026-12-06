@@ -587,6 +587,106 @@ def test_tracks_are_added_not_replaced(tmp_path):
     assert (df.geometry.x == 1.0).all()
 
 
+def _reuse_run(tmp_path):
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = _healpix(["states"])
+    runstore.write_step(ds, run, "states")
+
+    def track(name, lon=1.0, source=None):
+        gdf = gpd.GeoDataFrame(
+            {"time": ds.time.to_index()},
+            geometry=gpd.points_from_xy([lon] * 3, [40.0, 41.0, 42.0]),
+            crs="EPSG:4326",
+        ).set_index("time")
+        gdf.attrs["track_mode"] = name
+        gdf.attrs["track_input"] = source or "states"
+        return mpd.Trajectory(gdf, name)
+
+    def collection(*tracks):
+        return mpd.TrajectoryCollection(list(tracks))
+
+    return run, track, collection
+
+
+def _stored_tracks(tmp_path):
+    tree = runstore.open_project(tmp_path / "p.zarr")
+    return set(tree["T/e/tracks"].children)
+
+
+def test_write_tracks_twice_is_a_noop(tmp_path):
+    run, track, collection = _reuse_run(tmp_path)
+    runstore.write_tracks(collection(track("mean"), track("mode", 2.0)), run)
+    before = runstore.read_tracks(["mean", "mode"], run)
+    runstore.write_tracks(collection(track("mean"), track("mode", 2.0)), run)
+    after = runstore.read_tracks(["mean", "mode"], run)
+    assert _stored_tracks(tmp_path) == {"mean", "mode"}
+    for a, b in zip(before.trajectories, after.trajectories):
+        assert a.df.geometry.equals(b.df.geometry)
+
+
+def test_write_tracks_twice_on_other_times_is_a_noop(tmp_path):
+    mpd = pytest.importorskip("movingpandas")
+    import geopandas as gpd
+
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    runstore.write_step(_healpix(["states"]), run, "states")
+    hourly = pd.date_range("2024-01-01", periods=5, freq="h")  # not times of the run
+    gdf = gpd.GeoDataFrame(
+        {"time": hourly},
+        geometry=gpd.points_from_xy(np.arange(5.0), np.full(5, 40.0)),
+        crs="EPSG:4326",
+    ).set_index("time")
+    tracks = mpd.TrajectoryCollection([mpd.Trajectory(gdf, "mean")])
+    runstore.write_tracks(tracks, run)
+    runstore.write_tracks(tracks, run)
+    assert _stored_tracks(tmp_path) == {"mean"}
+
+
+def test_write_tracks_with_other_values_is_refused_before_any_write(tmp_path):
+    run, track, collection = _reuse_run(tmp_path)
+    runstore.write_tracks(collection(track("mean")), run)
+    with pytest.raises(runstore.RunExistsError, match="other values or attributes"):
+        runstore.write_tracks(
+            collection(track("mode", 5.0), track("mean", 5.0)), run
+        )
+    assert _stored_tracks(tmp_path) == {"mean"}  # mode not written either
+    df = runstore.read_tracks(["mean"], run).trajectories[0].df
+    assert (df.geometry.x == 1.0).all()
+
+
+def test_write_tracks_with_other_attributes_is_refused(tmp_path):
+    run, track, collection = _reuse_run(tmp_path)
+    runstore.write_tracks(collection(track("mean")), run)
+    other = track("mean", source="emission and movement kernels")  # same values
+    with pytest.raises(runstore.RunExistsError, match="'mean'"):
+        runstore.write_tracks(collection(other), run)
+    assert _stored_tracks(tmp_path) == {"mean"}
+
+
+def test_write_tracks_writes_the_new_one_next_to_an_identical_one(tmp_path):
+    run, track, collection = _reuse_run(tmp_path)
+    runstore.write_tracks(collection(track("mean")), run)
+    runstore.write_tracks(collection(track("mean"), track("mode", 2.0)), run)
+    assert _stored_tracks(tmp_path) == {"mean", "mode"}
+    df = runstore.read_tracks(["mode"], run).trajectories[0].df
+    assert (df.geometry.x == 2.0).all()
+
+
+def test_write_tracks_without_reuse_refuses_an_identical_track(tmp_path):
+    run, track, collection = _reuse_run(tmp_path)
+    runstore.write_tracks(collection(track("mean")), run)
+    with pytest.raises(runstore.RunExistsError, match="'mean'"):
+        runstore.write_tracks(collection(track("mean")), run, reuse=False)
+    with pytest.raises(runstore.RunExistsError, match="'mean'"):
+        runstore.write_tracks(
+            collection(track("mode", 2.0), track("mean")), run, reuse=False
+        )
+    assert _stored_tracks(tmp_path) == {"mean"}
+
+
 def _legacy_folder(path):
     """A run folder of an earlier version: JSON, HTML and a Zarr 2 store."""
     path.mkdir(parents=True, exist_ok=True)
