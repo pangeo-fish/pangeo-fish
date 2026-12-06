@@ -14,10 +14,31 @@ Two kinds of HEALPix grids are supported:
   ``healpix_geo.zuniq``), written with ``refinement_level = null`` and
   ``indexing_scheme = "zuniq"``.
 
-The storage chunks of the maps hold one time step by default (``time_chunk=1``): a
-viewer reads one map per request. All the cells of a map stay in one chunk unless
-one map is larger than ``target_chunk_bytes`` (64 MiB), in which case the cells
-are split into nearly equal chunks.
+The storage chunks of the maps hold one time step by default (``time_chunk=1``).
+Along the cells:
+
+- fixed-level **nested** grids follow the Grid4Earth standard: one storage chunk
+  is one nested parent cell at ``chunk_level``, holding all its
+  ``4**(level - chunk_level)`` children (the ``healpix_cell_dense`` layout of
+  GRID4EARTH healpix-convert). By default ``chunk_level = level - 9``
+  (:py:data:`DEFAULT_CHUNK_DEPTH`; ``4**9 = 262144`` cells per chunk, 1 MiB in
+  float32, 2 MiB in float64; at least level 0), and a grid of at most
+  ``4**9`` cells is written in one chunk along the cells, without parent cells
+  or added cells. Pass ``chunk_level`` to :py:func:`write_healpix_zarr` or
+  :py:func:`prepare_dggs_zarr` to use parent cells at that level whatever the
+  size of the grid. A regional grid does not fill its parents: the missing children of the parents it touches are added
+  (NaN for floats, 0 for integers, ``False`` for booleans) and marked by the
+  boolean coordinate :py:data:`PADDING` (``True`` on the added cells; its
+  ``chunk_level`` attribute records the chunk level). Parents without any cell
+  of the grid are not written. :py:func:`open_healpix_zarr` and the readers of
+  :py:mod:`pangeo_fish.runstore` leave the added cells out (:py:func:`drop_padding`),
+  so they return the cells that were written; a plain ``xarray.open_zarr`` or a
+  viewer sees them as missing values. ``cell_ids`` must be in ascending order
+  (the order of nested ids); unsorted ids keep the size-based chunks below.
+- ring and mixed-level (``zuniq``) grids: all the cells of a map stay in one chunk
+  unless one map is larger than ``target_chunk_bytes`` (64 MiB), in which case
+  the cells are split into nearly equal chunks. This is provisional for
+  ``zuniq``: the chunking of zuniq data is not yet decided by Grid4Earth.
 
 ``time_chunk`` applies to the *maps* only: the arrays that have the cell
 dimension, or (writers without a grid) a non-time dimension larger than
@@ -58,6 +79,17 @@ SMALL_DIM = 16
 
 #: Default upper bound (64 MiB) for one storage chunk of a HEALPix store.
 DEFAULT_TARGET_CHUNK_BYTES = 64 * 2**20
+
+#: Levels between a fixed-level nested grid and the parent cells of its storage
+#: chunks when no ``chunk_level`` is given: ``chunk_level = level - 9``, one chunk
+#: holds ``4**9 = 262144`` cells (1 MiB in float32; ``chunk_level_offset`` of
+#: healpix-convert). A grid of at most ``4**DEFAULT_CHUNK_DEPTH`` cells is one
+#: chunk along the cells, without parent cells. Read at call time.
+DEFAULT_CHUNK_DEPTH = 9
+
+#: Boolean coordinate (on the cells) of a store with parent-cell chunks: ``True``
+#: on the cells added to fill the parent cells, which are not part of the data.
+PADDING = "padding"
 
 _DGGS_CONVENTION = {
     "uuid": "7b255807-140c-42ca-97f6-7a1cfecdbc38",
@@ -430,30 +462,198 @@ def _check_chunk_args(time_chunk, target_chunk_bytes, cell_chunk_size=None):
         raise ValueError("cell_chunk_size must be None or a positive integer")
 
 
+def default_chunk_level(level):
+    """The chunk level used when none is given: ``max(0, level - DEFAULT_CHUNK_DEPTH)``."""
+    return max(0, int(level) - DEFAULT_CHUNK_DEPTH)
+
+
+def _fill_value(dtype):
+    """Value of the cells added to fill a parent cell (as in healpix-convert)."""
+    if dtype.kind in "fc":
+        return np.nan
+    if dtype.kind == "b":
+        return False
+    if dtype.kind in "mM":
+        return np.array("NaT", dtype=dtype)
+    if dtype.kind in "US":
+        return dtype.type()
+    return 0
+
+
+def drop_padding(ds):
+    """Leave out the cells added to fill the parent-cell chunks (:py:data:`PADDING`).
+
+    Returns ``ds`` unchanged if it has no :py:data:`PADDING` coordinate (stores
+    written without parent-cell chunks). The cells keep their stored order.
+    """
+    if PADDING not in ds.variables:
+        return ds
+    added = np.asarray(ds[PADDING].values, dtype=bool)
+    dim = ds[PADDING].dims[0]
+    ds = ds.drop_vars(PADDING)
+    if added.any():
+        ds = ds.isel({dim: np.flatnonzero(~added)})
+    return ds
+
+
+def stored_chunk_level(ds):
+    """Chunk level of a stored dataset (opened without :py:func:`drop_padding`).
+
+    The ``chunk_level`` attribute of :py:data:`PADDING`; ``False`` for a dataset
+    with ``cell_ids`` but without :py:data:`PADDING` (written with size-based
+    chunks); ``None`` if it has no ``cell_ids``.
+    """
+    if PADDING in ds.variables:
+        return int(ds[PADDING].attrs["chunk_level"])
+    if "cell_ids" in ds.variables:
+        return False
+    return None
+
+
+def _parent_chunk_level(ds, chunk_level):
+    """The chunk level to use for ``ds`` (with its DGGS metadata), or ``None``.
+
+    ``None``: no parent-cell chunks (ring or zuniq grid, unsorted ``cell_ids``,
+    ``chunk_level=False``, or no ``chunk_level`` and a grid of at most
+    ``4**DEFAULT_CHUNK_DEPTH`` cells).
+    """
+    if chunk_level is False:
+        return None
+    dggs = ds.attrs["dggs"]
+    if dggs["indexing_scheme"] != "nested":
+        return None
+    level = dggs["refinement_level"]
+    ids = ds["cell_ids"].values
+    if chunk_level is None:
+        if ids.size <= 4**DEFAULT_CHUNK_DEPTH:
+            return None  # a small grid: one chunk along the cells
+        chunk_level = default_chunk_level(level)
+    elif (
+        isinstance(chunk_level, bool)
+        or not isinstance(chunk_level, Integral)
+        or not 0 <= chunk_level <= level
+    ):
+        raise ValueError(
+            f"chunk_level must be an integer between 0 and the level ({level}),"
+            " None (default) or False (no parent-cell chunks)"
+        )
+    if ids.size > 1 and not np.all(ids[1:] > ids[:-1]):
+        return None
+    return int(chunk_level)
+
+
+def pad_to_parents(ds, chunk_level=None):
+    """Fill the parent cells of a fixed-level nested dataset (Grid4Earth chunks).
+
+    ``ds`` has the DGGS metadata (:py:func:`with_dggs_metadata`). Without
+    ``chunk_level``, a grid of at most ``4**DEFAULT_CHUNK_DEPTH`` cells is not
+    padded (it is one chunk). Otherwise every nested parent cell at
+    ``chunk_level`` (default :py:func:`default_chunk_level`) that
+    holds a cell of ``ds`` gets all its ``4**(level - chunk_level)`` children, in
+    ascending order: the added cells get the fill value of each variable (NaN,
+    0 or ``False``) and are marked ``True`` in the coordinate :py:data:`PADDING`.
+    A dataset that already has :py:data:`PADDING` is padded again from its own
+    cells. The values of the cells of ``ds`` do not change and nothing is
+    loaded but ``cell_ids``.
+
+    Returns
+    -------
+    (xarray.Dataset, int or None)
+        The padded dataset and the number of cells per chunk; the dataset as it
+        is and ``None`` when parent-cell chunks do not apply (ring or zuniq grid,
+        unsorted ``cell_ids``, ``chunk_level=False``, a small grid without
+        ``chunk_level``).
+    """
+    ds = drop_padding(ds)
+    if grid_kind(ds) != "fixed":
+        return ds, None
+    chunk_level = _parent_chunk_level(ds, chunk_level)
+    if chunk_level is None:
+        return ds, None
+    level = ds.attrs["dggs"]["refinement_level"]
+    dim = ds.attrs["dggs"]["spatial_dimension"]
+    size = 4 ** (level - chunk_level)
+    ids = ds["cell_ids"].values
+    parents = np.unique(ids // size)
+    target = (parents[:, None] * size + np.arange(size)).ravel().astype(ids.dtype)
+    position = np.searchsorted(target, ids)
+    added = np.ones(target.size, dtype=bool)
+    added[position] = False
+    id_attrs = dict(ds["cell_ids"].attrs)
+    id_encoding = dict(ds["cell_ids"].encoding)
+    work = ds.drop_vars("cell_ids")
+    if dim in work.variables:  # a coordinate named like the dimension
+        work = work.drop_vars(dim)
+    fill = {
+        name: _fill_value(var.dtype)
+        for name, var in work.variables.items()
+        if dim in var.dims
+    }
+    work = work.assign_coords({dim: position}).reindex(
+        {dim: np.arange(target.size)}, fill_value=fill
+    )
+    work = work.drop_vars(dim)
+    cell_ids = _variable(dim, target, id_attrs, id_encoding)
+    padding = _variable(
+        dim,
+        added,
+        {
+            "long_name": "cell added to fill a parent-cell storage chunk",
+            "comment": "True: not part of the data (see pangeo_fish.storage)",
+            "chunk_level": chunk_level,
+        },
+    )
+    work = work.assign_coords({"cell_ids": cell_ids, PADDING: padding})
+    return work.transpose(..., dim), size
+
+
+def _variable(dim, values, attrs, encoding=None):
+    import xarray as xr
+
+    var = xr.Variable(dim, values, attrs)
+    var.encoding = dict(encoding or {})
+    return var
+
+
 def prepare_dggs_zarr(
     ds,
     *,
     time_chunk=None,
     cell_chunk_size=None,
     target_chunk_bytes=DEFAULT_TARGET_CHUNK_BYTES,
+    chunk_level=None,
 ):
     """Prepare a HEALPix dataset for a Zarr store: metadata and storage chunks.
 
     Adds the metadata of :py:func:`with_dggs_metadata` and chooses the chunks:
     ``time_chunk`` time steps per chunk (default 1, one map) for the arrays that
-    have the cells, and all the cells in
-    one chunk unless that is larger than ``target_chunk_bytes``; then the cells
-    are split into the fewest nearly equal chunks that fit. Pass
-    ``cell_chunk_size`` to force at most that many cells per chunk. Arrays
-    without the cells that vary in time (time series, ``(time, bounds)``) are
-    one chunk along time (at most ``target_chunk_bytes``), not ``time_chunk``.
-    Sparse cells keep their order. The input dataset is not modified.
+    have the cells. Along the cells, a fixed-level nested grid gets one nested
+    parent cell at ``chunk_level`` per chunk, its missing children added
+    (:py:func:`pad_to_parents`, see the module docstring); ``chunk_level``
+    defaults to ``level - 9`` (:py:data:`DEFAULT_CHUNK_DEPTH`), and without
+    ``chunk_level`` a grid of at most ``4**9`` cells gets no parent cells;
+    ``False`` turns the parent-cell chunks off. Other grids (ring, zuniq,
+    unsorted ``cell_ids``, small grids) keep all the cells in one chunk unless
+    that is larger than ``target_chunk_bytes``; then the cells are split into the
+    fewest nearly equal chunks that fit, in their order. Pass
+    ``cell_chunk_size`` to force at most that many cells per chunk (no parent
+    cells). Arrays without the cells that vary in time (time series,
+    ``(time, bounds)``) are one chunk along time (at most
+    ``target_chunk_bytes``), not ``time_chunk``. The input dataset is not
+    modified.
     """
     time_chunk = resolve_time_chunk(time_chunk)
     _check_chunk_args(time_chunk, target_chunk_bytes, cell_chunk_size)
-    ds = with_dggs_metadata(ds)
+    ds = with_dggs_metadata(drop_padding(ds))
     dim = ds.attrs["dggs"]["spatial_dimension"]
+    size = None
     if cell_chunk_size is None:
+        ds, size = pad_to_parents(ds, chunk_level)
+    if size is not None:
+        chunks = {dim: size}
+        for time_dim in _time_dims(ds):
+            chunks[time_dim] = min(ds.sizes[time_dim], int(time_chunk))
+    elif cell_chunk_size is None:
         chunks = _storage_chunks(ds, dim, int(target_chunk_bytes), int(time_chunk))
     else:
         chunks = {dim: int(cell_chunk_size)}
@@ -473,6 +673,7 @@ def write_healpix_zarr(
     time_chunk=None,
     target_chunk_bytes=DEFAULT_TARGET_CHUNK_BYTES,
     consolidated=True,
+    chunk_level=None,
 ):
     """Write a HEALPix dataset to a Zarr store, or to one group of a store.
 
@@ -499,9 +700,18 @@ def write_healpix_zarr(
         Time steps per storage chunk of the maps (arrays with the cells); default
         :py:data:`DEFAULT_TIME_CHUNK` (1). Time series are one chunk along time.
     target_chunk_bytes : int, default: 64 MiB
-        Upper bound of one storage chunk along the cells (and of a time series).
+        Upper bound of one storage chunk along the cells of a grid without
+        parent-cell chunks (ring, zuniq), and of a time series.
     consolidated : bool, default: True
         Consolidate the metadata of the written group (and of its children).
+    chunk_level : int or False, optional
+        Fixed-level nested grids: level of the parent cells of the storage
+        chunks (one parent per chunk, ``4**(level - chunk_level)`` cells).
+        Default: ``level - 9`` (:py:data:`DEFAULT_CHUNK_DEPTH`, at least 0) for
+        a grid of more than ``4**9`` cells; a smaller grid is one chunk along the
+        cells (no added cells). ``False``: size-based chunks as for the other
+        grids. With ``mode="a"``,
+        give the chunk level of the group (:py:func:`stored_chunk_level`).
 
     Returns
     -------
@@ -509,7 +719,10 @@ def write_healpix_zarr(
         The prepared dataset that was written (lazy).
     """
     prepared = prepare_dggs_zarr(
-        ds, time_chunk=time_chunk, target_chunk_bytes=target_chunk_bytes
+        ds,
+        time_chunk=time_chunk,
+        target_chunk_bytes=target_chunk_bytes,
+        chunk_level=chunk_level,
     )
     prepared.to_zarr(
         store,
@@ -856,7 +1069,9 @@ def open_healpix_zarr(
     """Open a HEALPix Zarr store (or one group of it) written by the workflow.
 
     The store is opened with its storage chunks (each read once) and then
-    rechunked to ``chunks`` along the dimensions it has. The grid attributes of
+    rechunked to ``chunks`` along the dimensions it has. The cells added to fill
+    parent-cell chunks are left out (:py:func:`drop_padding`): the dataset has
+    the cells that were written. The grid attributes of
     ``cell_ids`` are put in canonical form, so stores written by earlier versions
     (Zarr format 2, the ellipsoid as a dict of parameters) give the same dataset.
 
@@ -882,6 +1097,7 @@ def open_healpix_zarr(
             storage_options=storage_options,
             **({"inline_array": True} | kwargs),
         )
+    ds = drop_padding(ds)
     if chunks:
         ds = ds.chunk({dim: size for dim, size in chunks.items() if dim in ds.dims})
     # a store that does not record its ellipsoid stays so: the default ellipsoid is
