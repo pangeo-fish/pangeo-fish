@@ -741,7 +741,9 @@ def write_step(
             owners = _owners("variables", taken, record, complete)
             what = f"the variables {taken}"
             if different:
-                what += f" (stored with other values or attributes: {sorted(different)})"
+                what += (
+                    f" (stored with other values or attributes: {sorted(different)})"
+                )
             raise RunExistsError(
                 _exists_message(
                     what,
@@ -1681,7 +1683,9 @@ def _child_differences(loc, group, ds, storage_options):
             else:
                 new = storage._json_safe(dict(ds[name].attrs))
                 old = storage._json_safe(dict(stored[name].attrs))
-                if any(k not in old or not _same_json(old[k], v) for k, v in new.items()):
+                if any(
+                    k not in old or not _same_json(old[k], v) for k, v in new.items()
+                ):
                     differing.append(str(name))
         return differing
     finally:

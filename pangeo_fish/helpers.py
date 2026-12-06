@@ -4759,9 +4759,7 @@ def optimize_pdf(
     )
     stored_params = None
     if reuse and save_parameters:
-        stored_params = _stored_parameters_for(
-            target_root, storage_options, settings
-        )
+        stored_params = _stored_parameters_for(target_root, storage_options, settings)
 
     if stored_params is None:
         # The largest sigma the optimiser can try bounds the convolution kernel.
@@ -4771,7 +4769,9 @@ def optimize_pdf(
             + list(fixed_sigma.values())
         )
         if kernel_cache_size is None:
-            n_sigmas = np.unique(ds[predictor_index].values).size if several_sigmas else 1
+            n_sigmas = (
+                np.unique(ds[predictor_index].values).size if several_sigmas else 1
+            )
             # the joint search changes one sigma at a time: an evaluation needs the
             # K sigmas in use and the trial one, else the LRU drops one still needed
             kernel_cache_size = max(3, int(n_sigmas) + (1 if multivariate else 0))
@@ -4826,7 +4826,9 @@ def optimize_pdf(
                 xtol=(
                     None
                     if multivariate_xtol is None
-                    else length_to_km(multivariate_xtol, "multivariate_xtol", min_bare_km=0)
+                    else length_to_km(
+                        multivariate_xtol, "multivariate_xtol", min_bare_km=0
+                    )
                 ),
                 ftol=multivariate_ftol,
             )
