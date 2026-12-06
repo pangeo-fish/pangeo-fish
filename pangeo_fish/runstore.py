@@ -583,7 +583,17 @@ def _same_values(a, b):
     return a.dims == b.dims and a.shape == b.shape and a.variable.equals(b.variable)
 
 
-def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
+def _attrs_differ(stored, new):
+    """Whether two variable attribute dicts differ (JSON values; internal marks left out)."""
+    marks = (INCOMPLETE_ATTR, PENDING_ATTR)
+    a = storage._json_safe({k: v for k, v in dict(stored).items() if k not in marks})
+    b = storage._json_safe({k: v for k, v in dict(new).items() if k not in marks})
+    return not _same_json(a, b)
+
+
+def write_step(
+    ds, target_root, step, *, storage_options=None, time_chunk=None, reuse=True
+):
     """Add the variables of one workflow step to the run group.
 
     The variables are renamed as in :py:data:`STEPS` (variables not listed there
@@ -594,7 +604,13 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     run group's metadata is consolidated.
 
     A run is only added to: a variable the run already has is refused
-    (:py:class:`RunExistsError`), nothing is written then. Write a recomputation
+    (:py:class:`RunExistsError`), nothing is written then, unless it is the
+    same (``reuse=True``, the default): if every variable of the step is stored
+    and complete, with the same values and attributes, nothing is written or
+    recorded and the stored variables are returned, so that running a notebook
+    again with unchanged settings reuses the stored results. Variables stored
+    with other values or attributes are refused, and named in the message.
+    ``reuse=False`` refuses every variable the run already has. Write a recomputation
     to a new run, or delete the run first (:py:func:`delete_run`,
     :py:func:`prepare_run` with ``overwrite=True``). Exceptions: ``initial``,
     ``final`` and ``mask`` (:py:data:`SHARED`, written by ``emission`` and
@@ -621,6 +637,8 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     storage_options : dict, optional
     time_chunk : int, optional
         Time steps per storage chunk; default ``pangeo_fish.storage.DEFAULT_TIME_CHUNK`` (1).
+    reuse : bool, default True
+        Accept a step already stored with the same values and attributes (see above).
 
     Returns
     -------
@@ -672,6 +690,8 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
         try:
             _check_same_coords(existing, ds, target_root)
             taken = []
+            candidates = []  # data variables stored with the same values
+            different = []  # data variables stored with other values or attributes
             for name in ds.variables:
                 if name not in complete:
                     continue
@@ -681,16 +701,52 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
                     and _same_values(existing[name], ds[name])
                 ):
                     same.append(name)
+                elif reuse and name in ds.data_vars:
+                    if name in existing.variables and _same_values(
+                        existing[name], ds[name]
+                    ):
+                        candidates.append(name)
+                    else:
+                        different.append(name)
                 else:
                     taken.append(name)
+            whole = (
+                reuse
+                and bool(candidates)
+                and not taken
+                and not different
+                and all(n in candidates or n in same for n in ds.data_vars)
+            )
+            if whole:
+                # same values: also the same attributes, as the write would store them
+                new_attrs = (
+                    _prepare_gridless(ds)
+                    if gridless
+                    else storage.prepare_dggs_zarr(ds, time_chunk=time_chunk)
+                )
+                different = [
+                    n
+                    for n in candidates
+                    if _attrs_differ(existing[n].attrs, new_attrs[n].attrs)
+                ]
+                whole = not different
         finally:
             existing.close()
+        if whole:
+            return open_run(target_root, storage_options=storage_options)[step_vars]
+        # part of the step stored, or other values: refused as without reuse
+        taken = taken + different + [n for n in candidates if n not in different]
         if taken:
             record = _step_record(loc, group, storage_options)
             owners = _owners("variables", taken, record, complete)
+            what = f"the variables {taken}"
+            if different:
+                what += (
+                    f" (stored with other values or attributes: {sorted(different)})"
+                )
             raise RunExistsError(
                 _exists_message(
-                    f"the variables {taken}",
+                    what,
                     target_root,
                     owners,
                     earlier=not owners and record is None,
@@ -887,13 +943,68 @@ def write_tag_record(
     return stored
 
 
-def check_tide_writable(target_root, *, storage_options=None):
+def tide_differences(
+    target_root, tide_method, methods, daily, pdf_by_method, *, storage_options=None
+):
+    """What the run stores of the tide that differs from what ``write_tide_terms`` would write.
+
+    ``None`` if the run has no complete tide (nothing to reuse). Otherwise the list
+    of what differs (empty: the run already holds exactly these tide terms): the
+    methods stored, the daily store ``sources/tide`` (compared with ``daily``),
+    and ``pdf_tide`` / ``pdf_tide_<method>`` (compared with ``pdf_by_method``,
+    ``{method: merged pdf_tide}``).
+    """
+    loc = run_location(target_root)
+    group = _group(loc)
+    if not _group_exists(loc, group, storage_options):
+        return None
+    arrays = set(_array_names(loc, group, storage_options)) - set(
+        _incomplete_arrays(loc, group, storage_options)
+    )
+    child = _group(loc, "sources/tide")
+    if "pdf_tide" not in arrays or not _group_exists(loc, child, storage_options):
+        return None
+    if _group_incomplete(loc, child, storage_options):
+        return None
+    attrs = _run_attrs(loc, group, storage_options)
+    differs = []
+    wanted = [tide_method] + [m for m in methods if m != tide_method]
+    if attrs.get("tide_method") != tide_method:
+        differs.append("tide_method")
+    if list(attrs.get("tide_methods_stored") or []) != wanted:
+        differs.append("tide_methods_stored")
+    if differs:
+        return differs
+    # the stored variants are exactly the other methods
+    stored_variants = sorted(
+        n for n in arrays if n.startswith("pdf_tide_") and n != "pdf_tide"
+    )
+    if stored_variants != sorted(f"pdf_tide_{m}" for m in wanted[1:]):
+        return ["tide_methods_stored"]
+    ds = daily if isinstance(daily, xr.Dataset) else daily.to_dataset()
+    other = _child_differences(
+        loc, child, _prefixed(ds, _dim_prefix("sources/tide")), storage_options
+    )
+    differs += ["sources/tide: " + ", ".join(other)] if other else []
+    existing = _open_group_dataset(loc, group, storage_options)
+    try:
+        for method in wanted:
+            name = "pdf_tide" if method == tide_method else f"pdf_tide_{method}"
+            if not _same_values(existing[name], pdf_by_method[method]):
+                differs.append(name)
+    finally:
+        existing.close()
+    return differs
+
+
+def check_tide_writable(target_root, *, storage_options=None, differs=None):
     """Refuse to write the tide terms to a run that has a tide or what depends on it.
 
     The tide terms are written before the combined step: a run with ``pdf_tide``,
     the daily tide store, or ``pdf_combined`` is refused
     (:py:class:`RunExistsError`), so that nothing a failed write takes back is
-    something else's.
+    something else's. ``differs`` (from :py:func:`tide_differences`) is named in the
+    message: the run holds other tide content.
     """
     loc = run_location(target_root)
     group = _group(loc)
@@ -906,7 +1017,9 @@ def check_tide_writable(target_root, *, storage_options=None):
     if taken:
         raise RunExistsError(
             _exists_message(
-                f"{taken} (the tide terms are written before the combined step)",
+                f"{taken} (the tide terms are written before the combined step"
+                + (f"; stored with other values: {differs}" if differs else "")
+                + ")",
                 target_root,
                 _owners(
                     "variables",
@@ -1457,6 +1570,7 @@ def write_source(
     time_chunk=None,
     step=None,
     target_chunk_bytes=storage.DEFAULT_TARGET_CHUNK_BYTES,
+    reuse=True,
 ):
     """Write a dataset on another grid or period as the child group ``<name>`` of the run.
 
@@ -1470,7 +1584,12 @@ def write_source(
     series).
 
     A child group the run already has is refused (:py:class:`RunExistsError`),
-    as in :py:func:`write_step`. The child is marked incomplete until it is
+    as in :py:func:`write_step`, unless it holds the same variables with the
+    same values and attributes (``reuse=True``, the default): nothing is written
+    then and the stored child is returned. A child stored with other content is
+    refused, with the variables that differ in the message; ``reuse=False``
+    refuses any child. The attributes the writer adds (CF, DGGS) are not compared.
+    The child is marked incomplete until it is
     written; a failed write deletes it, and one left by a killed process is
     replaced by the next write.
     """
@@ -1516,6 +1635,24 @@ def write_source(
         )
 
     _refuse_if_deleting_run(loc, target_root, storage_options)
+    if (
+        reuse
+        and _group_exists(loc, group, storage_options)
+        and not _group_incomplete(loc, group, storage_options)
+    ):
+        differing = _child_differences(loc, group, ds, storage_options)
+        if not differing:
+            return storage.open_healpix_zarr(
+                loc.store, group=group, storage_options=storage_options
+            )
+        raise RunExistsError(
+            _exists_message(
+                f"the child group {name!r} (stored with other values or"
+                f" attributes: {differing})",
+                target_root,
+                _child_owners(loc, group),
+            )
+        )
     _check_child_free(
         loc, group, f"the child group {name!r}", target_root, storage_options
     )
@@ -1524,6 +1661,35 @@ def write_source(
     consolidate_run(target_root, storage_options=storage_options)
     written.attrs.pop(INCOMPLETE_ATTR, None)
     return written
+
+
+def _child_differences(loc, group, ds, storage_options):
+    """The variables of ``ds`` that the stored child ``group`` does not have, or has with other content.
+
+    Values are compared as in :py:func:`_same_values`; of the attributes, those
+    of ``ds`` must be stored with the same value (the writer adds others).
+    """
+    stored = storage.open_healpix_zarr(
+        loc.store, group=group, storage_options=storage_options
+    )
+    try:
+        names = sorted(set(ds.variables) | set(stored.data_vars), key=str)
+        differing = []
+        for name in names:
+            if name not in ds.variables or name not in stored.variables:
+                differing.append(str(name))
+            elif not _same_values(stored[name], ds[name]):
+                differing.append(str(name))
+            else:
+                new = storage._json_safe(dict(ds[name].attrs))
+                old = storage._json_safe(dict(stored[name].attrs))
+                if any(
+                    k not in old or not _same_json(old[k], v) for k, v in new.items()
+                ):
+                    differing.append(str(name))
+        return differing
+    finally:
+        stored.close()
 
 
 def _refuse_if_deleting_run(loc, target_root, storage_options):
@@ -1726,8 +1892,25 @@ def read_parameters(target_root, *, storage_options=None):
     return params
 
 
-def write_resampling_info(target_root, info, *, storage_options=None):
-    """Store the ``resampling_info`` of :py:func:`pangeo_fish.helpers.regrid_dataset_hpresample`."""
+def write_resampling_info(target_root, info, *, storage_options=None, reuse=True):
+    """Store the ``resampling_info`` of :py:func:`pangeo_fish.helpers.regrid_dataset_hpresample`.
+
+    Stored again with the same content, it is accepted and nothing changes
+    (``reuse=True``, the default); other content is refused
+    (:py:class:`RunExistsError`). ``reuse=False`` refuses any stored info.
+    """
+    if not reuse and RESAMPLING_ATTR in read_run_attrs(
+        target_root, storage_options=storage_options
+    ):
+        loc = run_location(target_root)
+        record = _step_record(loc, _group(loc), storage_options)
+        raise RunExistsError(
+            _exists_message(
+                f"the attributes {[RESAMPLING_ATTR]}",
+                target_root,
+                _owners("attributes", [RESAMPLING_ATTR], record),
+            )
+        )
     write_run_attrs(
         target_root, {RESAMPLING_ATTR: info}, storage_options=storage_options
     )
