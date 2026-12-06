@@ -730,3 +730,28 @@ def test_load_model_variables_not_for_intake_catalog():
             bbox=BBOX,
             variables=["uo"],
         )
+
+
+def test_explicit_label_against_the_verified_one(client, fields):
+    """An explicit time_label replaces the verified one of the dataset id, with a
+    warning when they differ; the same label, or "auto", gives no warning."""
+    import warnings
+
+    tag = xr.Dataset(
+        {"temperature": ("time", [13.0, 13.0, 13.0])}, coords={"time": fields.time}
+    )
+    kwargs = dict(
+        uri=None,
+        tag_log=tag,
+        time_slice=PERIOD,
+        bbox=BBOX,
+        copernicus_model_name=IBI,
+        remote_options={},
+    )
+    with pytest.warns(UserWarning, match="replaces the label convention verified"):
+        model = helpers.load_model(time_label="center", **kwargs)
+    assert model.attrs["time_label"] == "center"
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*replaces the label convention.*")
+        helpers.load_model(time_label="start", **kwargs)
+        helpers.load_model(**kwargs)
