@@ -47,14 +47,10 @@ This mode scores each path using the initial distribution, the subsequent
 emission likelihoods and the movement kernels. Every move must have positive
 weight in the kernel for its step.
 
-On a mixed grid, the mass-based decoder uses the initial mass and the transition
-weights `A[i, j]` directly. With source normalization, the resulting score can
-favor confined leaves with large self-transition weights.
-
-[#425](https://github.com/pangeo-fish/pangeo-fish/pull/425) changes this objective
-for mixed grids. It divides the initial mass by the leaf's water area. For a
-move from leaf `j` to leaf `i`, it scores the transition density relative to the
-source's self-transition density:
+On a mixed grid the decoder (since
+[#425](https://github.com/pangeo-fish/pangeo-fish/pull/425)) divides the initial
+mass by the leaf's water area, and for a move from leaf `j` to leaf `i` it scores
+the transition density relative to the source's self-transition density:
 
 ```text
 S[i, j] = (A[i, j] / w[i]) / (A[j, j] / w[j])
@@ -63,7 +59,10 @@ S[i, j] = (A[i, j] / w[i]) / (A[j, j] / w[j])
 Here `w` is the leaf area times its wet fraction. The ratio cancels the source
 normalization, so staying has a score of 1 in every water leaf. Emission values
 are likelihoods and enter unchanged. The forward filter and smoother still use
-the original movement weights.
+the original movement weights. Without this ratio (with `A[i, j]` as
+it is, or `A[i, j] / w[i]`) a coarse leaf (more mass) or a confined leaf (a large
+self-transition weight) would attract the track. Re-decoding a mixed-grid run made
+before #425 can therefore change its `viterbi_healpix` track.
 
 ## viterbi_posterior: one line through the posterior
 

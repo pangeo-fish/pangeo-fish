@@ -743,11 +743,9 @@ def _log_water_area(leaf_set, blocked):
     (``healpix_analyse``, ``area_weights`` with ``wet_fraction``). Blocked leaves
     are never visited and get 0 (their water fraction may be zero).
     """
-    from pangeo_fish.mixed import leaf_area_km2
+    from pangeo_fish.mixed import water_area_km2
 
-    area = leaf_area_km2(leaf_set)
-    if leaf_set.wet_fraction is not None:
-        area = area * np.asarray(leaf_set.wet_fraction, dtype=np.float64)
+    area = water_area_km2(leaf_set)
     free = ~blocked
     if not (np.isfinite(area[free]).all() and (area[free] > 0).all()):
         raise ValueError(
