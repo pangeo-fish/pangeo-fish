@@ -28,6 +28,7 @@ __all__ = [
     "read_leaf_set",
     "check_same_leaves",
     "leaf_area_km2",
+    "water_area_km2",
     "STUCK_LEAVING_MASS",
     "leaving_mass",
     "stuck_leaves",
@@ -391,6 +392,18 @@ def leaf_area_km2(leaves: LeafSet) -> np.ndarray:
         )
         / 1.0e6
     )
+
+
+def water_area_km2(leaves: LeafSet) -> np.ndarray:
+    """Water area of each leaf in km2: the leaf area times its ``wet_fraction``.
+
+    This is the area the movement kernel gives a target leaf (``wet_fraction`` goes
+    to the library unchanged); without ``wet_fraction`` it is the leaf area.
+    """
+    area = leaf_area_km2(leaves)
+    if leaves.wet_fraction is not None:
+        area = area * np.asarray(leaves.wet_fraction, dtype="float64")
+    return area
 
 
 #: A water leaf is "stuck" when the mass that leaves it in one time step is below
