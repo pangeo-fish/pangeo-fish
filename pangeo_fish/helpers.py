@@ -51,6 +51,14 @@ from pangeo_fish.dggs import for_explore, resolve_ellipsoid, zuniq_ellipsoid
 from pangeo_fish.diff import check_aggregate, diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
+from pangeo_fish.hmm.decode import (
+    mean_track,
+    mean_track_mixed,
+    mixed_states_density,
+    modal_track,
+    modal_track_mixed,
+    viterbi_posterior_mixed,
+)
 from pangeo_fish.hmm.estimator import EagerEstimator
 from pangeo_fish.hmm.mixed import LAND_HANDLING, SHORTEST_PATH, MixedWaterKernels
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
@@ -5393,6 +5401,14 @@ def compute_states(
     return states
 
 
+#: The track modes of :py:func:`decode_trajectories`.
+TRACK_MODES = ("mean", "mode", "viterbi", "viterbi_healpix", "viterbi_posterior")
+#: The modes that read ``states``.
+_STATES_MODES = frozenset({"mean", "mode", "viterbi_posterior"})
+#: The modes that need the emission, the parameters and the estimator (the kernels).
+_ESTIMATOR_MODES = frozenset({"viterbi", "viterbi_healpix", "viterbi_posterior"})
+
+
 def decode_trajectories(
     *,
     ds=None,
@@ -5409,9 +5425,17 @@ def decode_trajectories(
 ):
     """Decode the trajectories from the states of the fish.
 
-    If ``states`` is not provided, it is loaded from the run.
+    Each mode of ``track_modes`` gives one track. The same names are available on a
+    uniform grid and on a mixed-level grid (a ``zuniq`` coordinate), except
+    ``"viterbi"`` and ``"viterbi_posterior"`` (see below). The helper opens the
+    states for the modes that use them and loads the emission for the Viterbi modes
+    and for the leaf metadata on mixed grids. It builds the estimator only for
+    Viterbi modes. See :doc:`tracks` ("which track to use").
+
+    If ``states`` is not provided and a mode needs it, it is loaded from the run.
     The longitudes are wrapped from [0, 360] to [-180, 180], and the
-    trajectories are optionally saved as ``trajectories.parq``.
+    trajectories are optionally saved as ``tracks/<mode>`` of the run, with the
+    attributes ``track_mode`` and ``track_input``.
 
     .. warning::
         ``target_root`` must not end with "/".
@@ -5426,19 +5450,35 @@ def decode_trajectories(
         is None, its states.
     states : xarray.Dataset, optional
         The positional temporal probabilities, as returned by ``compute_states``.
-        If None, they are loaded from the run.
+        If None, they are loaded from the run when a mode needs them.
     storage_options : dict
         Additional information for ``xarray`` and ``fsspec`` to access the data.
     chunks : dict
         Chunk size to load the datasets.
     track_modes : list of str, default: ["mean", "mode"]
-        Options for decoding trajectories.
+        The tracks to decode:
+
+        - ``"mean"`` (needs the states): the mean of the centres of the cells or
+          leaves, weighted by ``states``.
+        - ``"mode"`` (needs the states): per step the cell with the largest
+          ``states`` on a uniform grid; on a mixed-level grid the leaf with the
+          largest density, ``states`` over the water area of the leaf (leaf area
+          times ``wet_fraction``).
+        - ``"viterbi"`` (emission and sigma; uniform grid only): the Viterbi
+          decoding of :py:func:`pangeo_fish.hmm.decode.viterbi`.
+        - ``"viterbi_healpix"`` (emission and sigma): the highest-scoring path
+          using emission likelihoods and the HEALPix movement kernels.
+        - ``"viterbi_posterior"`` (states and kernels; mixed-level grid only for
+          now): the path that maximises the sum of ``log`` of the density of the
+          states over the paths whose moves stay inside the support of the movement
+          operator, :py:func:`pangeo_fish.hmm.decode.viterbi_posterior_mixed`.
+          On a uniform grid it raises ``NotImplementedError``.
     ellipsoid : optional
         Ellipsoid used by the HEALPix grid. Inferred from the emission if None.
     additional_track_quantities : list of str, default: ["speed", "distance"]
         Additional quantities to compute from the decoded tracks.
     save : bool, default: True
-        Whether to save the trajectories under ``trajectories.parq``.
+        Whether to save the tracks in the run (``tracks/<mode>``).
     device : str or torch.device, default: "cpu"
         Decoding runs on the CPU: only ``"cpu"`` is accepted, any other device
         raises a ``ValueError``.
@@ -5446,12 +5486,18 @@ def decode_trajectories(
     Returns
     -------
     trajectories : movingpandas.TrajectoryCollection
-        The tracks decoded from ``states``.
+        The tracks, in the order of ``track_modes``.
 
     Raises
     ------
     ValueError
-        If ``states`` is None and ``target_root`` is not provided.
+        If ``states`` is None and ``target_root`` is not provided, if a mode is
+        unknown, if the states and emission use different grid types, or if
+        ``"viterbi"`` is asked on a mixed-level grid. For
+        ``"viterbi_posterior"``, the states and emission must have identical
+        ordered time coordinates with at least two time steps.
+    NotImplementedError
+        For ``"viterbi_posterior"`` on a uniform grid.
 
     See Also
     --------
@@ -5472,45 +5518,128 @@ def decode_trajectories(
             f"decode_trajectories runs on the CPU, so device={device!r} cannot be "
             'used. Use device="cpu" (the default).'
         )
-    emission = _load_emission(ds, target_root, storage_options, chunks)
-    estimator, emission, _ = _build_estimator(
-        emission, target_root, storage_options, ellipsoid
-    )
-    needs_states = not set(track_modes) <= {"viterbi", "viterbi_healpix"}
-    if _is_mixed_grid(emission):
-        if set(track_modes) != {"viterbi_healpix"}:
-            raise ValueError(
-                "on a mixed-level grid (a zuniq coordinate) the only track mode is"
-                f' ["viterbi_healpix"], got {list(track_modes)}: "mean", "mode" and'
-                ' "viterbi" are not available there.'
-            )
-        # the decoder reads the movement kernels, not the states; states of
-        # another leaf set (or the same leaves in another order) are still an error
-        if states is not None:
-            _check_leaves(emission, estimator.predictor_factory, states)
-        states, needs_states = None, False
-    if states is None and needs_states:
-        if target_root is None:
-            raise ValueError(
-                "You must provide either `states` or `target_root` to load the states."
-            )
-        states = runstore.open_step(
-            target_root, "states", storage_options=storage_options, chunks=chunks
+    modes = [track_modes] if isinstance(track_modes, str) else list(track_modes)
+    if not modes:
+        raise ValueError("need at least one mode")
+    if wrong := [mode for mode in modes if mode not in TRACK_MODES]:
+        raise ValueError(
+            f"unknown {'mode' if len(wrong) == 1 else 'modes'}: "
+            + ", ".join(repr(mode) for mode in wrong)
+            + f". Choose one of {sorted(TRACK_MODES)}."
         )
+    needs_states = any(mode in _STATES_MODES for mode in modes)
+    needs_estimator = any(mode in _ESTIMATOR_MODES for mode in modes)
+    if ds is None and target_root is None:
+        # nothing to read from: the error of the loader, before anything else
+        _load_emission(ds, target_root, storage_options, chunks)
+
+    # the states first (when a mode reads them): they tell the grid
+    if needs_states:
         if states is None:
-            raise FileNotFoundError(f"{target_root} has no states")
-        states = _states_sigma_in_km(states)
+            if target_root is None:
+                raise ValueError(
+                    "You must provide either `states` or `target_root` to load the"
+                    " states."
+                )
+            states = runstore.open_step(
+                target_root, "states", storage_options=storage_options, chunks=chunks
+            )
+            if states is None:
+                raise FileNotFoundError(f"{target_root} has no states")
+            states = _states_sigma_in_km(states)
+        states_given = states
+        states = states.fillna(0)
+    else:
+        states_given = states
+    mixed = _is_mixed_grid(states) if states is not None else None
+    grid_source = ds
+    emission = estimator = None
+    if needs_estimator or mixed is not False:
+        # Viterbi needs the emission; mixed mean and mode need its leaf set.
+        emission = _load_emission(ds, target_root, storage_options, chunks)
+        grid_source = emission
+    if grid_source is not None:
+        emission_mixed = _is_mixed_grid(grid_source)
+        if needs_states and mixed != emission_mixed:
+            raise ValueError("states and emission must use the same grid type")
+        mixed = emission_mixed
+    if mixed and "viterbi" in modes:
+        raise ValueError(
+            'mode "viterbi" is not available on a mixed-level grid (a zuniq'
+            ' coordinate): use mode "viterbi_healpix"'
+        )
+    if not mixed and "viterbi_posterior" in modes:
+        raise NotImplementedError(
+            'mode "viterbi_posterior" is only implemented on a mixed-level grid (a'
+            " zuniq coordinate) so far: on a uniform grid use"
+            ' "viterbi_healpix", "mean" or "mode".'
+        )
 
-    trajectories = estimator.decode(
-        emission,
-        states.fillna(0) if states is not None else None,
-        mode=track_modes,
-        progress=False,
-        additional_quantities=additional_track_quantities,
-    )
+    if "viterbi_posterior" in modes:
+        if not states["time"].variable.equals(emission["time"].variable):
+            raise ValueError(
+                '"viterbi_posterior" requires identical ordered time coordinates'
+                " in states and emission"
+            )
+        if states.sizes["time"] < 2:
+            raise ValueError(
+                '"viterbi_posterior" requires at least two time steps to return'
+                " a trajectory"
+            )
+    if needs_estimator:
+        estimator, emission, _ = _build_estimator(
+            emission, target_root, storage_options, ellipsoid
+        )
 
-    if isinstance(trajectories, mpd.Trajectory):  # one mode gives one trajectory
-        trajectories = mpd.TrajectoryCollection([trajectories])
+    kernels = leaf_set = None
+    if mixed:
+        if estimator is not None:
+            kernels = _factory_kernels(estimator.predictor_factory)
+            if kernels is None:
+                leaf_set = read_leaf_set(emission, ellipsoid=ellipsoid)
+            else:
+                leaf_set = kernels.leaf_set
+            # the decoders read the kernels and the states: states of another leaf
+            # set (or the same leaves in another order) are an error
+            if states_given is not None:
+                _check_leaves(emission, estimator.predictor_factory, states_given)
+        else:
+            leaf_set = read_leaf_set(emission, ellipsoid=ellipsoid)
+
+    def one_track(mode):
+        if mode == "viterbi_posterior":
+            if kernels is None:
+                raise ValueError(
+                    'mode "viterbi_posterior" needs the predictor'
+                    " GaussianMixedHealpixAnalyse"
+                )
+            track = viterbi_posterior_mixed(
+                mixed_states_density(states, leaf_set),
+                kernels,
+                estimator.sigma,
+                emission["predictor_index"].values,
+            )
+        elif mode in _ESTIMATOR_MODES:
+            return estimator.decode(
+                emission,
+                None,
+                mode=mode,
+                progress=False,
+                additional_quantities=additional_track_quantities,
+            )
+        elif mixed:
+            track = (mean_track_mixed if mode == "mean" else modal_track_mixed)(
+                states, leaf_set
+            )
+        else:
+            track = (mean_track if mode == "mean" else modal_track)(states).compute()
+        return tracks.additional_quantities(
+            tracks.to_trajectory(track, name=mode),
+            quantities=additional_track_quantities,
+        )
+
+    trajectories = [one_track(mode) for mode in modes]
+    trajectories = mpd.TrajectoryCollection(trajectories)
 
     # --- FIX longitude [0, 360] -> [-180, 180] ---
     def _wrap_lon(traj):
@@ -5520,7 +5649,13 @@ def decode_trajectories(
             lambda p: type(p)(((p.x + 180) % 360) - 180, p.y)
         )
         t = mpd.Trajectory(gdf, traj.id)
-        return tracks.additional_quantities(t, quantities=additional_track_quantities)
+        t = tracks.additional_quantities(t, quantities=additional_track_quantities)
+        # what the track is and where it comes from, for the run store
+        t.df.attrs["track_mode"] = str(traj.id)
+        t.df.attrs["track_input"] = (
+            "states" if traj.id in _STATES_MODES else "emission and movement kernels"
+        )
+        return t
 
     trajectories = mpd.TrajectoryCollection(
         [_wrap_lon(t) for t in trajectories.trajectories]
@@ -5778,7 +5913,6 @@ def render_frames(*, ds: xr.Dataset, time_slice: slice = None, **kwargs):
 
 
 def _render_video(frames_fp: list[str], video_fn: str, extension="gif", fps=10) -> str:
-
     def _is_format_available(format_name: str):
         formats = iio.config.known_plugins.keys()
         return format_name in formats
