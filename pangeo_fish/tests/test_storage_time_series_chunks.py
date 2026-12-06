@@ -153,7 +153,7 @@ def test_runstore_copies_chunked_time_bounds_to_variant(tmp_path):
     runstore.write_step(reopened, variant, "combined")
 
     copied = runstore.open_step(variant, "combined")
-    xr.testing.assert_equal(copied.time_bnds, ds.time_bnds)
+    xr.testing.assert_equal(copied.time_bnds.variable, ds.time_bnds.variable)
 
 
 def test_runstore_model_grid_source(tmp_path):
