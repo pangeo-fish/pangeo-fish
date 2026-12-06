@@ -105,11 +105,18 @@ def zarr_store(store, storage_options=None, *, read_only=False):
 def _clear_encodings(ds):
     """Drop inherited storage encodings (chunks, codecs, fill values).
 
-    The CF time encoding (``units``, ``calendar``) is kept.
+    Keep the CF time encoding, including the on-disk dtype paired with units.
     """
     ds = ds.copy(deep=False)
     for var in ds.variables.values():
         keep = {k: v for k, v in var.encoding.items() if k in ("units", "calendar")}
+        if var.dtype.kind in "Mm" and "units" in keep:
+            # Xarray requires units and dtype together for chunked time arrays.
+            dtype = var.encoding.get("dtype")
+            if dtype is None:
+                keep.pop("units")
+            else:
+                keep["dtype"] = dtype
         var.encoding = keep
     return ds
 
