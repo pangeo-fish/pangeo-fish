@@ -96,7 +96,8 @@ def kernel_scores(leaves, matrix):
     scores = np.zeros_like(matrix)
     sub = matrix[np.ix_(free, free)]
     diagonal = np.diag(sub)
-    scores[np.ix_(free, free)] = (sub / w[free][:, None]) / (diagonal / w[free])[None, :]
+    per_source = diagonal / w[free]
+    scores[np.ix_(free, free)] = (sub / w[free][:, None]) / per_source[None, :]
     return scores
 
 
