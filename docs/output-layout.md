@@ -91,6 +91,11 @@ groups of the same store, which opens as one {py:class}`xarray.DataTree`.
     session.
   - A run keeps the chunk layout of its first step. Runs written before keep
     their size-based chunks.
+  - To see the layout when the zone is made (before any computation), call
+    {py:func}`pangeo_fish.storage.chunk_summary` on the zone (anything with its
+    `cell_ids` or `zuniq`). It gives the chunk level, the cells per chunk, the
+    chunks per map, the added cells (`padding_fraction`) and the bytes of one
+    chunk, exactly as the writer will do it.
   - A regional grid does not fill its parents. The missing children of the
     parents it touches are added (NaN for floats, 0 for integers, `False` for
     booleans), and the boolean coordinate `padding` marks them (`True`; its

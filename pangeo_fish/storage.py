@@ -607,6 +607,89 @@ def pad_to_parents(ds, chunk_level=None):
     return work.transpose(..., dim), size
 
 
+def chunk_summary(
+    grid,
+    *,
+    chunk_level=None,
+    time_chunk=None,
+    itemsize=8,
+    target_chunk_bytes=DEFAULT_TARGET_CHUNK_BYTES,
+):
+    """How the maps of a grid will be chunked along the cells, before anything is computed.
+
+    Call it when the zone is made (the cells of a bbox or a polygon, or a leaf
+    set), to see what the stores of the runs on it will hold. It applies the
+    rule of :py:func:`prepare_dggs_zarr` (see the module docstring) to the cells
+    only: nothing is padded, written or loaded but the cell ids.
+
+    Parameters
+    ----------
+    grid : xarray.Dataset or xarray.DataArray
+        Anything with the ``cell_ids`` (fixed level) or ``zuniq`` (mixed levels)
+        coordinate of the zone, with its grid attributes.
+    chunk_level : int or False, optional
+        As for :py:func:`write_healpix_zarr`.
+    time_chunk : int, optional
+        Time steps per chunk of the maps; default :py:data:`DEFAULT_TIME_CHUNK`.
+    itemsize : int, default: 8
+        Bytes per value of a map (8: float64, 4: float32).
+    target_chunk_bytes : int, default: 64 MiB
+        As for :py:func:`write_healpix_zarr` (grids without parent cells).
+
+    Returns
+    -------
+    dict
+        ``grid`` (``"fixed"`` or ``"zuniq"``), ``layout`` (``"parent_cells"``,
+        or ``"size"``: all the cells in one chunk, or nearly equal chunks of at
+        most ``target_chunk_bytes``), ``level`` (``None`` for zuniq),
+        ``chunk_level`` (``None`` without parent cells), ``cells`` (cells of the
+        zone), ``cells_per_chunk``, ``chunks_per_map``, ``stored_cells`` (with the
+        added cells), ``padding_fraction`` (added / zone cells), ``time_chunk``
+        and ``chunk_bytes`` (one chunk of a map).
+    """
+    import xarray as xr
+
+    time_chunk = resolve_time_chunk(time_chunk)
+    _check_chunk_args(time_chunk, target_chunk_bytes)
+    if isinstance(grid, xr.DataArray):
+        grid = grid.coords.to_dataset()  # the cell ids are among its coordinates
+    kind = grid_kind(grid)
+    if kind is None:
+        raise ValueError("a one-dimensional cell_ids or zuniq coordinate is required")
+    coord = "cell_ids" if kind == "fixed" else "zuniq"
+    ds = drop_padding(grid[[coord]].reset_coords()).set_coords(coord)
+    ds = with_dggs_metadata(ds.drop_vars([v for v in ds.data_vars]))
+    dggs = ds.attrs["dggs"]
+    n = ds.sizes[dggs["spatial_dimension"]]
+    level = dggs["refinement_level"] if kind == "fixed" else None
+    used = _parent_chunk_level(ds, chunk_level) if kind == "fixed" else None
+    if used is not None:
+        size = 4 ** (level - used)
+        ids = ds["cell_ids"].values.astype("int64")
+        n_chunks = int(np.unique(ids // size).size)
+        stored = n_chunks * size
+        layout = "parent_cells"
+    else:
+        max_cells = max(1, int(target_chunk_bytes // (itemsize * time_chunk)))
+        n_chunks = max(1, -(-n // max_cells))
+        size = -(-n // n_chunks)
+        stored = n
+        layout = "size"
+    return {
+        "grid": kind,
+        "layout": layout,
+        "level": level,
+        "chunk_level": used,
+        "cells": int(n),
+        "cells_per_chunk": int(size),
+        "chunks_per_map": int(n_chunks),
+        "stored_cells": int(stored),
+        "padding_fraction": (stored - n) / n,
+        "time_chunk": int(time_chunk),
+        "chunk_bytes": int(size * itemsize * time_chunk),
+    }
+
+
 def _variable(dim, values, attrs, encoding=None):
     import xarray as xr
 

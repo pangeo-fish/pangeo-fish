@@ -318,3 +318,77 @@ def test_source_written_by_time_blocks(tmp_path):
     assert "padding" not in back.variables
     np.testing.assert_array_equal(back["cell_ids"], base["cell_ids"])
     np.testing.assert_array_equal(back["tide_pdf"], tide["tide_pdf"])
+
+
+def _zuniq_grid():
+    lon = np.linspace(-5.0, 5.0, 40)
+    lat = np.linspace(45.0, 50.0, 40)
+    coarse = healpix_geo.zuniq.lonlat_to_healpix(lon[:20], lat[:20], 5, "WGS84")
+    fine = healpix_geo.zuniq.lonlat_to_healpix(lon[20:], lat[20:], 7, "WGS84")
+    zuniq = np.unique(np.concatenate([coarse, fine]).astype("uint64"))
+    return xr.Dataset(
+        {"pdf": (("time", "cells"), np.ones((3, zuniq.size)))},
+        coords={
+            "zuniq": ("cells", zuniq, {"ellipsoid": "WGS84"}),
+            "time": pd.date_range("2024-01-01", periods=3, freq="1h"),
+        },
+    )
+
+
+def _ring():
+    ds = _regional()
+    ds["cell_ids"].attrs["indexing_scheme"] = "ring"
+    return ds
+
+
+@pytest.mark.parametrize(
+    "make, kwargs",
+    [
+        (_regional, {}),
+        (_regional, {"chunk_level": 4}),
+        (_regional, {"chunk_level": False}),
+        (_regional, {"time_chunk": 4}),
+        (_ring, {}),
+        (_zuniq_grid, {}),
+    ],
+)
+def test_chunk_summary_matches_the_writer(make, kwargs):
+    """The estimate made on the zone alone is what the writer does."""
+    ds = make()
+    dim = "cells"
+    # the zone only: the cell ids, without any data
+    coord = "cell_ids" if "cell_ids" in ds.coords else "zuniq"
+    zone = ds[coord]
+    summary = storage.chunk_summary(zone, **kwargs)
+    prepared = storage.prepare_dggs_zarr(ds, **kwargs)
+    assert summary["cells"] == ds.sizes[dim]
+    assert summary["stored_cells"] == prepared.sizes[dim]
+    assert summary["cells_per_chunk"] == prepared["pdf"].chunks[1][0]
+    assert summary["chunks_per_map"] == len(prepared["pdf"].chunks[1])
+    assert summary["time_chunk"] == prepared["pdf"].chunks[0][0]
+    assert summary["chunk_bytes"] == (
+        summary["cells_per_chunk"] * 8 * summary["time_chunk"]
+    )
+    padded = "padding" in prepared.variables
+    assert (summary["layout"] == "parent_cells") == padded
+    if padded:
+        added = int(prepared["padding"].values.sum())
+        assert summary["padding_fraction"] == added / ds.sizes[dim]
+        assert summary["chunk_level"] == prepared["padding"].attrs["chunk_level"]
+    else:
+        assert summary["padding_fraction"] == 0 and summary["chunk_level"] is None
+
+
+def test_chunk_summary_of_a_small_grid_and_of_a_stored_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DEFAULT_CHUNK_DEPTH", REAL_DEPTH)
+    ds = _regional()
+    summary = storage.chunk_summary(ds, itemsize=4)
+    assert summary["layout"] == "size" and summary["chunks_per_map"] == 1
+    assert summary["chunk_bytes"] == ds.sizes["cells"] * 4
+    # a zone read back from a store (with its added cells) gives the same answer
+    monkeypatch.setattr(storage, "DEFAULT_CHUNK_DEPTH", SHALLOW)
+    path = tmp_path / "zone.zarr"
+    storage.write_healpix_zarr(ds, path)
+    raw = xr.open_zarr(path)
+    assert "padding" in raw.variables
+    assert storage.chunk_summary(raw) == storage.chunk_summary(ds)

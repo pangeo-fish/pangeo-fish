@@ -413,6 +413,7 @@ HEALPix Zarr stores
    drop_padding
    stored_chunk_level
    default_chunk_level
+   chunk_summary
    write_plain_zarr
 
 .. currentmodule:: pangeo_fish.dggs
