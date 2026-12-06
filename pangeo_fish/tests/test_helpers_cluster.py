@@ -8,7 +8,14 @@ from pangeo_fish import helpers
 
 @pytest.mark.parametrize(
     "spec",
-    ["", "slurm", "dask-jobqueue:spec.yaml", "http://127.0.0.1:8786", "tcp://nowhere", 3],
+    [
+        "",
+        "slurm",
+        "dask-jobqueue:spec.yaml",
+        "http://127.0.0.1:8786",
+        "tcp://nowhere",
+        3,
+    ],
 )
 def test_create_cluster_rejects_unknown_specs(spec):
     with pytest.raises(ValueError, match="dask-hpcconfig"):
@@ -37,7 +44,9 @@ def test_create_cluster_scheduler_address_returns_a_client(monkeypatch):
     assert calls == [("tcp://127.0.0.1:8786", {"a": 1})]
 
 
-@pytest.mark.parametrize("scale, expected", [(3, ((3,), {})), ({"n": 2}, ((), {"n": 2}))])
+@pytest.mark.parametrize(
+    "scale, expected", [(3, ((3,), {})), ({"n": 2}, ((), {"n": 2}))]
+)
 def test_create_cluster_dask_hpcconfig(monkeypatch, scale, expected):
     log = {}
 
