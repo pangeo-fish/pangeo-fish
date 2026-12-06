@@ -5961,7 +5961,7 @@ def multi_map_with_synced_sliders(maps, width="300px", height="400px"):
     Parameters
     ----------
     maps : list
-        List of map objects (must have .map, .sliders['time'], .layout)
+        Map widgets returned by ``multiplot_healpix``.
     width, height : dimensions applied to each map
 
     Example
@@ -5976,7 +5976,15 @@ def multi_map_with_synced_sliders(maps, width="300px", height="400px"):
         m.layout.width = width
         m.layout.height = height
 
-    # 2. Synchronize all 'time' sliders with each other (each one linked to the first)
+    # xdggs 0.7 syncs dimension indices on the control widget.
+    if hasattr(maps[0], "control"):
+        ref_sliders = maps[0].control.dimension_sliders
+        for m in maps[1:]:
+            sliders = m.control.dimension_sliders
+            ipw.jslink((ref_sliders, "dimension_values"), (sliders, "dimension_values"))
+        return ipw.HBox(maps)
+
+    # Earlier xdggs widgets expose a separate slider for each dimension.
     ref_slider = maps[0].sliders["time"]
     for m in maps[1:]:
         ipw.jslink((ref_slider, "value"), (m.sliders["time"], "value"))
