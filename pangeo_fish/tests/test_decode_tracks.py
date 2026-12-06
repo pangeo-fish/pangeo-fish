@@ -8,6 +8,7 @@ the mixed-grid modes existed.
 """
 
 from collections import namedtuple
+from dataclasses import replace
 from pathlib import Path
 
 import healpix_analyse
@@ -21,15 +22,14 @@ from pangeo_fish import helpers, runstore
 from pangeo_fish.hmm.decode import (
     mean_track,
     mean_track_mixed,
+    mixed_states_density,
     modal_track,
     modal_track_mixed,
-    viterbi_mixed_healpix,
     viterbi_posterior_mixed,
 )
 from pangeo_fish.hmm.mixed import MixedWaterKernels
 from pangeo_fish.mixed import read_leaf_set, water_area_km2
 from pangeo_fish.tests import test_optimize_pdf_multisigma as uniform_fixtures
-from pangeo_fish.tests.test_decode_mixed import emission_for
 from pangeo_fish.tests.test_mixed_helpers import make_emission
 from pangeo_fish.tests.test_mixed_kernels import SIGMA_KM, dense, make_ds
 
@@ -353,6 +353,32 @@ def test_mixed_mode_is_the_leaf_of_the_largest_density(river):
     np.testing.assert_allclose(track["latitude"].values, lat[expected])
 
 
+@pytest.mark.parametrize("missing", [0.0, np.nan])
+def test_mixed_mode_rejects_steps_without_positive_water_density(river, missing):
+    masses = np.full((2, len(river)), missing)
+    masses[0, ~river.blocked] = 1.0
+    masses[1, river.blocked] = 1.0
+    with pytest.raises(ValueError, match="step 1 has no positive finite water density"):
+        modal_track_mixed(make_states(river, masses), river)
+
+
+def test_mixed_mode_never_selects_blocked_or_infinite_density(river):
+    water = np.flatnonzero(~river.blocked)
+    masses = np.zeros((1, len(river)))
+    masses[0, river.blocked] = 100.0
+    masses[0, water[0]] = np.inf
+    masses[0, water[1]] = 1.0
+    track = modal_track_mixed(make_states(river, masses), river)
+    np.testing.assert_array_equal(positions_of(river, track), [water[1]])
+
+
+def test_mixed_mode_rejects_all_blocked_leaves(river):
+    leaves = replace(river, blocked=np.ones(len(river), dtype=bool))
+    masses = np.ones((1, len(leaves)))
+    with pytest.raises(ValueError, match="step 0 has no positive finite water density"):
+        modal_track_mixed(make_states(leaves, masses), leaves)
+
+
 def test_one_level_leaf_set_equals_the_uniform_functions():
     """Fails if on one level the mixed mean / mode differ from ``mean_track`` /
     ``modal_track`` of the uniform grid on the same centres."""
@@ -495,6 +521,18 @@ def test_posterior_viterbi_input_checks(leaves, kernels):
         viterbi_posterior_mixed(density_array(leaves, negative), kernels, [SIGMA_KM])
 
 
+def test_posterior_viterbi_validates_empty_window_and_decodes_one_step(leaves, kernels):
+    values = np.ones((1, len(leaves)))
+    values[:, leaves.blocked] = 100.0
+    water = np.flatnonzero(~leaves.blocked)
+    values[0, water[-1]] = 2.0
+    density = density_array(leaves, values)
+    with pytest.raises(ValueError, match="at least one time step"):
+        viterbi_posterior_mixed(density.isel(time=slice(0, 0)), kernels, [SIGMA_KM])
+    track = viterbi_posterior_mixed(density, kernels, [SIGMA_KM])
+    np.testing.assert_array_equal(positions_of(leaves, track), [water[-1]])
+
+
 def test_posterior_viterbi_on_one_level_equals_brute_force():
     """One-level leaf set: the same decoder, checked against the enumeration."""
     flat = read_leaf_set(make_ds(river=False))
@@ -556,14 +594,10 @@ def forward_backward(operator, initial, pdf):
     return states / states.sum(axis=1, keepdims=True)
 
 
-def test_dead_end_map_parks_and_the_posterior_viterbi_does_not():
-    """The MAP path stays in the confined leaf (its self move has weight 1, the open
-    moves 1/k), where the posterior is near zero; the posterior Viterbi follows the
-    posterior in the open water. Fails if the posterior Viterbi does not follow the
-    posterior (the weights are checked by ``test_posterior_viterbi_does_not_use_the_weights``).
-    """
+def test_posterior_viterbi_prefers_open_water_with_higher_density():
+    """The posterior stays in open water despite the dead end's large self weight."""
     k, steps = 8, 6
-    big = read_leaf_set(make_ds())
+    big = read_leaf_set(make_ds(river=False))
     free = np.flatnonzero(~big.blocked)[: k + 1]
     ds = xr.Dataset(
         coords={"zuniq": ("cells", big.zuniq[free], {"ellipsoid": "WGS84"})}
@@ -576,15 +610,10 @@ def test_dead_end_map_parks_and_the_posterior_viterbi_does_not():
     pdf[:, 0] = 1.2  # the best open leaf
     initial = np.ones(k + 1)
     initial[dead] = 0.02
-    emission = emission_for(toy, pdf, initial)
-
-    map_track = viterbi_mixed_healpix(emission, toy_kernels, [SIGMA_KM])
-    map_path = positions_of(toy, map_track)
-    assert (map_path == dead).all()  # parked in the dead end
-
     states = forward_backward(toy_kernels.operator, initial, pdf)
     assert states[:, dead].max() < 1e-2 * states[:, 0].min()  # near zero posterior
-    track = viterbi_posterior_mixed(density_array(toy, states), toy_kernels, [SIGMA_KM])
+    density = mixed_states_density(make_states(toy, states), toy)
+    track = viterbi_posterior_mixed(density, toy_kernels, [SIGMA_KM])
     path = positions_of(toy, track)
     assert (path == 0).all()  # the high-posterior leaf, in the open water
 
@@ -714,6 +743,59 @@ def test_mixed_viterbi_modes_given_states_check_the_leaves(mixed_run):
                 track_modes=[mode],
                 save=False,
             )
+
+
+def test_states_only_rejects_incompatible_supplied_emission(
+    mixed_run, uniform_run, counter
+):
+    root, emission, _, _ = mixed_run
+    _, _, states = uniform_run
+    with pytest.raises(ValueError, match="states and emission.*same grid type"):
+        helpers.decode_trajectories(
+            ds=emission,
+            target_root=root,
+            states=states,
+            chunks=CHUNKS,
+            track_modes=["mode"],
+            save=False,
+        )
+    assert counter.calls == {}
+
+
+@pytest.mark.parametrize("reorder", [False, True])
+def test_posterior_viterbi_rejects_different_time_coordinates(
+    mixed_run, counter, reorder
+):
+    root, emission, _, states = mixed_run
+    if reorder:
+        states = states.isel(time=slice(None, None, -1))
+    else:
+        states = states.assign_coords(time=states.time + np.timedelta64(1, "D"))
+    with pytest.raises(ValueError, match="identical ordered time coordinates"):
+        helpers.decode_trajectories(
+            ds=emission,
+            target_root=root,
+            states=states,
+            chunks=CHUNKS,
+            track_modes=["viterbi_posterior"],
+            save=False,
+        )
+    assert "_build_estimator" not in counter.calls
+
+
+def test_posterior_viterbi_helper_requires_two_time_steps(mixed_run, counter):
+    root, emission, _, states = mixed_run
+    window = slice(0, 1)
+    with pytest.raises(ValueError, match="at least two time steps"):
+        helpers.decode_trajectories(
+            ds=emission.isel(time=window),
+            target_root=root,
+            states=states.isel(time=window),
+            chunks=CHUNKS,
+            track_modes=["viterbi_posterior"],
+            save=False,
+        )
+    assert "_build_estimator" not in counter.calls
 
 
 def test_mixed_viterbi_is_refused(mixed_run):

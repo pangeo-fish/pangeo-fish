@@ -5427,10 +5427,10 @@ def decode_trajectories(
 
     Each mode of ``track_modes`` gives one track. The same names are available on a
     uniform grid and on a mixed-level grid (a ``zuniq`` coordinate), except
-    ``"viterbi"`` and ``"viterbi_posterior"`` (see below). What a mode reads is read
-    once: the states only for the modes that use them, the emission, the parameters
-    and the movement kernels only for the Viterbi modes. See :doc:`tracks` ("which
-    track to use").
+    ``"viterbi"`` and ``"viterbi_posterior"`` (see below). The helper opens the
+    states for the modes that use them and loads the emission for the Viterbi modes
+    and for the leaf metadata on mixed grids. It builds the estimator only for
+    Viterbi modes. See :doc:`tracks` ("which track to use").
 
     If ``states`` is not provided and a mode needs it, it is loaded from the run.
     The longitudes are wrapped from [0, 360] to [-180, 180], and the
@@ -5466,8 +5466,8 @@ def decode_trajectories(
           times ``wet_fraction``).
         - ``"viterbi"`` (emission and sigma; uniform grid only): the Viterbi
           decoding of :py:func:`pangeo_fish.hmm.decode.viterbi`.
-        - ``"viterbi_healpix"`` (emission and sigma): the most probable path of the
-          model with the HEALPix kernels (on a mixed-level grid, on densities).
+        - ``"viterbi_healpix"`` (emission and sigma): the highest-scoring path
+          using emission likelihoods and the HEALPix movement kernels.
         - ``"viterbi_posterior"`` (states and kernels; mixed-level grid only for
           now): the path that maximises the sum of ``log`` of the density of the
           states over the paths whose moves stay inside the support of the movement
@@ -5492,7 +5492,10 @@ def decode_trajectories(
     ------
     ValueError
         If ``states`` is None and ``target_root`` is not provided, if a mode is
-        unknown, or if ``"viterbi"`` is asked on a mixed-level grid.
+        unknown, if the states and emission use different grid types, or if
+        ``"viterbi"`` is asked on a mixed-level grid. For
+        ``"viterbi_posterior"``, the states and emission must have identical
+        ordered time coordinates with at least two time steps.
     NotImplementedError
         For ``"viterbi_posterior"`` on a uniform grid.
 
@@ -5549,17 +5552,17 @@ def decode_trajectories(
     else:
         states_given = states
     mixed = _is_mixed_grid(states) if states is not None else None
-
-    # the emission and the parameters: Viterbi modes, and the leaf set of a
-    # mixed-level grid (its centres and its water fractions)
+    grid_source = ds
     emission = estimator = None
     if needs_estimator or mixed is not False:
+        # Viterbi needs the emission; mixed mean and mode need its leaf set.
         emission = _load_emission(ds, target_root, storage_options, chunks)
-        mixed = _is_mixed_grid(emission)
-    if needs_estimator:
-        estimator, emission, _ = _build_estimator(
-            emission, target_root, storage_options, ellipsoid
-        )
+        grid_source = emission
+    if grid_source is not None:
+        emission_mixed = _is_mixed_grid(grid_source)
+        if needs_states and mixed != emission_mixed:
+            raise ValueError("states and emission must use the same grid type")
+        mixed = emission_mixed
     if mixed and "viterbi" in modes:
         raise ValueError(
             'mode "viterbi" is not available on a mixed-level grid (a zuniq'
@@ -5570,6 +5573,22 @@ def decode_trajectories(
             'mode "viterbi_posterior" is only implemented on a mixed-level grid (a'
             " zuniq coordinate) so far: on a uniform grid use"
             ' "viterbi_healpix", "mean" or "mode".'
+        )
+
+    if "viterbi_posterior" in modes:
+        if not states["time"].variable.equals(emission["time"].variable):
+            raise ValueError(
+                '"viterbi_posterior" requires identical ordered time coordinates'
+                " in states and emission"
+            )
+        if states.sizes["time"] < 2:
+            raise ValueError(
+                '"viterbi_posterior" requires at least two time steps to return'
+                " a trajectory"
+            )
+    if needs_estimator:
+        estimator, emission, _ = _build_estimator(
+            emission, target_root, storage_options, ellipsoid
         )
 
     kernels = leaf_set = None

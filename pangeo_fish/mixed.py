@@ -485,16 +485,13 @@ def stuck_leaves(
         )
     water = ~leaves.blocked
     stuck = water & (left < threshold)
-    area = leaf_area_km2(leaves)
+    area = water_area_km2(leaves)
     levels = np.asarray(leaves.levels)
 
     def by_level(selection):
         values, counts = np.unique(levels[selection], return_counts=True)
         return {str(int(v)): int(c) for v, c in zip(values, counts)}
 
-    # the water area of a leaf is its area times the share that is water
-    if leaves.wet_fraction is not None:
-        area = area * np.asarray(leaves.wet_fraction, dtype=float)
     water_area = float(area[water].sum())
     stuck_area = float(area[stuck].sum())
     return {

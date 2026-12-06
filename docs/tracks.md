@@ -6,17 +6,18 @@ grid and on a mixed-level grid (a `zuniq` coordinate), with the exceptions in th
 table. Each track group records `track_mode` and `track_input` (`states`, or
 `emission and movement kernels`) in its attributes.
 
-| mode                  | reads           | what it is                                                                                                                                                            | grids                                  |
-| --------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| `"mean"`              | states          | the mean of the cell or leaf centres, weighted by `states`                                                                                                            | uniform, mixed                         |
-| `"mode"`              | states          | per step the most probable place: the cell with the largest `states`; on a mixed grid the leaf with the largest density, `states` over the water area of the leaf     | uniform, mixed                         |
-| `"viterbi"`           | emission, sigma | the Viterbi decoding of `pangeo_fish.hmm.decode.viterbi`                                                                                                              | uniform                                |
-| `"viterbi_healpix"`   | emission, sigma | the most probable path of the model (MAP), with the HEALPix kernels; on a mixed grid on densities                                                                     | uniform, mixed                         |
-| `"viterbi_posterior"` | states, kernels | the best line through the posterior: maximises the sum over time of `log(states_density)` over the paths whose moves stay inside the support of the movement operator | mixed (uniform: `NotImplementedError`) |
+| mode                  | reads           | what it is                                                                                                                                                               | grids                                  |
+| --------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| `"mean"`              | states          | the mean of the cell or leaf centres, weighted by `states`                                                                                                               | uniform, mixed                         |
+| `"mode"`              | states          | per step the most probable place: the cell with the largest `states`; on a mixed grid the leaf with the largest density, `states` over the water area of the leaf        | uniform, mixed                         |
+| `"viterbi"`           | emission, sigma | the Viterbi decoding of `pangeo_fish.hmm.decode.viterbi`                                                                                                                 | uniform                                |
+| `"viterbi_healpix"`   | emission, sigma | the highest-scoring path using the emission and HEALPix movement kernels                                                                                                 | uniform, mixed                         |
+| `"viterbi_posterior"` | states, kernels | the best line through the posterior: maximises the sum over time of `log(posterior_density)` over the paths whose moves stay inside the support of the movement operator | mixed (uniform: `NotImplementedError`) |
 
-Only what a mode needs is read: the states for `mean`, `mode` and
-`viterbi_posterior`; the emission, the parameters and the movement kernels for the
-Viterbi modes (the estimator is built once, and not at all for `mean` and `mode`).
+The helper opens the states once for `mean`, `mode`, and `viterbi_posterior`.
+Each decoder may read the chunks it needs. On mixed grids the emission also
+provides the leaf metadata. Viterbi modes use the emission and share one
+estimator built from the run parameters.
 
 ## mean
 
@@ -37,22 +38,32 @@ mass than a fine one at the same density), so the mode is taken on the density,
 `states` divided by the water area of the leaf (leaf area times `wet_fraction`, the
 area the movement kernel gives a target leaf). This is not the `states_density`
 variable of `compute_states`, which divides by the whole leaf area; they differ
-where a leaf is partly land.
+where a leaf is partly land. Mixed mode raises an error if a step has no
+unblocked leaf with positive finite density.
 
-## viterbi_healpix: the most probable path of the model
+## viterbi_healpix: an emission-based path
 
-The single most probable sequence of places given the model. It is connected (every
-move has a weight in the movement operator), and it is a MAP path: it maximises the
-probability of the whole path, not the probability of the place at each step.
+This mode scores each path using the initial distribution, the subsequent
+emission likelihoods and the movement kernels. Every move must have positive
+weight in the kernel for its step.
 
-On a mixed-level grid with the mass-conserving kernel (`normalization="source"`) the
-MAP path can stay for weeks in confined water, for example the dead end of an
-estuary. The fish that is there stays there with a weight that is the largest of
-the leaf set: the self transition density is 1/Z, where Z is the water area that can
-be reached in one step, and Z is small in a dead end. Meanwhile the posterior of
-that leaf can be near zero (1e-93 of the step maximum in one real case): few paths
-lead there, and the MAP path is one of them. This is a property of the MAP path, not
-a bug of the decoder.
+On a mixed grid, the mass-based decoder uses the initial mass and the transition
+weights `A[i, j]` directly. With source normalization, the resulting score can
+favor confined leaves with large self-transition weights.
+
+[#425](https://github.com/pangeo-fish/pangeo-fish/pull/425) changes this objective
+for mixed grids. It divides the initial mass by the leaf's water area. For a
+move from leaf `j` to leaf `i`, it scores the transition density relative to the
+source's self-transition density:
+
+```text
+S[i, j] = (A[i, j] / w[i]) / (A[j, j] / w[j])
+```
+
+Here `w` is the leaf area times its wet fraction. The ratio cancels the source
+normalization, so staying has a score of 1 in every water leaf. Emission values
+are likelihoods and enter unchanged. The forward filter and smoother still use
+the original movement weights.
 
 ## viterbi_posterior: one line through the posterior
 
@@ -63,11 +74,14 @@ the path that maximises `sum_t log states_density(t, i_t)`, where every move
 non-zero entries of the operator of that step's sigma, with several sigmas as in
 `viterbi_healpix`). The weights of the operator are not used, so a confined leaf has
 no advantage. A leaf of zero density cannot be on the path, and an error says so if
-no path stays in the support.
+no path stays in the support. The public helper requires identical ordered
+timestamps in the states and emission, with at least two timestamps to build
+a trajectory. The array decoder can return a single point for a one-step window.
 
 Use it when you want a track that follows the posterior and is physically possible
 (it never makes a move the model forbids), and `viterbi_healpix` when you want the
-MAP path of the model. The density is `states` over the water area of the leaf, as
+path scored using the emission and movement kernel. The posterior density is
+`states` over the water area of the leaf, as
 for `mode`.
 
 ## Which one
@@ -76,5 +90,5 @@ for `mode`.
 - A single trajectory for a figure or for speeds and distances: `viterbi_posterior`
   on a mixed grid; `viterbi_healpix` on a uniform grid. Check the distances
   (`speed`, `distance` columns): `mean` and `mode` give steps that no kernel produced.
-- The most probable path of the model, and its probability: `viterbi_healpix`.
+- The path scored directly from the emission and movement kernel: `viterbi_healpix`.
 - A centre of the cloud: `mean`.

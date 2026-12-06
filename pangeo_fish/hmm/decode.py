@@ -962,7 +962,8 @@ def modal_track_mixed(states, leaf_set):
     The density is ``states`` over the water area of the leaf
     (:py:func:`mixed_states_density`): masses of leaves of different sizes are not
     comparable, a coarse leaf holds more mass than a fine one at the same density.
-    Ties go to the first leaf.
+    Only unblocked leaves with positive finite density are eligible.
+    Ties go to the first eligible leaf.
 
     Parameters
     ----------
@@ -974,8 +975,18 @@ def modal_track_mixed(states, leaf_set):
     -------
     xarray.Dataset
         ``zuniq``, ``longitude`` and ``latitude`` on ``time``.
+
+    Raises
+    ------
+    ValueError
+        If any time step has no unblocked leaf with positive finite density.
     """
     density = mixed_states_density(states, leaf_set).values
+    eligible = (~leaf_set.blocked) & (density > 0) & np.isfinite(density)
+    missing = np.flatnonzero(~eligible.any(axis=1))
+    if missing.size:
+        raise ValueError(f"step {missing[0]} has no positive finite water density")
+    density[~eligible] = -np.inf
     return _leaf_track(states, leaf_set, density.argmax(axis=1))
 
 
@@ -987,9 +998,8 @@ def viterbi_posterior_mixed(states_density, kernels, sigmas, predictor_index=Non
     the non-zero entries of ``kernels.csr_arrays(sigma)``. The weights of the
     operator are not used (log weight 0 on the support, -inf elsewhere): the
     posterior already holds the forward and the backward information, so this is
-    one connected line through the posterior cloud. It is not the most probable
-    path of the model (:py:func:`viterbi_mixed_healpix`), which can stay in a
-    confined water body where its own transition density is the largest.
+    one connected line through the posterior cloud. The emission-based decoder
+    (:py:func:`viterbi_mixed_healpix`) uses the movement weights to score its path.
 
     The step machinery is the one of :py:func:`viterbi_mixed_healpix`.
 
@@ -1017,9 +1027,8 @@ def viterbi_posterior_mixed(states_density, kernels, sigmas, predictor_index=Non
     Raises
     ------
     ValueError
-        If the leaves are not those of the kernels, if ``predictor_index`` is
-        missing or out of range, or if no path stays in the support through the
-        leaves of non-zero density.
+        If the leaves differ from the kernels, the time window is empty,
+        ``predictor_index`` is missing or out of range, or no feasible path exists.
     """
     from pangeo_fish.mixed import check_same_leaves
 
@@ -1027,6 +1036,8 @@ def viterbi_posterior_mixed(states_density, kernels, sigmas, predictor_index=Non
     check_same_leaves(
         leaf_set, states_density, names=("the kernel leaf set", "states_density")
     )
+    if not states_density.sizes["time"]:
+        raise ValueError("states_density must contain at least one time step")
     sigmas = np.asarray(lengths_to_km(_as_sequence(sigmas)), dtype=float)
     density = states_density.transpose("time", "cells").values
     T, n = density.shape
