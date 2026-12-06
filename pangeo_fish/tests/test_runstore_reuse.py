@@ -1,11 +1,13 @@
 """Running a notebook again from the top: the same content is reused, other content refused."""
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 
-from pangeo_fish import helpers, runstore
+from pangeo_fish import helpers, runstore, tide
 from pangeo_fish.tests.test_helpers_device import (  # noqa: F401 (fixture)
     _optimize,
     _write_run,
@@ -264,3 +266,71 @@ def test_compute_states_reuses_the_stored_states(emission, tmp_path, monkeypatch
         helpers.compute_states(
             ds=emission, target_root=run, chunks=chunks, reuse=False
         )
+
+
+# --- write_tide_terms -------------------------------------------------------------------
+
+
+def _tide_run(tmp_path):
+    from pangeo_fish.tests.test_runstore_tag_record import _emission
+
+    run = str(tmp_path / "p.zarr" / "T1" / "e")
+    _emission(run)
+    return run
+
+
+def _tide_call(run, shift=0, **kw):
+    from pangeo_fish.tests.test_runstore_tag_record import _likelihood
+
+    likelihoods = {"still": _likelihood(shift), "pedersen": _likelihood(shift + 1)}
+    options = dict(
+        tide_method="still", tide_methods=("still", "pedersen"), behav_found=[1] * 4
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return tide.write_tide_terms(likelihoods, run, **(options | kw))
+
+
+def test_same_tide_terms_again_write_nothing(tmp_path):
+    run = _tide_run(tmp_path)
+    names = _tide_call(run)
+    before = _snapshot(run)
+    assert _tide_call(run) == names == ["pdf_tide", "pdf_tide_pedersen"]
+    assert _snapshot(run) == before
+
+
+def test_tide_terms_with_other_values_are_refused(tmp_path):
+    run = _tide_run(tmp_path)
+    _tide_call(run)
+    with pytest.raises(runstore.RunExistsError, match="stored with other values"):
+        _tide_call(run, shift=2)
+    with pytest.raises(runstore.RunExistsError, match="tide_methods_stored"):
+        _tide_call(run, tide_methods=("still",))
+
+
+def test_tide_terms_reuse_false_is_refused(tmp_path):
+    run = _tide_run(tmp_path)
+    _tide_call(run)
+    with pytest.raises(runstore.RunExistsError, match="pdf_tide"):
+        _tide_call(run, reuse=False)
+
+
+def test_demo_tide_cells_twice(tmp_path):
+    # the complete demo: write_tide_pdf_healpix, then merge_tide_with_total(save=True)
+    from pangeo_fish import tide_healpix
+    from pangeo_fish.tests.test_runstore_tag_record import _likelihood
+
+    run = _tide_run(tmp_path)
+
+    def cells():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tide_healpix.write_tide_pdf_healpix(
+                _likelihood(0), run, behav_found=[1] * 4
+            )
+            tide.merge_tide_with_total(run, None, save=True)
+
+    cells()
+    before = _snapshot(run)
+    cells()
+    assert _snapshot(run) == before

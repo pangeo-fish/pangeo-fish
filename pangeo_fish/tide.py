@@ -1266,6 +1266,7 @@ def write_tide_terms(
     behav_found,
     step=200,
     storage_options=None,
+    reuse=True,
 ):
     """Write the tide term of the HMM and the other stored methods to the run.
 
@@ -1291,6 +1292,12 @@ def write_tide_terms(
         The run, with its emission terms (on the run's time and cells).
     behav_found, step, storage_options
         As in :func:`pangeo_fish.tide_healpix.write_tide_pdf_healpix`.
+    reuse : bool, default True
+        If the run already holds these tide terms (same methods, same daily store,
+        same ``pdf_tide`` and ``pdf_tide_<method>`` values), nothing is written and
+        the names are returned (running a notebook again with unchanged settings).
+        A run with other tide content is refused, the message naming what differs.
+        ``reuse=False`` refuses any run that has a tide.
 
     Returns
     -------
@@ -1315,16 +1322,31 @@ def write_tide_terms(
     dailies = {
         m: tide_healpix.daily_tide_dataset(likelihoods[m], behav_found) for m in methods
     }
+    merged = {}
     for m, daily in dailies.items():
         try:
-            merge_tide_with_total(
+            merged[m] = merge_tide_with_total(
                 target_root, storage_options=storage_options, daily=daily
-            )
+            )[0]
         except FileNotFoundError:
             raise
         except Exception as err:
             raise ValueError(f"the tide method {m!r} cannot be merged: {err}") from err
-    runstore.check_tide_writable(target_root, storage_options=storage_options)
+    differs = []
+    if reuse:
+        differs = runstore.tide_differences(
+            target_root,
+            tide_method,
+            methods,
+            dailies[tide_method],
+            {m: merged[m]["pdf_tide"] for m in methods},
+            storage_options=storage_options,
+        )
+        if differs is not None and not differs:
+            return ["pdf_tide"] + [f"pdf_tide_{m}" for m in methods if m != tide_method]
+    runstore.check_tide_writable(
+        target_root, storage_options=storage_options, differs=differs or None
+    )
     # 2. written; a failure takes back what this call wrote, so the call can be
     # repeated. The daily store is written first and a run only takes it once (a
     # second writer is refused), so it is the mark of this call: if that write is
@@ -1338,6 +1360,7 @@ def write_tide_terms(
             behav_found,
             step=step,
             storage_options=storage_options,
+            reuse=False,  # the refusal of a second writer is the mark of this call
         )
         owns_run_tide = True
         merge_tide_with_total(

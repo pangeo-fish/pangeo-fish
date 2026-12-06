@@ -941,13 +941,68 @@ def write_tag_record(
     return stored
 
 
-def check_tide_writable(target_root, *, storage_options=None):
+def tide_differences(
+    target_root, tide_method, methods, daily, pdf_by_method, *, storage_options=None
+):
+    """What the run stores of the tide that differs from what ``write_tide_terms`` would write.
+
+    ``None`` if the run has no complete tide (nothing to reuse). Otherwise the list
+    of what differs (empty: the run already holds exactly these tide terms): the
+    methods stored, the daily store ``sources/tide`` (compared with ``daily``),
+    and ``pdf_tide`` / ``pdf_tide_<method>`` (compared with ``pdf_by_method``,
+    ``{method: merged pdf_tide}``).
+    """
+    loc = run_location(target_root)
+    group = _group(loc)
+    if not _group_exists(loc, group, storage_options):
+        return None
+    arrays = set(_array_names(loc, group, storage_options)) - set(
+        _incomplete_arrays(loc, group, storage_options)
+    )
+    child = _group(loc, "sources/tide")
+    if "pdf_tide" not in arrays or not _group_exists(loc, child, storage_options):
+        return None
+    if _group_incomplete(loc, child, storage_options):
+        return None
+    attrs = _run_attrs(loc, group, storage_options)
+    differs = []
+    wanted = [tide_method] + [m for m in methods if m != tide_method]
+    if attrs.get("tide_method") != tide_method:
+        differs.append("tide_method")
+    if list(attrs.get("tide_methods_stored") or []) != wanted:
+        differs.append("tide_methods_stored")
+    if differs:
+        return differs
+    # the stored variants are exactly the other methods
+    stored_variants = sorted(
+        n for n in arrays if n.startswith("pdf_tide_") and n != "pdf_tide"
+    )
+    if stored_variants != sorted(f"pdf_tide_{m}" for m in wanted[1:]):
+        return ["tide_methods_stored"]
+    ds = daily if isinstance(daily, xr.Dataset) else daily.to_dataset()
+    other = _child_differences(
+        loc, child, _prefixed(ds, _dim_prefix("sources/tide")), storage_options
+    )
+    differs += ["sources/tide: " + ", ".join(other)] if other else []
+    existing = _open_group_dataset(loc, group, storage_options)
+    try:
+        for method in wanted:
+            name = "pdf_tide" if method == tide_method else f"pdf_tide_{method}"
+            if not _same_values(existing[name], pdf_by_method[method]):
+                differs.append(name)
+    finally:
+        existing.close()
+    return differs
+
+
+def check_tide_writable(target_root, *, storage_options=None, differs=None):
     """Refuse to write the tide terms to a run that has a tide or what depends on it.
 
     The tide terms are written before the combined step: a run with ``pdf_tide``,
     the daily tide store, or ``pdf_combined`` is refused
     (:py:class:`RunExistsError`), so that nothing a failed write takes back is
-    something else's.
+    something else's. ``differs`` (from :py:func:`tide_differences`) is named in the
+    message: the run holds other tide content.
     """
     loc = run_location(target_root)
     group = _group(loc)
@@ -960,7 +1015,9 @@ def check_tide_writable(target_root, *, storage_options=None):
     if taken:
         raise RunExistsError(
             _exists_message(
-                f"{taken} (the tide terms are written before the combined step)",
+                f"{taken} (the tide terms are written before the combined step"
+                + (f"; stored with other values: {differs}" if differs else "")
+                + ")",
                 target_root,
                 _owners(
                     "variables",
