@@ -724,6 +724,18 @@ def _viterbi_csr_step(
             best[target] = -np.inf
 
 
+@numba.njit
+def _csr_log_diagonal(row_offsets, columns, log_weights, out):
+    """Write into ``out`` the log weight of the pair ``(j, j)`` of each leaf ``j``
+    (-inf where the operator has no such pair)."""
+    out[:] = -np.inf
+    for target in range(out.size):
+        for k in range(row_offsets[target], row_offsets[target + 1]):
+            if columns[k] == target:
+                out[target] = log_weights[k]
+                break
+
+
 def _log_water_area(leaf_set, blocked):
     """Log of the water area of each leaf (km2): leaf area times ``wet_fraction``.
 
@@ -754,17 +766,30 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     the HMM. A zero weight is not a transition. Nothing is built here: no neighbour
     search, no second operator.
 
-    The path is decoded on **densities**, not on masses: ``A[i, j]`` (the share of
-    the mass of ``j`` that goes to ``i``) and ``initial[i]`` (a mass) are divided by
-    the water area ``w[i]`` of the target leaf, the leaf area times its
-    ``wet_fraction`` (the weight that the kernel gives a target leaf). The score of a
-    path is then ``initial[i0] / w[i0] * prod A[i_t, i_t-1] / w[i_t] * pdf[t, i_t]``.
-    With masses, a coarse leaf collects the mass of its whole area at every step and
-    wins over the fine leaves that share the same mass: a level-11 leaf beats a
-    level-15 one by up to a factor 256 per step, and the track runs where the
-    posterior is negligible. On a grid with equal water areas the division is the
-    same for every path and the track is unchanged. ``pdf`` is a likelihood (no
-    area) and is used as it is.
+    The path is decoded on **densities** and with the **shape of the kernel**, not
+    on the masses of the operator. The kernel is
+    ``A[i, j] = w[i] * g(d[i, j]) / Z[j]``: ``w`` the water area of a leaf (leaf
+    area times ``wet_fraction``), ``g`` the Gaussian of the distance through water
+    and ``Z[j]`` the sum that keeps the mass of ``j`` on the water (land reflects).
+    The score of a move from ``j`` to ``i`` is
+
+        ``S[i, j] = (A[i, j] / w[i]) / (A[j, j] / w[j]) = g(d[i, j]) / g(d[j, j])``
+
+    so staying scores 1 in every leaf, a longer move keeps its distance penalty
+    and a move the operator forbids stays forbidden. The score of a path is
+    ``initial[i0] / w[i0] * prod S[i_t, i_t-1] * pdf[t, i_t]``. ``pdf`` is a
+    likelihood (no area) and is used as it is.
+
+    Why not the masses, or ``A / w``: with masses, a coarse leaf collects the mass
+    of its whole area at every step (a level-11 leaf beats a level-15 one by up to
+    a factor 256 per step) and the track runs where the posterior is negligible.
+    With ``A[i, j] / w[i]`` alone, ``1 / Z[j]`` remains: a confined leaf (a dead
+    end, a leaf cut off by land, a leaf with little water) keeps almost all its
+    mass and its self-transition density ``1 / Z`` is large, so the track parks
+    there at every step against the evidence. Cancelling ``Z`` gives the
+    objective of the uniform decoder, whose ``full_disc`` kernel has the same
+    ``Z`` everywhere. The filter and the smoother keep the mass-conserving
+    operator; only the decoding objective differs.
 
     Parameters
     ----------
@@ -840,7 +865,10 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     # a second operator and decode with a model that is not the one of the filter.
     # Only the sigmas of a transition are built.
     unique_vals, sig_idx_u = np.unique(sigmas[sig_idx], return_inverse=True)
-    # decode on densities: divide the mass that reaches a leaf by its water area
+    # decode on densities with the shape of the kernel:
+    # log S[i, j] = log A[i, j] - log w[i] + (log w[j] - log A[j, j]).
+    # The source term is added to the scores before a step and the target term to
+    # the emission, so the weights are used as they are (no weight-sized array).
     log_area = _log_water_area(leaf_set, blocked)
     transitions = []
     for sigma in unique_vals:
@@ -848,11 +876,19 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
         if operator.n_columns != n or len(operator.row_offsets) != n + 1:
             raise ValueError("the operator does not have one row and column per leaf")
         row_offsets = np.asarray(operator.row_offsets)
-        target = np.repeat(np.arange(n), np.diff(row_offsets))  # the row of each weight
+        columns = np.asarray(operator.column_indices)
         with np.errstate(divide="ignore"):
             log_weights = np.log(np.asarray(operator.weights, dtype=np.float64))
-        log_weights = log_weights - log_area[target]
-        transitions.append((operator.row_offsets, operator.column_indices, log_weights))
+        log_diagonal = np.empty(n, dtype=np.float64)
+        _csr_log_diagonal(row_offsets, columns, log_weights, log_diagonal)
+        if not np.isfinite(log_diagonal[~blocked]).all():
+            raise ValueError(
+                f"the operator of sigma={float(sigma):g} km has no positive weight"
+                " from a water leaf to itself: the decoder needs it to cancel the"
+                " normalisation of the kernel"
+            )
+        source_shift = np.where(blocked, 0.0, log_area - log_diagonal)
+        transitions.append((row_offsets, columns, log_weights, source_shift))
 
     def log_of(values, what):
         return _log_probability(values, what)
@@ -866,10 +902,13 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
     best = np.empty(n, dtype=np.float64)
     for t in range(1, T):
         # the transition t - 1 -> t uses the index of the step it starts from
+        row_offsets, columns, log_weights, source_shift = transitions[sig_idx_u[t - 1]]
         _viterbi_csr_step(
-            score,
-            *transitions[sig_idx_u[t - 1]],
-            log_of(pdf[t], "pdf"),
+            score + source_shift,
+            row_offsets,
+            columns,
+            log_weights,
+            log_of(pdf[t], "pdf") - log_area,
             ocean,
             best,
             back[t - 1],
