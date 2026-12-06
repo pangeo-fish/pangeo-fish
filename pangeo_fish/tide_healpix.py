@@ -2194,8 +2194,15 @@ def write_tide_pdf_healpix(
     # the daily tide store keeps its own cells and days: a source of the run
     from pangeo_fish import runstore
 
+    # reuse=False: a run takes the daily store once; ``write_tide_terms`` takes
+    # the refusal of a second writer as the mark of its own write
     runstore.write_source(
-        ds, target_root, "sources/tide", step=step, storage_options=storage_options
+        ds,
+        target_root,
+        "sources/tide",
+        step=step,
+        storage_options=storage_options,
+        reuse=False,
     )
     return runstore.run_location(target_root).path + "/sources/tide"
 
