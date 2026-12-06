@@ -4,6 +4,9 @@ The leaf set is the one of ``test_mixed_kernels``: a block of level-7 leaves wit
 refined river, a wall of blocked leaves and an outer sea. The reference results are
 computed here with numpy from the dense operator (``kernels.operator``), never from
 the decoder: an enumeration of every path, or a track that the emission pins down.
+The decoder works on densities with the shape of the kernel: the reference divides
+the initial masses by the water area (``water_area``) and scores a move from ``j`` to
+``i`` with ``(A[i, j] / w[i]) / (A[j, j] / w[j])`` (``kernel_scores``).
 """
 
 import healpix_geo.nested
@@ -19,7 +22,7 @@ from pangeo_fish.hmm.decode import viterbi_healpix, viterbi_mixed_healpix
 from pangeo_fish.hmm.estimator import EagerEstimator
 from pangeo_fish.hmm.mixed import MixedWaterKernels
 from pangeo_fish.hmm.prediction import GaussianMixedHealpixAnalyse
-from pangeo_fish.mixed import read_leaf_set
+from pangeo_fish.mixed import leaf_area_km2, read_leaf_set
 from pangeo_fish.tests.test_mixed_kernels import (
     LEVEL,
     SIGMA_KM,
@@ -74,24 +77,59 @@ def random_inputs(leaves, steps, seed, zeros=True):
     return pdf, initial
 
 
-def log_chain(matrix_list, pdf, initial, path):
-    """Log probability of a path, from dense operators (rows are targets)."""
+def water_area(leaves):
+    """Leaf area times wet fraction (km2): the area the decoder divides by."""
+    area = leaf_area_km2(leaves)
+    if leaves.wet_fraction is not None:
+        area = area * np.asarray(leaves.wet_fraction, dtype=float)
+    return area
+
+
+def kernel_scores(leaves, matrix):
+    """``S[i, j] = (A[i, j] / w[i]) / (A[j, j] / w[j])`` on the water leaves (0 elsewhere).
+
+    With ``A[i, j] = w[i] g(d[i, j]) / Z[j]`` this is ``g(d[i, j]) / g(d[j, j])``:
+    the normalisation ``Z`` and the areas cancel.
+    """
+    w = water_area(leaves)
+    free = ~leaves.blocked
+    scores = np.zeros_like(matrix)
+    sub = matrix[np.ix_(free, free)]
+    diagonal = np.diag(sub)
+    per_source = diagonal / w[free]
+    scores[np.ix_(free, free)] = (sub / w[free][:, None]) / per_source[None, :]
+    return scores
+
+
+def log_chain(leaves, matrix_list, pdf, initial, path, density=True):
+    """Log score of a path, from dense operators (rows are targets): the decoder's
+    score with ``density=True``, the masses with ``False``."""
+    log_w = np.log(water_area(leaves)) if density else np.zeros(len(leaves))
     with np.errstate(divide="ignore"):
-        total = np.log(initial[path[0]])
+        total = np.log(initial[path[0]]) - log_w[path[0]]
         for t in range(1, len(path)):
-            total += np.log(matrix_list[t - 1][path[t], path[t - 1]])
+            m = matrix_list[t - 1]
+            m = kernel_scores(leaves, m) if density else m
+            total += np.log(m[path[t], path[t - 1]])
             total += np.log(np.nan_to_num(pdf[t, path[t]]))
     return total
 
 
-def brute_force(leaves, matrix_list, pdf, initial):
-    """Every path over the ocean leaves; returns the best two scores and the best path."""
+def brute_force(leaves, matrix_list, pdf, initial, density=True):
+    """Every path over the ocean leaves; returns the best two scores and the best path.
+
+    ``density=True`` (the decoder): initial masses divided by the water area and
+    moves scored with ``kernel_scores``; ``False``: the masses as they are.
+    """
     ocean = np.flatnonzero(~leaves.blocked)
+    log_w = np.log(water_area(leaves))[ocean] if density else np.zeros(len(ocean))
     with np.errstate(divide="ignore"):
-        score = np.log(initial[ocean])
+        score = np.log(initial[ocean]) - log_w
         paths = ocean[:, None]
         for t in range(1, pdf.shape[0]):
-            log_a = np.log(matrix_list[t - 1][np.ix_(ocean, ocean)])  # [target, source]
+            m = matrix_list[t - 1]
+            m = kernel_scores(leaves, m) if density else m
+            log_a = np.log(m[np.ix_(ocean, ocean)])  # [target, source]
             last = np.searchsorted(ocean, paths[:, -1])  # the source of each path
             total = score[:, None] + log_a[:, last].T
             total = total + np.log(np.nan_to_num(pdf[t, ocean]))[None, :]
@@ -126,9 +164,9 @@ def test_exact_against_brute_force(leaves, kernels, seed):
     track = viterbi_mixed_healpix(emission, kernels, [SIGMA_KM])
     actual = np.searchsorted(leaves.zuniq, track["zuniq"].values)
     np.testing.assert_array_equal(actual, expected)
-    assert log_chain([matrix] * (steps - 1), pdf, initial, actual) == pytest.approx(
-        best, abs=1e-9
-    )
+    assert log_chain(
+        leaves, [matrix] * (steps - 1), pdf, initial, actual
+    ) == pytest.approx(best, abs=1e-9)
     assert track["longitude"].values == pytest.approx(leaves.lon[actual])
     assert track["latitude"].values == pytest.approx(leaves.lat[actual])
     assert list(track.dims) == ["time"]
@@ -160,6 +198,101 @@ def test_operator_is_read_with_rows_as_targets(leaves, kernels):
     track = viterbi_mixed_healpix(emission, kernels, [SIGMA_KM])
     actual = np.searchsorted(leaves.zuniq, track["zuniq"].values)
     np.testing.assert_array_equal(actual, right)
+
+
+def test_decodes_on_densities_not_masses(leaves, kernels):
+    """Fails if the decoder maximises masses: a coarse leaf then collects the mass of
+    its whole area at every step and beats the fine leaves of the river.
+
+    With a flat emission only the transitions decide; a start is taken for which the
+    best path on densities and the best path on masses differ, and the decoder must
+    give the first one. The mass path visits more coarse leaves.
+    """
+    steps = 3
+    matrix = dense(kernels.operator(SIGMA_KM))
+    pdf = np.ones((steps, len(leaves)))
+    found = None
+    for start in np.flatnonzero(~leaves.blocked):
+        initial = np.zeros(len(leaves))
+        initial[start] = 1.0
+        (best, second), right = brute_force(leaves, [matrix] * 2, pdf, initial)
+        _, by_mass = brute_force(leaves, [matrix] * 2, pdf, initial, density=False)
+        if best - second > 1e-9 and not np.array_equal(right, by_mass):
+            found = (initial, right, by_mass)
+            break
+    assert found is not None
+    initial, right, by_mass = found
+    assert leaves.levels[by_mass].sum() < leaves.levels[right].sum()  # mass: coarser
+    emission = emission_for(leaves, pdf, initial, np.zeros(steps))
+    track = viterbi_mixed_healpix(emission, kernels, [SIGMA_KM])
+    actual = np.searchsorted(leaves.zuniq, track["zuniq"].values)
+    np.testing.assert_array_equal(actual, right)
+
+
+def two_separate_leaves(wet):
+    """Two level-7 leaves far apart (no move between them at SIGMA_KM)."""
+    ids = np.array([1000, 9000], dtype="uint64")
+    zuniq = healpix_geo.nested.to_zuniq(ids, np.full(2, LEVEL, dtype="uint8"))
+    order = np.argsort(zuniq)
+    ds = xr.Dataset(coords={"zuniq": ("cells", zuniq[order], {"ellipsoid": "WGS84"})})
+    ds["mask"] = ("cells", np.ones(2, dtype=bool))
+    ds["wet_fraction"] = ("cells", np.asarray(wet, dtype=float)[order])
+    return read_leaf_set(ds), order
+
+
+def test_a_confined_leaf_does_not_attract_the_track():
+    """Fails if the decoder scores moves with ``A / w`` (or ``A``): the self-transition
+    of a leaf that keeps all its mass is then ``1 / w``, and a leaf with little water
+    wins at every step against the evidence.
+
+    Two leaves without a move between them, water areas 1 and 0.1 (times the leaf
+    area); the start and every step favour the first one. Staying must score 1 in
+    both, so the track stays on the first leaf.
+    """
+    leaves, order = two_separate_leaves([1.0, 0.1])
+    kernels = MixedWaterKernels(leaves)
+    matrix = dense(kernels.operator(SIGMA_KM))
+    np.testing.assert_allclose(matrix, np.eye(2))  # separate: the identity
+    a = int(np.flatnonzero(order == 0)[0])  # position of the leaf with wet 1.0
+    b = 1 - a
+    steps = 4
+    initial = np.zeros(2)
+    initial[[a, b]] = [0.99, 0.01]
+    pdf = np.zeros((steps, 2))
+    pdf[:, a], pdf[:, b] = 1.0, 0.5
+    emission = emission_for(leaves, pdf, initial, np.zeros(steps))
+    track = viterbi_mixed_healpix(emission, kernels, [SIGMA_KM])
+    np.testing.assert_array_equal(
+        np.searchsorted(leaves.zuniq, track["zuniq"].values), [a] * steps
+    )
+    # with A / w the leaf with little water would win (the bug)
+    w = water_area(leaves)
+    by_a_over_w = np.log(initial / w) + (steps - 1) * (np.log(pdf[1]) - np.log(w))
+    assert np.argmax(by_a_over_w) == b
+
+
+def test_kernel_scores_cancel_the_normalisation(leaves, kernels):
+    """Fails if the decoder's move scores depend on the normalisation ``Z``: staying
+    scores 1 in every water leaf and no move scores more than staying."""
+    matrix = dense(kernels.operator(SIGMA_KM))
+    scores = kernel_scores(leaves, matrix)
+    free = ~leaves.blocked
+    np.testing.assert_allclose(np.diag(scores)[free], 1.0)
+    assert scores[np.ix_(free, free)].max() <= 1.0 + 1e-12
+    # the columns of the operator are not alike (land reflects), the scores are
+    z = matrix[np.ix_(free, free)] / water_area(leaves)[free][:, None]
+    assert np.ptp(np.diag(z)) > 0.1 * np.diag(z).mean()
+
+
+def test_water_area_uses_the_wet_fraction():
+    """Fails if the decoder divides by the whole leaf area when the leaf set has a wet
+    fraction: the kernel weights a target leaf by its water area, not its area."""
+    wet = read_leaf_set(make_ds(wet=True))
+    assert wet.wet_fraction is not None and (wet.wet_fraction < 1).any()
+    got = decode._log_water_area(wet, wet.blocked)
+    free = ~wet.blocked
+    np.testing.assert_allclose(got[free], np.log(water_area(wet))[free])
+    assert not np.allclose(got[free], np.log(leaf_area_km2(wet))[free])
 
 
 def test_path_stays_in_water(leaves, kernels):

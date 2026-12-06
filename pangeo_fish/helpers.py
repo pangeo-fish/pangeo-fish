@@ -100,11 +100,13 @@ from pangeo_fish.tags import (
 )
 from pangeo_fish.time_steps import (
     BOUNDS_COORDS,
+    LABELS,
     TimeStepError,
     carry_time_bounds,
     clip_steps,
     hmm_time_steps,
     model_on_steps,
+    product_time_label,
     reshape_by_steps,
     select_model_windows,
 )
@@ -2241,13 +2243,20 @@ def load_model(
         ``lon`` (see :func:`regular_grid_from_2d_lat_lon`). The other values are
         described in the Copernicus Marine section.
 
-    time_label : {"auto", "start", "center", "end"}, default: "auto"
+    time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
         Where the labels of the model time axis sit in their window (see
         :doc:`time-steps`). The model keeps every window that meets the period,
         so the window that contains the start of the tag (a daily mean labelled 00:00
         for a tag released at 11:07) is not dropped. When the convention cannot be
         determined (``"auto"`` without bounds or verified dataset id) the labels are
-        cut as in earlier versions (within 30 minutes of the period).
+        cut as in earlier versions (within 30 minutes of the period). An explicit
+        ``"start"``, ``"center"`` or ``"end"`` is recorded in the attributes of the
+        returned model (``time_label``), so that :func:`compute_diff` with its
+        default ``time_label="auto"`` uses the same convention (the model's
+        ``time_bnds``, when it has them, still win). An explicit label replaces the
+        verified convention of a Copernicus Marine dataset id; a different one is
+        reported with a ``UserWarning``. ``"legacy"`` selects the windows of earlier
+        versions and is not recorded (see :doc:`time-steps`).
 
     Returns
     -------
@@ -2261,6 +2270,11 @@ def load_model(
         )
     if uri is None and uri_format is not None:
         raise ValueError("An explicit store format requires a URI.")
+    if time_label not in ("auto", "legacy", *LABELS):
+        raise ValueError(
+            "time_label must be 'auto', 'start', 'center', 'end' or 'legacy', "
+            f"got {time_label!r}."
+        )
     if uri is not None:
         uri = os.fspath(uri)
     is_icechunk = uri is not None and (
@@ -2374,6 +2388,22 @@ def load_model(
         reference_model = reference_model.assign_attrs(
             copernicus_model_name=copernicus_model_name
         )
+    if time_label in LABELS and uri is None:
+        verified = product_time_label(
+            copernicus_model_name, reference_model["time"].values
+        )
+        if verified is not None and verified != time_label:
+            warnings.warn(
+                f"time_label={time_label!r} replaces the label convention verified for "
+                f"{copernicus_model_name} ({verified!r}): the windows of the HMM steps "
+                "move accordingly",
+                UserWarning,
+                stacklevel=2,
+            )
+    if time_label in LABELS:
+        # the convention given here is the one of this model: record it, so that
+        # compute_diff and the other hmm_time_steps calls (time_label="auto") use it
+        reference_model = reference_model.assign_attrs(time_label=time_label)
     return reference_model
 
 
