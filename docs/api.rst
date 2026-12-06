@@ -409,6 +409,11 @@ HEALPix Zarr stores
    open_healpix_zarr
    with_dggs_metadata
    prepare_dggs_zarr
+   pad_to_parents
+   drop_padding
+   stored_chunk_level
+   default_chunk_level
+   chunk_summary
    write_plain_zarr
 
 .. currentmodule:: pangeo_fish.dggs

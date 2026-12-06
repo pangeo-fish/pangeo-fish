@@ -75,6 +75,39 @@ groups of the same store, which opens as one {py:class}`xarray.DataTree`.
 - The storage chunks hold **one time step** by default, so a viewer reads one map
   per request. Set `pangeo_fish.storage.DEFAULT_TIME_CHUNK` (e.g. in the parameter
   cell of a notebook) to group more time steps.
+- Along the cells, a fixed-level **nested** grid follows the Grid4Earth standard:
+  one storage chunk is one nested parent cell at `chunk_level`, with all its
+  `4**(level - chunk_level)` children (the `healpix_cell_dense` layout of
+  GRID4EARTH healpix-convert).
+  - Default: `chunk_level = level - 9`, at least level 0
+    (`pangeo_fish.storage.DEFAULT_CHUNK_DEPTH`). One chunk then holds
+    `4**9 = 262144` cells: 1 MiB in float32, 2 MiB in float64, with one time step
+    per chunk for the maps.
+  - A grid of at most `4**9` cells (counting only its own cells) is written as
+    one chunk along the cells, with no parent cells and no added cells.
+  - Pass `chunk_level=` to {py:func}`pangeo_fish.storage.write_healpix_zarr` (or
+    {py:func}`~pangeo_fish.storage.prepare_dggs_zarr`) to use parent cells at
+    that level whatever the size of the grid. Or set `DEFAULT_CHUNK_DEPTH` for a
+    session.
+  - A run keeps the chunk layout of its first step. Runs written before keep
+    their size-based chunks.
+  - To see the layout when the zone is made (before any computation), call
+    {py:func}`pangeo_fish.storage.chunk_summary` on the zone (anything with its
+    `cell_ids` or `zuniq`). It gives the chunk level, the cells per chunk, the
+    chunks per map, the added cells (`padding_fraction`) and the bytes of one
+    chunk, exactly as the writer will do it.
+  - A regional grid does not fill its parents. The missing children of the
+    parents it touches are added (NaN for floats, 0 for integers, `False` for
+    booleans), and the boolean coordinate `padding` marks them (`True`; its
+    `chunk_level` attribute records the chunk level). Parents with no cell of the
+    grid are not written.
+  - {py:func}`~pangeo_fish.storage.open_healpix_zarr` and the readers of
+    {py:mod}`pangeo_fish.runstore` leave the added cells out, so they return the
+    cells that were written. A plain `xarray.open_zarr` or a viewer sees them as
+    missing values ({py:func}`~pangeo_fish.storage.drop_padding` removes them).
+  - Ring grids, unsorted `cell_ids` and mixed-level (`zuniq`) grids keep all the
+    cells of a map in one chunk, or nearly equal chunks of at most 64 MiB. For
+    `zuniq` this is provisional until Grid4Earth decides how to chunk zuniq data.
 
 Inside the workflow the variables keep their working names (`pdf`, `acoustic`,
 `states`, ...): {py:mod}`pangeo_fish.runstore` renames them when a step is written
