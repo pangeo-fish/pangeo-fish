@@ -802,7 +802,9 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
         optional ``predictor_index`` on time (index into ``sigmas``; the transition
         from step ``t - 1`` to step ``t`` uses the index of step ``t - 1``, so the
         index of the last step is not used). Without ``predictor_index`` there must
-        be one sigma. ``final`` is not used, as in :py:func:`viterbi_healpix`.
+        be one sigma. For multiple time steps, include any recapture likelihood
+        in the last slice of the combined ``pdf``. The decoder reads it from
+        ``pdf``. A one-step decode uses only the release density.
     kernels : pangeo_fish.hmm.mixed.MixedWaterKernels
         The movement kernels, the same object as the one of the predictor.
     sigmas : sequence of float or pint.Quantity
