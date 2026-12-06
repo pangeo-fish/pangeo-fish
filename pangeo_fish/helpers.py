@@ -100,6 +100,7 @@ from pangeo_fish.tags import (
 )
 from pangeo_fish.time_steps import (
     BOUNDS_COORDS,
+    LABELS,
     TimeStepError,
     carry_time_bounds,
     clip_steps,
@@ -2168,7 +2169,11 @@ def load_model(
         so the window that contains the start of the tag (a daily mean labelled 00:00
         for a tag released at 11:07) is not dropped. When the convention cannot be
         determined (``"auto"`` without bounds or verified dataset id) the labels are
-        cut as in earlier versions (within 30 minutes of the period).
+        cut as in earlier versions (within 30 minutes of the period). An explicit
+        ``"start"``, ``"center"`` or ``"end"`` is recorded in the attributes of the
+        returned model (``time_label``), so that :func:`compute_diff` with its
+        default ``time_label="auto"`` uses the same convention (the model's
+        ``time_bnds``, when it has them, still win).
 
     Returns
     -------
@@ -2182,6 +2187,10 @@ def load_model(
         )
     if uri is None and uri_format is not None:
         raise ValueError("An explicit store format requires a URI.")
+    if time_label not in ("auto", "legacy", *LABELS):
+        raise ValueError(
+            f"time_label must be 'auto', 'start', 'center' or 'end', got {time_label!r}."
+        )
     if uri is not None:
         uri = os.fspath(uri)
     is_icechunk = uri is not None and (
@@ -2295,6 +2304,10 @@ def load_model(
         reference_model = reference_model.assign_attrs(
             copernicus_model_name=copernicus_model_name
         )
+    if time_label in LABELS:
+        # the convention given here is the one of this model: record it, so that
+        # compute_diff and the other hmm_time_steps calls (time_label="auto") use it
+        reference_model = reference_model.assign_attrs(time_label=time_label)
     return reference_model
 
 

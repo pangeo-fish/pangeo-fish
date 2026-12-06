@@ -701,3 +701,54 @@ def test_sigma_detection_uses_temperature_dimension(tmp_path):
 
     assert "vertical_coordinate" not in model.attrs
     np.testing.assert_array_equal(model["depth"].values, [0.0, 1.0, 5.0])
+
+
+def _hourly_store(tmp_path):
+    """An hourly model without time_bnds (a MARS3D-like store)."""
+    time = np.array(
+        ["2021-06-01T00:00", "2021-06-01T01:00", "2021-06-01T02:00"],
+        dtype="datetime64[ns]",
+    )
+    ds = _mars_like().assign_coords(time=time)
+    path = str(tmp_path / "hourly.zarr")
+    ds.to_zarr(path, mode="w", zarr_format=3)
+    return path, time
+
+
+def test_explicit_time_label_is_recorded_for_compute_diff(tmp_path):
+    """compute_diff calls hmm_time_steps(model, time_label="auto"): the label given to
+    load_model must reach it through the attributes, or the run stops there."""
+    from pangeo_fish.time_steps import TimeStepError, hmm_time_steps
+
+    path, time = _hourly_store(tmp_path)
+    kwargs = dict(
+        uri=path,
+        tag_log=_tag(time),
+        time_slice=slice("2021-06-01T00:00", "2021-06-01T02:00"),
+        bbox=BBOX,
+    )
+    model = helpers.load_model(time_label="center", **kwargs)
+    assert model.attrs["time_label"] == "center"
+    steps = hmm_time_steps(model, hmm_time_step="1h")  # as compute_diff does
+    assert steps.attrs["model_time_label"] == "center"
+    np.testing.assert_array_equal(
+        steps["time_bnds"].values[0],
+        np.array(["2021-05-31T23:30", "2021-06-01T00:30"], dtype="datetime64[ns]"),
+    )
+    # without a label nothing is recorded and the convention is still unknown
+    unknown = helpers.load_model(**kwargs)
+    assert "time_label" not in unknown.attrs
+    with pytest.raises(TimeStepError, match="cannot be determined"):
+        hmm_time_steps(unknown)
+
+
+def test_time_label_typo_is_refused(tmp_path):
+    path, time = _hourly_store(tmp_path)
+    with pytest.raises(ValueError, match="time_label must be"):
+        helpers.load_model(
+            uri=path,
+            tag_log=_tag(time),
+            time_slice=slice("2021-06-01T00:00", "2021-06-01T02:00"),
+            bbox=BBOX,
+            time_label="centre",
+        )
