@@ -6,12 +6,12 @@ grid and on a mixed-level grid (a `zuniq` coordinate), with the exceptions in th
 table. Each track group records `track_mode` and `track_input` (`states`, or
 `emission and movement kernels`) in its attributes.
 
-| mode | reads | what it is | grids |
-| --- | --- | --- | --- |
-| `"mean"` | states | the mean of the cell or leaf centres, weighted by `states` | uniform, mixed |
-| `"mode"` | states | per step the most probable place: the cell with the largest `states`; on a mixed grid the leaf with the largest density, `states` over the water area of the leaf | uniform, mixed |
-| `"viterbi"` | emission, sigma | the Viterbi decoding of `pangeo_fish.hmm.decode.viterbi` | uniform |
-| `"viterbi_healpix"` | emission, sigma | the most probable path of the model (MAP), with the HEALPix kernels; on a mixed grid on densities | uniform, mixed |
+| mode                  | reads           | what it is                                                                                                                                                            | grids                                  |
+| --------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `"mean"`              | states          | the mean of the cell or leaf centres, weighted by `states`                                                                                                            | uniform, mixed                         |
+| `"mode"`              | states          | per step the most probable place: the cell with the largest `states`; on a mixed grid the leaf with the largest density, `states` over the water area of the leaf     | uniform, mixed                         |
+| `"viterbi"`           | emission, sigma | the Viterbi decoding of `pangeo_fish.hmm.decode.viterbi`                                                                                                              | uniform                                |
+| `"viterbi_healpix"`   | emission, sigma | the most probable path of the model (MAP), with the HEALPix kernels; on a mixed grid on densities                                                                     | uniform, mixed                         |
 | `"viterbi_posterior"` | states, kernels | the best line through the posterior: maximises the sum over time of `log(states_density)` over the paths whose moves stay inside the support of the movement operator | mixed (uniform: `NotImplementedError`) |
 
 Only what a mode needs is read: the states for `mean`, `mode` and
