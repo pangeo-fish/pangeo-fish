@@ -7,7 +7,7 @@ Migrating from the legacy CLI and grid helpers
 
 The ``pangeo-fish`` command and ``python -m pangeo_fish`` entry point were removed.
 Use the Python helpers and the demo notebook for current workflows. The
-`archive/cli-2024 <https://github.com/pangeo-fish/pangeo-fish/tree/archive/cli-2024>`_
+`archive/old-cli <https://github.com/pangeo-fish/pangeo-fish/tree/archive/old-cli>`_
 tag preserves the old command.
 
 Use :func:`pangeo_fish.helpers.regrid_dataset_hpresample` in place of
