@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import inspect
 import logging
 import os
 import re
+import shutil
 import sys
+import tempfile
 import warnings
 from collections.abc import Mapping
 from importlib.metadata import version
@@ -51,7 +54,8 @@ from pangeo_fish.dggs import for_explore, resolve_ellipsoid, zuniq_ellipsoid
 from pangeo_fish.diff import check_aggregate, diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
-from pangeo_fish.hmm.estimator import EagerEstimator
+from pangeo_fish.hmm.estimator import ChunkedEstimator, EagerEstimator
+from pangeo_fish.hmm.filter import time_chunk_bytes
 from pangeo_fish.hmm.mixed import LAND_HANDLING, SHORTEST_PATH, MixedWaterKernels
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
 from pangeo_fish.hmm.optimize.scipy import detect_segments, group_sigma_indices
@@ -4220,6 +4224,52 @@ def _get_speed(
     return (sigma_ / (timedelta * adjustment_factor)).pint.to("km / h")
 
 
+#: Default bound of one chunk along time of the emission when the HMM runs out of
+#: memory (``in_memory=False`` in :py:func:`optimize_pdf` and :py:func:`compute_states`).
+DEFAULT_CHUNK_MEMORY_LIMIT = "2GiB"
+
+
+def _emission_for_memory(ds, in_memory, chunk_memory_limit, variable="pdf"):
+    """``ds`` computed, or with ``variable`` left lazy for an out-of-memory run.
+
+    With ``in_memory=False`` every variable but ``variable`` is computed (the mask,
+    the initial probability, the predictor index: one map or one value per time
+    step), and ``variable`` stays as it is. The filters then read it one chunk
+    along time at a time (:py:func:`pangeo_fish.hmm.filter.time_blocks`), so one
+    chunk along time, with all the cells, must fit in ``chunk_memory_limit``: a
+    larger chunk raises a ``ValueError`` before the HMM starts.
+    """
+    if in_memory or variable not in ds.variables:
+        return ds.compute()
+    pdf = ds[variable]
+    rest = ds.drop_vars(variable).compute()
+    if pdf.chunks is None:
+        # already in memory: nothing to read chunk by chunk
+        return rest.assign({variable: pdf})
+    if "time" not in pdf.dims:
+        raise ValueError(f"{variable!r} has no time dimension")
+    if isinstance(chunk_memory_limit, str):
+        limit = dask.utils.parse_bytes(chunk_memory_limit)
+    else:
+        limit = int(chunk_memory_limit)
+    data = pdf.transpose("time", ...).data
+    size = time_chunk_bytes(data)
+    if size > limit:
+        steps = max(data.chunks[0])
+        per_step = size // steps
+        fitting = max(1, limit // per_step)
+        raise ValueError(
+            f"One chunk along time of {variable!r} ({steps} time steps of"
+            f" {per_step / 2**20:.1f} MiB, all the cells) is {size / 2**20:.1f} MiB,"
+            f" above chunk_memory_limit ({limit / 2**20:.1f} MiB): the out-of-memory"
+            " HMM holds one such chunk at a time. Use smaller chunks along time, at"
+            f" most {fitting} steps, for example ds.chunk({{'time': {fitting}}}) or"
+            f" chunks={{'time': {fitting}}} when opening the run (whole storage"
+            " chunks read fastest), or raise chunk_memory_limit."
+        )
+    return rest.assign({variable: pdf})
+
+
 def _check_emission_mass(ds: xr.Dataset, variable: str = "pdf") -> None:
     """Raise if a time step of the emission has no probability mass.
 
@@ -4347,6 +4397,8 @@ def optimize_pdf(
     max_step_km: float | pint.Quantity | None = None,
     kernel_cache_size: int | None = None,
     csr_backend: str | None = None,
+    in_memory: bool = True,
+    chunk_memory_limit: int | str = DEFAULT_CHUNK_MEMORY_LIMIT,
     **kwargs,
 ) -> dict:
     """Optimize a temporal probability distribution.
@@ -4495,6 +4547,23 @@ def optimize_pdf(
         changes by less than this relative amount between two iterations: this
         is the convergence criterion (``1e-4`` of a log-likelihood of a few
         hundred is a few hundredths).
+    in_memory : bool, default: True
+        Whether the emission is loaded in memory (the default). With False, the
+        ``pdf`` of ``ds`` stays lazy (open the combined emission of the run with
+        :py:func:`pangeo_fish.runstore.open_step`) and every evaluation of the
+        sigma search reads it one chunk along time at a time, keeping only the
+        previous state and the normalizations; nothing is written. Use it when
+        the emission does not fit in memory: one chunk along time, with all the
+        cells, has to (see ``chunk_memory_limit``). The score and the sigma are
+        the same as in memory; each evaluation reads the emission again, so it is
+        slower when the data is remote. The other variables (``mask``,
+        ``initial``, ``predictor_index``) are loaded. The dataset returned keeps
+        ``pdf`` lazy.
+    chunk_memory_limit : int or str, default: "2GiB"
+        Only with ``in_memory=False``: the largest chunk along time of ``pdf``
+        allowed (bytes, or a string like ``"500MiB"``). A larger chunk raises a
+        ``ValueError`` that says how many time steps fit, before the search
+        starts.
      save_parameters : bool, default: False
          Whether to store the results as the ``parameters`` attribute of the run
      target_root : str, default: "."
@@ -4553,7 +4622,7 @@ def optimize_pdf(
             f"optimization (dataset contains '{predictor_index}'). Use one or the other."
         )
 
-    ds = ds.compute()
+    ds = _emission_for_memory(ds, in_memory, chunk_memory_limit)
     # the bounds of the time steps are not part of the HMM: set aside, put back at the end
     time_bnds = ds["time_bnds"] if "time_bnds" in ds.variables else None
     was_coord = time_bnds is not None and "time_bnds" in ds.coords
@@ -4949,8 +5018,18 @@ def _save_parameters(params, target_root, storage_options=None):
         )
 
 
-def _load_emission(ds, target_root, storage_options, chunks):
+def _load_emission(
+    ds,
+    target_root,
+    storage_options,
+    chunks,
+    *,
+    in_memory=True,
+    chunk_memory_limit=DEFAULT_CHUNK_MEMORY_LIMIT,
+):
     """Load and compute the emission dataset.
+
+    With ``in_memory=False`` the ``pdf`` stays lazy (see ``_emission_for_memory``).
 
     Parameters
     ----------
@@ -4991,7 +5070,9 @@ def _load_emission(ds, target_root, storage_options, chunks):
         emission = ds
 
     # the bounds of the time steps are not part of the HMM (they are datetimes)
-    emission = emission.compute().drop_vars("time_bnds", errors="ignore")
+    emission = _emission_for_memory(
+        emission.drop_vars("time_bnds", errors="ignore"), in_memory, chunk_memory_limit
+    )
     _check_emission_mass(emission)
     return emission
 
@@ -5280,6 +5361,9 @@ def compute_states(
     save=True,
     device: str | torch.device = "cpu",
     density: bool | None = None,
+    in_memory: bool = True,
+    chunk_memory_limit: int | str = DEFAULT_CHUNK_MEMORY_LIMIT,
+    scratch=None,
     **kwargs,
 ):
     """Compute the positional temporal probabilities (states) of the fish.
@@ -5326,6 +5410,29 @@ def compute_states(
         fine one for the same density). On a uniform grid the cells have equal
         areas, mass and density differ by a constant, and the default output is
         unchanged; ``density=True`` adds the variable there too.
+    in_memory : bool, default: True
+        Whether the emission is loaded in memory (the default). With False, the
+        combined emission is read lazily from the run (or ``ds`` is used as it
+        is) and the forward-backward pass runs one chunk along time at a time
+        (:py:class:`pangeo_fish.hmm.estimator.ChunkedEstimator`): the forward
+        pass writes its predictions and filtered states to ``scratch``, the
+        backward pass reads them back and writes the smoothed states, which are
+        then written to the run chunk by chunk. One chunk along time of the
+        emission, with all the cells, has to fit in memory (see
+        ``chunk_memory_limit``), not the whole emission. The states are the same
+        as in memory. ``chunks`` sets the chunks the emission is read with: whole
+        storage chunks along time read fastest (``{"time": k}`` with ``k`` a
+        multiple of the time chunk of the run, see
+        :py:data:`pangeo_fish.storage.DEFAULT_TIME_CHUNK`).
+    chunk_memory_limit : int or str, default: "2GiB"
+        Only with ``in_memory=False``: the largest chunk along time of the
+        emission allowed; see :py:func:`optimize_pdf`.
+    scratch : str or zarr storage, optional
+        Only with ``in_memory=False``: where the forward-backward pass writes its
+        arrays (about three times the size of the emission), for example a
+        scratch disk of a cluster. Default: a temporary directory, removed once
+        the states are saved in the run (or when Python exits, with
+        ``save=False``: the returned states are read from it).
 
     Returns
     -------
@@ -5345,11 +5452,32 @@ def compute_states(
     pangeo_fish.hmm.estimator.EagerEstimator.predict_proba
     """
     _check_device(device)  # before loading the emission
-    emission = _load_emission(ds, target_root, storage_options, chunks)
+    emission = _load_emission(
+        ds,
+        target_root,
+        storage_options,
+        chunks,
+        in_memory=in_memory,
+        chunk_memory_limit=chunk_memory_limit,
+    )
     emission = _with_plain_limits(emission)
     estimator, emission, params = _build_estimator(
         emission, target_root, storage_options, ellipsoid, device=device
     )
+    scratch_dir = None
+    if not in_memory:
+        if scratch is None:
+            scratch_dir = tempfile.mkdtemp(prefix="pangeo-fish-states-")
+            atexit.register(shutil.rmtree, scratch_dir, ignore_errors=True)
+            scratch = scratch_dir
+        chunked = ChunkedEstimator(
+            predictor_factory=estimator.predictor_factory,
+            spatial_dims=estimator.spatial_dims,
+            scratch=scratch,
+        )
+        # the sigma of the run, as it is (already in km)
+        chunked.sigma = estimator.sigma
+        estimator = chunked
 
     states = estimator.predict_proba(emission)  # type: xr.DataArray
     states = (
@@ -5389,6 +5517,14 @@ def compute_states(
 
     if save:
         _save_step(states, target_root, "states", storage_options)
+        if scratch_dir is not None:
+            stored = runstore.open_step(
+                target_root, "states", storage_options=storage_options, chunks={}
+            )
+            if stored is not None and "states" in stored:
+                # read the states from the run, the scratch arrays are no longer needed
+                states = stored
+                shutil.rmtree(scratch_dir, ignore_errors=True)
 
     return states
 

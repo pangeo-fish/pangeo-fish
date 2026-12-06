@@ -6,8 +6,77 @@ import numpy as np
 import zarr  # noqa: F401
 
 
-def score(emission, predictors, predictor_indices, initial_probability, mask=None):
+def track(sequence, *, display=False, **kwargs):
+    if not display:
+        return sequence
+
+    try:
+        from rich.progress import track as rich_track
+    except ImportError as e:
+        if display:
+            raise ValueError("cannot display the progress bar") from e
+
+    return rich_track(sequence, **kwargs)
+
+
+def time_blocks(emission, *, progress=False, description="filter"):
+    """Yield ``(start, block)`` for the chunks of ``emission`` along its first axis.
+
+    A dask array gives one block per chunk along time (all the cells of those time
+    steps, read once, as a numpy array); any other array is one block. The filters
+    below read the emission this way, so a dask-backed emission (for example the
+    ``pdf_combined`` of a run opened lazily) is never held in memory as a whole:
+    only one chunk along time is. ``progress`` shows a bar over the chunks.
+    """
+    if not isinstance(emission, da.Array):
+        yield 0, np.asarray(emission)
+        return
+
+    sizes = emission.chunks[0]
+    starts = np.cumsum((0,) + sizes[:-1])
+    for start, size in track(
+        list(zip(starts.tolist(), sizes)), description=description, display=progress
+    ):
+        [block] = dask.compute(emission[start : start + size, ...])
+        yield start, block
+
+
+def time_chunk_bytes(emission):
+    """Bytes of the largest chunk along time of ``emission`` (all the other axes).
+
+    This is what :py:func:`time_blocks` holds in memory at once. A numpy array is
+    one chunk.
+    """
+    emission_chunks = getattr(emission, "chunks", None)
+    if not isinstance(emission, da.Array) or emission_chunks is None:
+        return int(np.asarray(emission).nbytes)
+    per_step = (
+        int(np.prod(emission.shape[1:], dtype=np.int64)) * emission.dtype.itemsize
+    )
+    return max(emission_chunks[0]) * per_step
+
+
+def _computed(array):
+    if isinstance(array, da.Array):
+        [array] = dask.compute(array)
+    return array
+
+
+def score(
+    emission,
+    predictors,
+    predictor_indices,
+    initial_probability,
+    mask=None,
+    *,
+    include_first=True,
+    progress=False,
+):
     """Score of a single pass (forwards) of the spatial HMM filter
+
+    The emission is read one chunk along time at a time (:py:func:`time_blocks`)
+    and only the previous state and the normalizations are kept: a dask-backed
+    emission larger than the memory can be scored.
 
     Parameters
     ----------
@@ -21,6 +90,12 @@ def score(emission, predictors, predictor_indices, initial_probability, mask=Non
         normalization of step 0), not in the state that is propagated.
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
+    include_first : bool, default: True
+        Whether the normalization of step 0 (``sum(initial * emission[0])``) is
+        part of the score. It does not depend on sigma; ``CachedEstimator``
+        leaves it out (its score is ``-log P(emission[1:])``).
+    progress : bool, default: False
+        Whether to show a progress bar over the chunks along time.
 
     Returns
     -------
@@ -28,36 +103,37 @@ def score(emission, predictors, predictor_indices, initial_probability, mask=Non
         A measure of how well the model parameter fits the data.
     """
     n_max = emission.shape[0]
+    initial = _computed(initial_probability)
+    mask = _computed(mask)
+    predictor_indices = np.asarray(_computed(predictor_indices))
 
     normalizations = []
-
-    initial, mask = dask.compute(initial_probability, mask)
-    if isinstance(initial_probability, da.Array):
-        [initial] = dask.compute(initial_probability)
-    else:
-        initial = initial_probability
-    if isinstance(mask, da.Array):
-        mask = dask.compute(mask)
-
-    normalizations.append(np.sum(initial * dask.compute(emission[0, ...])[0]))
     previous = initial
+    for start, block in time_blocks(emission, progress=progress):
+        for offset in range(block.shape[0]):
+            time_index = start + offset
+            if time_index == 0:
+                first = np.sum(initial * block[0, ...]) if include_first else 1.0
+                normalizations.append(first)
+                continue
+            predictor_index = predictor_indices[time_index - 1]
+            prediction = predictors[predictor_index].predict(previous, mask=mask)
+            updated = prediction * block[offset, ...]
 
-    for time_index, predictor_index in zip(range(1, n_max), predictor_indices):
-        prediction = predictors[predictor_index].predict(previous, mask=mask)
-        updated = prediction * dask.compute(emission[time_index, ...])[0]
+            normalization_factor = np.sum(updated)
+            if normalization_factor == 0:
+                warnings.warn(
+                    f"Empty product of the prediction with the true distribution at step {time_index + 1}.",
+                    RuntimeWarning,
+                )
+                return 1e6
+            normalizations.append(normalization_factor)
+            previous = updated / normalization_factor
 
-        normalization_factor = np.sum(updated)
-        if normalization_factor == 0:
-            warnings.warn(
-                f"Empty product of the prediction with the true distribution at step {time_index + 1}.",
-                RuntimeWarning,
-            )
-            return 1e6
-        normalizations.append(normalization_factor)
-        normalized = updated / normalizations[time_index]
-
-        previous = normalized
-
+    if len(normalizations) != n_max:
+        raise RuntimeError(
+            f"the filter read {len(normalizations)} time steps out of {n_max}"
+        )
     normalizations_ = np.stack(normalizations, axis=0)
 
     return -np.sum(np.log(normalizations_))
@@ -99,43 +175,42 @@ def score_final_pos(
         Negative log of the filtered probability at the most likely final cell
         (``-log(states[-1][argmax(emission[-1])])``). Lower is better.
     """
-    n_max = emission.shape[0]
+    initial_probability = _computed(initial_probability)
+    mask = _computed(mask)
+    predictor_indices = np.asarray(_computed(predictor_indices))
 
-    obs0 = emission[0, ...]
-    if hasattr(obs0, "compute"):
-        obs0 = obs0.compute()
+    log_total = 0.0
+    previous = initial_probability
+    last = None
+    for start, block in time_blocks(emission):
+        for offset in range(block.shape[0]):
+            index = start + offset
+            if index == 0:
+                updated0 = initial_probability * block[0, ...]
+                norm0 = float(np.sum(updated0))
+                log_total = np.log(norm0) if norm0 > 0 else np.log(eps)
+                # renormalised, stays in a sane range
+                previous = updated0 / norm0 if norm0 > 0 else initial_probability
+                continue
+            predictor_index = predictor_indices[index - 1]
+            prediction = predictors[predictor_index].predict(previous, mask=mask)
+            if hasattr(prediction, "compute"):
+                prediction = prediction.compute()
 
-    updated0 = initial_probability * obs0
-    norm0 = float(np.sum(updated0))
-    log_total = np.log(norm0) if norm0 > 0 else np.log(eps)
-    previous = (
-        updated0 / norm0 if norm0 > 0 else initial_probability
-    )  # RENORMALISÉ, reste dans une plage saine
+            updated = prediction * block[offset, ...]
+            norm_factor = float(np.sum(updated))
 
-    for index, predictor_index in zip(range(1, n_max), predictor_indices):
-        prediction = predictors[predictor_index].predict(previous, mask=mask)
-        if hasattr(prediction, "compute"):
-            prediction = prediction.compute()
+            if norm_factor > 0:
+                log_total += np.log(norm_factor)
+                # renormalised at each step: never an underflow
+                previous = updated / norm_factor
+            else:
+                log_total += np.log(eps)
+        last = block[-1, ...]
 
-        obs = emission[index, ...]
-        if hasattr(obs, "compute"):
-            obs = obs.compute()
-
-        updated = prediction * obs
-        norm_factor = float(np.sum(updated))
-
-        if norm_factor > 0:
-            log_total += np.log(norm_factor)
-            previous = (
-                updated / norm_factor
-            )  # renormalisé à chaque pas -> jamais de sous-flottant
-        else:
-            log_total += np.log(eps)
-
-    final_idx_max = int(np.argmax(emission[-1, ...]))
-    state_val = float(
-        previous[final_idx_max]
-    )  # previous est ici states[-1] NORMALISÉ (somme=1)
+    final_idx_max = int(np.argmax(last))
+    # previous is states[-1] here, normalised (sum = 1)
+    state_val = float(previous[final_idx_max])
 
     loss = -np.log(max(state_val, eps))  # -log_total
 
@@ -297,152 +372,133 @@ def forward_backward(
     return backwards_states
 
 
-def copy_coords_of(arr, source, dest):
-    # Dimension coordinates are not included in Xarray's "coordinates" attribute.
-    names = set(arr.attrs.get("coordinates", "").split())
-    names.update(arr.attrs["_ARRAY_DIMENSIONS"])
-    names.update(source.attrs.get("coordinates", "").split())
-    dest.attrs.update(source.attrs)
-    for name in sorted(names):
-        if name in source:
-            coord = source[name]
-            dest.create_array(
-                name,
-                data=coord[...],
-                chunks=coord.chunks,
-                fill_value=coord.fill_value,
-                attributes=dict(coord.attrs),
-            )
+def forward_backward_chunked(
+    emission,
+    predictors,
+    predictor_indices,
+    initial_probability,
+    scratch,
+    mask=None,
+    *,
+    progress=False,
+):
+    """Forward-backward pass, one chunk along time at a time, through a Zarr group
 
-
-def empty_like(group, name, arr, **kwargs):
-    # Zeros are valid probabilities, not missing values. Preserve CF dimensions.
-    return group.create_array(
-        name,
-        shape=arr.shape,
-        dtype=arr.dtype,
-        chunks=arr.chunks,
-        fill_value=None,
-        attributes=dict(arr.attrs),
-        **kwargs,
-    )
-
-
-def track(sequence, *, display=False, **kwargs):
-    if not display:
-        return sequence
-
-    try:
-        from rich.progress import track as rich_track
-    except ImportError as e:
-        if display:
-            raise ValueError("cannot display the progress bar") from e
-
-    return rich_track(sequence, **kwargs)
-
-
-def _forward_zarr(ingroup, outgroup, predictor, progress=False):
-    """Single pass (forwards) of the spatial HMM filter while writing to zarr
+    The same computation as :py:func:`forward_backward`, for an emission that does
+    not fit in memory (a dask array, typically the ``pdf_combined`` of a run opened
+    lazily). The forward pass reads the emission chunk by chunk
+    (:py:func:`time_blocks`) and writes the predictions and the filtered states to
+    ``scratch``; the backward pass reads them back chunk by chunk, from the last
+    chunk to the first, and writes the smoothed states. At most three chunks along
+    time are in memory at once.
 
     Parameters
     ----------
-    ingroup: zarr.Group
-        zarr group containing:
-
-        - the probability density function of the observations (emission probabilities)
-        - the initial probability
-        - (optionally) a mask to apply after each step. No shadowing yet.
-
-    outgroup : zarr.Group
-        Zarr object to write the result to.
-    predictor : Predictor
-        Algorithm for predicting the next time step.
+    emission : array-like
+        Emission probabilities, time first. Its chunks along time are the chunks
+        of the arrays written to ``scratch``.
+    predictors : sequence of Predictor
+        Movement models (see :py:func:`backward` for the transpose).
+    predictor_indices : array-like
+        Predictor to use for each transition.
+    initial_probability : array-like
+        The state at step 0, as in :py:func:`forward`.
+    scratch : zarr.Group
+        Group to write ``predictions``, ``filtered`` and ``smoothed`` to (they
+        are overwritten).
+    mask : array-like, optional
+        A mask to apply after each step. No shadowing yet.
     progress : bool, default: False
-        Whether to display a progress bar.
-    """
+        Whether to show progress bars over the chunks (forwards, then backwards).
 
-    emission = ingroup["pdf"]
-    initial_probability = ingroup["initial"]
-    mask = ingroup.get("mask")
-
-    copy_coords_of(emission, ingroup, outgroup)
-
-    predictions = empty_like(outgroup, "predictions", emission)
-    states = empty_like(outgroup, "states", emission)
-    normalizations = outgroup.create_array(
-        "normalizations",
-        dtype=emission.dtype,
-        shape=emission.shape[:1],
-        fill_value=None,
-    )
-    normalizations.attrs["_ARRAY_DIMENSIONS"] = emission.attrs["_ARRAY_DIMENSIONS"][:1]
-
-    predictions[0, ...] = initial_probability[...]
-    states[0, ...] = initial_probability[...]
-    normalizations[0] = 1  # this is constant, so doesn't make a difference
-
-    n_max = emission.shape[0]
-    for index in track(
-        range(1, n_max), description="forwards filter", display=progress
-    ):
-        prediction = predictor.predict(
-            states[index - 1, ...], mask=None if mask is None else mask[...]
-        )
-        predictions[index, ...] = prediction
-
-        updated = prediction * emission[index, ...]
-        normalizations[index] = np.sum(updated)
-        normalized = updated / normalizations[index]
-        states[index, ...] = normalized
-
-    return outgroup
-
-
-def _backward_zarr(ingroup, outgroup, predictor, progress=False):
-    """Single pass (backwards) of the spatial HMM filter while writing to zarr
-
-    Parameters
-    ----------
-    ingroup: zarr.Group
-        zarr group containing:
-
-        - the probability density function of the observations (emission probabilities)
-        - the initial probability
-        - (optionally) a mask to apply after each step. No shadowing yet.
-
-    outgroup : zarr.Group
-        Zarr object to write the result to.
-    predictor: Predictor
-        Algorithm for predicting the next time step.
-    progress : bool, default: False
-        Whether to display a progress bar.
+    Returns
+    -------
+    smoothed : dask.array.Array
+        The smoothed states, read lazily from ``scratch["smoothed"]``.
     """
     eps = 2.204e-16**20
 
-    predictions = ingroup["predictions"]
-    states = ingroup["states"]
+    n_max = emission.shape[0]
+    shape = tuple(emission.shape)
+    if isinstance(emission, da.Array):
+        time_chunk = int(emission.chunks[0][0])
+    else:
+        time_chunk = n_max
+    chunks = (time_chunk,) + shape[1:]
+    initial = np.asarray(_computed(initial_probability))
+    mask = _computed(mask)
+    predictor_indices = np.asarray(_computed(predictor_indices))
+    # float64: the eps of the backward ratio (about 7e-314) does not exist in float32
+    dtype = np.float64
 
-    copy_coords_of(states, ingroup, outgroup)
+    def create(name):
+        return scratch.create_array(
+            name,
+            shape=shape,
+            chunks=chunks,
+            dtype=dtype,
+            fill_value=None,
+            overwrite=True,
+        )
 
-    smoothed = empty_like(outgroup, "states", states)
-    backward_pred = empty_like(outgroup, "predictions", states)
+    predictions = create("predictions")
+    filtered = create("filtered")
+    smoothed = create("smoothed")
 
-    smoothed[-1, ...] = states[-1, ...]
-    backward_pred[-1, ...] = states[-1, ...]
-
-    n_max = states.shape[0]
-    for index in track(
-        range(1, n_max), description="backwards filter", display=progress
+    # forwards: chunk by chunk, keeping the last state of the previous chunk
+    previous = None
+    for start, block in time_blocks(
+        emission, progress=progress, description="forwards filter"
     ):
-        ratio = smoothed[-index, ...] / (predictions[-index, ...] + eps)
-        predict_backward = getattr(predictor, "predict_backward", predictor.predict)
-        backward_prediction = predict_backward(ratio, mask=None)
-        normalized = backward_prediction / np.sum(backward_prediction)
-        backward_pred[-index - 1, ...] = normalized
+        size = block.shape[0]
+        block_predictions = np.empty((size,) + shape[1:], dtype=dtype)
+        block_states = np.empty((size,) + shape[1:], dtype=dtype)
+        for offset in range(size):
+            time_index = start + offset
+            if time_index == 0:
+                block_predictions[0] = initial
+                block_states[0] = initial
+            else:
+                predictor = predictors[predictor_indices[time_index - 1]]
+                prediction = predictor.predict(previous, mask=mask)
+                updated = prediction * block[offset, ...]
+                block_predictions[offset] = prediction
+                block_states[offset] = updated / np.sum(updated)
+            previous = block_states[offset]
+        predictions[start : start + size] = block_predictions
+        filtered[start : start + size] = block_states
 
-        updated = normalized * states[-index - 1, ...]
-        updated_normalized = updated / np.sum(updated)
+    # backwards: from the last chunk to the first; smoothed[t] needs
+    # smoothed[t + 1], predictions[t + 1] and filtered[t]
+    bounds = []
+    start = 0
+    while start < n_max:
+        stop = min(start + time_chunk, n_max)
+        bounds.append((start, stop))
+        start = stop
 
-        smoothed[-index - 1, ...] = updated_normalized
+    following = None  # smoothed state of the first step of the next chunk
+    for start, stop in track(
+        bounds[::-1], description="backwards filter", display=progress
+    ):
+        states_block = filtered[start:stop]
+        predictions_next = predictions[start + 1 : min(stop + 1, n_max)]
+        block_smoothed = np.empty_like(states_block)
+        for offset in range(stop - start - 1, -1, -1):
+            time_index = start + offset
+            if time_index == n_max - 1:
+                block_smoothed[offset] = states_block[offset]
+            else:
+                ratio = following / (predictions_next[offset] + eps)
+                predictor = predictors[predictor_indices[time_index]]
+                predict_backward = getattr(
+                    predictor, "predict_backward", predictor.predict
+                )
+                backward_prediction = predict_backward(ratio, mask=None)
+                normalized = backward_prediction / np.sum(backward_prediction)
+                updated = normalized * states_block[offset]
+                block_smoothed[offset] = updated / np.sum(updated)
+            following = block_smoothed[offset]
+        smoothed[start:stop] = block_smoothed
 
-    return outgroup
+    return da.from_zarr(smoothed)

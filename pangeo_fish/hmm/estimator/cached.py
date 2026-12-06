@@ -1,6 +1,7 @@
 import os
 from dataclasses import asdict, dataclass, replace
 
+import dask
 import movingpandas as mpd
 import numpy as np
 import xarray as xr
@@ -12,7 +13,7 @@ from zarr.storage import LocalStore
 
 from pangeo_fish import tracks, utils
 from pangeo_fish.hmm.decode import mean_track, modal_track, viterbi, viterbi2
-from pangeo_fish.hmm.filter import _backward_zarr, _forward_zarr
+from pangeo_fish.hmm.filter import forward_backward_chunked, score
 from pangeo_fish.lengths import length_to_km
 from pangeo_fish.storage import _with_dggs_attrs
 
@@ -31,6 +32,14 @@ class CachedEstimator:
 
     This estimator caches intermediate data to a zarr store, allowing it to compute tracks
     that wouldn't fit into memory otherwise, even on very big machines.
+
+    The emission (``X.fillna(0)``) is written once to the group ``emission`` of the
+    cache and reused as long as the data does not change (a dask token kept in the
+    attributes of the cache), so the sigma search does not write it again for every
+    sigma. The filters then read it one chunk along time at a time (the same code
+    as :py:class:`ChunkedEstimator`: :py:func:`pangeo_fish.hmm.filter.score` and
+    :py:func:`pangeo_fish.hmm.filter.forward_backward_chunked`); the score writes
+    nothing, ``predict_proba`` writes its arrays to the group ``forward_backward``.
 
     Parameters
     ----------
@@ -71,6 +80,43 @@ class CachedEstimator:
         """
         return replace(self, **params)
 
+    def _dims(self, X, spatial_dims, temporal_dims):
+        if spatial_dims is None:
+            spatial_dims = utils._detect_spatial_dims(X)
+        if temporal_dims is None:
+            temporal_dims = utils._detect_temporal_dims(X)
+        return temporal_dims + spatial_dims
+
+    def _cached_emission(self, X, cache_store, dims):
+        """The emission written to the group ``emission`` of the cache, read lazily.
+
+        It is written only when the cache holds no emission or another one.
+        """
+        X_ = _with_dggs_attrs(X).transpose(*dims)
+        token = dask.base.tokenize(X_)
+        root = zarr.open_group(
+            cache_store, mode="a", zarr_format=2, use_consolidated=False
+        )
+        if root.attrs.get("emission_token") != token or "emission" not in root:
+            X_.to_zarr(
+                cache_store,
+                group="emission",
+                mode="w",
+                consolidated=False,
+                zarr_format=2,
+            )
+            root = zarr.open_group(
+                cache_store, mode="a", zarr_format=2, use_consolidated=False
+            )
+            root.attrs["emission_token"] = token
+        return xr.open_zarr(
+            cache_store, group="emission", consolidated=False, chunks={}
+        )
+
+    def _predictor_indices(self, emission):
+        # one sigma: every transition uses the same predictor
+        return np.zeros(emission.sizes[emission["pdf"].dims[0]], dtype=np.int32)
+
     def _score(self, X, *, cache, spatial_dims=None, temporal_dims=None, progress=None):
         if self.sigma is None:
             raise ValueError("unset sigma, cannot run the filter")
@@ -80,35 +126,21 @@ class CachedEstimator:
         if progress is None:
             progress = self.progress
 
-        if spatial_dims is None:
-            spatial_dims = utils._detect_spatial_dims(X)
-        if temporal_dims is None:
-            temporal_dims = utils._detect_temporal_dims(X)
+        dims = self._dims(X, spatial_dims, temporal_dims)
+        emission = self._cached_emission(X, cache_store, dims)
 
-        dims = temporal_dims + spatial_dims
-
-        # write the dataset to disk
-        _with_dggs_attrs(X).transpose(*dims).to_zarr(
-            cache_store, group="emission", mode="w", consolidated=False, zarr_format=2
-        )
-        group = zarr.open_group(
-            cache_store, mode="a", zarr_format=2, use_consolidated=False
-        )
-        if "forward" in group:
-            del group["forward"]
-
-        # propagate
-        forward = _forward_zarr(
-            group["emission"],
-            group.create_group("forward"),
-            predictor=self.predictor_factory(sigma=self.sigma),
-            progress=progress,
-        )
-
-        # open and return the score
+        # -log P(emission[1:]): the normalization of step 0 does not depend on sigma
         with np.errstate(divide="ignore"):
-            value = -np.log(forward["normalizations"][:]).sum()
-            return value if not np.isnan(value) else np.inf
+            value = score(
+                emission=emission["pdf"].data,
+                mask=emission["mask"].data,
+                initial_probability=emission["initial"].data,
+                predictor_indices=self._predictor_indices(emission),
+                predictors=[self.predictor_factory(sigma=self.sigma)],
+                include_first=False,
+                progress=progress,
+            )
+        return value if not np.isnan(value) else np.inf
 
     def _forward_backward_algorithm(
         self, X, cache, *, spatial_dims=None, temporal_dims=None, progress=None
@@ -121,41 +153,23 @@ class CachedEstimator:
         if progress is None:
             progress = self.progress
 
-        if spatial_dims is None:
-            spatial_dims = utils._detect_spatial_dims(X)
-        if temporal_dims is None:
-            temporal_dims = utils._detect_temporal_dims(X)
+        dims = self._dims(X, spatial_dims, temporal_dims)
+        emission = self._cached_emission(X, cache_store, dims)
 
-        dims = temporal_dims + spatial_dims
-
-        # write the dataset to disk
-        _with_dggs_attrs(X).transpose(*dims).to_zarr(
-            cache_store, group="emission", mode="w", consolidated=False, zarr_format=2
-        )
-
-        # open the root group
-        group = zarr.open_group(
+        root = zarr.open_group(
             cache_store, mode="a", zarr_format=2, use_consolidated=False
         )
-
-        # propagate
-        _forward_zarr(
-            group["emission"],
-            group.create_group("forward", overwrite=True),
-            predictor=self.predictor_factory(sigma=self.sigma),
-            progress=progress,
-        )
-        _backward_zarr(
-            group["forward"],
-            group.create_group("backward", overwrite=True),
-            predictor=self.predictor_factory(sigma=self.sigma),
+        smoothed = forward_backward_chunked(
+            emission=emission["pdf"].data,
+            mask=emission["mask"].data,
+            initial_probability=emission["initial"].data,
+            predictor_indices=self._predictor_indices(emission),
+            predictors=[self.predictor_factory(sigma=self.sigma)],
+            scratch=root.create_group("forward_backward", overwrite=True),
             progress=progress,
         )
 
-        # open and return a dataset
-        return xr.open_dataset(
-            cache_store, engine="zarr", chunks={}, group="backward", consolidated=False
-        )
+        return emission["pdf"].copy(data=smoothed).rename("states").to_dataset()
 
     def predict_proba(
         self, X, *, cache=None, spatial_dims=None, temporal_dims=None, progress=None

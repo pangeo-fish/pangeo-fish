@@ -264,6 +264,7 @@ Estimators
    :toctree: generated
 
    EagerEstimator
+   ChunkedEstimator
    CachedEstimator
 
 
@@ -353,6 +354,9 @@ HMM Filtering
    forward
    backward
    forward_backward
+   forward_backward_chunked
+   time_blocks
+   time_chunk_bytes
 
 
 Dry Cells

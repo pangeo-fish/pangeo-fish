@@ -11,6 +11,9 @@
    hmm.estimator.EagerEstimator.score
    hmm.estimator.EagerEstimator.decode
 
+   hmm.estimator.ChunkedEstimator.predict_proba
+   hmm.estimator.ChunkedEstimator.score
+
    hmm.estimator.CachedEstimator.to_dict
    hmm.estimator.CachedEstimator.set_params
    hmm.estimator.CachedEstimator.predict_proba
