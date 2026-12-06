@@ -163,7 +163,9 @@ def buffer_points_cells(
     """Select the cells within a circular buffer around the given positions.
 
     ``lon`` and ``lat`` are the geodetic longitude and latitude of the positions, in
-    degrees, as arrays that share their dimension (e.g. ``deployment_id``).
+    degrees. Pass scalars or arrays with shared dimensions (e.g.
+    ``deployment_id``). Both coordinates must be finite, and latitude must
+    be between -90 and 90 degrees.
 
     ``buffer_size`` is in meters. Unless ``sphere_radius`` (meters) is given, it is
     converted to an angle with the radius implied by ``ellipsoid``: the sphere radius,
@@ -188,7 +190,13 @@ def buffer_points_cells(
     ):
         radius_deg = np.degrees(radius)
         depth = int(np.log2(nside))
-        vector_ang = (float(lon), float(lat))
+        lon, lat = float(lon), float(lat)
+        if not (np.isfinite(lon) and -90 <= lat <= 90):
+            raise ValueError(
+                "acoustic stations require finite longitude and latitude in degrees,"
+                " with latitude between -90 and 90"
+            )
+        vector_ang = (lon, lat)
         if leaf_mode:
             return _cone_leaves(
                 cell_ids, vector_ang, radius_deg, ellipsoid, radius_m=buffer_size
@@ -202,6 +210,13 @@ def buffer_points_cells(
     leaf_mode = cell_ids.name == "zuniq"
     if leaf_mode and (not np.isfinite(buffer_size) or buffer_size <= 0):
         raise ValueError("the acoustic buffer radius must be finite and positive")
+
+    # Give unlabeled arrays dimensions that xarray can carry to the mask.
+    dims = getattr(lon, "dims", ()) or getattr(lat, "dims", ()) or None
+    if not isinstance(lon, (xr.DataArray, xr.Variable)):
+        lon = xr.DataArray(lon, dims=dims if np.ndim(lon) else ())
+    if not isinstance(lat, (xr.DataArray, xr.Variable)):
+        lat = xr.DataArray(lat, dims=dims if np.ndim(lat) else ())
 
     masks = xr.apply_ufunc(
         _buffer_masks,
@@ -217,6 +232,7 @@ def buffer_points_cells(
             "ellipsoid": ellipsoid,
         },
         output_core_dims=[["cells"]],
+        output_dtypes=[float if leaf_mode else bool],
         vectorize=True,
     )
 

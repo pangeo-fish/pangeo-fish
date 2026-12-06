@@ -184,12 +184,15 @@ def test_single_sigma_at_its_upper_bound_warns(emission):
     assert "maximum_speed" in message
 
 
-def test_single_sigma_inside_its_bounds_is_silent(emission):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", UserWarning)
-        params, _ = _optimize(emission, 300.0)
+@pytest.mark.parametrize("multivariate_xtol", [None, 0.0, 400.0])
+def test_single_sigma_inside_its_bounds_is_silent(emission, multivariate_xtol):
+    with warnings.catch_warnings(record=True) as record:
+        params, _ = _optimize(
+            emission, 300.0, multivariate=False, multivariate_xtol=multivariate_xtol
+        )
 
     assert params["sigma"][0] < 299
+    assert not _messages(record, "upper bound")
 
 
 def test_per_behaviour_sigma_at_its_upper_bound_warns(emission):

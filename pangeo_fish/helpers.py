@@ -7,6 +7,7 @@ import re
 import sys
 import warnings
 from collections.abc import Mapping
+from contextlib import ExitStack
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -223,7 +224,7 @@ _CLUSTER_SPECS = (
 )
 
 
-def create_cluster(spec, *, scale=None, additional_kwargs=None):
+def create_cluster(spec, *, scale=None, additional_kwargs=None, worker_timeout=300):
     """Create a dask cluster from a spec, or connect to one, and return a client.
 
     Parameters
@@ -242,6 +243,10 @@ def create_cluster(spec, *, scale=None, additional_kwargs=None):
     additional_kwargs : mapping, optional
         Additional keyword arguments passed to the cluster (or to the client, with a
         scheduler address).
+    worker_timeout : float or None, default: 300
+        Seconds to wait for the first worker on a newly created cluster.
+        The helper closes the cluster if the wait fails. Use None for an
+        unlimited wait.
 
     Returns
     -------
@@ -253,18 +258,16 @@ def create_cluster(spec, *, scale=None, additional_kwargs=None):
     ------
     ValueError
         If ``spec`` is not one of the accepted forms, or if ``scale`` is given with
-        a scheduler address.
+        a scheduler address or requests zero workers.
+    TimeoutError
+        If no worker starts within ``worker_timeout``.
     """
     additional_kwargs = dict(additional_kwargs or {})
 
     if not isinstance(spec, str):
         raise ValueError(f"invalid cluster spec {spec!r}: use {_CLUSTER_SPECS}")
 
-    if spec == "local":
-        from distributed import LocalCluster
-
-        cluster = LocalCluster(**additional_kwargs)
-    elif _SCHEDULER_ADDRESS_RE.match(spec) is not None:
+    if _SCHEDULER_ADDRESS_RE.fullmatch(spec) is not None:
         if scale is not None:
             raise ValueError(
                 "it is impossible to modify the cluster using the scheduler address"
@@ -272,6 +275,15 @@ def create_cluster(spec, *, scale=None, additional_kwargs=None):
         from distributed import Client
 
         return Client(spec, **additional_kwargs)
+
+    if isinstance(scale, (int, np.integer)) and scale < 1:
+        raise ValueError("scale must request at least one worker")
+    if spec == "local":
+        from distributed import LocalCluster
+
+        if scale is None and additional_kwargs.get("n_workers") == 0:
+            raise ValueError("a local cluster must start at least one worker")
+        cluster = LocalCluster(**additional_kwargs)
     else:
         match = _CLUSTER_SCHEME_RE.match(spec)
         if match is None or match.group("type") != "dask-hpcconfig":
@@ -281,15 +293,16 @@ def create_cluster(spec, *, scale=None, additional_kwargs=None):
 
         cluster = dask_hpcconfig.cluster(match.group("data"), **additional_kwargs)
 
-    if scale is not None:
+    with ExitStack() as cleanup:
+        cleanup.callback(cluster.close)
         if isinstance(scale, Mapping):
             cluster.scale(**scale)
-        else:
+        elif scale is not None:
             cluster.scale(scale)
-
-    client = cluster.get_client()
-    client.wait_for_workers(1)
-
+        client = cluster.get_client()
+        cleanup.callback(client.close)
+        client.wait_for_workers(1, timeout=worker_timeout)
+        cleanup.pop_all()
     return client
 
 
@@ -4725,18 +4738,19 @@ def optimize_pdf(
     )
 
     sigma_indices = None
+    search_tolerance = tolerance_km
     if final:
         optimized = optimizer.fit_final_pos(ds)
     elif multivariate and predictor_index in ds:
+        if multivariate_xtol is not None:
+            search_tolerance = length_to_km(
+                multivariate_xtol, "multivariate_xtol", min_bare_km=0
+            )
         optimized, sigma_indices = optimizer.fit_multivariate_parameter(
             ds,
             predictor_index,
             maxfev=multivariate_maxfev,
-            xtol=(
-                None
-                if multivariate_xtol is None
-                else length_to_km(multivariate_xtol, "multivariate_xtol", min_bare_km=0)
-            ),
+            xtol=search_tolerance,
             ftol=multivariate_ftol,
         )
     elif predictor_index in ds:
@@ -4781,12 +4795,6 @@ def optimize_pdf(
             values = list(range(len(params["sigma"])))
         free = [k for k, value in enumerate(values) if value not in fixed_sigma]
         bounds = sigma_bounds_dict or {}
-        search_tolerance = tolerance_km
-        if multivariate_xtol is not None:
-            search_tolerance = max(
-                search_tolerance,
-                length_to_km(multivariate_xtol, "multivariate_xtol", min_bare_km=0),
-            )
         _warn_sigma_at_upper_bound(
             [params["sigma"][k] for k in free],
             [bounds.get(values[k], (None, max_sigma))[1] for k in free],

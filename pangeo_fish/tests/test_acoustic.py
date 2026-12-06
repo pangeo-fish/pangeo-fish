@@ -4,12 +4,56 @@ import pint
 import pytest
 import xarray as xr
 import xdggs  # noqa: F401
+from healpix_geo.nested import to_zuniq
 from xarray import DataTree
 
-from pangeo_fish.acoustic import emission_probability
+from pangeo_fish.acoustic import buffer_points_cells, emission_probability
 
 # Set up the unit registry
 ureg = pint.UnitRegistry()
+
+
+@pytest.fixture
+def wgs84_cells():
+    return xr.DataArray(np.arange(12), dims="cells", name="cell_ids")
+
+
+def test_acoustic_buffer_accepts_paired_numpy_coordinates(wgs84_cells):
+    lon, lat = np.array([-5.0, 40.0]), np.array([43.0, 20.0])
+    kwargs = {"buffer_size": 1000, "nside": 1, "ellipsoid": "WGS84"}
+    masks = buffer_points_cells(wgs84_cells, lon, lat, **kwargs)
+    expected = np.stack(
+        [
+            buffer_points_cells(wgs84_cells, x, y, **kwargs).values
+            for x, y in zip(lon, lat)
+        ]
+    )
+    np.testing.assert_array_equal(masks.values, expected)
+    assert masks.dtype == bool
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_acoustic_buffer_returns_empty_deployment_axis(wgs84_cells, mixed):
+    cells = wgs84_cells
+    if mixed:
+        zuniq = to_zuniq(
+            cells.values.astype("uint64"), np.zeros(cells.size, dtype="uint8")
+        )
+        cells = xr.DataArray(zuniq, dims="cells", name="zuniq")
+    coordinates = xr.DataArray([], dims="deployment_id")
+    masks = buffer_points_cells(
+        cells, coordinates, coordinates, buffer_size=1000, nside=1, ellipsoid="WGS84"
+    )
+    assert masks.sizes == {"deployment_id": 0, "cells": cells.size}
+    assert masks.dtype == (float if mixed else bool)
+
+
+@pytest.mark.parametrize("lon, lat", [(np.nan, 43.0), (-5.0, 91.0)])
+def test_acoustic_buffer_rejects_invalid_geodetic_coordinates(wgs84_cells, lon, lat):
+    with pytest.raises(ValueError, match="finite longitude and latitude"):
+        buffer_points_cells(
+            wgs84_cells, lon, lat, buffer_size=1000, nside=1, ellipsoid="WGS84"
+        )
 
 
 @pytest.fixture

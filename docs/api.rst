@@ -2,6 +2,21 @@ API Reference
 =============
 
 
+Migrating from the legacy CLI and grid helpers
+----------------------------------------------
+
+The ``pangeo-fish`` command and ``python -m pangeo_fish`` entry point were removed.
+Use the Python helpers and the demo notebook for current workflows. The
+`archive/cli-2024 <https://github.com/pangeo-fish/pangeo-fish/tree/archive/cli-2024>`_
+tag preserves the old command.
+
+Use :func:`pangeo_fish.helpers.regrid_dataset_hpresample` in place of
+``regrid_dataset``. The ``reshape_to_2d`` helper and
+``pangeo_fish.healpy`` module were removed. Pass longitude and latitude in
+degrees to :func:`pangeo_fish.acoustic.buffer_points_cells` in place of
+Cartesian ``positions``.
+
+
 High-level Functions
 --------------------
 
@@ -20,6 +35,7 @@ High-level Functions
    regular_grid_from_2d_lat_lon
    compute_diff
    open_diff_dataset
+   regrid_dataset_hpresample
    estimate_refinement_costs
    compute_emission_pdf
    compute_acoustic_pdf
@@ -152,6 +168,7 @@ Emission Computations
 .. autosummary::
    :toctree: generated
 
+   acoustic.buffer_points_cells
    acoustic.emission_probability
    pdf.normal
    pdf.combine_emission_pdf

@@ -51,8 +51,11 @@ def test_create_cluster_dask_hpcconfig(monkeypatch, scale, expected):
     log = {}
 
     class FakeClient:
-        def wait_for_workers(self, n):
-            log["waited"] = n
+        def wait_for_workers(self, n, timeout=None):
+            log["waited"] = (n, timeout)
+
+        def close(self):
+            pytest.fail("the returned client must stay open")
 
     class FakeCluster:
         def scale(self, *args, **kwargs):
@@ -60,6 +63,9 @@ def test_create_cluster_dask_hpcconfig(monkeypatch, scale, expected):
 
         def get_client(self):
             return FakeClient()
+
+        def close(self):
+            pytest.fail("the returned cluster must stay open")
 
     def cluster(name, **kwargs):
         log["cluster"] = (name, kwargs)
@@ -77,8 +83,60 @@ def test_create_cluster_dask_hpcconfig(monkeypatch, scale, expected):
     assert log == {
         "cluster": ("my-config", {"x": 1}),
         "scale": expected,
-        "waited": 1,
+        "waited": (1, 300),
     }
+
+
+def test_create_cluster_times_out_and_closes_owned_resources(monkeypatch):
+    import distributed
+
+    closed = []
+
+    class FakeClient:
+        def wait_for_workers(self, n, timeout=None):
+            assert n == 1
+            assert timeout == 300
+            raise TimeoutError("no worker started")
+
+        def close(self):
+            closed.append("client")
+
+    class FakeCluster:
+        def get_client(self):
+            return FakeClient()
+
+        def close(self):
+            closed.append("cluster")
+
+    monkeypatch.setattr(distributed, "LocalCluster", FakeCluster)
+    with pytest.raises(TimeoutError, match="no worker started"):
+        helpers.create_cluster("local")
+    assert closed == ["client", "cluster"]
+
+
+def test_create_cluster_rejects_a_scheduler_address_with_a_path(monkeypatch):
+    import distributed
+
+    def unexpected_connection(*args, **kwargs):
+        pytest.fail("invalid cluster spec attempted a scheduler connection")
+
+    monkeypatch.setattr(distributed, "Client", unexpected_connection)
+    with pytest.raises(ValueError, match="invalid cluster spec"):
+        helpers.create_cluster("tcp://127.0.0.1:8786/path")
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"scale": 0}, {"additional_kwargs": {"n_workers": 0}}]
+)
+def test_create_cluster_rejects_a_local_cluster_without_workers(monkeypatch, kwargs):
+    import distributed
+
+    def unexpected_cluster(*args, **kwargs):
+        pytest.fail("a cluster without workers must be rejected before starting it")
+
+    monkeypatch.setattr(distributed, "LocalCluster", unexpected_cluster)
+    with pytest.raises(ValueError, match="at least one worker"):
+        helpers.create_cluster("local", **kwargs)
 
 
 def _can_bind_a_port():
