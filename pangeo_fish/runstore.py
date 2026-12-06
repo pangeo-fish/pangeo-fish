@@ -1876,7 +1876,7 @@ def write_tracks(trajectories, target_root, *, storage_options=None, reuse=True)
             f"{target_root} already has the tracks {different} stored with other"
             " values or attributes: a run is only added to, its results are never"
             " replaced. Delete them first with"
-            " pangeo_fish.runstore.delete_from_step(target_root, \"tracks\") (in a"
+            ' pangeo_fish.runstore.delete_from_step(target_root, "tracks") (in a'
             ' notebook: runstore.prepare_run(target_root, redo_from="tracks") in the'
             " first cells), or write the tracks to a new run (another experiment id,"
             " or pangeo_fish.runstore.variant_path)"

@@ -649,9 +649,7 @@ def test_write_tracks_with_other_values_is_refused_before_any_write(tmp_path):
     run, track, collection = _reuse_run(tmp_path)
     runstore.write_tracks(collection(track("mean")), run)
     with pytest.raises(runstore.RunExistsError, match="other values or attributes"):
-        runstore.write_tracks(
-            collection(track("mode", 5.0), track("mean", 5.0)), run
-        )
+        runstore.write_tracks(collection(track("mode", 5.0), track("mean", 5.0)), run)
     assert _stored_tracks(tmp_path) == {"mean"}  # mode not written either
     df = runstore.read_tracks(["mean"], run).trajectories[0].df
     assert (df.geometry.x == 1.0).all()
