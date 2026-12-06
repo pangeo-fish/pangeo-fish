@@ -30,3 +30,32 @@ def test_healpix_plot_with_latitude_longitude_coords():
         },
     )
     assert ds.healpix.plot("acoustic") is not None
+
+
+def test_healpix_plot_passes_cmap_to_explore(monkeypatch):
+    level = 4
+    cells = np.arange(20, dtype="uint64")
+    attrs = {
+        "grid_name": "healpix",
+        "level": level,
+        "indexing_scheme": "nested",
+        "ellipsoid": "WGS84",
+    }
+    ds = xr.Dataset(
+        {"acoustic": ("cells", np.linspace(0, 1, cells.size))},
+        coords={"cell_ids": ("cells", cells, attrs)},
+    )
+
+    captured = []
+
+    def fake_explore(self, **kwargs):
+        captured.append(kwargs)
+        return "map"
+
+    monkeypatch.setattr(xdggs.accessor.DGGSAccessor, "explore", fake_explore)
+
+    assert ds.healpix.plot("acoustic", cmap="Reds") == "map"
+    assert captured[-1]["cmap"] == "Reds"
+
+    ds.healpix.plot("acoustic")
+    assert captured[-1]["cmap"] == "viridis"
