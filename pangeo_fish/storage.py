@@ -613,7 +613,10 @@ def pad_to_parents(ds, chunk_level=None):
     ids = ds["cell_ids"].values
     # unsigned integers throughout: ids above 2**53 must not go through float64
     target = (
-        (_parents(ids, size)[:, None] * np.uint64(size) + np.arange(size, dtype="uint64"))
+        (
+            _parents(ids, size)[:, None] * np.uint64(size)
+            + np.arange(size, dtype="uint64")
+        )
         .ravel()
         .astype(ids.dtype)
     )
