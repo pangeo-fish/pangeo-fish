@@ -15,6 +15,7 @@ Welcome to pangeo-fish's documentation!
     copernicus-models
     other-models
     choosing-conv-method
+    out-of-memory
     leaf-grid
     gauges
     depth-diagnostics

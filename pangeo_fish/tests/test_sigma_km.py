@@ -23,7 +23,7 @@ from pangeo_fish.helpers import (  # noqa: E402
     hand_test_parameter,
 )
 from pangeo_fish.hmm import decode, prediction  # noqa: E402
-from pangeo_fish.hmm.estimator import CachedEstimator, EagerEstimator  # noqa: E402
+from pangeo_fish.hmm.estimator import EagerEstimator  # noqa: E402
 from pangeo_fish.hmm.legacy_radians import (  # noqa: E402
     legacy_km_to_radians,
     legacy_radians_to_km,
@@ -328,13 +328,9 @@ def _every_entry(emission_cells):
         "EagerEstimator",
         lambda s: EagerEstimator(predictor_factory=lambda sigma: None, sigma=[s]),
     )
-    yield (
-        "CachedEstimator",
-        lambda s: CachedEstimator(predictor_factory=lambda sigma: None, sigma=s),
-    )
 
 
-@pytest.mark.parametrize("which", range(7))
+@pytest.mark.parametrize("which", range(6))
 def test_every_entry_of_sigma_refuses_a_radians_sized_number(cells, which):
     name, build = list(_every_entry(cells))[which]
     with pytest.raises(ValueError, match="radians"):
@@ -371,8 +367,6 @@ def test_pint_lengths_are_accepted_by_the_predictors_and_the_estimators(cells):
             build(ureg.Quantity(50000, "m"))
         elif name == "EagerEstimator":
             assert build(ureg.Quantity(5000, "m")).sigma == [5.0]
-        elif name == "CachedEstimator":
-            assert build(ureg.Quantity(5000, "m")).sigma == 5.0
         else:
             with warnings.catch_warnings():
                 warnings.simplefilter("error")

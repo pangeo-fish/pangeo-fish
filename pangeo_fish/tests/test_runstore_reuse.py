@@ -570,6 +570,120 @@ def test_compute_states_returns_the_sigma_stored_with_the_states(tmp_path):
     np.testing.assert_allclose(states["sigma"].values, [1.0, 2.0, 3.0])
 
 
+# --- the out-of-memory HMM (in_memory=False) with reuse ---------------------------------
+
+
+def test_the_input_hash_of_a_lazy_emission_is_that_of_the_computed_one(
+    emission,  # noqa: F811
+):
+    lazy = emission.chunk({"time": 1})
+    # a lazy variable is read one chunk along time at a time, never whole
+    loaded = []
+    original = xr.Variable.values.fget
+
+    def spy(self):
+        loaded.append(self.shape)
+        return original(self)
+
+    xr.Variable.values = property(spy)
+    try:
+        lazy_hash = helpers._data_fingerprint(lazy)
+    finally:
+        xr.Variable.values = property(original)
+    assert helpers._data_fingerprint(emission) == lazy_hash
+    assert (emission["pdf"].sizes["time"], *emission["pdf"].shape[1:]) not in loaded
+    assert (1, emission["pdf"].shape[1]) in loaded
+
+
+def test_the_input_hash_leaves_an_unrelated_lazy_map_unread(emission):  # noqa: F811
+    import dask
+    import dask.array as da
+
+    def fail():
+        raise AssertionError("an unrelated map was read")
+
+    shape = (emission.sizes["time"], emission.sizes["cells"])
+    extra = da.from_delayed(dask.delayed(fail)(), shape=shape, dtype="f8")
+    lazy = emission.chunk({"time": 2}).assign(unrelated=(("time", "cells"), extra))
+    assert helpers._data_fingerprint(lazy) == helpers._data_fingerprint(emission)
+
+
+def test_optimize_pdf_out_of_memory_reuses_the_stored_fit(
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    kw = dict(save_parameters=True, target_root=run)
+    lazy = emission.chunk({"time": 2})
+    first, out = _optimize(lazy, "FFTConv", "cpu", in_memory=False, **kw)
+    assert out["pdf"].chunks is not None  # still lazy
+    _no_fit(monkeypatch)
+    # the same data lazy, and in memory: the fit is reused
+    second, out = _optimize(lazy, "FFTConv", "cpu", in_memory=False, **kw)
+    assert second == runstore.read_parameters(run)
+    assert out["pdf"].chunks is not None
+    third, _ = _optimize(emission, "FFTConv", "cpu", **kw)
+    assert third["sigma"] == first["sigma"]
+    # other data are refused before the fit
+    other = emission.copy(deep=True)
+    pdf = other["pdf"].values.copy()
+    pdf[1:3] = np.roll(pdf[1:3], 5, axis=1)
+    other["pdf"] = other["pdf"].copy(data=pdf)
+    with pytest.raises(runstore.RunExistsError, match="input data"):
+        _optimize(other.chunk({"time": 2}), "FFTConv", "cpu", in_memory=False, **kw)
+
+
+@pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
+def test_compute_states_out_of_memory_reuses_the_stored_states(
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
+    run = _write_run(emission, tmp_path, "FFTConv")
+    chunks = {"time": 2}
+    first = helpers.compute_states(target_root=run, chunks=chunks, in_memory=False)
+    before = _snapshot(run)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("the states were computed again")
+
+    monkeypatch.setattr(helpers, "_build_estimator", fail)
+    # from the run: returned before anything is loaded
+    again = helpers.compute_states(target_root=run, chunks=chunks, in_memory=False)
+    np.testing.assert_allclose(again["states"].values, first["states"].values)
+    # with a lazy ds: the emission is hashed chunk by chunk, then the states reused
+    lazy = emission.chunk({"time": 2})
+    helpers.compute_states(ds=lazy, target_root=run, chunks=chunks, in_memory=False)
+    assert _snapshot(run) == before
+    # another emission: computed, and the write refuses it
+    other = emission.copy(deep=True)
+    pdf = other["pdf"].values.copy()
+    pdf[2] = np.roll(pdf[2], 7)
+    other["pdf"] = other["pdf"].copy(data=pdf)
+    with pytest.raises(AssertionError, match="computed again"):
+        helpers.compute_states(
+            ds=other.chunk({"time": 2}),
+            target_root=run,
+            chunks=chunks,
+            in_memory=False,
+        )
+
+
+@pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
+def test_compute_states_out_of_memory_with_states_stored_without_a_record(
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
+    run = _write_run(emission, tmp_path, "FFTConv")
+    chunks = {"time": 2}
+    lazy = emission.chunk({"time": 2})
+    monkeypatch.setattr(helpers, "_states_inputs", lambda *args, **kwargs: None)
+    helpers.compute_states(ds=lazy, target_root=run, chunks=chunks, in_memory=False)
+    monkeypatch.undo()
+    before = _snapshot(run)
+    again = helpers.compute_states(
+        ds=lazy, target_root=run, chunks=chunks, in_memory=False
+    )
+    assert _snapshot(run) == before
+    assert "input_data" not in again["states"].attrs
+
+
 # --- write_tide_terms -------------------------------------------------------------------
 
 
