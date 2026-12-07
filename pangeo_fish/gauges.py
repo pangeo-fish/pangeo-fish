@@ -77,6 +77,10 @@ class GaugeError(RuntimeError):
     """A gauge service failed, or answered something that is not understood."""
 
 
+class _TransferError(GaugeError):
+    """Every attempt of a request failed in transfer (cut answer, connection, timeout)."""
+
+
 class GaugeDownloadDeclined(GaugeError):
     """The user answered no to the question of :func:`fetch_gauges_in_area`."""
 
@@ -122,7 +126,7 @@ class _Client:
         self.timeout = timeout
 
     def _send(self, request):
-        last = None
+        last, transfer = None, False
         for attempt in range(self.retries + 1):
             _sleep(self.pause)
             try:
@@ -133,7 +137,7 @@ class _Client:
                 ConnectionError,
                 http.client.IncompleteRead,
             ) as error:
-                last = f"{type(error).__name__}: {error}"
+                last, transfer = f"{type(error).__name__}: {error}", True
             else:
                 if status == 204:
                     return None
@@ -149,10 +153,11 @@ class _Client:
                         f"{request.full_url}: HTTP {status}: "
                         + body[:300].decode("utf-8", "replace")
                     )
-                last = f"HTTP {status}"
+                last, transfer = f"HTTP {status}", False
             if attempt < self.retries:
                 _sleep(min(self.backoff * 2**attempt, 300.0))
-        raise GaugeError(
+        error = _TransferError if transfer else GaugeError
+        raise error(
             f"{request.full_url}: failed after {self.retries + 1} attempts ({last})"
         )
 
@@ -467,26 +472,76 @@ def _hic_series(client, row, start, end):
     return times, values, row["unit"]
 
 
+_RWS_SHORTEST_REQUEST = pd.Timedelta("1D")
+
+# Columns of the stations table of fetch_gauges, the same whether a station has data or not.
+_FETCHED_COLUMNS = [
+    "name",
+    "station_name",
+    "source",
+    "station_id",
+    "series_id",
+    "lon",
+    "lat",
+    "variable",
+    "unit",
+    "source_unit",
+    "datum",
+    "sensor_height",
+    "sensor_reference",
+    "first_time",
+    "last_time",
+    "n",
+]
+
+
+def _rws_answers(client, body_for, start, end):
+    """The answers of ``[start, end)`` asked one month at a time.
+
+    A request whose every attempt fails in transfer (the service sometimes cuts long answers,
+    ``IncompleteRead``) is asked again as two halves, down to one day; a shorter one that still
+    fails is an error.
+    """
+    pending = list(reversed(_month_chunks(start, end)))
+    while pending:
+        first, last = pending.pop()
+        try:
+            answer = client.post(
+                RWS_URL + "/ONLINEWAARNEMINGENSERVICES/OphalenWaarnemingen",
+                body_for(first, last),
+            )
+        except _TransferError:
+            if last - first <= _RWS_SHORTEST_REQUEST:
+                raise
+            middle = (first + (last - first) / 2).floor("h")
+            pending += [(middle, last), (first, middle)]
+            continue
+        yield answer
+
+
 def _rws_series(client, row, start, end, process=_RWS_PROCESS):
-    """``{key: (times, values)}``; the key holds what tells several series of a station apart."""
+    """``{key: (times, values)}``; the key holds what tells several series of a station apart.
+
+    The key is ``(datum, unit, sampling height, reference level)`` as RWS gives them.
+    """
     found = collections.defaultdict(lambda: ([], []))
-    for first, last in _month_chunks(start, end):
-        answer = client.post(
-            RWS_URL + "/ONLINEWAARNEMINGENSERVICES/OphalenWaarnemingen",
-            {
-                "Locatie": {"Code": row["station_id"]},
-                "AquoPlusWaarnemingMetadata": {
-                    "AquoMetadata": {
-                        "Compartiment": {"Code": "OW"},
-                        "Grootheid": {"Code": row["series_id"]},
-                    }
-                },
-                "Periode": {
-                    "Begindatumtijd": first.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
-                    "Einddatumtijd": last.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
-                },
+
+    def body_for(first, last):
+        return {
+            "Locatie": {"Code": row["station_id"]},
+            "AquoPlusWaarnemingMetadata": {
+                "AquoMetadata": {
+                    "Compartiment": {"Code": "OW"},
+                    "Grootheid": {"Code": row["series_id"]},
+                }
             },
-        )
+            "Periode": {
+                "Begindatumtijd": first.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
+                "Einddatumtijd": last.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
+            },
+        }
+
+    for answer in _rws_answers(client, body_for, start, end):
         if answer is None:  # HTTP 204: no observations in this interval
             continue
         if not answer.get("Succesvol"):
@@ -579,8 +634,8 @@ def fetch_gauges(
     GaugeSeries
         ``values`` (``time`` x ``name``) and ``stations`` (``name``, ``station_name``, ``source``,
         ``station_id``, ``series_id``, ``lon``, ``lat``, ``variable``, ``unit`` (canonical),
-        ``source_unit``, ``datum``, ``first_time``, ``last_time`` and ``n`` of the values
-        obtained): ``station_values_on_leaves(g.values, g.stations, grid, max_distance_m=...)``
+        ``source_unit``, ``datum``, ``sensor_height`` and ``sensor_reference``, ``first_time``,
+        ``last_time`` and ``n`` of the values obtained): ``station_values_on_leaves(g.values, g.stations, grid, max_distance_m=...)``
         takes them as they are.  Stations without any value are left out and named in
         ``values.attrs["no_data"]``.  ``attrs`` of both give ``variable``, ``unit`` and
         ``datum`` (name → vertical datum, water level).  Two different datums in one result
@@ -591,7 +646,12 @@ def fetch_gauges(
     -----
     * Quality codes are not used; a station may be a canal or a lock side: the study decides.
     * An RWS station with several sensors gives one series per sensor (sampling height and
-      reference level are part of the label).  Several series at one place share a leaf and are
+      reference level are part of the label when they differ).  ``sensor_height`` and
+      ``sensor_reference`` give them for every RWS series, single sensors included, as RWS
+      delivers them (``Bemonsteringshoogte``, ``Referentievlak``; the service states no unit);
+      ``None`` for HIC, which gives no sensor height.
+    * A month request whose answer is cut in transfer every time is asked again as two halves,
+      down to one day (RWS).  Several series at one place share a leaf and are
       averaged by ``station_values_on_leaves``: filter the table or the columns first.
     * Licences of the sources are the study's to check.
     """
@@ -623,7 +683,8 @@ def fetch_gauges(
     client = _Client(retries, backoff, pause, timeout)
     series, rows, absent = {}, [], []
     for row in table.to_dict("records"):
-        found = []  # (label, Series, source_unit, datum)
+        # items: (label, Series, source_unit, datum, sensor height, sensor reference)
+        found = []
         if row["source"] == "hic":
             times, values, unit = _hic_series(client, row, start, end)
             if values:
@@ -637,6 +698,8 @@ def fetch_gauges(
                             if variable == "water_level"
                             else _NOT_APPLICABLE
                         ),
+                        None,  # KiWIS gives no sensor height
+                        None,
                     )
                 )
         elif row["source"] == "rws":
@@ -655,6 +718,8 @@ def fetch_gauges(
                             if variable == "water_level"
                             else _NOT_APPLICABLE
                         ),
+                        key[2],
+                        key[3],
                     )
                 )
         else:
@@ -662,7 +727,7 @@ def fetch_gauges(
         found = [f for f in found if len(f[1])]
         if not found:
             absent.append(row["name"])
-        for label, one, source_unit, level_datum in found:
+        for label, one, source_unit, level_datum, height, reference in found:
             series[label] = one
             rows.append(
                 {
@@ -677,12 +742,14 @@ def fetch_gauges(
                     "unit": _CANONICAL_UNIT[variable],
                     "source_unit": source_unit,
                     "datum": level_datum,
+                    "sensor_height": height,
+                    "sensor_reference": reference,
                     "first_time": one.index.min(),
                     "last_time": one.index.max(),
                     "n": len(one),
                 }
             )
-    stations = pd.DataFrame(rows)
+    stations = pd.DataFrame(rows, columns=_FETCHED_COLUMNS)
     if rows:
         values = pd.concat(series, axis=1).sort_index()
         values.columns.name = None
@@ -691,9 +758,7 @@ def fetch_gauges(
         values.index.name = "time"
     else:
         values = pd.DataFrame(index=pd.DatetimeIndex([], name="time"))
-        stations = pd.DataFrame(
-            columns=["name", "lon", "lat", "variable", "unit", "datum", "n"]
-        )
+        stations = pd.DataFrame(columns=_FETCHED_COLUMNS)
     datums = dict(zip(stations["name"], stations["datum"])) if rows else {}
     if variable == "water_level" and len(set(datums.values())) > 1:
         import warnings
