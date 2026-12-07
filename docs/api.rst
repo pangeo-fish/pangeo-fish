@@ -276,7 +276,7 @@ Estimators
    :toctree: generated
 
    EagerEstimator
-   CachedEstimator
+   ChunkedEstimator
 
 
 Predictors
@@ -352,6 +352,10 @@ Trajectory Generation
    mean_track
    modal_track
    viterbi
+   mean_track_mixed
+   modal_track_mixed
+   mixed_states_density
+   viterbi_posterior_mixed
 
 
 HMM Filtering
@@ -365,6 +369,9 @@ HMM Filtering
    forward
    backward
    forward_backward
+   forward_backward_chunked
+   time_blocks
+   time_chunk_bytes
 
 
 Dry Cells
@@ -421,6 +428,12 @@ HEALPix Zarr stores
    open_healpix_zarr
    with_dggs_metadata
    prepare_dggs_zarr
+   pad_to_parents
+   has_padding
+   drop_padding
+   stored_chunk_level
+   default_chunk_level
+   chunk_summary
    write_plain_zarr
 
 .. currentmodule:: pangeo_fish.dggs

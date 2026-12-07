@@ -2151,7 +2151,7 @@ def daily_tide_dataset(likelihood, behav_found):
 
 
 def write_tide_pdf_healpix(
-    likelihood, target_root, behav_found, step=200, storage_options=None
+    likelihood, target_root, behav_found, step=200, storage_options=None, reuse=True
 ):
     """Write the daily tide store ``sources/tide`` of the run, read by ``merge_tide_with_total``.
 
@@ -2171,6 +2171,9 @@ def write_tide_pdf_healpix(
         Days written at once.
     storage_options : dict, optional
         Options of the store of ``target_root`` (e.g. S3 credentials).
+    reuse : bool, default True
+        A store the run already has with the same content is accepted (nothing is
+        written), as in :py:func:`pangeo_fish.runstore.write_source`.
 
     Returns
     -------
@@ -2194,8 +2197,15 @@ def write_tide_pdf_healpix(
     # the daily tide store keeps its own cells and days: a source of the run
     from pangeo_fish import runstore
 
+    # ``write_tide_terms`` passes reuse=False: it takes the refusal of a second
+    # writer as the mark of its own write
     runstore.write_source(
-        ds, target_root, "sources/tide", step=step, storage_options=storage_options
+        ds,
+        target_root,
+        "sources/tide",
+        step=step,
+        storage_options=storage_options,
+        reuse=reuse,
     )
     return runstore.run_location(target_root).path + "/sources/tide"
 
