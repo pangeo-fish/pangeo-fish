@@ -1826,8 +1826,8 @@ def _same_track(stored, ds):
         # equal values of another dtype are another track; times are compared by
         # value below (a stored track has nanoseconds whatever the new unit)
         kinds = {stored[name].dtype.kind, ds[name].dtype.kind}
-        if kinds <= {"M"} or kinds <= {"m"}:
-            continue
+        if kinds <= {"M"} or kinds <= {"m"} or kinds <= set("OUST"):
+            continue  # strings come back from the store as another string dtype
         if stored[name].dtype != ds[name].dtype:
             return False
 

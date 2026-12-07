@@ -687,6 +687,16 @@ def test_write_tracks_with_another_dtype_is_refused(tmp_path):
     runstore.write_tracks(collection(narrow), run)  # the same one is still a no-op
 
 
+@pytest.mark.filterwarnings("ignore::xarray.coding.common.SerializationWarning")
+def test_write_tracks_twice_with_a_string_column_is_a_noop(tmp_path):
+    run, track, collection = _reuse_run(tmp_path)
+    labelled = track("mean")
+    labelled.df["label"] = ["a", "b", "c"]
+    runstore.write_tracks(collection(labelled), run)
+    runstore.write_tracks(collection(labelled), run)  # same values, same dtype kind
+    assert _stored_tracks(tmp_path) == {"mean"}
+
+
 def test_write_tracks_writes_the_new_one_next_to_an_identical_one(tmp_path):
     run, track, collection = _reuse_run(tmp_path)
     runstore.write_tracks(collection(track("mean")), run)
