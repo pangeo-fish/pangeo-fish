@@ -653,8 +653,9 @@ def fetch_gauges(
       ``None`` for HIC, which gives no sensor height.
     * A month request whose answer is cut in transfer every time (or that times out, or fails
       to connect) is asked again as two halves, down to one day (RWS); with the network down
-      the back-off is repeated at each level before the error is raised.  Several series at one place share a leaf and are
-      averaged by ``station_values_on_leaves``: filter the table or the columns first.
+      the back-off is repeated at each level before the error is raised.
+    * Several series at one place share a leaf and are averaged by
+      ``station_values_on_leaves``: filter the table or the columns first.
     * Licences of the sources are the study's to check.
     """
     table = pd.DataFrame(table)

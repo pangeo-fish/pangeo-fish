@@ -4977,7 +4977,8 @@ def optimize_pdf(
     cap_km = None
     if mixed and max_step_km is not None:
         # a sigma wider than the kernel radius is refused by the kernels: the
-        # search must not try it
+        # search must not try it (a sigma_min equal to the radius is refused
+        # too, unlike the plain upper bound below, where equal bounds are searched)
         cap_km = float(length_to_km(max_step_km, "max_step_km", min_bare_km=0))
         if sigma_min_km >= cap_km:
             raise ValueError(
