@@ -373,6 +373,7 @@ def test_optimize_pdf_repeats_a_fit_stored_without_settings(
     legacy = {
         k: v for k, v in runstore.read_parameters(fresh).items() if k != "settings"
     }
+
     # xdggs writes the keys of the ellipsoid in a varying order: stored in the reverse one
     def reverse(match):
         found = ast.literal_eval(match.group(0))
