@@ -292,7 +292,7 @@ A sigma that is small compared to the coarse water leaves leaves those leaves st
 It is the same number in `create_parameters(sigma=[...])`, `hand_test_parameter(sigma_tested=[...])`, the result of `optimize_pdf`, the parameters of a run and the `sigma` variable of the states.
 A `pint` length (`ureg.Quantity(5, "km")`, `"m"`, ...) is accepted wherever a number is; a `pint` angle (radians, degrees) is refused with the way to convert it.
 A bare number below 0.1 km (100 m per time step) raises a `ValueError`: earlier versions took radians (0.004 rad is about 25 km), and this is the usual mistake.
-The check is made wherever sigma enters: the helpers, `EagerEstimator` and `CachedEstimator`, every predictor and the Viterbi decoder.
+The check is made wherever sigma enters: the helpers, `EagerEstimator`, every predictor and the Viterbi decoder.
 A `pint` length passes whatever its size (`ureg.Quantity(50, "m")`), and so do values stored in parameters with `sigma_units: "km"`.
 Negative values, zero and NaN are refused.
 To reproduce a radians value of an earlier version, use `pangeo_fish.hmm.legacy_radians.legacy_radians_to_km(sigma_rad, ellipsoid)` (exact for a sphere, an approximation on an ellipsoid).

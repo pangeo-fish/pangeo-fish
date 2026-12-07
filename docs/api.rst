@@ -277,7 +277,7 @@ Estimators
    :toctree: generated
 
    EagerEstimator
-   CachedEstimator
+   ChunkedEstimator
 
 
 Predictors
@@ -353,6 +353,10 @@ Trajectory Generation
    mean_track
    modal_track
    viterbi
+   mean_track_mixed
+   modal_track_mixed
+   mixed_states_density
+   viterbi_posterior_mixed
 
 
 HMM Filtering
@@ -366,6 +370,9 @@ HMM Filtering
    forward
    backward
    forward_backward
+   forward_backward_chunked
+   time_blocks
+   time_chunk_bytes
 
 
 Dry Cells

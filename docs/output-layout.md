@@ -342,6 +342,12 @@ loses none; the attributes the step adds are listed as pending
 (`pangeo_fish_pending_attrs`) until it is complete, and are not part of the
 run if it is killed. The tracks of one call are written all or none.
 
+Writing the same tracks again is a no-op: `write_tracks` (and
+`decode_trajectories(..., save=True)`, which decodes the tracks again and compares
+them with the stored ones) leaves a track with the same values and attributes
+alone, and refuses a track with other values. `reuse=False` gives the strict
+behaviour: any track the run already has is refused.
+
 Every refusal raises {py:class}`~pangeo_fish.runstore.RunStoreError` (a
 `ValueError`; {py:class}`~pangeo_fish.runstore.RunExistsError` is one of them).
 The workflow helpers let it through. Other storage errors (a lost connection,
