@@ -118,7 +118,9 @@ jobs:
             rm -rf .ci-logs && mkdir -p .ci-logs || exit 1
             run_one() {
               local f="$1" name="${1##*/}"
+              # Keep compiled Numba kernels local to each test process.
               if COVERAGE_FILE="$PWD/.ci-logs/.coverage.$name" \
+                  NUMBA_CACHE_DIR="$PWD/.ci-logs/numba/$name" \
                   python -m pytest --cov=pangeo_fish "$f" > ".ci-logs/$name.log" 2>&1; then
                 printf 'ok      %s\n' "$f"
               else

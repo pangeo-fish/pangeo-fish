@@ -430,6 +430,7 @@ def test_compute_states_out_of_memory_two_sigmas(emission, tmp_path):
 
 
 @pytest.mark.filterwarnings('ignore:A "predictor_index" entry:RuntimeWarning')
+@pytest.mark.filterwarnings("ignore:The fitted sigma is at the upper bound")
 def test_mixed_grid_out_of_memory_equals_in_memory(tmp_path):
     """A mixed-level grid (a zuniq coordinate): the same sigma and states."""
     pytest.importorskip("healpix_analyse")
