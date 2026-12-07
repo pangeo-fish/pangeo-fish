@@ -499,8 +499,9 @@ def _rws_answers(client, body_for, start, end):
     """The answers of ``[start, end)`` asked one month at a time.
 
     A request whose every attempt fails in transfer (the service sometimes cuts long answers,
-    ``IncompleteRead``) is asked again as two halves, down to one day; a shorter one that still
-    fails is an error.
+    ``IncompleteRead``; also a timeout or a connection error) is asked again as two halves,
+    down to one day; a shorter one that still fails is an error. With the network down the
+    back-off is repeated at each level before the error is raised.
     """
     pending = list(reversed(_month_chunks(start, end)))
     while pending:
@@ -650,9 +651,11 @@ def fetch_gauges(
       ``sensor_reference`` give them for every RWS series, single sensors included, as RWS
       delivers them (``Bemonsteringshoogte``, ``Referentievlak``; the service states no unit);
       ``None`` for HIC, which gives no sensor height.
-    * A month request whose answer is cut in transfer every time is asked again as two halves,
-      down to one day (RWS).  Several series at one place share a leaf and are
-      averaged by ``station_values_on_leaves``: filter the table or the columns first.
+    * A month request whose answer is cut in transfer every time (or that times out, or fails
+      to connect) is asked again as two halves, down to one day (RWS); with the network down
+      the back-off is repeated at each level before the error is raised.
+    * Several series at one place share a leaf and are averaged by
+      ``station_values_on_leaves``: filter the table or the columns first.
     * Licences of the sources are the study's to check.
     """
     table = pd.DataFrame(table)

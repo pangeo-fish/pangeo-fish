@@ -967,6 +967,20 @@ def test_single_sigma_refuses_a_sigma_min_above_the_upper_bound(emission):
     assert "no sigma can be searched" in message
 
 
+def test_sigma_min_equal_to_the_upper_bound_is_not_refused(emission):
+    """The bounded search accepts equal bounds: only a lower bound above is refused."""
+    params, _ = optimize_pdf(
+        ds=emission,
+        sigma_min=2.0,
+        adjustment_factor=1,
+        truncate=4.0,
+        maximum_speed=ureg.Quantity(2, "km / day"),
+        tolerance=1e-3 * KM,
+        conv_method="FFTConv",
+    )
+    assert float(np.atleast_1d(params["sigma"])[0]) == pytest.approx(2.0, rel=1e-3)
+
+
 def test_sigma_min_just_below_the_upper_bound_is_searched(emission):
     params, _ = optimize_pdf(
         ds=emission,

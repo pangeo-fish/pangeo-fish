@@ -1203,13 +1203,16 @@ def compute_tide_likelihoods(
     ``tide_found`` in ``pedersen_kwargs`` is used instead.
 
     With ``window`` (e.g. ``"25h"``) in ``still_kwargs`` (and ``steps``, the HMM
-    steps, for the labels of the HMM) both methods give one likelihood per output
-    step, from a window centred on the step, tempered by ``step / window`` (see
+    steps, for the labels of the HMM) the still-tag and Pedersen methods give one
+    likelihood per output step, from a window centred on the step, tempered by
+    ``step / window`` (see
     :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`): ``window``,
     ``overlap`` and ``steps`` are passed on to the Pedersen likelihood. The harmonic
-    likelihood takes only the ``time_step`` and ``steps`` of ``still_kwargs`` (so
-    that the labels agree); its ``window`` (default ``"5D"``, several days are needed
-    to separate the constituents) and ``overlap`` are its own, in ``harmonic_kwargs``.
+    likelihood takes the ``time_step`` and ``steps`` of ``still_kwargs`` only when
+    they are set there (and not already in ``harmonic_kwargs``), so that the labels
+    agree; otherwise it keeps its own ``time_step`` (``"1h"``, the still-tag default
+    is ``"1D"``). Its ``window`` (default ``"5D"``, several days are needed to
+    separate the constituents) and ``overlap`` are its own, in ``harmonic_kwargs``.
 
     Returns
     -------

@@ -4977,7 +4977,8 @@ def optimize_pdf(
     cap_km = None
     if mixed and max_step_km is not None:
         # a sigma wider than the kernel radius is refused by the kernels: the
-        # search must not try it
+        # search must not try it (a sigma_min equal to the radius is refused
+        # too, unlike the plain upper bound below, where equal bounds are searched)
         cap_km = float(length_to_km(max_step_km, "max_step_km", min_bare_km=0))
         if sigma_min_km >= cap_km:
             raise ValueError(
@@ -5026,11 +5027,11 @@ def optimize_pdf(
                     )
                 sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
 
-    if sigma_bounds_dict is None and not final and sigma_min_km >= max_sigma:
+    if sigma_bounds_dict is None and not final and sigma_min_km > max_sigma:
         raise ValueError(
             f"The upper bound of sigma is {max_sigma:g} km (maximum_speed="
             f"{maximum_speed:~P}, times the time step of {_time_step_seconds(ds):g} s"
-            f" and adjustment_factor={adjustment_factor:g}), not above the lower "
+            f" and adjustment_factor={adjustment_factor:g}), below the lower "
             f"bound sigma_min={float(sigma_min_km):g} km: no sigma can be searched. "
             "Raise maximum_speed or lower sigma_min."
         )
@@ -6782,12 +6783,16 @@ def _link_dimension_sliders(sliders_list):
             for peer in sliders_list:
                 if peer is source:
                     continue
-                values = dict(peer.dimension_values)
-                for dim, value in changed.items():
+                shared = {d: v for d, v in changed.items() if d in peer.dimensions}
+                if not shared:
+                    continue  # nothing in common: leave this map alone
+                # a peer that is not initialised yet has no values at all
+                values = {d: 0 for d in peer.dimensions}
+                values.update(peer.dimension_values)
+                for dim, value in shared.items():
                     # xdggs stores the largest valid index (size - 1) here
-                    last = peer.dimensions.get(dim)
-                    if last is not None:
-                        values[dim] = int(min(max(value, 0), last))
+                    last = peer.dimensions[dim]
+                    values[dim] = int(min(max(value, 0), last))
                 if values != peer.dimension_values:
                     peer.dimension_values = values
         finally:

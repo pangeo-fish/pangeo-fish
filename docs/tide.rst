@@ -232,8 +232,10 @@ harmonic_kwargs=...)`` computes it with the other stored methods (``"still"``,
 ``"pedersen"``) and ``tide.write_tide_terms`` stores it, as ``pdf_tide_harmonic`` or
 as the ``pdf_tide`` the HMM uses (``tide_method="harmonic"``). It needs neither a
 water column nor the ``tide_found`` of the still-tag computation. It takes the
-``time_step`` and ``steps`` of ``still_kwargs`` so that the labels agree, but not
-the ``window``: its own default is ``"5D"``, set it in ``harmonic_kwargs``.
+``time_step`` and ``steps`` of ``still_kwargs`` so that the labels agree, but only
+when they are set there and not already in ``harmonic_kwargs``: otherwise it keeps
+its own ``time_step`` (``"1h"``; the still-tag default is ``"1D"``). It does not
+take the ``window``: its own default is ``"5D"``, set it in ``harmonic_kwargs``.
 
 Where the tide phase grows along a coast, one phase can match places far
 apart: the movement model, not this term, separates them. A fish that stays
