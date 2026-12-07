@@ -714,7 +714,7 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
         prepared = storage.prepare_dggs_zarr(
             to_write, time_chunk=time_chunk, chunk_level=chunk_level
         )
-        if storage.PADDING in prepared.variables and storage.PADDING in complete:
+        if storage.has_padding(prepared) and storage.PADDING in complete:
             keep.append(storage.PADDING)  # stored with the cells
     created = [n for n in prepared.variables if n not in keep]
     stored_attrs = _run_attrs(loc, group, storage_options) if exists else {}

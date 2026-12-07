@@ -26,15 +26,21 @@ Along the cells:
   ``4**9`` cells is written in one chunk along the cells, without parent cells
   or added cells. Pass ``chunk_level`` to :py:func:`write_healpix_zarr` or
   :py:func:`prepare_dggs_zarr` to use parent cells at that level whatever the
-  size of the grid. A regional grid does not fill its parents: the missing children of the parents it touches are added
+  size of the grid. A regional grid does not fill its parents: the missing
+  children of the parents it touches are added
   (NaN for floats, 0 for integers, ``False`` for booleans) and marked by the
   boolean coordinate :py:data:`PADDING` (``True`` on the added cells; its
-  ``chunk_level`` attribute records the chunk level). Parents without any cell
+  ``chunk_level`` attribute, which only this module writes, records the chunk
+  level: :py:func:`has_padding`). Parents without any cell
   of the grid are not written. :py:func:`open_healpix_zarr` and the readers of
   :py:mod:`pangeo_fish.runstore` leave the added cells out (:py:func:`drop_padding`),
   so they return the cells that were written; a plain ``xarray.open_zarr`` or a
   viewer sees them as missing values. ``cell_ids`` must be in ascending order
-  (the order of nested ids); unsorted ids keep the size-based chunks below.
+  (the order of nested ids); unsorted ids keep the size-based chunks below. So do
+  a dataset that has a variable named ``padding`` of its own (it is data, kept as
+  it is) and, without ``chunk_level``, a very sparse grid: when the parent cells
+  would hold more than :py:data:`MAX_PADDING_RATIO` (8) stored cells per cell of
+  the grid, the dense layout is not used (``chunk_summary`` shows the choice).
 - ring and mixed-level (``zuniq``) grids: all the cells of a map stay in one chunk
   unless one map is larger than ``target_chunk_bytes`` (64 MiB), in which case
   the cells are split into nearly equal chunks. This is provisional for
@@ -90,6 +96,11 @@ DEFAULT_CHUNK_DEPTH = 9
 #: Boolean coordinate (on the cells) of a store with parent-cell chunks: ``True``
 #: on the cells added to fill the parent cells, which are not part of the data.
 PADDING = "padding"
+
+#: In automatic mode (no ``chunk_level``) a grid keeps size-based chunks when its
+#: parent cells would hold more than this many stored cells per cell of the grid
+#: (a very sparse grid would otherwise be written 100 or 1000 times larger).
+MAX_PADDING_RATIO = 8
 
 _DGGS_CONVENTION = {
     "uuid": "7b255807-140c-42ca-97f6-7a1cfecdbc38",
@@ -480,13 +491,25 @@ def _fill_value(dtype):
     return 0
 
 
+def has_padding(ds):
+    """Whether ``ds`` has the :py:data:`PADDING` coordinate written by this module.
+
+    It is a boolean variable with the ``chunk_level`` attribute. A variable of the
+    same name without it (a user's data, as in stores written before) is not
+    padding: it is never dropped.
+    """
+    var = ds.variables.get(PADDING)
+    return var is not None and var.dtype == bool and "chunk_level" in var.attrs
+
+
 def drop_padding(ds):
     """Leave out the cells added to fill the parent-cell chunks (:py:data:`PADDING`).
 
-    Returns ``ds`` unchanged if it has no :py:data:`PADDING` coordinate (stores
-    written without parent-cell chunks). The cells keep their stored order.
+    Returns ``ds`` unchanged if it has no :py:data:`PADDING` coordinate written by
+    this module (:py:func:`has_padding`: stores written without parent-cell
+    chunks, or with a user variable of that name). The cells keep their stored order.
     """
-    if PADDING not in ds.variables:
+    if not has_padding(ds):
         return ds
     added = np.asarray(ds[PADDING].values, dtype=bool)
     dim = ds[PADDING].dims[0]
@@ -500,22 +523,29 @@ def stored_chunk_level(ds):
     """Chunk level of a stored dataset (opened without :py:func:`drop_padding`).
 
     The ``chunk_level`` attribute of :py:data:`PADDING`; ``False`` for a dataset
-    with ``cell_ids`` but without :py:data:`PADDING` (written with size-based
-    chunks); ``None`` if it has no ``cell_ids``.
+    with ``cell_ids`` but without it (:py:func:`has_padding`; written with
+    size-based chunks); ``None`` if it has no ``cell_ids``.
     """
-    if PADDING in ds.variables:
+    if has_padding(ds):
         return int(ds[PADDING].attrs["chunk_level"])
     if "cell_ids" in ds.variables:
         return False
     return None
 
 
-def _parent_chunk_level(ds, chunk_level):
+def _parents(ids, size):
+    """The nested parent cells (``size`` children each) of ``ids``, in unsigned integers."""
+    return np.unique(ids.astype("uint64") // np.uint64(size))
+
+
+def _parent_chunk_level(ds, chunk_level, *, name_taken=False):
     """The chunk level to use for ``ds`` (with its DGGS metadata), or ``None``.
 
     ``None``: no parent-cell chunks (ring or zuniq grid, unsorted ``cell_ids``,
-    ``chunk_level=False``, or no ``chunk_level`` and a grid of at most
-    ``4**DEFAULT_CHUNK_DEPTH`` cells).
+    ``chunk_level=False``, a variable of the name :py:data:`PADDING` that is data
+    (``name_taken``), or no ``chunk_level`` and a grid of at most
+    ``4**DEFAULT_CHUNK_DEPTH`` cells or one that parent cells would fill more than
+    :py:data:`MAX_PADDING_RATIO` times).
     """
     if chunk_level is False:
         return None
@@ -524,7 +554,8 @@ def _parent_chunk_level(ds, chunk_level):
         return None
     level = dggs["refinement_level"]
     ids = ds["cell_ids"].values
-    if chunk_level is None:
+    automatic = chunk_level is None
+    if automatic:
         if ids.size <= 4**DEFAULT_CHUNK_DEPTH:
             return None  # a small grid: one chunk along the cells
         chunk_level = default_chunk_level(level)
@@ -537,8 +568,14 @@ def _parent_chunk_level(ds, chunk_level):
             f"chunk_level must be an integer between 0 and the level ({level}),"
             " None (default) or False (no parent-cell chunks)"
         )
+    if name_taken or (PADDING in ds.variables and not has_padding(ds)):
+        return None  # the name of the mask is a variable of the user's
     if ids.size > 1 and not np.all(ids[1:] > ids[:-1]):
         return None
+    if automatic:
+        size = 4 ** (level - chunk_level)
+        if _parents(ids, size).size * size > MAX_PADDING_RATIO * ids.size:
+            return None  # too sparse: the dense parents would be far larger
     return int(chunk_level)
 
 
@@ -574,15 +611,21 @@ def pad_to_parents(ds, chunk_level=None):
     dim = ds.attrs["dggs"]["spatial_dimension"]
     size = 4 ** (level - chunk_level)
     ids = ds["cell_ids"].values
-    parents = np.unique(ids // size)
-    target = (parents[:, None] * size + np.arange(size)).ravel().astype(ids.dtype)
+    # unsigned integers throughout: ids above 2**53 must not go through float64
+    target = (
+        (_parents(ids, size)[:, None] * np.uint64(size) + np.arange(size, dtype="uint64"))
+        .ravel()
+        .astype(ids.dtype)
+    )
     position = np.searchsorted(target, ids)
     added = np.ones(target.size, dtype=bool)
     added[position] = False
     id_attrs = dict(ds["cell_ids"].attrs)
     id_encoding = dict(ds["cell_ids"].encoding)
     work = ds.drop_vars("cell_ids")
-    if dim in work.variables:  # a coordinate named like the dimension
+    labels = None
+    if dim in work.variables:  # a coordinate named like the dimension: kept as data
+        labels = work[dim].variable
         work = work.drop_vars(dim)
     fill = {
         name: _fill_value(var.dtype)
@@ -593,6 +636,12 @@ def pad_to_parents(ds, chunk_level=None):
         {dim: np.arange(target.size)}, fill_value=fill
     )
     work = work.drop_vars(dim)
+    if labels is not None:
+        values = np.full(target.size, _fill_value(labels.dtype), dtype=labels.dtype)
+        values[position] = labels.values
+        work = work.assign_coords(
+            {dim: _variable(dim, values, labels.attrs, labels.encoding)}
+        )
     cell_ids = _variable(dim, target, id_attrs, id_encoding)
     padding = _variable(
         dim,
@@ -657,16 +706,20 @@ def chunk_summary(
     if kind is None:
         raise ValueError("a one-dimensional cell_ids or zuniq coordinate is required")
     coord = "cell_ids" if kind == "fixed" else "zuniq"
+    taken = PADDING in grid.variables and not has_padding(grid)
     ds = drop_padding(grid[[coord]].reset_coords()).set_coords(coord)
     ds = with_dggs_metadata(ds.drop_vars([v for v in ds.data_vars]))
     dggs = ds.attrs["dggs"]
     n = ds.sizes[dggs["spatial_dimension"]]
     level = dggs["refinement_level"] if kind == "fixed" else None
-    used = _parent_chunk_level(ds, chunk_level) if kind == "fixed" else None
+    used = (
+        _parent_chunk_level(ds, chunk_level, name_taken=taken)
+        if kind == "fixed"
+        else None
+    )
     if used is not None:
         size = 4 ** (level - used)
-        ids = ds["cell_ids"].values.astype("int64")
-        n_chunks = int(np.unique(ids // size).size)
+        n_chunks = int(_parents(ds["cell_ids"].values, size).size)
         stored = n_chunks * size
         layout = "parent_cells"
     else:
@@ -716,7 +769,8 @@ def prepare_dggs_zarr(
     defaults to ``level - 9`` (:py:data:`DEFAULT_CHUNK_DEPTH`), and without
     ``chunk_level`` a grid of at most ``4**9`` cells gets no parent cells;
     ``False`` turns the parent-cell chunks off. Other grids (ring, zuniq,
-    unsorted ``cell_ids``, small grids) keep all the cells in one chunk unless
+    unsorted ``cell_ids``, small grids, very sparse grids (without ``chunk_level``:
+    see :py:data:`MAX_PADDING_RATIO`), datasets with their own ``padding`` variable) keep all the cells in one chunk unless
     that is larger than ``target_chunk_bytes``; then the cells are split into the
     fewest nearly equal chunks that fit, in their order. Pass
     ``cell_chunk_size`` to force at most that many cells per chunk (no parent
@@ -792,8 +846,10 @@ def write_healpix_zarr(
         chunks (one parent per chunk, ``4**(level - chunk_level)`` cells).
         Default: ``level - 9`` (:py:data:`DEFAULT_CHUNK_DEPTH`, at least 0) for
         a grid of more than ``4**9`` cells; a smaller grid is one chunk along the
-        cells (no added cells). ``False``: size-based chunks as for the other
-        grids. With ``mode="a"``,
+        cells (no added cells), and so is a grid that the parent cells would fill
+        more than :py:data:`MAX_PADDING_RATIO` times (only without ``chunk_level``).
+        ``False``: size-based chunks as for the other grids, which a dataset with
+        its own ``padding`` variable also gets. With ``mode="a"``,
         give the chunk level of the group (:py:func:`stored_chunk_level`).
 
     Returns

@@ -392,3 +392,98 @@ def test_chunk_summary_of_a_small_grid_and_of_a_stored_one(tmp_path, monkeypatch
     raw = xr.open_zarr(path)
     assert "padding" in raw.variables
     assert storage.chunk_summary(raw) == storage.chunk_summary(ds)
+
+
+# --- review findings of round 1 ------------------------------------------------
+
+
+def _grid(cell_ids, level, extra_coords=None, data=None, dtype="uint64"):
+    cell_ids = np.asarray(cell_ids, dtype=dtype)
+    ds = xr.Dataset(
+        {"pdf": (("time", "cells"), np.ones((1, cell_ids.size), dtype="float32"))},
+        coords={
+            "cell_ids": ("cells", cell_ids),
+            "time": pd.date_range("2024-01-01", periods=1),
+            **(extra_coords or {}),
+        },
+    )
+    if data:
+        ds = ds.assign(data)
+    ds["cell_ids"].attrs.update(
+        grid_name="healpix", level=level, indexing_scheme="nested", ellipsoid="WGS84"
+    )
+    return ds
+
+
+@pytest.mark.parametrize("chunk_level", [28, 29])
+def test_cell_ids_above_the_float64_exact_range(tmp_path, chunk_level):
+    """Parent expansion stays in integers: ids above 2**53 are not rounded."""
+    ids = [2**54 + 1, 2**54 + 3]
+    ds = _grid(ids, 29)
+    path = tmp_path / "s.zarr"
+    storage.write_healpix_zarr(ds, path, chunk_level=chunk_level)
+    back = storage.open_healpix_zarr(path).load()
+    assert back["cell_ids"].dtype == np.uint64
+    np.testing.assert_array_equal(back["cell_ids"], np.array(ids, dtype="uint64"))
+    raw = xr.open_zarr(path)["cell_ids"].values
+    size = 4 ** (29 - chunk_level)
+    np.testing.assert_array_equal(
+        np.unique(raw // np.uint64(size)), np.unique(np.array(ids, "uint64") // size)
+    )
+    summary = storage.chunk_summary(ds, chunk_level=chunk_level)
+    assert summary["stored_cells"] == raw.size
+
+
+def test_coordinate_named_like_the_cell_dimension_is_kept(tmp_path):
+    cells = xr.Variable("cells", np.array([111, 222], dtype="int32"), {"note": "label"})
+    ds = _grid([1, 3], LEVEL, extra_coords={"cells": cells})
+    path = tmp_path / "s.zarr"
+    storage.write_healpix_zarr(ds, path, chunk_level=7)
+    assert "padding" in xr.open_zarr(path).variables
+    back = storage.open_healpix_zarr(path).load()
+    np.testing.assert_array_equal(back["cells"], [111, 222])
+    assert back["cells"].dtype == np.int32
+    assert back["cells"].attrs == {"note": "label"}
+    np.testing.assert_array_equal(back["cell_ids"], [1, 3])
+
+
+def test_user_variable_named_padding_is_data(tmp_path):
+    ds = _grid([1, 3], LEVEL, data={"padding": ("cells", np.array([True, False]))})
+    path = tmp_path / "old.zarr"
+    storage.write_plain_zarr(ds, path)  # an older store: no parent cells
+    back = storage.open_healpix_zarr(path).load()
+    np.testing.assert_array_equal(back["padding"], [True, False])
+    np.testing.assert_array_equal(back["cell_ids"], [1, 3])
+    raw = xr.open_zarr(path)
+    assert storage.stored_chunk_level(raw) is False
+    assert storage.drop_padding(raw).sizes["cells"] == 2
+    # writing it: the name is taken, size-based chunks, nothing lost
+    for kwargs in ({}, {"chunk_level": 7}):
+        out = tmp_path / f"new{len(kwargs)}.zarr"
+        storage.write_healpix_zarr(ds, out, **kwargs)
+        again = storage.open_healpix_zarr(out).load()
+        np.testing.assert_array_equal(again["padding"], [True, False])
+        np.testing.assert_array_equal(again["cell_ids"], [1, 3])
+        assert storage.stored_chunk_level(xr.open_zarr(out)) is False
+    assert storage.chunk_summary(ds, chunk_level=7)["layout"] == "size"
+
+
+def test_sparse_grid_falls_back_to_size_based_chunks(monkeypatch):
+    """One child per parent: the dense layout would be 262144 times larger."""
+    monkeypatch.setattr(storage, "DEFAULT_CHUNK_DEPTH", REAL_DEPTH)
+    size = 4**REAL_DEPTH
+    ids = np.arange(size + 1, dtype="uint64") * np.uint64(size)
+    ds = _grid(ids, 18)
+    prepared = storage.prepare_dggs_zarr(ds)  # must not allocate ~550 GB
+    assert "padding" not in prepared.variables
+    assert prepared.sizes["cells"] == ids.size
+    summary = storage.chunk_summary(ds)
+    assert summary["layout"] == "size" and summary["stored_cells"] == ids.size
+    assert summary["chunk_level"] is None and summary["padding_fraction"] == 0
+    # a regional grid within the limit still gets parent cells
+    ok = storage.chunk_summary(_regional())
+    assert ok["layout"] == "size"  # small: 8334 cells
+    monkeypatch.setattr(storage, "DEFAULT_CHUNK_DEPTH", SHALLOW)
+    ok = storage.chunk_summary(_regional())
+    assert ok["layout"] == "parent_cells"
+    assert ok["stored_cells"] <= storage.MAX_PADDING_RATIO * ok["cells"]

@@ -85,6 +85,10 @@ groups of the same store, which opens as one {py:class}`xarray.DataTree`.
     per chunk for the maps.
   - A grid of at most `4**9` cells (counting only its own cells) is written as
     one chunk along the cells, with no parent cells and no added cells.
+  - A very sparse grid is not expanded without `chunk_level=`: if its parent cells
+    would hold more than `pangeo_fish.storage.MAX_PADDING_RATIO` (8) stored cells per
+    cell of the grid, it keeps size-based chunks. The same holds for a dataset that
+    has a variable named `padding` of its own, which is kept as data.
   - Pass `chunk_level=` to {py:func}`pangeo_fish.storage.write_healpix_zarr` (or
     {py:func}`~pangeo_fish.storage.prepare_dggs_zarr`) to use parent cells at
     that level whatever the size of the grid. Or set `DEFAULT_CHUNK_DEPTH` for a
@@ -99,7 +103,7 @@ groups of the same store, which opens as one {py:class}`xarray.DataTree`.
   - A regional grid does not fill its parents. The missing children of the
     parents it touches are added (NaN for floats, 0 for integers, `False` for
     booleans), and the boolean coordinate `padding` marks them (`True`; its
-    `chunk_level` attribute records the chunk level). Parents with no cell of the
+    `chunk_level` attribute, written only by pangeo-fish, records the chunk level). Parents with no cell of the
     grid are not written.
   - {py:func}`~pangeo_fish.storage.open_healpix_zarr` and the readers of
     {py:mod}`pangeo_fish.runstore` leave the added cells out, so they return the

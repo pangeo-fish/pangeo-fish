@@ -410,6 +410,7 @@ HEALPix Zarr stores
    with_dggs_metadata
    prepare_dggs_zarr
    pad_to_parents
+   has_padding
    drop_padding
    stored_chunk_level
    default_chunk_level
