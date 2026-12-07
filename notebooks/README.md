@@ -44,8 +44,12 @@ python notebooks/run_demo.py --config notebooks/base.yaml
 python notebooks/run_demo.py --config notebooks/complete.yaml
 ```
 
-Every choice of the demo is a setting of the YAML file; the script holds no
-constants other than argparse defaults. Two presets are provided:
+Every choice of the demo is a setting of the YAML file. The script and
+`pangeo_fish.demo` hold only what the library fixes, as named constants of
+`pangeo_fish/demo.py`: the grid dimension (`DIMS`, `["cells"]`), the daily time step of
+the tide likelihood and of its behaviour flags (`TIDE_TIME_STEP`, the step of the
+daily tide store) and the share 0.5 of the upper limit of the sigma search that the
+default `sigma_min_km` never exceeds (`SIGMA_MIN_UPPER_SHARE`). Two presets are provided:
 
 - [`base.yaml`](base.yaml) is the simple configuration: the Base variant with only
   what a user plausibly changes (tag and where to read it, results folder, model,
@@ -66,7 +70,13 @@ python notebooks/run_demo.py --list-choices
 Choices include the convolution (`conv_method`), what the sigma search maximises
 (`score`), how many sigmas are fitted (`sigma_split`, `sigma_search`), the evidence
 used (`use_acoustic`, `use_bathymetry`, `use_tide`), the tide method and model, the
-ocean model and the decoded tracks. A key that is left out takes its default; an
+ocean model and the decoded tracks.
+Other settings the YAML file sets: the time steps per chunk (`chunk_time`, one value
+for the run store and the computation), the lower bound of the sigma search
+(`sigma_min_km`, in km; `null` is half a cell, at least 0.6371 km) and the public
+TPXO9 file read when `tide_model` is `tpxo9` (`tpxo9_url`). Lengths carry their unit
+in the name (`initial_std_km`, `recapture_std_km`, `tolerance_km`, `sigma_min_km`,
+`receiver_buffer_m`). A key that is left out takes its default; an
 unknown key or a value outside the allowed list is refused with the allowed values
 in the message. The notebooks keep the same names for the settings they expose.
 

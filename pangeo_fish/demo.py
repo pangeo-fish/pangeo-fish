@@ -4,6 +4,21 @@ from dataclasses import dataclass, field, fields
 from importlib.util import find_spec
 from pathlib import Path
 
+#: The one dimension of the HEALPix grids of the demos. It is not a choice: the
+#: library has no other grid dimension left (``optimize_pdf`` refuses ``["x", "y"]``).
+DIMS = ("cells",)
+
+#: Time step of the tide likelihood and of its behaviour flags. It is fixed by the
+#: daily store ``sources/tide`` that ``write_tide_pdf_healpix`` writes and
+#: ``merge_tide_with_total`` reads, so it is not a choice. Label ``T`` of a step covers
+#: ``(T - step / 2, T + step / 2]``, as the temperature emission does.
+TIDE_TIME_STEP = "1D"
+
+#: The sigma search never starts above this share of its upper limit (see
+#: ``DemoRun.sigma_min_km_from_grid``): at a small time step the upper limit
+#: is below half a cell. Replaced as a whole by ``sigma_min_km``.
+SIGMA_MIN_UPPER_SHARE = 0.5
+
 #: Every setting that is a choice: the allowed values and what each one does.
 #: ``DemoConfig.validate`` checks the settings against this table, the YAML files
 #: of ``notebooks/`` list the same values in their comments, and
@@ -114,7 +129,6 @@ class DemoConfig:
     experiment: str | None = None
     overwrite: bool = False
     redo_from: str | None = None
-    time_chunk: int = 1
     chunk_time: int = 1
     copernicus_model_name: str = "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m"
     ref_url: str | None = None
@@ -122,7 +136,6 @@ class DemoConfig:
         default_factory=lambda: {"latitude": [46, 51.5], "longitude": [-7, 0]}
     )
     relative_depth_threshold: float = 0
-    dims: list[str] = field(default_factory=lambda: ["cells"])
     refinement_level: int = 10
     ellipsoid: str = "WGS84"
     mask_threshold: float = 0.25
@@ -158,6 +171,9 @@ class DemoConfig:
     tide_method: str = "healpix"
     tide_model: str = "tpxo9"
     tide_model_source: str | None = None
+    tpxo9_url: str = (
+        "https://data-taos.ifremer.fr/demo/database/Subset_NS_EC_forTMD30_21_2_2025.nc"
+    )
     tide_constants_store: str | None = None
     tide_s3_endpoint: str | None = None
     tide_constituents: list[str] | None = None
@@ -189,8 +205,6 @@ class DemoConfig:
 
     def validate(self):
         _check_choice("variant", self.variant)
-        if self.dims != ["cells"]:
-            raise ValueError('The demos require dims=["cells"]')
         if self.overwrite and self.redo_from is not None:
             raise ValueError("Set only one of overwrite and redo_from")
         if self.ref_url is None:
@@ -201,6 +215,11 @@ class DemoConfig:
             _check_choice("track_modes", mode)
         for quantity in self.additional_track_quantities:
             _check_choice("additional_track_quantities", quantity)
+        if self.chunk_time < 1:
+            raise ValueError(
+                "chunk_time must be at least 1: it is the number of time steps of a "
+                "chunk, in the run store and in the computation"
+            )
         if self.min_track_points < 1:
             raise ValueError("min_track_points must be at least 1")
         if self.sigma_min_km is not None and self.sigma_min_km <= 0:
@@ -223,6 +242,10 @@ class DemoConfig:
             return
         _check_choice("tide_method", self.tide_method)
         _check_choice("tide_model", self.tide_model)
+        if self.tide_model == "tpxo9" and not (
+            self.tide_model_source or self.tpxo9_url
+        ):
+            raise ValueError("Set tpxo9_url or tide_model_source for tide_model tpxo9")
         if self.tide_constants_store and (
             self.tide_model != "fes2022b" or self.tide_model_source
         ):
@@ -269,6 +292,7 @@ class DemoRun:
             if config.sigma_min_km is None
             else config.sigma_min_km
         )
+        self.dims = list(DIMS)
         self.chunks = {"time": config.chunk_time, "cells": -1}
         evidence = "_".join(
             ["temp"]
@@ -303,7 +327,7 @@ class DemoRun:
         from pangeo_fish import runstore, storage
 
         s = self.config
-        storage.DEFAULT_TIME_CHUNK = s.time_chunk
+        storage.DEFAULT_TIME_CHUNK = s.chunk_time
         return runstore.prepare_run(
             self.target_root,
             overwrite=s.overwrite,
@@ -373,7 +397,7 @@ class DemoRun:
             ds=difference,
             refinement_level=s.refinement_level,
             ellipsoid=s.ellipsoid,
-            dims=s.dims,
+            dims=self.dims,
             mask_threshold=s.mask_threshold,
         )
         return regridded, info | {"bbox": s.bbox}
@@ -388,7 +412,7 @@ class DemoRun:
             differences_std=s.differences_std,
             initial_std=s.initial_std_km,
             recapture_std=s.recapture_std_km,
-            dims=s.dims,
+            dims=self.dims,
             chunk_time=s.chunk_time,
         )
         return emission
@@ -402,7 +426,7 @@ class DemoRun:
             tag=tag,
             receiver_buffer=self.receiver_buffer,
             chunk_time=s.chunk_time,
-            dims=s.dims,
+            dims=self.dims,
         )
         return pdf.persist()
 
@@ -472,9 +496,7 @@ class DemoRun:
         s = self.config
         if s.tide_constants_store:
             return None
-        source = s.tide_model_source or (
-            "https://data-taos.ifremer.fr/demo/database/Subset_NS_EC_forTMD30_21_2_2025.nc"
-        )
+        source = s.tide_model_source or s.tpxo9_url
         if s.tide_model == "fes2022b":
             source = str(Path(source).expanduser())
         if source.startswith(("https://", "http://", "s3://")):
@@ -526,7 +548,7 @@ class DemoRun:
         )
 
     def tide(self, tag_test, tide_file, subset_bathy, cell_ids):
-        import numpy as np
+        import pandas as pd
 
         from pangeo_fish.tide import check_tide_method, check_tide_sigma
         from pangeo_fish.tide_healpix import (
@@ -550,6 +572,7 @@ class DemoRun:
                 rmse=tag_test.rmse_tide.to_series(),
                 window_hours=tag_test.attrs["tideFL"],
                 bathy_variance=bathy_cells.bathy_variance,
+                time_step=TIDE_TIME_STEP,
             )
         else:
             likelihood = still_tag_tide_likelihood(
@@ -558,13 +581,15 @@ class DemoRun:
                 sigma=s.tide_sigma_m,
                 valid=(tag_test.tide_found > 0).to_series(),
                 min_samples=s.tide_min_samples,
+                time_step=TIDE_TIME_STEP,
             )
-        # Label T covers (T - 12 h, T + 12 h], matching the daily likelihood.
+        # Label T covers (T - step / 2, T + step / 2], matching the likelihood.
+        half_step = pd.to_timedelta(TIDE_TIME_STEP) / 2
         behaviour = tag_test.behav_found.resample(
-            time="1D", offset="12h", closed="right"
+            time=TIDE_TIME_STEP, offset=half_step, closed="right"
         ).max()
         behaviour = behaviour.assign_coords(
-            time=behaviour.time + np.timedelta64(12, "h")
+            time=behaviour.time + half_step.to_timedelta64()
         )
         write_tide_pdf_healpix(
             likelihood,
@@ -592,7 +617,7 @@ class DemoRun:
     def combine(self, terms):
         from pangeo_fish.helpers import normalize_pdf
 
-        combined, _ = normalize_pdf(ds=terms, chunks=self.chunks, dims=self.config.dims)
+        combined, _ = normalize_pdf(ds=terms, chunks=self.chunks, dims=self.dims)
         self.write_step(combined, "combined")
         return combined
 
@@ -614,7 +639,7 @@ class DemoRun:
             * float(step.pint.magnitude)
             * self.config.adjustment_factor
         )
-        return min(self.grid_sigma_min_km, 0.5 * upper_km)
+        return min(self.grid_sigma_min_km, SIGMA_MIN_UPPER_SHARE * upper_km)
 
     def prepare_two_sigma(self):
         import numpy as np
@@ -660,8 +685,7 @@ class DemoRun:
             truncate=s.truncate,
             maximum_speed=self.maximum_speed,
             tolerance=s.tolerance_km,
-            dims=s.dims,
-            single_behav=True,
+            dims=self.dims,
             multivariate=split and s.sigma_search == "joint",
             final=s.score == "final_position",
             save_parameters=True,

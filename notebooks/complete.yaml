@@ -60,10 +60,8 @@ overwrite: false
 # tag_record, tide_variants, tide, combined, parameters, states, tracks.
 # null keeps every stored result and resumes.
 redo_from: null
-# Time steps per storage chunk (1 = one map per chunk; raise to group maps).
-time_chunk: 1
-# Number of time steps processed together.
-# 1 = one time step per chunk; -1 = all time steps in one chunk.
+# Time steps per chunk, in the run store and in the computation (1 = one map per
+# chunk; raise to group maps; at least 1).
 chunk_time: 1
 
 # ---------------------------------------------------------------- ocean model
@@ -158,8 +156,11 @@ tide_method: healpix
 tide_model: tpxo9
 # Tide source, one of two (fes2022b only for the second):
 # tide_model_source: path or URL of the NetCDF file with the harmonic constants;
-#   null uses the public TPXO9 file for tpxo9; for fes2022b give your local .nc path.
+#   null uses tpxo9_url for tpxo9; for fes2022b give your local .nc path.
 tide_model_source: null
+# Public TPXO9 file (Ifremer demo subset) used when tide_model is tpxo9 and
+# tide_model_source is null.
+tpxo9_url: https://data-taos.ifremer.fr/demo/database/Subset_NS_EC_forTMD30_21_2_2025.nc
 # tide_constants_store: precomputed HEALPix harmonic constants, a local Zarr path
 #   or s3://bucket/path.zarr; needs tide_model fes2022b and no tide_model_source.
 tide_constants_store: null
@@ -250,4 +251,8 @@ additional_track_quantities: [speed, distance]
 # run_demo.py fails when a decoded track has fewer points than this.
 min_track_points: 2
 
-# Not listed: dims (always ["cells"]) and relative_depth_threshold (no longer used).
+# Not listed: relative_depth_threshold (no longer used).
+# Not settings, because the library fixes them: the grid dimension (cells), the daily
+# time step of the tide likelihood and of its behaviour flags (pangeo_fish.demo.DIMS and
+# TIDE_TIME_STEP), and the share 0.5 of the upper limit of the search that the default
+# sigma_min_km never exceeds (SIGMA_MIN_UPPER_SHARE).

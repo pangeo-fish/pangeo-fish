@@ -288,7 +288,7 @@ def test_sigma_search_selects_multivariate(
     run.fit(emission, fit_root="two_sigma", resampling_info={})
     (call,) = optimize_calls
     assert call["multivariate"] is multivariate
-    assert call["single_behav"] is True
+    assert "single_behav" not in call  # the default of optimize_pdf: one per behaviour
 
 
 def test_slow_speed_fraction_scales_the_second_sigma(
@@ -322,7 +322,7 @@ def test_every_yaml_key_is_a_demo_config_field(name):
 def test_complete_yaml_lists_every_setting_and_every_choice():
     text = (ROOT / "notebooks" / "complete.yaml").read_text()
     settings = load_yaml("complete")
-    left_out = {"dims", "relative_depth_threshold"}  # meaningless settings
+    left_out = {"relative_depth_threshold"}  # meaningless settings
     assert {f.name for f in fields(DemoConfig)} - left_out == set(settings)
     for name, values in CHOICES.items():
         assert f"# Allowed values for {name}:" in text
