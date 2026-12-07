@@ -325,8 +325,9 @@ INCOMPLETE_ATTR = "pangeo_fish_incomplete"
 #: rewritten); other values are refused like any stored variable.
 SHARED = ("initial", "final", "mask", *_LEAF_SET_VARIABLES)
 
-#: Coordinates every step of a run shares (checked by :py:func:`_check_same_coords`).
-_GRID_COORDS = ("time", "cell_ids", "zuniq")
+#: Coordinates every step of a run shares (checked by :py:func:`_check_same_coords`;
+#: :py:data:`pangeo_fish.storage.PADDING` goes with ``cell_ids``).
+_GRID_COORDS = ("time", "cell_ids", "zuniq", storage.PADDING)
 
 
 class RunStoreError(ValueError):
@@ -666,9 +667,16 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     # before anything is created: a plain folder may hold entries of the user
     _check_names_free(loc, group, list(ds.variables), stored, storage_options)
     same = []  # stored with the same values: not rewritten
+    # the chunk layout of the cells is the run's: parent cells at the level of
+    # its first step, or (runs of earlier versions) size-based chunks
+    chunk_level = None
     if complete:
         existing = _open_group_dataset(loc, group, storage_options)
         existing = existing.drop_vars([n for n in leftovers if n in existing.variables])
+        stored_level = storage.stored_chunk_level(existing)
+        if stored_level is not None:
+            chunk_level = stored_level
+        existing = storage.drop_padding(existing)
         try:
             _check_same_coords(existing, ds, target_root)
             taken = []
@@ -700,11 +708,15 @@ def write_step(ds, target_root, step, *, storage_options=None, time_chunk=None):
     # metadata and chunks) but are not written again
     keep = [n for n in same if n in _GRID_COORDS or n in ds.dims]
     to_write = ds.drop_vars([n for n in same if n not in keep])
-    created = [n for n in to_write.variables if n not in keep]
     if gridless:
         prepared = _prepare_gridless(to_write)
     else:
-        prepared = storage.prepare_dggs_zarr(to_write, time_chunk=time_chunk)
+        prepared = storage.prepare_dggs_zarr(
+            to_write, time_chunk=time_chunk, chunk_level=chunk_level
+        )
+        if storage.has_padding(prepared) and storage.PADDING in complete:
+            keep.append(storage.PADDING)  # stored with the cells
+    created = [n for n in prepared.variables if n not in keep]
     stored_attrs = _run_attrs(loc, group, storage_options) if exists else {}
     added = _step_attrs(
         prepared.attrs,
@@ -1486,8 +1498,9 @@ def write_source(
             # large stores: write by blocks of ``step`` time steps
             prepared = storage.with_dggs_metadata(data)
             cells = prepared.attrs["dggs"]["spatial_dimension"]
+            prepared, cells_per_chunk = storage.pad_to_parents(prepared)
             storage.write_time_blocks(
-                prepared.chunk({cells: -1}),
+                prepared.chunk({cells: cells_per_chunk or -1}),
                 loc.store,
                 step=step,
                 group=path,
@@ -2057,6 +2070,14 @@ def open_project(project_store, *, storage_options=None, consolidated=False):
         if any(k in node.attrs for k in (PENDING_ATTR, REDO_ATTR, STEP_RECORD_ATTR)):
             # attributes of a killed write or of a step being deleted, the record
             node.attrs = _public_attrs(dict(node.attrs))
+    if any(storage.PADDING in n.variables for n in tree.subtree):
+        # the cells added to fill the parent-cell chunks are not data
+        tree = xr.DataTree.from_dict(
+            {
+                n.path: storage.drop_padding(n.to_dataset(inherit=False))
+                for n in tree.subtree
+            }
+        )
     bad_groups = [
         n.path
         for n in tree.subtree
