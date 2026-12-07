@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import ast
+import hashlib
 import inspect
+import json
 import logging
 import os
 import re
@@ -4322,6 +4325,27 @@ def _sigma_predictor_values(ds, predictor_index, sigmas, sigma_indices):
     return values if len(values) == len(sigmas) else None
 
 
+def _data_fingerprint(ds, **extra):
+    """A hash of the content of ``ds`` (and of ``extra``), to tell whether a stored result was computed from it.
+
+    Every variable counts: name, dims, dtype and values, and the attributes of the
+    grid coordinates (level, ellipsoid, ...). ``extra``: JSON-safe values.
+    """
+    digest = hashlib.blake2b(digest_size=20)
+    for name in sorted(ds.variables, key=str):
+        var = ds[name].variable
+        digest.update(repr((str(name), var.dims, var.shape, str(var.dtype))).encode())
+        values = var.values
+        if values.dtype.kind in "OUS":
+            digest.update(repr(values.tolist()).encode())
+        else:
+            digest.update(np.ascontiguousarray(values).tobytes())
+        if name in ("cell_ids", "zuniq"):
+            digest.update(json.dumps(storage._json_safe(dict(var.attrs))).encode())
+    digest.update(json.dumps(storage._json_safe(extra), sort_keys=True).encode())
+    return digest.hexdigest()
+
+
 def _fit_settings(*, maximum_speed, sigma_bounds, fixed_sigma, **settings):
     """The settings of an :py:func:`optimize_pdf` call that change the fit, JSON-safe.
 
@@ -4359,6 +4383,8 @@ def _stored_parameters_for(target_root, storage_options, settings):
     )
     if not isinstance(stored, dict) or "settings" not in stored:
         return None
+    if "input_data" not in stored["settings"]:
+        return None  # fitted from data that cannot be compared: fit (as without reuse)
     if runstore._same_json(stored["settings"], settings):
         return stored
     changed = sorted(
@@ -4366,13 +4392,59 @@ def _stored_parameters_for(target_root, storage_options, settings):
         for k in set(stored["settings"]) | set(settings)
         if not runstore._same_json(stored["settings"].get(k), settings.get(k))
     )
+    changed = ["input data" if k == "input_data" else k for k in changed]
     raise runstore.RunExistsError(
-        f"{target_root} already has parameters fitted with other settings"
-        f" ({changed}): fitting again would give others. To fit again, delete the"
+        f"{target_root} already has parameters fitted with other settings or"
+        f" input data ({changed}): fitting again would give others. To fit again, delete the"
         " parameters and what depends on them with"
         ' pangeo_fish.runstore.delete_from_step(target_root, "parameters") (in a'
         ' notebook: runstore.prepare_run(target_root, redo_from="parameters") in the'
         " first cells); or write to a new run (another experiment id)."
+    )
+
+
+def _stored_without_settings(target_root, storage_options):
+    """The parameters of the run if they are stored without ``settings`` (an earlier version), else ``None``."""
+    stored = runstore.read_run_attrs(target_root, storage_options=storage_options).get(
+        runstore.PARAMETERS_ATTR
+    )
+    return stored if isinstance(stored, dict) and "settings" not in stored else None
+
+
+_DICT_LITERAL = re.compile(r"\{[^{}]*\}")
+
+
+def _sorted_dict_literals(value):
+    """``value`` with the dict literals inside its strings written with sorted keys.
+
+    ``str`` of the ellipsoid (a dict that xdggs builds with its keys in a varying
+    order) is part of the ``predictor_factory`` entry of the parameters: two fits
+    of the same data would not compare equal otherwise.
+    """
+    if isinstance(value, str):
+
+        def fix(match):
+            try:
+                found = ast.literal_eval(match.group(0))
+            except (ValueError, SyntaxError):
+                return match.group(0)
+            if not isinstance(found, dict):
+                return match.group(0)
+            return str(dict(sorted(found.items(), key=lambda item: str(item[0]))))
+
+        return _DICT_LITERAL.sub(fix, value)
+    if isinstance(value, dict):
+        return {k: _sorted_dict_literals(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sorted_dict_literals(v) for v in value]
+    return value
+
+
+def _same_fit(stored, params):
+    """Whether two parameter dictionaries hold the same fit (key order of embedded dicts aside)."""
+    return runstore._same_json(
+        _sorted_dict_literals(storage._json_safe(stored)),
+        _sorted_dict_literals(storage._json_safe(params)),
     )
 
 
@@ -4559,18 +4631,20 @@ def optimize_pdf(
          Whether to store the results as the ``parameters`` attribute of the run
      reuse : bool, default: True
          With ``save_parameters=True``: if the run already has ``parameters``
-         recorded with the same call settings (``params["settings"]``: the bounds,
-         tolerance, speed, convolution and fit options), the fit is skipped and the
-         stored parameters are returned (running a notebook again with unchanged
-         settings). Stored with other settings, the call raises
+         recorded with the same call settings and the same input data
+         (``params["settings"]``: the bounds, tolerance, speed, convolution and fit
+         options, and ``input_data``, a hash of ``ds`` as fitted: likelihoods,
+         initial and final positions, mask, predictor index, time axis and grid),
+         the fit is skipped and the stored parameters are returned (running a
+         notebook again with unchanged settings and data). Stored with other
+         settings or other data, the call raises
          :py:class:`pangeo_fish.runstore.RunExistsError` before fitting (use
          ``runstore.prepare_run(target_root, redo_from="parameters")`` to fit
          again). Parameters stored without settings (an earlier version) are
-         neither reused nor refused here: the fit runs and
-         :py:func:`pangeo_fish.runstore.write_parameters` accepts the same result
-         and refuses another. The data are not part of the settings: they follow
-         from the earlier steps, and redoing one of them (``combined``) deletes
-         the parameters. ``reuse=False`` always fits.
+         neither reused nor refused here: the fit runs, the same result is accepted
+         (nothing is written) and another one refused with
+         :py:class:`~pangeo_fish.runstore.RunExistsError`.
+         ``reuse=False`` always fits.
      target_root : str, default: "."
          The run (see :py:mod:`pangeo_fish.runstore`)
          Only used if ``save_parameters=True``
@@ -4728,6 +4802,7 @@ def optimize_pdf(
                 sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
 
     settings = _fit_settings(
+        input_data=_data_fingerprint(ds),
         adjustment_factor=adjustment_factor,
         truncate=truncate,
         maximum_speed=maximum_speed,
@@ -4897,6 +4972,14 @@ def optimize_pdf(
         if fixed_sigma:
             # the sigmas that were held fixed (km per time step, by predictor value)
             params["fixed_sigma"] = {str(i): float(v) for i, v in fixed_sigma.items()}
+    if save_parameters:
+        stored = _stored_without_settings(target_root, storage_options)
+        if stored is not None:
+            # parameters fitted by an earlier version (no settings): the same result
+            # is accepted as it is (nothing written), another one refused
+            if not _same_fit(stored, params):
+                _save_parameters(params, target_root, storage_options)  # refuses
+            return params, ds
     params["settings"] = settings
 
     if save_parameters:
@@ -5392,8 +5475,10 @@ def _add_states_density(states, emission, estimator, ellipsoid):
 
 
 def _stored_states(target_root, storage_options, chunks, density):
-    """The ``states`` stored in the run, or ``None`` if it has none (complete).
+    """The ``states`` stored in the run (as opened by the run store), or ``None`` if it has none.
 
+    The dataset has the variables of the stored step, with ``sigma`` (and
+    ``states_density``) when the store has them, whichever layout the run has.
     Raises :py:class:`pangeo_fish.runstore.RunExistsError` if they were computed
     with another ``density`` than asked for.
     """
@@ -5419,9 +5504,24 @@ def _stored_states(target_root, storage_options, chunks, density):
             ' notebook: runstore.prepare_run(target_root, redo_from="states") in the'
             " first cells), or write to a new run (another experiment id)"
         )
-    run = runstore.open_run(target_root, storage_options=storage_options, chunks=chunks)
-    names = [n for n in ("states", "states_density", "sigma") if n in run.data_vars]
-    return _states_sigma_in_km(run[names])
+    return _states_sigma_in_km(stored)
+
+
+def _states_inputs(emission, ellipsoid, target_root, storage_options):
+    """A hash of what the states are computed from: the emission, the ellipsoid asked for and the parameters of the run."""
+    override = None
+    if ellipsoid is not None:
+        try:
+            override = canonical_ellipsoid(ellipsoid)
+            recorded = emission[
+                "zuniq" if "zuniq" in emission.coords else "cell_ids"
+            ].attrs.get("ellipsoid")
+            if recorded is not None and canonical_ellipsoid(recorded) == override:
+                override = None  # the grid's own ellipsoid
+        except (ValueError, TypeError):
+            override = str(ellipsoid)
+    params = runstore.read_parameters(target_root, storage_options=storage_options)
+    return _data_fingerprint(emission, ellipsoid=override, parameters=params)
 
 
 def compute_states(
@@ -5484,11 +5584,19 @@ def compute_states(
     reuse : bool, default: True
         With ``save=True`` and a ``target_root``: if the run already has
         ``states`` (complete), they are returned without computing again (running
-        a notebook again with unchanged settings). This is safe because the run
-        store deletes ``states`` whenever ``parameters`` or ``combined`` are redone
-        (``prepare_run(..., redo_from=...)``). The ``density`` asked for is
-        recorded on the stored ``states`` (attribute ``density_requested``); a
-        call with another one raises :py:class:`pangeo_fish.runstore.RunExistsError`.
+        a notebook again with unchanged settings), as the run store opens them
+        (with ``sigma`` and ``states_density`` when it has them). Without ``ds``
+        and ``ellipsoid`` the emission is the run's own and the states are
+        reused as they are: the run store deletes ``states`` whenever
+        ``parameters`` or ``combined`` are redone
+        (``prepare_run(..., redo_from=...)``). With a ``ds`` or an ``ellipsoid``
+        they are reused only if they were computed from the same emission
+        (hash of its content, recorded as the attribute ``input_data`` of the
+        stored ``states``, with the ellipsoid asked for and the parameters of the
+        run); else, or for states stored without that record, the states are
+        computed and the write refuses them if they differ. The ``density`` asked
+        for is recorded on the stored ``states`` (attribute ``density_requested``);
+        a call with another one raises :py:class:`pangeo_fish.runstore.RunExistsError`.
         ``reuse=False`` always computes (and the write refuses states that differ).
 
     Returns
@@ -5509,12 +5617,20 @@ def compute_states(
     pangeo_fish.hmm.estimator.EagerEstimator.predict_proba
     """
     _check_device(device)  # before loading the emission
+    stored = None
     if reuse and save and target_root is not None:
         stored = _stored_states(target_root, storage_options, chunks, density)
-        if stored is not None:
+        if stored is not None and ds is None and ellipsoid is None:
+            # the emission is the run's own: nothing else can have changed it
+            # (redoing ``combined`` or ``parameters`` deletes the states)
             return stored
     emission = _load_emission(ds, target_root, storage_options, chunks)
     emission = _with_plain_limits(emission)
+    inputs = None
+    if save and target_root is not None:
+        inputs = _states_inputs(emission, ellipsoid, target_root, storage_options)
+        if stored is not None and stored["states"].attrs.get("input_data") == inputs:
+            return stored  # computed from this emission, ellipsoid and parameters
     estimator, emission, params = _build_estimator(
         emission, target_root, storage_options, ellipsoid, device=device
     )
@@ -5556,6 +5672,8 @@ def compute_states(
         states = _add_states_density(states, emission, estimator, ellipsoid)
 
     states["states"].attrs["density_requested"] = requested
+    if inputs is not None:
+        states["states"].attrs["input_data"] = inputs
     states = _with_dggs_attrs(states)
 
     if save:

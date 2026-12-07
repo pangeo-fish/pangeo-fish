@@ -583,6 +583,11 @@ def _same_values(a, b):
     return a.dims == b.dims and a.shape == b.shape and a.variable.equals(b.variable)
 
 
+def _same_dtype(a, b):
+    """Whether two variables have the same dtype (times: any resolution, the writer stores nanoseconds)."""
+    return a.dtype == b.dtype or (a.dtype.kind == b.dtype.kind and a.dtype.kind in "mM")
+
+
 def _attrs_differ(stored, new):
     """Whether two variable attribute dicts differ (JSON values; internal marks left out)."""
     marks = (INCOMPLETE_ATTR, PENDING_ATTR)
@@ -606,10 +611,12 @@ def write_step(
     A run is only added to: a variable the run already has is refused
     (:py:class:`RunExistsError`), nothing is written then, unless it is the
     same (``reuse=True``, the default): if every variable of the step is stored
-    and complete, with the same values and attributes, nothing is written or
+    and complete, with the same values, dtype and attributes, and the attributes
+    of the run that the step owns (``sources`` of ``combined``, ...) have the
+    values the run holds (a reuse never adds one), nothing is written or
     recorded and the stored variables are returned, so that running a notebook
-    again with unchanged settings reuses the stored results. Variables stored
-    with other values or attributes are refused, and named in the message.
+    again with unchanged settings reuses the stored results. Variables or
+    attributes stored with other content are refused, and named in the message.
     ``reuse=False`` refuses every variable the run already has. Write a recomputation
     to a new run, or delete the run first (:py:func:`delete_run`,
     :py:func:`prepare_run` with ``overwrite=True``). Exceptions: ``initial``,
@@ -727,9 +734,34 @@ def write_step(
                 different = [
                     n
                     for n in candidates
-                    if _attrs_differ(existing[n].attrs, new_attrs[n].attrs)
+                    if not _same_dtype(existing[n], new_attrs[n])
+                    or _attrs_differ(existing[n].attrs, new_attrs[n].attrs)
                 ]
                 whole = not different
+                if whole:
+                    # the attributes of the run the step owns: refuses another value
+                    # (as the write would), and a reuse may not add one
+                    stored_attrs = _run_attrs(loc, group, storage_options)
+                    added = _step_attrs(
+                        new_attrs.attrs,
+                        stored_attrs,
+                        step,
+                        target_root,
+                        earlier=STEP_RECORD_ATTR not in stored_attrs,
+                    )
+                    if added:
+                        raise RunExistsError(
+                            _exists_message(
+                                f"the attributes {sorted(added)} (the variables"
+                                f" {candidates} are stored without them)",
+                                target_root,
+                                _owners(
+                                    "attributes",
+                                    added,
+                                    stored_attrs.get(STEP_RECORD_ATTR),
+                                ),
+                            )
+                        )
         finally:
             existing.close()
         if whole:
@@ -1369,6 +1401,8 @@ def open_step(target_root, step, *, storage_options=None, chunks=None):
     (:py:data:`LEGACY_STORES`). Returns ``None`` if the step was not written
     (its variable in :py:data:`PRIMARY` is absent).
     The coordinates and the HEALPix grid attributes come with the variables.
+    The ``states`` step comes with its ``sigma`` (per time step) when the run has
+    one.
     """
     if step not in STEPS:
         raise ValueError(f"unknown step {step!r}; one of {sorted(STEPS)}")
@@ -1392,6 +1426,8 @@ def open_step(target_root, step, *, storage_options=None, chunks=None):
     if _group_exists(loc, group, storage_options):
         run = _open_run_group(loc, group, storage_options, chunks, target_root)
         wanted = {v: k for k, v in STEPS[step].items() if v in run.data_vars}
+        if step == "states" and "sigma" in run.data_vars:
+            wanted["sigma"] = "sigma"  # the sigma of each time step, with its states
         if PRIMARY[step] in run.data_vars:
             step_ds = run[list(wanted)].rename(
                 {v: k for v, k in wanted.items() if v != k}
@@ -1588,7 +1624,8 @@ def write_source(
     same values and attributes (``reuse=True``, the default): nothing is written
     then and the stored child is returned. A child stored with other content is
     refused, with the variables that differ in the message; ``reuse=False``
-    refuses any child. The attributes the writer adds (CF, DGGS) are not compared.
+    refuses any child. The comparison is made on what the writer would store, so
+    the attributes it adds itself (CF, DGGS) do not count as a difference.
     The child is marked incomplete until it is
     written; a failed write deletes it, and one left by a killed process is
     replaced by the next write.
@@ -1664,29 +1701,36 @@ def write_source(
 
 
 def _child_differences(loc, group, ds, storage_options):
-    """The variables of ``ds`` that the stored child ``group`` does not have, or has with other content.
+    """What differs between the stored child ``group`` and what :py:func:`write_source` would write for ``ds``.
 
-    Values are compared as in :py:func:`_same_values`; of the attributes, those
-    of ``ds`` must be stored with the same value (the writer adds others).
+    ``ds`` is taken as the writer stores it (CF and DGGS attributes, cleared
+    encodings), so that only what the writer itself generates is not compared:
+    the variables (data and coordinates), their dtype, dims and values, the
+    attributes of each variable and the attributes of the group are compared in
+    both directions. The list holds the variables that differ and, for the group
+    attributes, ``"<group attributes>"``.
     """
+    if storage.grid_kind(ds) is not None:
+        new = storage.with_dggs_metadata(ds)
+    else:
+        new = storage._clear_encodings(storage.with_cf_attrs(ds))
     stored = storage.open_healpix_zarr(
         loc.store, group=group, storage_options=storage_options
     )
     try:
-        names = sorted(set(ds.variables) | set(stored.data_vars), key=str)
+        names = sorted(set(new.variables) | set(stored.variables), key=str)
         differing = []
         for name in names:
-            if name not in ds.variables or name not in stored.variables:
+            if name not in new.variables or name not in stored.variables:
                 differing.append(str(name))
-            elif not _same_values(stored[name], ds[name]):
+            elif (
+                not _same_values(stored[name], new[name])
+                or not _same_dtype(stored[name], new[name])
+                or _attrs_differ(stored[name].attrs, new[name].attrs)
+            ):
                 differing.append(str(name))
-            else:
-                new = storage._json_safe(dict(ds[name].attrs))
-                old = storage._json_safe(dict(stored[name].attrs))
-                if any(
-                    k not in old or not _same_json(old[k], v) for k, v in new.items()
-                ):
-                    differing.append(str(name))
+        if _attrs_differ(stored.attrs, new.attrs):
+            differing.append("<group attributes>")
         return differing
     finally:
         stored.close()

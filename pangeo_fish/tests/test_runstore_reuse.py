@@ -1,5 +1,6 @@
 """Running a notebook again from the top: the same content is reused, other content refused."""
 
+import ast
 import warnings
 
 import numpy as np
@@ -100,6 +101,41 @@ def test_a_redo_still_writes_the_new_values(run):
     )
 
 
+def test_step_with_other_group_attributes_is_refused(run):
+    # ``sources`` lists the terms of pdf_combined: another list is another step
+    ds = _healpix(["pdf", "initial", "final", "mask"])
+    ds.attrs["sources"] = ["pdf"]
+    runstore.write_step(ds, run, "combined")
+    again = ds.copy()
+    again.attrs["sources"] = ["pdf", "pdf_tide"]
+    with pytest.raises(runstore.RunExistsError, match="sources"):
+        runstore.write_step(again, run, "combined")
+    assert runstore.read_run_attrs(run)["sources"] == ["pdf_temperature"]
+    # the same list is the same step
+    runstore.write_step(ds, run, "combined")
+
+
+def test_step_that_would_add_attributes_is_refused(run):
+    ds = _healpix(["pdf", "initial", "final", "mask"])
+    runstore.write_step(ds, run, "combined")
+    again = ds.copy()
+    again.attrs["sources"] = ["pdf"]  # not recorded by the stored step
+    with pytest.raises(runstore.RunExistsError, match="sources"):
+        runstore.write_step(again, run, "combined")
+    assert "sources" not in runstore.read_run_attrs(run)
+
+
+def test_step_with_another_dtype_is_refused(run):
+    ds = _healpix(["diff", "XE"])
+    ds = ds.assign(diff=ds["diff"].astype("float32"))
+    runstore.write_step(ds, run, "diff")
+    runstore.write_step(ds, run, "diff")  # the same dtype: reused
+    other = ds.assign(diff=ds["diff"].astype("float64"))
+    with pytest.raises(runstore.RunExistsError, match="stored with other values"):
+        runstore.write_step(other, run, "diff")
+    assert runstore.open_run(run)["diff"].dtype == np.float32
+
+
 # --- write_source, write_resampling_info -------------------------------------------
 
 
@@ -133,6 +169,41 @@ def test_source_stored_with_other_content_is_refused(run):
         runstore.write_source(other, run, "model_grid")
     with pytest.raises(runstore.RunExistsError, match="redo_from"):
         runstore.write_source(_model(), run, "model_grid", reuse=False)
+
+
+def test_source_stored_with_other_group_attributes_is_refused(run):
+    ds = _model()
+    ds.attrs["source_model"] = "A"
+    ds["diff"].attrs["comment"] = "kept"
+    runstore.write_source(ds, run, "model_grid")
+    other = ds.copy(deep=True)
+    other.attrs["source_model"] = "B"
+    other["diff"].attrs.pop("comment")
+    with pytest.raises(runstore.RunExistsError, match="stored with other"):
+        runstore.write_source(other, run, "model_grid")
+    # each change alone is refused too
+    one = ds.copy(deep=True)
+    one.attrs["source_model"] = "B"
+    with pytest.raises(runstore.RunExistsError, match="stored with other"):
+        runstore.write_source(one, run, "model_grid")
+    two = ds.copy(deep=True)
+    two["diff"].attrs.pop("comment")
+    with pytest.raises(runstore.RunExistsError, match="stored with other"):
+        runstore.write_source(two, run, "model_grid")
+    assert runstore.open_run(run) is not None
+    # the same content (with its attributes) is reused
+    runstore.write_source(ds, run, "model_grid")
+
+
+def test_source_with_another_dtype_or_coordinate_is_refused(run):
+    runstore.write_source(_model(), run, "model_grid")
+    other = _model()
+    other["diff"] = other["diff"].astype("float32")
+    with pytest.raises(runstore.RunExistsError, match="stored with other"):
+        runstore.write_source(other, run, "model_grid")
+    other = _model().assign_coords(extra=("lat", [1, 2]))
+    with pytest.raises(runstore.RunExistsError, match="stored with other"):
+        runstore.write_source(other, run, "model_grid")
 
 
 def test_resampling_info(run):
@@ -218,6 +289,88 @@ def test_optimize_pdf_without_stored_settings_fits_as_before(
     assert called
 
 
+def test_optimize_pdf_with_another_emission_is_not_reused(
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    kw = dict(save_parameters=True, target_root=run)
+    _optimize(emission, "FFTConv", "cpu", **kw)
+    stored = runstore.read_parameters(run)
+
+    # two interior likelihood peaks moved to another cell: same run, same options
+    other = emission.copy(deep=True)
+    pdf = other["pdf"].values.copy()
+    pdf[1:3] = np.roll(pdf[1:3], 5, axis=1)
+    other["pdf"] = other["pdf"].copy(data=pdf)
+    _no_fit(monkeypatch)
+    with pytest.raises(runstore.RunExistsError, match="input data") as info:
+        _optimize(other, "FFTConv", "cpu", **kw)
+    assert 'redo_from="parameters"' in str(info.value)
+    assert runstore.read_parameters(run) == stored
+
+    # the same data on another time axis (another sampling interval)
+    slower = emission.assign_coords(
+        time=pd.date_range("2022-06-13", periods=emission.sizes["time"], freq="12h")
+    )
+    with pytest.raises(runstore.RunExistsError, match="input data"):
+        _optimize(slower, "FFTConv", "cpu", **kw)
+
+
+def test_optimize_pdf_final_with_another_time_step_is_refused(
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    kw = dict(save_parameters=True, target_root=run, final=True)
+    first, _ = _optimize(emission, "FFTConv", "cpu", **kw)
+    assert first["time_step_seconds"] == 86400
+    slower = emission.assign_coords(
+        time=pd.date_range("2022-06-13", periods=emission.sizes["time"], freq="12h")
+    )
+    with pytest.raises(runstore.RunExistsError):
+        _optimize(slower, "FFTConv", "cpu", **kw)
+    assert runstore.read_parameters(run)["time_step_seconds"] == 86400
+
+
+def test_optimize_pdf_repeats_a_fit_stored_without_settings(
+    emission, tmp_path  # noqa: F811
+):
+    # a deterministic fit of an earlier version: the parameters have no settings
+    fresh = runstore.run_path(tmp_path / "p.zarr", "T", "fresh")
+    first, _ = _optimize(
+        emission, "FFTConv", "cpu", save_parameters=True, target_root=fresh
+    )
+    legacy = {
+        k: v for k, v in runstore.read_parameters(fresh).items() if k != "settings"
+    }
+    # xdggs writes the keys of the ellipsoid in a varying order: stored in the reverse one
+    def reverse(match):
+        found = ast.literal_eval(match.group(0))
+        return str(dict(sorted(found.items(), reverse=True)))
+
+    legacy["predictor_factory"]["kwargs"] = {
+        k: helpers._DICT_LITERAL.sub(reverse, v)
+        for k, v in legacy["predictor_factory"]["kwargs"].items()
+    }
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "legacy")
+    runstore.write_step(emission, run, "combined")
+    runstore.write_parameters(run, legacy)
+    before = _snapshot(run)
+
+    again, _ = _optimize(
+        emission, "FFTConv", "cpu", save_parameters=True, target_root=run
+    )
+    assert _snapshot(run) == before  # nothing written
+    assert runstore.read_parameters(run) == legacy
+    assert again["sigma"] == first["sigma"]
+    # another result is still refused
+    other = {**legacy, "sigma": [s * 2 for s in legacy["sigma"]]}
+    run2 = runstore.run_path(tmp_path / "p.zarr", "T", "legacy2")
+    runstore.write_step(emission, run2, "combined")
+    runstore.write_parameters(run2, other)
+    with pytest.raises(runstore.RunExistsError):
+        _optimize(emission, "FFTConv", "cpu", save_parameters=True, target_root=run2)
+
+
 def test_optimize_pdf_reuse_false_fits(emission, tmp_path, monkeypatch):  # noqa: F811
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     kw = dict(save_parameters=True, target_root=run)
@@ -268,6 +421,73 @@ def test_compute_states_reuses_the_stored_states(
     # reuse=False computes (and the write then refuses nothing: same values)
     with pytest.raises(AssertionError, match="computed again"):
         helpers.compute_states(ds=emission, target_root=run, chunks=chunks, reuse=False)
+
+
+@pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
+def test_compute_states_with_another_emission_is_not_reused(
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
+    run = _write_run(emission, tmp_path, "FFTConv")
+    chunks = {"time": -1}
+    first = helpers.compute_states(ds=emission, target_root=run, chunks=chunks)
+    stored = runstore.open_run(run)["states"].values.copy()
+
+    # the same emission passed again: the stored states, nothing computed
+    real = helpers._build_estimator
+
+    def fail(*args, **kwargs):
+        raise AssertionError("the states were computed again")
+
+    monkeypatch.setattr(helpers, "_build_estimator", fail)
+    again = helpers.compute_states(ds=emission, target_root=run, chunks=chunks)
+    np.testing.assert_allclose(again["states"].values, first["states"].values)
+    # the ellipsoid of the grid, asked for, is the same computation
+    helpers.compute_states(
+        ds=emission, target_root=run, chunks=chunks, ellipsoid="WGS84"
+    )
+
+    # one time step of the likelihood rolled: other states, never the stored ones
+    other = emission.copy(deep=True)
+    pdf = other["pdf"].values.copy()
+    pdf[2] = np.roll(pdf[2], 7)
+    other["pdf"] = other["pdf"].copy(data=pdf)
+    with pytest.raises(AssertionError, match="computed again"):
+        helpers.compute_states(ds=other, target_root=run, chunks=chunks)
+    # with the estimator working, the write refuses the other states
+    monkeypatch.setattr(helpers, "_build_estimator", real)
+    with pytest.raises(runstore.RunExistsError, match="stored with other values"):
+        helpers.compute_states(ds=other, target_root=run, chunks=chunks)
+    np.testing.assert_array_equal(runstore.open_run(run)["states"].values, stored)
+
+
+def _legacy_states(path):
+    ds = _healpix(["states"], n_time=3)
+    ds["sigma"] = ("time", np.array([1.0, 2.0, 3.0]), {"units": "km"})
+    ds.to_zarr(path / "states.zarr", zarr_format=2, mode="w")
+    return ds
+
+
+@pytest.mark.parametrize("parent", ["none", "run group without states"])
+def test_compute_states_reuses_the_states_of_a_legacy_layout(tmp_path, parent):
+    run = tmp_path / "legacy_run"
+    run.mkdir()
+    legacy = _legacy_states(run)
+    if parent == "run group without states":
+        runstore.write_step(_healpix(["diff", "XE"]), str(run), "diff")
+    states = helpers.compute_states(target_root=str(run), chunks={"time": -1})
+    assert set(states.data_vars) == {"states", "sigma"}
+    np.testing.assert_allclose(states["states"].values, legacy["states"].values)
+    np.testing.assert_allclose(states["sigma"].values, [1.0, 2.0, 3.0])
+
+
+def test_compute_states_returns_the_sigma_stored_with_the_states(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    ds = _healpix(["states"], n_time=3)
+    ds["sigma"] = ("time", np.array([1.0, 2.0, 3.0]), {"units": "km"})
+    runstore.write_step(ds, run, "states")
+    states = helpers.compute_states(target_root=run, chunks={"time": -1})
+    assert set(states.data_vars) == {"states", "sigma"}
+    np.testing.assert_allclose(states["sigma"].values, [1.0, 2.0, 3.0])
 
 
 # --- write_tide_terms -------------------------------------------------------------------
