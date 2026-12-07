@@ -17,7 +17,7 @@ on:
       - "notebooks/pangeo-fish-base-demo.ipynb"
       - "notebooks/pangeo-fish-complete-demo.ipynb"
   pull_request:
-    branches: [main, DEV]
+    branches: [main, DEV, PRE_RELEASE]
     paths:
       - "pangeo_fish/**"
       - ".github/workflows/demo-notebooks.yaml"
@@ -39,7 +39,7 @@ on:
         options: [A19124-both, A18828-base]
         default: A19124-both
       tag_source:
-        description: eosc-minio reads the tags from the public EOSC mirror (complete still needs data-taos for bathymetry and tides)
+        description: eosc-minio reads demo tags from the public EOSC mirror
         type: choice
         options: [eosc-minio, data-taos]
         default: eosc-minio
@@ -59,14 +59,15 @@ concurrency:
 
 jobs:
   demo:
-    # In the upstream repository, branches other than main and DEV are checked
-    # through their pull request, so their push runs would be duplicates.
+    # Run after merges to main, DEV and PRE_RELEASE. Other upstream
+    # branches are covered by pull requests or manual runs.
     # Forks keep the push runs: their pull requests get no secrets upstream.
     if: >-
       github.event_name != 'push'
       || github.repository != 'pangeo-fish/pangeo-fish'
       || github.ref == 'refs/heads/main'
       || github.ref == 'refs/heads/DEV'
+      || github.ref == 'refs/heads/PRE_RELEASE'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.dataset_case == 'A18828-base' && 55 || 180 }}
     strategy:
@@ -97,6 +98,8 @@ jobs:
           DEMO_TAG_NAME: ${{ inputs.dataset_case == 'A18828-base' && 'A18828' || 'A19124' }}
           # Empty on push and pull_request: ci/demo_configuration.py then decides (DEFAULT_TAG_SOURCE).
           DEMO_TAG_SOURCE: ${{ inputs.tag_source || '' }}
+          DEMO_BATHY_URL: ${{ vars.DEMO_BATHY_URL }}
+          DEMO_TIDE_MODEL_SOURCE: ${{ vars.DEMO_TIDE_MODEL_SOURCE }}
           COPERNICUS_CREDENTIALS_FILE_CONTENT: ${{ secrets.DEMO_COPERNICUS_CREDENTIALS }}
         run: |
           python - <<'PY'
@@ -120,6 +123,7 @@ jobs:
           docker image inspect "$image" > demo-results/image.json
           docker run --rm --user root --entrypoint bash \
             -e HOME=/tmp -e COPERNICUS_CREDENTIALS_FILE_CONTENT -e MPLBACKEND=Agg -e DEMO_TAG_NAME -e DEMO_TAG_SOURCE \
+            -e DEMO_BATHY_URL -e DEMO_TIDE_MODEL_SOURCE \
             -e NUMBA_NUM_THREADS=2 -e OMP_NUM_THREADS=2 -e CUDA_VISIBLE_DEVICES= \
             -v "$PWD:/work" -w /work "$image" -c \
             'bash ci/run_demo_notebook.sh "$1"' \

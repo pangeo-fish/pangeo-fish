@@ -36,6 +36,14 @@ def main():
             '"./overridden-results/pangeo-fish-demo.zarr/A18828/level10__temp_acoustic"\n'
             'assert receiver_buffer.to("m").magnitude == 1500\n'
             'assert maximum_speed.to("km/day").magnitude == 33\n'
+            "import math\n"
+            "import pandas as pd\n"
+            "import pint_xarray\n"
+            "import xarray as xr\n"
+            'hourly = xr.Dataset(coords={"time": pd.date_range("2020-01-01", periods=4, freq="h")})\n'
+            'daily = xr.Dataset(coords={"time": pd.date_range("2020-01-01", periods=4, freq="D")})\n'
+            "assert math.isclose(fft_sigma_min_km(hourly, 33), 33 / 48)\n"
+            "assert fft_sigma_min_km(daily, 33) == grid_sigma_min_km\n"
             'print("papermill-test-password")'
         )
     )

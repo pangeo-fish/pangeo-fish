@@ -64,6 +64,26 @@ receiver distances as `receiver_buffer_m`. To override structured values such as
 Changing the study area or resolution changes the scientific experiment; keep
 the common defaults when comparing tags.
 
+For Complete, set `bathy_url` to a consolidated GEBCO 2024 Zarr and
+`tide_model_source` to a local copy or reachable URL of the demo TPXO9 TMD3
+NetCDF. For example:
+
+```yaml
+bathy_url: /data/GEBCO_2024_CF.zarr
+tide_model_source: /data/Subset_NS_EC_forTMD30_21_2_2025.nc
+```
+
+Use the notebook's `bathy_storage_options` for a Zarr mirror that needs options
+such as `anon: true` or a custom S3 endpoint. In GitHub Actions, set the
+`DEMO_BATHY_URL` and `DEMO_TIDE_MODEL_SOURCE` repository variables for reachable
+copies of the same inputs. Omit the variables to use the notebook defaults.
+
+For unattended jobs, run `copernicusmarine login` ahead of time. A job that
+sets `COPERNICUSMARINE_CREDENTIALS_DIRECTORY` must place the saved file at
+`$COPERNICUSMARINE_CREDENTIALS_DIRECTORY/.copernicusmarine/.copernicusmarine-credentials`.
+The demos validate the configured login without prompting when they use
+Copernicus Marine.
+
 The public long-duration A18828 case is restricted to base-demo in CI:
 
 ```bash
@@ -82,9 +102,9 @@ using `pip install -e '.[notebooks]'` before executing through Papermill.
 Configure Copernicus Marine authentication in your environment before running;
 never pass credentials as notebook parameters or commit them in parameter files.
 The demo workflow uses the `DEMO_COPERNICUS_CREDENTIALS` Actions secret. It runs
-the A19124 demos (about 5 minutes) on pushes and on pull requests to `main` and
-`DEV` that touch `pangeo_fish/` or the demo files. In this repository, pushes to
-branches other than `main` and `DEV` are checked through their pull request only.
+the A19124 demos (about 5 minutes) on pushes and pull requests that touch
+`pangeo_fish/` or the demo files and target `main`, `DEV`, or `PRE_RELEASE`.
+On a fork, the workflow also runs on branch pushes.
 A new push cancels the older run of the same pull request or branch, except on
 `main` and `DEV`, where the running check finishes (GitHub keeps only the newest
 waiting run, so quick successive merges can skip an intermediate commit).
