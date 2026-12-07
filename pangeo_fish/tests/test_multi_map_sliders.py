@@ -1,11 +1,12 @@
 import numpy as np
 import pytest
+import traitlets
 import xarray as xr
 import xdggs  # noqa: F401  (registers the ``dggs`` accessor)
 from packaging.version import Version
 
 from pangeo_fish.dggs import for_explore
-from pangeo_fish.helpers import multi_map_with_synced_sliders
+from pangeo_fish.helpers import _link_dimension_sliders, multi_map_with_synced_sliders
 
 pytest.importorskip("lonboard")
 pytest.importorskip("healpix_geo")
@@ -70,6 +71,27 @@ def test_map_without_time_is_left_alone():
 
     sliders_of(untimed).dimension_values = {"depth": 2}
     assert sliders_of(timed).dimension_values == {"time": 5}
+
+
+class FakeSliders(traitlets.HasTraits):
+    """A dimension-sliders stand-in; ``dimension_values`` may start empty."""
+
+    dimension_values = traitlets.Dict()
+
+    def __init__(self, dimensions, values=None):
+        super().__init__()
+        self.dimensions = dimensions
+        self.dimension_values = values or {}
+
+
+def test_a_peer_that_is_not_initialised_gets_all_its_dimensions():
+    source = FakeSliders({"time": 9}, {"time": 0})
+    peer = FakeSliders({"time": 4, "depth": 2})  # dimension_values == {}
+    _link_dimension_sliders([source, peer])
+
+    source.dimension_values = {"time": 7}
+
+    assert peer.dimension_values == {"time": 4, "depth": 0}
 
 
 def test_requires_at_least_one_map():

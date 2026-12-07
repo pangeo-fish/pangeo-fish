@@ -281,7 +281,7 @@ Sigma is searched in km per time step, from `sigma_min` (default 0.6371 km) to `
 No Earth radius is involved: the upper bound is the distance covered in one time step, exactly speed times time step.
 Earlier versions divided it by the semi-major axis of the ellipsoid and converted the result with the authalic radius, so on WGS84 the upper bound is now 0.11 % larger.
 `sigma_min` and `tolerance` are lengths in km, as numbers or as `pint` lengths.
-If `sigma_min` is not below the upper bound (single sigma, or several sigmas without `sigma_bounds`), `optimize_pdf` raises a `ValueError` that names `sigma_min`, `maximum_speed` and the time step; with `sigma_bounds`, the same holds for each behaviour.
+If `sigma_min` is above the upper bound (single sigma, or several sigmas without `sigma_bounds`), `optimize_pdf` raises a `ValueError` that names `sigma_min`, `maximum_speed` and the time step; with `sigma_bounds`, the same holds for each behaviour.
 The default `sigma_min` is the `1e-4` rad lower bound of the versions that searched sigma in radians (1e-4 x 6371 km), so that the lower bound, and the fits that end on it, do not change; the former `tolerance` of `1e-6` rad is about 0.006371 km.
 The `earth_radius` argument is ignored (a `FutureWarning` says so).
 In multi-sigma mode with `sigma_bounds`, each behaviour has its own upper bound, and the lower bound stays `sigma_min`.
