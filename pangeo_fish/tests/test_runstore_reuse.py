@@ -206,6 +206,17 @@ def test_source_with_another_dtype_or_coordinate_is_refused(run):
         runstore.write_source(other, run, "model_grid")
 
 
+@pytest.mark.filterwarnings("ignore::xarray.coding.common.SerializationWarning")
+def test_source_with_a_string_variable_is_reused(run):
+    ds = _model()
+    ds["station"] = ("lat", np.array(["a", "bb"], dtype=object))
+    runstore.write_source(ds, run, "model_grid")
+    before = _snapshot(run)
+    again = runstore.write_source(ds, run, "model_grid")
+    assert _snapshot(run) == before
+    assert list(again["station"].values) == ["a", "bb"]
+
+
 def test_resampling_info(run):
     runstore.write_resampling_info(run, {"refinement_level": 2})
     runstore.write_resampling_info(run, {"refinement_level": 2})
@@ -314,6 +325,26 @@ def test_optimize_pdf_with_another_emission_is_not_reused(
     )
     with pytest.raises(runstore.RunExistsError, match="input data"):
         _optimize(slower, "FFTConv", "cpu", **kw)
+
+
+def _in_microseconds(ds):
+    """The same emission with datetime64[us] times (pandas 3), as in memory."""
+    return ds.assign_coords(time=ds["time"].values.astype("datetime64[us]"))
+
+
+def test_optimize_pdf_reuses_the_fit_for_the_stored_emission(
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    kw = dict(save_parameters=True, target_root=run)
+    in_memory = _in_microseconds(emission)
+    first, _ = _optimize(in_memory, "FFTConv", "cpu", **kw)
+    runstore.write_step(in_memory, run, "combined")
+    stored = runstore.open_step(run, "combined")  # times in ns, more grid attributes
+    _no_fit(monkeypatch)
+    second, _ = _optimize(stored, "FFTConv", "cpu", **kw)
+    assert second == runstore.read_parameters(run)
+    assert second["sigma"] == first["sigma"]
 
 
 def test_optimize_pdf_final_with_another_time_step_is_refused(
@@ -458,6 +489,54 @@ def test_compute_states_with_another_emission_is_not_reused(
     with pytest.raises(runstore.RunExistsError, match="stored with other values"):
         helpers.compute_states(ds=other, target_root=run, chunks=chunks)
     np.testing.assert_array_equal(runstore.open_run(run)["states"].values, stored)
+
+
+@pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
+@pytest.mark.parametrize("ellipsoid", [None, "WGS84"])
+def test_compute_states_reuses_the_states_whichever_emission_representation(
+    emission, tmp_path, monkeypatch, ellipsoid  # noqa: F811
+):
+    run = _write_run(emission, tmp_path, "FFTConv")
+    chunks = {"time": -1}
+    helpers.compute_states(target_root=run, chunks=chunks)  # the stored emission
+    before = _snapshot(run)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("the states were computed again")
+
+    monkeypatch.setattr(helpers, "_build_estimator", fail)
+    helpers.compute_states(
+        ds=_in_microseconds(emission),
+        target_root=run,
+        chunks=chunks,
+        ellipsoid=ellipsoid,
+    )
+    assert _snapshot(run) == before
+
+
+@pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
+def test_compute_states_with_states_stored_without_a_record_of_their_inputs(
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
+    run = _write_run(emission, tmp_path, "FFTConv")
+    chunks = {"time": -1}
+    # states of an earlier version: no input_data attribute
+    monkeypatch.setattr(helpers, "_states_inputs", lambda *args, **kwargs: None)
+    helpers.compute_states(ds=emission, target_root=run, chunks=chunks)
+    monkeypatch.undo()
+    assert "input_data" not in runstore.open_run(run)["states"].attrs
+    before = _snapshot(run)
+    # the same emission: the stored states, whatever they lack
+    again = helpers.compute_states(ds=emission, target_root=run, chunks=chunks)
+    assert _snapshot(run) == before
+    assert "input_data" not in again["states"].attrs
+    # another emission is still refused
+    other = emission.copy(deep=True)
+    pdf = other["pdf"].values.copy()
+    pdf[2] = np.roll(pdf[2], 7)
+    other["pdf"] = other["pdf"].copy(data=pdf)
+    with pytest.raises(runstore.RunExistsError):
+        helpers.compute_states(ds=other, target_root=run, chunks=chunks)
 
 
 def _legacy_states(path):

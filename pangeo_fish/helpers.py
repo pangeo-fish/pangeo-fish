@@ -4325,23 +4325,45 @@ def _sigma_predictor_values(ds, predictor_index, sigmas, sigma_indices):
     return values if len(values) == len(sigmas) else None
 
 
+def _grid_identity(var):
+    """The attributes of a grid coordinate that identify the grid: level, indexing scheme and canonical ellipsoid."""
+    attrs = dict(var.attrs)
+    out = {k: attrs.get(k) for k in ("level", "indexing_scheme")}
+    ellipsoid = attrs.get("ellipsoid")
+    if ellipsoid is not None:
+        try:
+            ellipsoid = canonical_ellipsoid(ellipsoid)
+        except (ValueError, TypeError):
+            ellipsoid = str(ellipsoid)
+    out["ellipsoid"] = ellipsoid
+    return out
+
+
 def _data_fingerprint(ds, **extra):
     """A hash of the content of ``ds`` (and of ``extra``), to tell whether a stored result was computed from it.
 
-    Every variable counts: name, dims, dtype and values, and the attributes of the
-    grid coordinates (level, ellipsoid, ...). ``extra``: JSON-safe values.
+    Every variable counts: name, dims, dtype and values (floats must be bitwise
+    equal), so an extra variable changes it. It is made on a canonical form, so that
+    the same content hashes the same whether it is in memory or read back from the
+    run: times are nanoseconds, and a grid coordinate (``cell_ids``, ``zuniq``)
+    counts by its level, indexing scheme and canonical ellipsoid only.
+    ``extra``: JSON-safe values.
     """
     digest = hashlib.blake2b(digest_size=20)
     for name in sorted(ds.variables, key=str):
         var = ds[name].variable
-        digest.update(repr((str(name), var.dims, var.shape, str(var.dtype))).encode())
         values = var.values
-        if values.dtype.kind in "OUS":
+        if values.dtype.kind in "mM":
+            values = values.astype(f"{values.dtype.kind}8[ns]")
+        digest.update(
+            repr((str(name), var.dims, var.shape, str(values.dtype))).encode()
+        )
+        if values.dtype.kind in "OUST":
             digest.update(repr(values.tolist()).encode())
         else:
             digest.update(np.ascontiguousarray(values).tobytes())
         if name in ("cell_ids", "zuniq"):
-            digest.update(json.dumps(storage._json_safe(dict(var.attrs))).encode())
+            digest.update(json.dumps(_grid_identity(var), sort_keys=True).encode())
     digest.update(json.dumps(storage._json_safe(extra), sort_keys=True).encode())
     return digest.hexdigest()
 
@@ -4633,8 +4655,9 @@ def optimize_pdf(
          With ``save_parameters=True``: if the run already has ``parameters``
          recorded with the same call settings and the same input data
          (``params["settings"]``: the bounds, tolerance, speed, convolution and fit
-         options, and ``input_data``, a hash of ``ds`` as fitted: likelihoods,
-         initial and final positions, mask, predictor index, time axis and grid),
+         options, and ``input_data``, a hash of every variable of ``ds`` as fitted:
+         likelihoods, initial and final positions, mask, predictor index, time axis
+         and grid; floats must be bitwise equal, and an extra variable counts),
          the fit is skipped and the stored parameters are returned (running a
          notebook again with unchanged settings and data). Stored with other
          settings or other data, the call raises
@@ -5593,8 +5616,9 @@ def compute_states(
         they are reused only if they were computed from the same emission
         (hash of its content, recorded as the attribute ``input_data`` of the
         stored ``states``, with the ellipsoid asked for and the parameters of the
-        run); else, or for states stored without that record, the states are
-        computed and the write refuses them if they differ. The ``density`` asked
+        run; every variable of ``ds`` counts); else the states are computed and the
+        write refuses them if they differ. States stored without that record (an
+        earlier version) are returned if the states computed hold the same values. The ``density`` asked
         for is recorded on the stored ``states`` (attribute ``density_requested``);
         a call with another one raises :py:class:`pangeo_fish.runstore.RunExistsError`.
         ``reuse=False`` always computes (and the write refuses states that differ).
@@ -5676,10 +5700,31 @@ def compute_states(
         states["states"].attrs["input_data"] = inputs
     states = _with_dggs_attrs(states)
 
+    if (
+        stored is not None
+        and "input_data" not in stored["states"].attrs
+        and _same_states(stored, states)
+    ):
+        return stored  # stored by an earlier version (no record of its inputs): same values
+
     if save:
         _save_step(states, target_root, "states", storage_options)
 
     return states
+
+
+def _same_states(stored, states, rtol=1e-6):
+    """Whether the stored states hold the values just computed (the density too, if both have it)."""
+    for name in ("states", "states_density"):
+        if (name in stored.data_vars) != (name in states.data_vars):
+            return False
+        if name in stored.data_vars:
+            a, b = stored[name], states[name]
+            if a.dims != b.dims or a.shape != b.shape:
+                return False
+            if not np.allclose(a.values, b.values, rtol=rtol, atol=0, equal_nan=True):
+                return False
+    return True
 
 
 def decode_trajectories(

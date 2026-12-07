@@ -584,8 +584,11 @@ def _same_values(a, b):
 
 
 def _same_dtype(a, b):
-    """Whether two variables have the same dtype (times: any resolution, the writer stores nanoseconds)."""
-    return a.dtype == b.dtype or (a.dtype.kind == b.dtype.kind and a.dtype.kind in "mM")
+    """Whether two variables have the same dtype (times: any resolution, the writer stores nanoseconds; strings: any kind)."""
+    kind_a, kind_b = a.dtype.kind, b.dtype.kind
+    if kind_a in "OUST" and kind_b in "OUST":
+        return True  # strings: object, fixed width or StringDType, whichever the reader gives
+    return a.dtype == b.dtype or (kind_a == kind_b and kind_a in "mM")
 
 
 def _attrs_differ(stored, new):
