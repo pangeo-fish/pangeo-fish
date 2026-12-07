@@ -187,9 +187,7 @@ def test_temperature_per_leaf_std(grid, leaves):
         coords={"time": da["time"]},
     )
     term_t = lt.temperature_term(da, grid, differences_std=std_t)
-    expected_t = scipy.stats.norm.pdf(
-        da.values[:, water], 0, std_t.values[:, water]
-    )
+    expected_t = scipy.stats.norm.pdf(da.values[:, water], 0, std_t.values[:, water])
     np.testing.assert_allclose(term_t.values[:, water], expected_t)
 
 
