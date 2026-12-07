@@ -380,13 +380,15 @@ def test_grid_and_method_must_match(workflow):
         )
 
 
-def test_tracks_other_than_viterbi_healpix_are_refused(workflow):
-    with pytest.raises(ValueError, match="only track mode"):
+def test_viterbi_is_refused_on_a_mixed_grid(workflow):
+    """The sigma-free "viterbi" does not exist on a mixed-level grid; "mean", "mode"
+    and "viterbi_posterior" do (``test_decode_tracks``)."""
+    with pytest.raises(ValueError, match="not available on a mixed-level grid"):
         helpers.decode_trajectories(
             ds=workflow["emission"],
             target_root=workflow["root"],
             chunks=CHUNKS,
-            track_modes=["mean", "mode"],
+            track_modes=["viterbi"],
             save=False,
         )
 
