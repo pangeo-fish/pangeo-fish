@@ -872,7 +872,12 @@ def test_a_refusal_names_the_step_and_the_call(tmp_path):
     )  # a variable the table does not list
     refused(lambda: runstore.write_parameters(run, {"sigma": [9]}), "parameters")
     refused(lambda: _write(run, "tide_source"), "tide_source")
-    refused(lambda: _write(run, "tracks"), "tracks")
+    refused(
+        lambda: runstore.write_tracks(
+            _track(pd.date_range("2024-01-01", periods=3)), run, reuse=False
+        ),
+        "tracks",
+    )
 
 
 def test_a_refusal_of_a_name_no_step_owns_gives_no_step(tmp_path):

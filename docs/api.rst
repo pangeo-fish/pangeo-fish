@@ -352,6 +352,10 @@ Trajectory Generation
    mean_track
    modal_track
    viterbi
+   mean_track_mixed
+   modal_track_mixed
+   mixed_states_density
+   viterbi_posterior_mixed
 
 
 HMM Filtering

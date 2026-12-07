@@ -28,6 +28,7 @@ __all__ = [
     "read_leaf_set",
     "check_same_leaves",
     "leaf_area_km2",
+    "water_area_km2",
     "STUCK_LEAVING_MASS",
     "leaving_mass",
     "stuck_leaves",
@@ -393,6 +394,18 @@ def leaf_area_km2(leaves: LeafSet) -> np.ndarray:
     )
 
 
+def water_area_km2(leaves: LeafSet) -> np.ndarray:
+    """Water area of each leaf in km2: the leaf area times its ``wet_fraction``.
+
+    This is the area the movement kernel gives a target leaf (``wet_fraction`` goes
+    to the library unchanged); without ``wet_fraction`` it is the leaf area.
+    """
+    area = leaf_area_km2(leaves)
+    if leaves.wet_fraction is not None:
+        area = area * np.asarray(leaves.wet_fraction, dtype="float64")
+    return area
+
+
 #: A water leaf is "stuck" when the mass that leaves it in one time step is below
 #: this share of its mass (1 %): after ten steps the fish has still left it with
 #: less than a tenth of its mass at best.
@@ -472,16 +485,13 @@ def stuck_leaves(
         )
     water = ~leaves.blocked
     stuck = water & (left < threshold)
-    area = leaf_area_km2(leaves)
+    area = water_area_km2(leaves)
     levels = np.asarray(leaves.levels)
 
     def by_level(selection):
         values, counts = np.unique(levels[selection], return_counts=True)
         return {str(int(v)): int(c) for v, c in zip(values, counts)}
 
-    # the water area of a leaf is its area times the share that is water
-    if leaves.wet_fraction is not None:
-        area = area * np.asarray(leaves.wet_fraction, dtype=float)
     water_area = float(area[water].sum())
     stuck_area = float(area[stuck].sum())
     return {

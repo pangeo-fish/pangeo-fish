@@ -19,6 +19,7 @@ Welcome to pangeo-fish's documentation!
     gauges
     depth-diagnostics
     result-checks
+    tracks
     credible-region
     notebook
     tide
