@@ -953,3 +953,268 @@ def test_merge_tide_with_stores_that_record_no_ellipsoid(tmp_path):
         merged, _, _ = merge_tide_with_total(tmp_path)
 
     assert "ellipsoid" not in merged["cell_ids"].attrs
+
+
+# --------------------------------------------------------------------------
+# swimming fish: multi-day harmonic constants (#418)
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def synthetic_frequencies(monkeypatch):
+    """Frequencies of the synthetic astronomy (no pyfes needed)."""
+    monkeypatch.setattr(
+        th,
+        "_frequencies_rad_per_hour",
+        lambda names: np.radians([OMEGA_DEG_PER_HOUR[n] for n in names]),
+    )
+
+
+def _constants_from_phases(phases_deg, amplitudes, s2=None):
+    """Cells with given M2 phases/amplitudes (+ optional S2), small K1."""
+    n = len(phases_deg)
+    m2 = np.asarray(amplitudes) * np.exp(1j * np.radians(phases_deg))
+    s2 = np.zeros(n, complex) if s2 is None else np.asarray(s2, complex)
+    k1 = np.full(n, 0.1 + 0.05j)
+    cells = th.make_cell_ids(np.arange(n, dtype="uint64"), 6, "WGS84")
+    return th.harmonic_constants_dataset(
+        np.vstack([m2, s2, k1]), ["M2", "S2", "K1"], cells
+    )
+
+
+def _swimming_record(const, cell, gain=0.7, days=12, noise=0.5, seed=1):
+    """Depth of a fish at ``cell`` that damps the tide and dives with a 24 h cycle."""
+    times = pd.date_range("2023-08-01T00:10", periods=days * 24 * 6, freq="10min")
+    eta = th.predict_tide(const.isel(cells=[cell]), times.values).values[:, 0]
+    hours = np.arange(times.size) / 6.0
+    rng = np.random.default_rng(seed)
+    diel = 2.0 * np.sin(2 * np.pi * hours / 24.0)
+    return pd.Series(
+        10.0 + gain * eta + diel + rng.normal(0, noise, times.size), index=times
+    )
+
+
+def test_harmonic_likelihood_peaks_at_true_cell(
+    synthetic_astronomy, synthetic_frequencies
+):
+    phases = np.arange(0, 360, 15.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    true = 5
+    record = _swimming_record(const, true)
+    lik = th.harmonic_tide_likelihood(
+        record, const, window="5D", time_step="1D", constituents=("M2", "K1")
+    )
+    found = lik["tide_found"].values == 1
+    assert found.sum() >= 6
+    np.testing.assert_allclose(lik["pdf"].sum("cells").values, 1.0)
+    assert (lik["pdf"].argmax("cells").values[found] == true).all()
+    np.testing.assert_allclose(lik["tag_phase"].values[found], phases[true], atol=15)
+    # steps without a full window are uniform
+    assert (lik["pdf"].isel(time=0).values == 1.0 / phases.size).all()
+
+
+def test_harmonic_likelihood_uniform_without_tide(
+    synthetic_astronomy, synthetic_frequencies
+):
+    const = _constants_from_phases([0.0, 90.0, 180.0], [1.0, 1.0, 1.0])
+    record = _swimming_record(const, 0, gain=0.0, noise=0.3)
+    lik = th.harmonic_tide_likelihood(
+        record, const, window="5D", time_step="1D", constituents=("M2", "K1")
+    )
+    assert (lik["tide_found"].values == 0).all()
+    np.testing.assert_allclose(lik["pdf"].values, 1.0 / 3)
+
+
+def test_harmonic_likelihood_cells_fitted_like_the_tag(
+    synthetic_astronomy, synthetic_frequencies
+):
+    # same M2, different S2: a 4-day window cannot separate them, so the fitted
+    # "M2" of the tag carries the S2 of its cell; the cells are fitted the same way
+    s2 = [0.5 * np.exp(1j * np.radians(60)), 0.5 * np.exp(1j * np.radians(240))]
+    const = _constants_from_phases([30.0, 30.0], [1.5, 1.5], s2=s2)
+    record = _swimming_record(const, 1, gain=1.0, noise=0.2)
+    lik = th.harmonic_tide_likelihood(
+        record, const, window="4D", time_step="1D", constituents=("M2", "K1")
+    )
+    found = lik["tide_found"].values == 1
+    assert found.sum() >= 5
+    assert (lik["pdf"].argmax("cells").values[found] == 1).all()
+
+
+def test_harmonic_likelihood_gain_bound(synthetic_astronomy, synthetic_frequencies):
+    const = _constants_from_phases([30.0, 30.0], [1.5, 0.3])
+    record = _swimming_record(const, 0, gain=1.0, noise=0.3)
+    kwargs = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    free = th.harmonic_tide_likelihood(record, const, **kwargs)
+    bound = th.harmonic_tide_likelihood(record, const, max_gain=1.0, **kwargs)
+    found = free["tide_found"].values == 1
+    # free gain: the same phase gives the same evidence; bounded: the weak cell loses
+    np.testing.assert_allclose(free["pdf"].values[found], 0.5, atol=1e-9)
+    assert (bound["pdf"].values[found, 0] > 0.99).all()
+
+
+def test_harmonic_likelihood_rayleigh(synthetic_astronomy, synthetic_frequencies):
+    const = _constants_from_phases([0.0], [1.0])
+    record = _swimming_record(const, 0, days=6)
+    with pytest.raises(ValueError, match="Rayleigh"):
+        th.harmonic_tide_likelihood(
+            record, const, window="4D", constituents=("M2", "S2")
+        )
+
+
+@pytest.mark.parametrize("errors", ["ar1", "bootstrap"])
+def test_harmonic_analysis_standard_error(
+    synthetic_astronomy, synthetic_frequencies, errors
+):
+    const = _constants_from_phases([40.0], [1.0])
+    times = pd.date_range("2023-08-01T00:10", periods=20 * 24 * 6, freq="10min")
+    eta = th.predict_tide(const, times.values).values[:, 0]
+    rng = np.random.default_rng(4)
+    noise = rng.normal(0, 0.6, times.size // 6).repeat(6)  # independent hourly noise
+    fit = th.harmonic_analysis(
+        pd.Series(eta + noise, index=times), ["M2", "K1"], errors=errors, n_boot=300
+    )
+    expected = 0.6 * np.sqrt(2 / (20 * 24))
+    se = float(fit["standard_error"].sel(constituent="M2"))
+    assert 0.6 * expected < se < 1.6 * expected
+    assert fit.attrs["errors"] == errors
+    with pytest.raises(ValueError, match="errors"):
+        th.harmonic_analysis(pd.Series(eta, index=times), ["M2"], errors="other")
+
+
+def test_harmonic_likelihood_valid(synthetic_astronomy, synthetic_frequencies):
+    phases = np.arange(0, 360, 45.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 2)
+    kwargs = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    none = th.harmonic_tide_likelihood(
+        record, const, valid=pd.Series(False, index=record.index), **kwargs
+    )
+    assert (none["tide_found"].values == 0).all()
+    np.testing.assert_allclose(none["pdf"].values, 1.0 / phases.size)
+    assert none.attrs["constituents"] == "M2,K1"
+    # the first half only: windows in the second half have no samples
+    half = pd.Series(record.index < record.index[record.size // 2], index=record.index)
+    part = th.harmonic_tide_likelihood(record, const, valid=half, **kwargs)
+    found = part["tide_found"].values == 1
+    assert found.any() and not found[-3:].any()
+    assert (part["pdf"].argmax("cells").values[found] == 2).all()
+
+
+def test_harmonic_likelihood_dask_matches_memory(
+    synthetic_astronomy, synthetic_frequencies
+):
+    phases = np.arange(0, 360, 30.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 4)
+    kwargs = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    eager = th.harmonic_tide_likelihood(record, const, **kwargs)
+    lazy = th.harmonic_tide_likelihood(record, const.chunk({"cells": 5}), **kwargs)
+    assert lazy["pdf"].chunks is not None
+    np.testing.assert_allclose(lazy["pdf"].values, eager["pdf"].values, atol=1e-12)
+
+
+def test_harmonic_errors_checked(synthetic_astronomy, synthetic_frequencies):
+    const = _constants_from_phases([0.0], [1.0])
+    record = _swimming_record(const, 0)
+    with pytest.raises(ValueError, match="n_boot"):
+        th.harmonic_tide_likelihood(
+            record, const, window="5D", constituents=("M2", "K1"), n_boot=1
+        )
+    with pytest.raises(ValueError, match="n_boot"):
+        th.harmonic_analysis(record, ["M2", "K1"], errors="bootstrap", n_boot=1)
+
+
+def test_harmonic_analysis_ar1_red_noise(synthetic_astronomy, synthetic_frequencies):
+    # AR(1) noise with r = 0.9 is red: its spectrum at M2 is far below that at
+    # zero frequency, so the M2 standard error must not be inflated by (1+r)/(1-r)
+    const = _constants_from_phases([40.0], [1.0])
+    times = pd.date_range("2023-08-01T00:30", periods=30 * 24, freq="1h")
+    eta = th.predict_tide(const, times.values).values[:, 0]
+    fits, ses = [], []
+    for seed in range(30):
+        rng = np.random.default_rng(seed)
+        noise = np.empty(times.size)
+        noise[0] = rng.normal()
+        for k in range(1, times.size):
+            noise[k] = 0.9 * noise[k - 1] + np.sqrt(1 - 0.81) * rng.normal()
+        fit = th.harmonic_analysis(
+            pd.Series(eta + 0.5 * noise, index=times), ["M2", "K1"], errors="ar1"
+        )
+        m2 = fit.sel(constituent="M2")
+        fits.append(complex(m2["tide_real"]) + 1j * float(m2["tide_imag"]))
+        ses.append(float(m2["standard_error"]))
+    fits = np.asarray(fits)
+    spread = np.sqrt(0.5 * (np.var(fits.real) + np.var(fits.imag)))
+    assert 0.7 * spread < np.mean(ses) < 1.5 * spread
+
+
+def test_compute_tide_likelihoods_harmonic(synthetic_astronomy, synthetic_frequencies):
+    """``"harmonic"`` is stored like the other methods, without a water column."""
+    from pangeo_fish import tide
+
+    phases = np.arange(0, 360, 15.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 5)
+    kwargs = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    out = tide.compute_tide_likelihoods(
+        record, const, "harmonic", harmonic_kwargs=kwargs
+    )
+    assert list(out) == ["harmonic"]
+    direct = th.harmonic_tide_likelihood(record, const, **kwargs)
+    xr.testing.assert_equal(out["harmonic"]["pdf"], direct["pdf"])
+    found = out["harmonic"]["tide_found"].values == 1
+    assert found.sum() >= 6
+    assert (out["harmonic"]["pdf"].argmax("cells").values[found] == 5).all()
+    # the daily store of the run takes it as it takes the still-tag likelihood
+    daily = th.daily_tide_dataset(out["harmonic"], np.zeros(direct.sizes["time"]))
+    assert {"pdf", "tide_found", "has_likelihood", "behav_found"} <= set(daily)
+
+
+def test_compute_tide_likelihoods_harmonic_takes_the_labels_of_still_kwargs(
+    synthetic_astronomy, synthetic_frequencies
+):
+    from pangeo_fish import tide
+
+    phases = np.arange(0, 360, 30.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 2)
+    base = dict(window="5D", constituents=("M2", "K1"))
+    daily = tide.compute_tide_likelihoods(
+        record,
+        const,
+        ["harmonic"],
+        still_kwargs=dict(time_step="1D", window="25h"),
+        harmonic_kwargs=base,
+    )["harmonic"]
+    assert daily.attrs["window"] == "5D"  # the window of the still tag is not taken
+    assert np.diff(daily["time"].values).max() == np.timedelta64(1, "D")
+    own = tide.compute_tide_likelihoods(
+        record,
+        const,
+        ["harmonic"],
+        still_kwargs=dict(time_step="1D"),
+        harmonic_kwargs=base | dict(time_step="2D"),
+    )["harmonic"]
+    assert np.diff(own["time"].values).max() == np.timedelta64(2, "D")
+
+
+def test_tide_method_names_include_harmonic():
+    from pangeo_fish import tide
+
+    assert "harmonic" in tide.TIDE_METHODS
+    assert "harmonic" in tide.STORABLE_TIDE_METHODS
+    with pytest.raises(ValueError, match="harmonic"):
+        tide.compute_tide_likelihoods(None, None, "nope")
+    with pytest.raises(ValueError, match="distinct"):
+        tide.compute_tide_likelihoods(None, None, ("harmonic", "harmonic"))
+
+
+def test_harmonic_tide_method_checks(recwarn):
+    from pangeo_fish import tide
+
+    tide.check_tide_method("harmonic")
+    tide.check_tide_sigma("harmonic", 2.0)
+    assert not recwarn.list
+    with pytest.warns(UserWarning, match="ignored by tide_method='harmonic'"):
+        tide.check_tide_sigma("harmonic", 1.0)
