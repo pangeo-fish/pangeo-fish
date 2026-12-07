@@ -192,6 +192,54 @@ for this package:
 - ``D_c`` assumes that GEBCO refers to mean sea level, which may not hold near
   the coast.
 
+Swimming fish: multi-day harmonic constants
+-------------------------------------------
+
+The ``healpix`` and ``pedersen`` likelihoods assume that, within a window of
+about a day, the tag depth follows the water level of one cell: a tag lying
+still on the seabed. A fish that swims up and down by several metres hides the
+tide at that scale, but the tide often shows over several days
+(pangeo-fish#418). :func:`pangeo_fish.tide_healpix.harmonic_tide_likelihood`
+uses it:
+
+- in a window of several days (``window="5D"``, centred on each HMM step, the
+  overlapping windows tempered by ``step / window``), the hourly means of the
+  depth are fitted with ``constituents`` (``M2``, ``K1``, ``M4`` by default);
+- the complex ``M2`` constant ``T`` of the tag and its standard error ``s``
+  (moving-block bootstrap of the residuals, or least squares with AR(1) noise
+  taken at the constituent frequency) are compared with the tide of each cell **fitted the
+  same way on the same window**. The cell's predicted tide (all the constituents
+  of the constants) goes through the same least squares, so a constituent that
+  the window cannot separate from M2 (S2 below 14.8 days) is aliased in the tag
+  and in the cells alike;
+- the fish damps the tide, or adds to it with vertical moves locked to the tide,
+  so the cell's constant ``C`` is scaled by its best gain ``g >= 0`` (bounded by
+  ``max_gain`` when given):
+  ``log L_c = -0.5 min_g |T - g C_c|^2 / (s^2 + (|T| model_phase_sd)^2)``.
+  With the gain free this is a likelihood of the phase only: any cell with some
+  tide can match the amplitude of the tag. ``max_gain`` is the only amplitude
+  constraint; set it where cells with very little tide (near an amphidromic
+  point, far up a river) must not match a large tag signal;
+- only windows with ``|T| / s >= min_snr`` (default 3) are evidence; the others
+  get a uniform pdf.
+
+On a leaf set, :func:`pangeo_fish.leaf_terms.tide_term` with ``method="harmonic"``
+calls it with the water leaves as ``ocean_mask`` and fills the leaves without
+constants as for the other methods.
+
+On the regular grid, ``tide.compute_tide_likelihoods(depth, constants, "harmonic",
+harmonic_kwargs=...)`` computes it with the other stored methods (``"still"``,
+``"pedersen"``) and ``tide.write_tide_terms`` stores it, as ``pdf_tide_harmonic`` or
+as the ``pdf_tide`` the HMM uses (``tide_method="harmonic"``). It needs neither a
+water column nor the ``tide_found`` of the still-tag computation. It takes the
+``time_step`` and ``steps`` of ``still_kwargs`` so that the labels agree, but not
+the ``window``: its own default is ``"5D"``, set it in ``harmonic_kwargs``.
+
+Where the tide phase grows along a coast, one phase can match places far
+apart: the movement model, not this term, separates them. A fish that stays
+near the surface carries no tide in its depth, and the term then gives no
+evidence.
+
 Comparing the two methods
 -------------------------
 

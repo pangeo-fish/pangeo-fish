@@ -6759,9 +6759,50 @@ def multiplot_healpix(
     return plots
 
 
+def _link_dimension_sliders(sliders_list):
+    """Keep the shared dimensions of several xdggs 0.7 dimension sliders in step.
+
+    Each ``DimensionSliders`` holds ``dimension_values``, a dict
+    ``{dimension: index}`` for its own map only. Copying the whole dict from
+    one map to another would give a map an index it cannot use (different
+    length), drop its other dimensions, or add dimensions it does not have. So
+    a change of one dimension is propagated one dimension at a time, only to
+    the peers that have that dimension, and clipped to the peer's length.
+    """
+
+    busy = []  # non-empty while a change is being propagated
+
+    def propagate(source, change):
+        if busy:
+            return  # change made by this function itself
+        old, new = change["old"] or {}, change["new"] or {}
+        changed = {k: v for k, v in new.items() if old.get(k) != v}
+        busy.append(True)
+        try:
+            for peer in sliders_list:
+                if peer is source:
+                    continue
+                values = dict(peer.dimension_values)
+                for dim, value in changed.items():
+                    # xdggs stores the largest valid index (size - 1) here
+                    last = peer.dimensions.get(dim)
+                    if last is not None:
+                        values[dim] = int(min(max(value, 0), last))
+                if values != peer.dimension_values:
+                    peer.dimension_values = values
+        finally:
+            busy.pop()
+
+    for sliders in sliders_list:
+        sliders.observe(
+            lambda change, source=sliders: propagate(source, change),
+            names="dimension_values",
+        )
+
+
 def multi_map_with_synced_sliders(maps, width="300px", height="400px"):
     """
-    Display several maps side by side with a synchronized 'time' slider.
+    Display several maps side by side with synchronized dimension sliders.
 
     Parameters
     ----------
@@ -6769,24 +6810,33 @@ def multi_map_with_synced_sliders(maps, width="300px", height="400px"):
         Map widgets returned by ``multiplot_healpix``.
     width, height : dimensions applied to each map
 
+    Notes
+    -----
+    With xdggs >= 0.7 only the dimensions that a map and its peers have in
+    common are synchronized (for example ``time``); each peer receives the
+    index clipped to its own length for that dimension, and a map without that
+    dimension is left untouched. The synchronization runs through the widget
+    state, so the colours of the peers follow, but the xdggs 0.7 front-end has
+    no listener for ``dimension_values``: the slider drawn under a peer map
+    (and its value label) does NOT move, only the map colours do. Use the
+    slider of any one map to drive them all. With earlier xdggs the real
+    slider widgets are linked and they do move.
+
     Example
     -------
     multi_map_with_synced_sliders([m1, m2, m3])
     """
     if len(maps) < 1:
-        raise ValueError("Il faut au moins une map.")
+        raise ValueError("At least one map is required.")
 
     # 1. Apply the size to each map
     for m in maps:
         m.layout.width = width
         m.layout.height = height
 
-    # xdggs 0.7 syncs dimension indices on the control widget.
+    # xdggs 0.7 keeps the dimension indices on the control widget.
     if hasattr(maps[0], "control"):
-        ref_sliders = maps[0].control.dimension_sliders
-        for m in maps[1:]:
-            sliders = m.control.dimension_sliders
-            ipw.jslink((ref_sliders, "dimension_values"), (sliders, "dimension_values"))
+        _link_dimension_sliders([m.control.dimension_sliders for m in maps])
         return ipw.HBox(maps)
 
     # Earlier xdggs widgets expose a separate slider for each dimension.

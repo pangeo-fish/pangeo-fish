@@ -28,7 +28,8 @@ Contents
 - evidence: :func:`pedersen_tide_likelihood` (port of Pedersen et al. 2008, with
   :func:`tide_windows`, :func:`pedersen_covariance`, :func:`cell_bathymetry`),
   :func:`still_tag_tide_likelihood` (with model-based tide detection),
-  :func:`write_tide_pdf_healpix`;
+  :func:`harmonic_tide_likelihood` (swimming fish, multi-day harmonic constants of
+  the depth), :func:`write_tide_pdf_healpix`;
 - record analysis: :func:`harmonic_analysis`, :func:`constants_misfit`;
 - storage: :func:`write_harmonic_constants`;
 - interim builders from latitude/longitude sources (until the constants are
@@ -1185,6 +1186,354 @@ def still_tag_tide_likelihood(
 
 
 # ----------------------------------------------------------------------------
+# swimming fish: harmonic constants of the depth over several days (#418)
+# ----------------------------------------------------------------------------
+
+HARMONIC_ERRORS = ("bootstrap", "ar1")
+
+
+def _fit_errors(design, values, coef, errors, block, n_boot, seed, omega):
+    """Covariance of the least-squares coefficients.
+
+    ``"ar1"``: the least-squares covariance (residual variance with ``n - p``
+    degrees of freedom) with each coefficient scaled by the AR(1) noise spectrum at
+    its frequency relative to white noise, ``(1 - r^2) / (1 + r^2 - 2 r cos(omega))``
+    (``r`` the lag-1 correlation of the residuals, ``omega`` the frequency of the
+    column in radians per sample, 0 for the mean). ``"bootstrap"``: moving-block
+    bootstrap of the residuals (``block`` samples per block, ``n_boot``
+    resamples). Returns ``(cov, r)``.
+    """
+    resid = values - design @ coef
+    n, p = design.shape
+    r1 = float(np.corrcoef(resid[:-1], resid[1:])[0, 1]) if n > 2 else 0.0
+    r1 = 0.0 if not np.isfinite(r1) else min(max(r1, 0.0), 0.99)
+    if errors == "ar1":
+        xtx = np.linalg.pinv(design.T @ design)
+        s2 = float(resid @ resid) / max(n - p, 1)
+        factor = (1 - r1**2) / (1 + r1**2 - 2 * r1 * np.cos(np.asarray(omega)))
+        return xtx * s2 * np.sqrt(np.outer(factor, factor)), r1
+    rng = np.random.default_rng(seed)
+    block = int(min(max(block, 1), n))
+    n_blocks = int(np.ceil(n / block))
+    fitted = design @ coef
+    pinv = np.linalg.pinv(design)
+    boots = np.empty((n_boot, len(coef)))
+    for i in range(n_boot):
+        starts = rng.integers(0, n - block + 1, n_blocks)
+        rb = np.concatenate([resid[s : s + block] for s in starts])[:n]
+        boots[i] = pinv @ (fitted + rb)
+    return np.cov(boots, rowvar=False), r1
+
+
+def _check_errors(errors, n_boot=None):
+    if errors not in HARMONIC_ERRORS:
+        raise ValueError(f"errors must be one of {HARMONIC_ERRORS}, got {errors!r}")
+    if errors == "bootstrap" and n_boot is not None and n_boot < 2:
+        raise ValueError(f"n_boot must be at least 2, got {n_boot}")
+
+
+def _column_omega(constituents, step_hours):
+    """Frequency (radians per sample) of each design column: mean, cosines, sines."""
+    omega = _frequencies_rad_per_hour(constituents) * step_hours
+    return np.concatenate([[0.0], omega, omega])
+
+
+def _n_steps(length, freq):
+    """Whole number (at least 1) of ``freq`` steps in ``length`` (integer nanoseconds)."""
+    ns = int(_step_ns(length).astype(np.int64))
+    return max(1, int(round(ns / int(_step_ns(freq).astype(np.int64)))))
+
+
+def _check_rayleigh(constituents, hours):
+    omega = _frequencies_rad_per_hour(constituents)
+    for i in range(len(omega)):
+        for j in range(i + 1, len(omega)):
+            if abs(omega[i] - omega[j]) * hours < 2 * np.pi:
+                raise ValueError(
+                    f"{constituents[i]} and {constituents[j]} cannot be separated"
+                    f" with {hours / 24:.1f} days of data (Rayleigh criterion)"
+                )
+
+
+def _harmonic_kernel(real, imag, *, plan):
+    """Log-likelihood of all windows on one block of cells (see harmonic_tide_likelihood)."""
+    out = np.full((plan["n_win"], real.shape[1]), np.nan)
+    stacked = np.concatenate([real, imag], axis=0)  # (2K, cells)
+    for w, op, tag, var, temper in plan["windows"]:
+        fitted = op @ stacked  # (2, cells): the cell's tide fitted like the tag
+        c = fitted[0] + 1j * fitted[1]
+        power = np.abs(c) ** 2
+        with np.errstate(invalid="ignore", divide="ignore"):
+            gain = np.where(power > 0, (tag * np.conj(c)).real / power, 0.0)
+        gain = np.clip(gain, 0.0, plan["max_gain"])
+        misfit = np.abs(tag - gain * c) ** 2
+        out[w] = -0.5 * misfit / var * temper
+    return out
+
+
+def harmonic_tide_likelihood(
+    depth,
+    constants,
+    *,
+    window="5D",
+    time_step="1h",
+    steps=None,
+    overlap="temper",
+    constituents=("M2", "K1", "M4"),
+    target="M2",
+    freq="1h",
+    valid=None,
+    min_coverage=0.8,
+    errors="bootstrap",
+    block="24h",
+    n_boot=200,
+    seed=0,
+    min_snr=3.0,
+    model_phase_sd=5.0,
+    max_gain=None,
+    ocean_mask=None,
+    missing_cells="mean",
+    wet_fraction=None,
+):
+    """Tidal likelihood of a swimming fish from multi-day harmonic constants of its depth.
+
+    For a fish that moves up and down, the tide is hidden in the depth of one day but
+    shows over several days (pangeo-fish#418). In each window (``window`` long,
+    centred on each output step) the depth averaged over ``freq`` is fitted with
+    ``constituents`` (least squares of :func:`harmonic_analysis`, Greenwich phases).
+    The complex constant ``T`` of ``target`` and its standard error ``s`` (``errors``)
+    are compared with the tide of each cell **fitted the same way on the same
+    window**: the cell's predicted tide (all the constituents of ``constants``) goes
+    through the same least squares, a linear map of its constants. Constituents that
+    the window cannot separate from ``target`` (S2 from M2 below 14.8 days) are then
+    aliased in the tag and in the cells alike, and do not bias the comparison.
+
+    The fish can damp the tide (it does not follow the bottom all the time) or add
+    to it (vertical moves locked to the tide), so the cell's constant ``C`` is scaled
+    by an unknown gain ``g >= 0`` (``g <= max_gain`` when given), set to its best
+    value::
+
+        log L_c = -0.5 * min_g |T - g C_c|^2 / v * tempering,
+        v = s^2 + (|T| * model_phase_sd)^2
+
+    With the gain free (``max_gain=None``) this is a likelihood of the phase only:
+    any cell with some tide can match the amplitude, and only a cell with no tide at
+    all (``C = 0``) gets the full ``|T|^2``. ``max_gain`` is the only amplitude
+    constraint; set it where cells with very little tide (near an amphidromic point,
+    far up a river) must not match a large tag signal.
+
+    A window is evidence only if ``|T| / s >= min_snr``; other windows, and windows
+    with less than ``min_coverage`` of their samples, get a uniform pdf.
+
+    Parameters
+    ----------
+    depth : pandas.Series or xarray.DataArray
+        Pressure depth of the tag (m, positive down) indexed by time (UTC).
+    constants : xarray.Dataset
+        Harmonic constants on the HMM cells (or leaves); all their constituents are
+        used for the prediction. Dask-backed constants give a lazy result, one task
+        per cell chunk.
+    window : str, default "5D"
+        Length of the window of each step, centred on the centre of the step.
+    time_step, steps, overlap
+        Output steps and tempering, as in :func:`still_tag_tide_likelihood`
+        (``time_step`` default ``"1h"``, the hourly HMM). Overlapping windows are
+        tempered by ``step / window`` with ``overlap="temper"``.
+    constituents : sequence of str, default ("M2", "K1", "M4")
+        Constituents fitted in each window. They must be separable over ``window``
+        (Rayleigh criterion), else ``ValueError``.
+    target : str, default "M2"
+        The constituent compared.
+    freq : str, default "1h"
+        Averaging period of the depth (and of the basis), as in
+        :func:`harmonic_analysis`.
+    valid : pandas.Series of bool, optional
+        True where the fish is alive and swimming; other samples are ignored.
+    min_coverage : float, default 0.8
+        Minimum share of the ``freq`` means of a full window.
+    errors : {"bootstrap", "ar1"}, default "bootstrap"
+        Standard error of ``T``: moving-block bootstrap of the residuals (``block``
+        long blocks, ``n_boot`` resamples, ``seed``; ``n_boot`` at least 2), or
+        least squares with AR(1) noise (its spectrum at each constituent frequency;
+        the lag-1 correlation is taken over the ``freq`` means as they come, across
+        gaps left by ``valid``).
+    min_snr : float, default 3.0
+        Detection threshold on ``|T| / s``. Lower thresholds let noise windows
+        through with an arbitrary phase.
+    model_phase_sd : float, default 5.0
+        Error of the tide constants, as a phase (degrees): FES2022b against tide
+        gauges of the North Sea coast is within a few degrees.
+    max_gain : float, optional
+        Upper bound of the gain (1: the fish can only damp the tide). Default: no
+        bound (a fish moving with the tide can show more than the tide).
+    ocean_mask, missing_cells, wet_fraction
+        As in :func:`still_tag_tide_likelihood`.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``pdf`` and ``log_likelihood`` (time, cells), ``tag_amplitude`` (m),
+        ``tag_phase`` (degrees), ``phase_standard_error`` (degrees), ``snr``,
+        ``n_samples`` and ``tide_found`` (time), with the windows ``time_bnds`` when
+        ``steps`` are given.
+    """
+    _check_missing_cells(missing_cells)
+    _check_overlap(overlap)
+    _check_errors(errors, n_boot)
+    constituents = list(constituents)
+    if target not in constituents:
+        raise ValueError(f"target {target!r} is not among the constituents")
+    series = _as_series(depth).dropna()
+    if series.empty:
+        raise ValueError("the depth record has no samples")
+    means = _bin_average(series, freq).index
+    record_start, record_end = series.index.min(), means.max()
+    if valid is not None:
+        valid = _as_series(valid).reindex(series.index).fillna(0).astype(bool)
+        series = series[valid]
+    hourly = _bin_average(series, freq)
+
+    if constants["tide_real"].chunks is None:
+        constants = constants.load()
+    allowed = (
+        (np.isfinite(constants["tide_real"]) & np.isfinite(constants["tide_imag"]))
+        .all(CONSTITUENT_DIM)
+        .values
+    )
+    water = None
+    if ocean_mask is not None:
+        water = _per_cell(ocean_mask, constants, "ocean_mask", bool)
+        allowed &= water
+    if not allowed.any():
+        raise ValueError("no eligible cells with finite tide constants")
+
+    window_ns = _window_ns(window)
+    _check_rayleigh(constituents, window_ns / 3.6e12)
+    steps_given = steps is not None
+    steps, starts, step_a, step_b = _output_steps(
+        steps, time_step, record_start, record_end
+    )
+    win_a, win_b = _window_bounds(step_a, step_b, window_ns)
+    positions = hourly.index.as_unit("ns").asi8
+    first_in = np.searchsorted(positions, win_a, side="left")
+    last_in = np.searchsorted(positions, win_b, side="left")
+    temper = _tempering(step_a, step_b, win_a, win_b, overlap)
+    full = window_ns / int(_step_ns(freq).astype(np.int64))
+    block_n = _n_steps(block, freq)
+    n_win = len(starts)
+    n_samples = last_in - first_in
+    n_c = len(constituents)
+    eligible = np.flatnonzero(n_samples >= max(min_coverage * full, 2 * n_c + 2))
+
+    model_names = [str(c) for c in constants[CONSTITUENT_DIM].values]
+    if eligible.size:  # else no sample is left (valid all False): uniform pdf
+        fit_basis = _bin_nodal_basis(series, hourly, freq, constituents)
+        fit_cos = fit_basis["fcos"].transpose("time", CONSTITUENT_DIM).values
+        fit_sin = fit_basis["fsin"].transpose("time", CONSTITUENT_DIM).values
+        cell_basis = _bin_nodal_basis(series, hourly, freq, model_names)
+        cell_cos = cell_basis["fcos"].transpose("time", CONSTITUENT_DIM).values
+        cell_sin = cell_basis["fsin"].transpose("time", CONSTITUENT_DIM).values
+    omega = _column_omega(constituents, int(_step_ns(freq).astype(np.int64)) / 3.6e12)
+    j = constituents.index(target)
+    amp = np.full(n_win, np.nan)
+    pha = np.full(n_win, np.nan)
+    pse = np.full(n_win, np.nan)
+    snr = np.full(n_win, np.nan)
+    used = np.zeros(n_win, bool)
+    windows = []
+    phase_sd = np.radians(model_phase_sd)
+    for w in eligible:
+        i0, i1 = int(first_in[w]), int(last_in[w])
+        y = hourly.values[i0:i1]
+        design = np.column_stack([np.ones(i1 - i0), fit_cos[i0:i1], fit_sin[i0:i1]])
+        coef, *_ = np.linalg.lstsq(design, y, rcond=None)
+        cov, _ = _fit_errors(
+            design, y, coef, errors, block_n, n_boot, seed + int(w), omega
+        )
+        tag = coef[1 + j] + 1j * coef[1 + n_c + j]
+        se = float(np.sqrt(0.5 * (cov[1 + j, 1 + j] + cov[1 + n_c + j, 1 + n_c + j])))
+        amp[w], pha[w] = abs(tag), np.degrees(np.angle(tag)) % 360
+        pse[w] = np.degrees(np.arctan2(se, abs(tag)))
+        snr[w] = abs(tag) / se if se > 0 else np.inf
+        if not snr[w] >= min_snr:  # a NaN standard error is not evidence
+            continue
+        rows = np.linalg.pinv(design)[[1 + j, 1 + n_c + j]]  # (2, samples)
+        op = np.concatenate([rows @ cell_cos[i0:i1], rows @ cell_sin[i0:i1]], axis=1)
+        var = se**2 + (abs(tag) * phase_sd) ** 2
+        windows.append((int(w), op, tag, var, float(temper[w])))
+        used[w] = True
+
+    plan = {
+        "n_win": n_win,
+        "windows": windows,
+        "max_gain": np.inf if max_gain is None else float(max_gain),
+    }
+    loglik = _tide_windows_array(
+        _cell_blocks(
+            partial(_harmonic_kernel, plan=plan),
+            [(a, "kc") for a in _constants_blocks(constants)],
+            (n_win,),
+            _cell_chunks_of(constants),
+        ),
+        starts,
+        constants,
+    )
+    allowed = xr.DataArray(allowed, dims=CELL_DIM)
+    used = xr.DataArray(used, dims="time", coords={"time": starts.values})
+    used_pdf = used & (allowed & np.isfinite(loglik)).any(CELL_DIM)
+    pdf = _normalize_tide_windows(loglik, allowed, used_pdf)
+    fill = missing_cells == "mean" and water is not None
+    if fill:
+        water = xr.DataArray(water, dims=CELL_DIM)
+        pdf, n_filled = _fill_missing_water(
+            pdf,
+            water,
+            allowed & np.isfinite(loglik),
+            used_pdf,
+            _water_weight(constants, wet_fraction),
+        )
+    ds = xr.Dataset(
+        {
+            "pdf": pdf,
+            "log_likelihood": loglik,
+            "tag_amplitude": ("time", amp, {"units": "m"}),
+            "tag_phase": ("time", pha, {"units": "degree"}),
+            "phase_standard_error": ("time", pse, {"units": "degree"}),
+            "snr": ("time", snr),
+            "n_samples": ("time", n_samples),
+            "tide_found": used_pdf.astype(int),
+            "ocean_mask": water if fill else allowed,
+            **({"n_filled_cells": n_filled.astype(int)} if fill else {}),
+        },
+        coords={
+            "time": starts.values,
+            _id_name(constants): constants[_id_name(constants)],
+        },
+        attrs={
+            "method": "harmonic",
+            "window": str(window),
+            "constituents": ",".join(constituents),
+            "target": target,
+            "errors": errors,
+            "min_snr": float(min_snr),
+            "model_phase_sd_deg": float(model_phase_sd),
+            "max_gain": "none" if max_gain is None else float(max_gain),
+            "missing_cells": missing_cells,
+            "freq": freq,
+            "time_step": "steps" if steps_given else time_step,
+            "overlap": (
+                "temper" if (temper < 1).any() and overlap == "temper" else "none"
+            ),
+            "phase_convention": PHASE_CONVENTION,
+        },
+    )
+    ds = _split_steps(ds)
+    if steps is not None:
+        ds = carry_time_bounds(steps, ds)
+    return ds
+
+
+# ----------------------------------------------------------------------------
 # Pedersen et al. (2008) tide likelihood (port of the DTU / HMM geolocation MATLAB)
 # ----------------------------------------------------------------------------
 
@@ -1970,7 +2319,16 @@ def _frequencies_rad_per_hour(constituents):
     return np.array([table[n].frequency(pyfes.RADIAN_PER_HOUR) for n in names])
 
 
-def harmonic_analysis(depth, constituents=("M2", "S2", "K1", "O1"), freq="1h"):
+def harmonic_analysis(
+    depth,
+    constituents=("M2", "S2", "K1", "O1"),
+    freq="1h",
+    *,
+    errors=None,
+    block="24h",
+    n_boot=200,
+    seed=0,
+):
     """Least-squares harmonic constants of a depth record (Greenwich convention).
 
     Fits ``d(t) = D + sum_k f_k(t) (a_k cos(V_k + u_k) + b_k sin(V_k + u_k))`` with the
@@ -1986,26 +2344,27 @@ def harmonic_analysis(depth, constituents=("M2", "S2", "K1", "O1"), freq="1h"):
         criterion: frequency difference times record length < one cycle) raise.
     freq : str or None, default "1h"
         Averaging period applied to both depth and the harmonic basis before the fit.
+    errors : {"bootstrap", "ar1"}, optional
+        Also return standard errors: moving-block bootstrap of the residuals
+        (``block`` long blocks, ``n_boot`` resamples, ``seed``; needs ``freq``), or
+        least squares with AR(1) noise, its spectrum taken at each constituent
+        frequency (attribute ``residual_lag1_correlation``). With ``freq=None`` the
+        sample spacing is the median one, an approximation for irregular samples.
+        Default: none.
 
     Returns
     -------
     xarray.Dataset
         ``tide_real``, ``tide_imag`` (constituent), ``amplitude`` (m), ``phase``
         (degrees, Greenwich lag), with attributes ``mean_depth``, ``residual_rms``
-        and ``n_samples``.
+        and ``n_samples``. With ``errors``: ``standard_error`` (m, of the real and
+        imaginary parts, averaged) and ``phase_standard_error`` (degrees).
     """
     raw = _as_series(depth).dropna()
     series = _bin_average(raw, freq)
     constituents = list(constituents)
-    omega = _frequencies_rad_per_hour(constituents)
     hours = float(np.ptp(_seconds_since(series.index, series.index[0]))) / 3600.0
-    for i in range(len(omega)):
-        for j in range(i + 1, len(omega)):
-            if abs(omega[i] - omega[j]) * hours < 2 * np.pi:
-                raise ValueError(
-                    f"{constituents[i]} and {constituents[j]} cannot be separated"
-                    f" with {hours / 24:.1f} days of data (Rayleigh criterion)"
-                )
+    _check_rayleigh(constituents, hours)
     basis = _bin_nodal_basis(raw, series, freq, constituents)
     design = np.column_stack(
         [np.ones(len(series)), basis["fcos"].values, basis["fsin"].values]
@@ -2015,12 +2374,50 @@ def harmonic_analysis(depth, constituents=("M2", "S2", "K1", "O1"), freq="1h"):
     c = coef[1 : 1 + n] + 1j * coef[1 + n :]
     residual = series.values - design @ coef
     dims = CONSTITUENT_DIM
+    extra, extra_attrs = {}, {}
+    if errors is not None:
+        _check_errors(errors, n_boot)
+        if errors == "bootstrap" and freq is None:
+            raise ValueError(
+                "errors='bootstrap' needs freq (the block is in freq steps)"
+            )
+        block_n = 1 if freq is None else _n_steps(block, freq)
+        if len(series) < 2:
+            raise ValueError("standard errors need at least 2 samples")
+        if freq is None:  # irregular samples: the median spacing
+            step_h = (
+                float(np.median(np.diff(_seconds_since(series.index, series.index[0]))))
+                / 3600.0
+            )
+        else:
+            step_h = int(_step_ns(freq).astype(np.int64)) / 3.6e12
+        cov, r1 = _fit_errors(
+            design,
+            series.values,
+            coef,
+            errors,
+            block_n,
+            n_boot,
+            seed,
+            _column_omega(constituents, step_h),
+        )
+        se = np.sqrt(0.5 * (np.diag(cov)[1 : 1 + n] + np.diag(cov)[1 + n :]))
+        extra = {
+            "standard_error": (dims, se, {"units": "m"}),
+            "phase_standard_error": (
+                dims,
+                np.degrees(np.arctan2(se, np.abs(c))),
+                {"units": "degree"},
+            ),
+        }
+        extra_attrs = {"errors": errors, "residual_lag1_correlation": float(r1)}
     return xr.Dataset(
         {
             "tide_real": (dims, c.real, {"units": "m"}),
             "tide_imag": (dims, c.imag, {"units": "m"}),
             "amplitude": (dims, np.abs(c), {"units": "m"}),
             "phase": (dims, np.degrees(np.angle(c)) % 360, {"units": "degree"}),
+            **extra,
         },
         coords={CONSTITUENT_DIM: _names(constituents)},
         attrs={
@@ -2028,6 +2425,7 @@ def harmonic_analysis(depth, constituents=("M2", "S2", "K1", "O1"), freq="1h"):
             "residual_rms": float(np.sqrt(np.mean(residual**2))),
             "n_samples": len(series),
             "phase_convention": PHASE_CONVENTION,
+            **extra_attrs,
         },
     )
 
