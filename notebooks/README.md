@@ -13,7 +13,8 @@ The defaults shared by the demos are identical except for their output folders:
 | ------------------------------------ | -------------------------------- |
 | BBOX                                 | Latitude 46–51.5, longitude −7–0 |
 | HEALPix refinement level             | 10 (approximately 6.4 km)        |
-| Optimization tolerance               | `1e-6`                           |
+| Optimization tolerance               | `0.006371` km                    |
+| Convolution (`conv_method`)          | `HealpixAnalyseConv`             |
 | Main trajectories                    | Viterbi, mode, mean              |
 | Manual-sigma comparison trajectories | mode, mean                       |
 
