@@ -153,7 +153,9 @@ def test_bad_tide_choice_is_refused_with_the_allowed_values(with_pyfes):
 
 
 def test_reference_url_skips_the_copernicus_model_choice():
-    DemoConfig("base", ref_url="s3://bucket/model", copernicus_model_name="x").validate()
+    DemoConfig(
+        "base", ref_url="s3://bucket/model", copernicus_model_name="x"
+    ).validate()
 
 
 def test_final_position_with_tide_behaviour_is_refused(with_pyfes):
@@ -296,7 +298,9 @@ def test_slow_speed_fraction_scales_the_second_sigma(
     run = DemoRun(config)
     run.fit(emission, fit_root="two_sigma", resampling_info={})
     # the upper limit of the search is the speed times the time step
-    expected = run.sigma_min_km_from_grid(emission, config.maximum_speed_km_per_day * 0.25)
+    expected = run.sigma_min_km_from_grid(
+        emission, config.maximum_speed_km_per_day * 0.25
+    )
     assert optimize_calls[0]["sigma_min"] == expected
 
 
