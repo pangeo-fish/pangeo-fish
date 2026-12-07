@@ -645,12 +645,8 @@ def test_reception_masks_one_level_equal_the_uniform_masks(flat):
     nested = th.make_cell_ids(leaves.ids, int(leaves.levels[0]), "WGS84")
     uniform = acoustic.buffer_points_cells(
         nested,
-        acoustic.geographic_to_cartesian(
-            lon=stations["deploy_longitude"],
-            lat=stations["deploy_latitude"],
-            rot={"lat": 0, "lon": 0},
-            dim="deployment_id",
-        ),
+        stations["deploy_longitude"],
+        stations["deploy_latitude"],
         buffer_size=3000.0,
         nside=2 ** int(leaves.levels[0]),
         ellipsoid="WGS84",

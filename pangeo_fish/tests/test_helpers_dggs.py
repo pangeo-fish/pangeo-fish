@@ -197,23 +197,3 @@ def test_to_healpix_without_an_ellipsoid_decodes_with_the_default_one():
     # a name with xdggs 0.6, the parameters of the ellipsoid with xdggs 0.7
     assert canonical_ellipsoid(decoded.dggs.grid_info.ellipsoid) == "WGS84"
     assert decoded["cell_ids"].attrs["ellipsoid"] == "WGS84"
-
-
-def test_regrid_dataset_records_the_sphere_of_its_healpy_grid(recwarn):
-    # regrid_dataset builds a healpy (spherical) grid: its cell ids carry the sphere,
-    # so that the default ellipsoid (WGS84) is not applied to them
-    lon, lat = np.meshgrid(np.linspace(-15, 5, 60), np.linspace(40, 60, 60))
-    ds = xr.Dataset(
-        {
-            "diff": (("yi", "xi"), np.random.default_rng(0).random(lon.shape)),
-            "ocean_mask": (("yi", "xi"), np.ones(lon.shape, dtype=bool)),
-        },
-        coords={"longitude": (("yi", "xi"), lon), "latitude": (("yi", "xi"), lat)},
-    )
-
-    reshaped, _ = helpers.regrid_dataset(ds=ds, refinement_level=4)
-
-    assert reshaped["cell_ids"].attrs["ellipsoid"] == "sphere"
-    decoded = helpers.to_healpix(reshaped)
-    assert canonical_ellipsoid(decoded.dggs.grid_info.ellipsoid) == "sphere"
-    assert not [w for w in recwarn if issubclass(w.category, MissingEllipsoidWarning)]

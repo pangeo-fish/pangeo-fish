@@ -36,12 +36,10 @@ dependencies = [
   "intake",
   "intake-xarray>=2,<3",
   # geographic & HEALPix
-  "healpy",
   "cartopy==0.25.0",
   "geopandas",
   "shapely",
   "movingpandas==0.21.3",
-  "xhealpixify",
   "xdggs>=0.7",
   "cf_xarray>=0.10.4",
   "pint",
@@ -64,9 +62,8 @@ dependencies = [
   "imageio[ffmpeg]",
   "ipywidgets",
   "pyproj>=3.7,<3.8",
-  # CLI / progress
+  # progress
   "rich",
-  "rich-click",
   "tqdm",
   # Copernicus Marine Service client (default model loader)
   "copernicusmarine>=2.4,<3",
@@ -91,9 +88,6 @@ icechunk = ["icechunk>=1.0"]
 
 [project.urls]
 "Homepage" = "https://github.com/pangeo-fish/pangeo-fish"
-
-[project.scripts]
-pangeo-fish = "pangeo_fish.cli:main"
 
 [tool.setuptools.packages.find]
 where = [""]

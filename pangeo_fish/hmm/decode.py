@@ -743,11 +743,9 @@ def _log_water_area(leaf_set, blocked):
     (``healpix_analyse``, ``area_weights`` with ``wet_fraction``). Blocked leaves
     are never visited and get 0 (their water fraction may be zero).
     """
-    from pangeo_fish.mixed import leaf_area_km2
+    from pangeo_fish.mixed import water_area_km2
 
-    area = leaf_area_km2(leaf_set)
-    if leaf_set.wet_fraction is not None:
-        area = area * np.asarray(leaf_set.wet_fraction, dtype=np.float64)
+    area = water_area_km2(leaf_set)
     free = ~blocked
     if not (np.isfinite(area[free]).all() and (area[free] > 0).all()):
         raise ValueError(
@@ -934,3 +932,242 @@ def viterbi_mixed_healpix(emission, kernels, sigmas):
         },
         coords={"time": emission["time"].values},
     )
+
+
+def _leaf_masses(states, leaf_set):
+    """``states`` of a mixed-level grid as a ``(time, leaves)`` array, NaN as zero."""
+    from pangeo_fish.mixed import check_same_leaves
+
+    check_same_leaves(leaf_set, states, names=("the leaf set", "states"))
+    masses = states["states"].transpose("time", "cells").fillna(0).values
+    return np.asarray(masses, dtype=np.float64)
+
+
+def _leaf_track(states, leaf_set, position):
+    """A track from one leaf position per time step (``zuniq``, centres of the leaf set)."""
+    return xr.Dataset(
+        {
+            "zuniq": ("time", leaf_set.zuniq[position], states["zuniq"].attrs),
+            "longitude": ("time", leaf_set.lon[position]),
+            "latitude": ("time", leaf_set.lat[position]),
+        },
+        coords={"time": states["time"].values},
+    )
+
+
+def mixed_states_density(states, leaf_set):
+    """``states`` divided by the water area of each leaf, as ``(time, leaves)``.
+
+    The water area is the leaf area times ``wet_fraction``
+    (:py:func:`pangeo_fish.mixed.water_area_km2`), the area that the movement
+    kernel gives a target leaf, in km2. It differs from the ``states_density``
+    variable that ``compute_states`` writes (divided by the whole leaf area)
+    where a leaf is partly land.
+
+    Parameters
+    ----------
+    states : xarray.Dataset
+        ``states`` on (time, cells), with a ``zuniq`` coordinate on the leaves of
+        ``leaf_set`` in the same order (a different order raises). NaN counts as zero.
+    leaf_set : pangeo_fish.mixed.LeafSet
+
+    Returns
+    -------
+    xarray.DataArray
+        Dimensions (time, cells), with ``zuniq`` and ``time``, units km-2.
+    """
+    from pangeo_fish.mixed import water_area_km2
+
+    masses = _leaf_masses(states, leaf_set)
+    area = water_area_km2(leaf_set)
+    return xr.DataArray(
+        masses / area,
+        dims=("time", "cells"),
+        coords={
+            "time": states["time"].values,
+            "zuniq": ("cells", states["zuniq"].values, states["zuniq"].attrs),
+        },
+        attrs={"units": "km-2", "long_name": "probability per km2 of water"},
+    )
+
+
+def mean_track_mixed(states, leaf_set):
+    """Mean track on a mixed-level grid: the ``states``-weighted mean of the leaf centres.
+
+    The same definition as :py:func:`mean_track` on a uniform grid (a weighted mean of
+    longitude and latitude of the centres, which come from ``healpix-geo`` on the
+    ellipsoid of the leaf set), with the weights the probability mass of each leaf.
+    The longitudes are taken relative to the most probable leaf of the step, so that a
+    cloud across the 0 or 180 degree meridian is not averaged across the globe.
+
+    Parameters
+    ----------
+    states : xarray.Dataset
+        As in :py:func:`mixed_states_density`.
+    leaf_set : pangeo_fish.mixed.LeafSet
+
+    Returns
+    -------
+    xarray.Dataset
+        ``longitude`` and ``latitude`` on ``time``.
+
+    Raises
+    ------
+    ValueError
+        If the states of a step have no mass on a water (unblocked) leaf.
+    """
+    # blocked leaves (land) carry no position: their mass is not part of the mean
+    masses = np.where(
+        np.asarray(leaf_set.blocked, dtype=bool)[None, :],
+        0.0,
+        _leaf_masses(states, leaf_set),
+    )
+    total = masses.sum(axis=1)
+    if not (total > 0).all():
+        step = int(np.flatnonzero(~(total > 0))[0])
+        raise ValueError(
+            f"the states of step {step} have no mass on a water leaf: no mean position"
+        )
+    # an offset of at most 180 degrees to the most probable leaf, then back
+    anchor = leaf_set.lon[masses.argmax(axis=1)]
+    offset = (leaf_set.lon[None, :] - anchor[:, None] + 180.0) % 360.0 - 180.0
+    lon = anchor + (masses * offset).sum(axis=1) / total
+    lat = (masses * leaf_set.lat[None, :]).sum(axis=1) / total
+    return xr.Dataset(
+        {"longitude": ("time", lon), "latitude": ("time", lat)},
+        coords={"time": states["time"].values},
+    )
+
+
+def modal_track_mixed(states, leaf_set):
+    """Modal track on a mixed-level grid: per step the leaf of the largest density.
+
+    The density is ``states`` over the water area of the leaf
+    (:py:func:`mixed_states_density`): masses of leaves of different sizes are not
+    comparable, a coarse leaf holds more mass than a fine one at the same density.
+    Only unblocked leaves with positive finite density are eligible.
+    Ties go to the first eligible leaf.
+
+    Parameters
+    ----------
+    states : xarray.Dataset
+        As in :py:func:`mixed_states_density`.
+    leaf_set : pangeo_fish.mixed.LeafSet
+
+    Returns
+    -------
+    xarray.Dataset
+        ``zuniq``, ``longitude`` and ``latitude`` on ``time``.
+
+    Raises
+    ------
+    ValueError
+        If any time step has no unblocked leaf with positive finite density.
+    """
+    density = mixed_states_density(states, leaf_set).values
+    eligible = (~leaf_set.blocked) & (density > 0) & np.isfinite(density)
+    missing = np.flatnonzero(~eligible.any(axis=1))
+    if missing.size:
+        raise ValueError(f"step {missing[0]} has no positive finite water density")
+    density[~eligible] = -np.inf
+    return _leaf_track(states, leaf_set, density.argmax(axis=1))
+
+
+def viterbi_posterior_mixed(states_density, kernels, sigmas, predictor_index=None):
+    """Posterior Viterbi on a mixed-level grid: the best line through the posterior.
+
+    Maximises ``sum_t log states_density(t, i_t)`` over the paths whose every move
+    ``i_{t-1} -> i_t`` is inside the support of the movement operator of the step:
+    the non-zero entries of ``kernels.csr_arrays(sigma)``. The weights of the
+    operator are not used (log weight 0 on the support, -inf elsewhere): the
+    posterior already holds the forward and the backward information, so this is
+    one connected line through the posterior cloud. The emission-based decoder
+    (:py:func:`viterbi_mixed_healpix`) uses the movement weights to score its path.
+
+    The step machinery is the one of :py:func:`viterbi_mixed_healpix`.
+
+    Parameters
+    ----------
+    states_density : xarray.DataArray
+        Probability per area, dimensions (time, cells), with a ``zuniq`` coordinate on
+        the leaves of ``kernels.leaf_set`` in the same order (a different order raises
+        before any computation). Zero is allowed (log 0 is -inf), NaN counts as zero,
+        round-off negatives count as zero as in :py:func:`viterbi_mixed_healpix`.
+        See :py:func:`mixed_states_density`. Blocked leaves are never visited.
+    kernels : pangeo_fish.hmm.mixed.MixedWaterKernels
+    sigmas : sequence of float or pint.Quantity
+        Standard deviations in km per time step.
+    predictor_index : array-like of int, optional
+        One index into ``sigmas`` per time step; the move from step ``t - 1`` to
+        step ``t`` uses the index of step ``t - 1``. Needed when there are several
+        sigmas.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``zuniq``, ``longitude`` and ``latitude`` on ``time``.
+
+    Raises
+    ------
+    ValueError
+        If the leaves differ from the kernels, the time window is empty,
+        ``predictor_index`` is missing or out of range, or no feasible path exists.
+    """
+    from pangeo_fish.mixed import check_same_leaves
+
+    leaf_set = kernels.leaf_set
+    check_same_leaves(
+        leaf_set, states_density, names=("the kernel leaf set", "states_density")
+    )
+    if not states_density.sizes["time"]:
+        raise ValueError("states_density must contain at least one time step")
+    sigmas = np.asarray(lengths_to_km(_as_sequence(sigmas)), dtype=float)
+    density = states_density.transpose("time", "cells").values
+    T, n = density.shape
+
+    if predictor_index is not None:
+        predictor_index = np.asarray(predictor_index, dtype=int)
+        if predictor_index.shape != (T,):
+            raise ValueError("predictor_index needs one entry per time step")
+    elif len(sigmas) == 1:
+        predictor_index = np.zeros(T, dtype=int)
+    else:
+        raise ValueError("predictor_index is needed when there are several sigmas")
+    sig_idx = _transition_sigma_indices(predictor_index, len(sigmas))
+
+    unique_vals, sig_idx_u = np.unique(sigmas[sig_idx], return_inverse=True)
+    transitions = []
+    for sigma in unique_vals:
+        operator = kernels.csr_arrays(float(sigma))
+        if operator.n_columns != n or len(operator.row_offsets) != n + 1:
+            raise ValueError("the operator does not have one row and column per leaf")
+        # the support only: 0 where the operator has a weight, -inf elsewhere
+        support = np.where(np.asarray(operator.weights) > 0, 0.0, -np.inf)
+        transitions.append((operator.row_offsets, operator.column_indices, support))
+
+    blocked = np.asarray(leaf_set.blocked, dtype=bool)
+    ocean = ~blocked
+    score = np.where(ocean, _log_probability(density[0], "states_density"), -np.inf)
+    back = np.zeros((max(T - 1, 0), n), dtype=np.min_scalar_type(max(n - 1, 0)))
+    best = np.empty(n, dtype=np.float64)
+    for t in range(1, T):
+        _viterbi_csr_step(
+            score,
+            *transitions[sig_idx_u[t - 1]],
+            _log_probability(density[t], "states_density"),
+            ocean,
+            best,
+            back[t - 1],
+        )
+        score, best = best, score
+
+    if not np.isfinite(score).any():
+        raise ValueError(
+            "no feasible path: no sequence of leaves with non-zero density has every"
+            " move inside the support of the movement operator"
+        )
+    path = np.empty(T, dtype=np.int64)
+    path[-1] = np.argmax(score)
+    for t in range(T - 1, 0, -1):
+        path[t - 1] = back[t - 1, path[t]]
+    return _leaf_track(states_density, leaf_set, path)
