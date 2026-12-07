@@ -2,9 +2,13 @@
 
 import importlib.util
 import json
+import warnings
 from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 import yaml
@@ -275,7 +279,7 @@ def test_forward_score_is_the_default(optimize_calls, emission):
     (call,) = optimize_calls
     assert call["final"] is False
     assert call["conv_method"] == "HealpixAnalyseConv"
-    assert call["tolerance"] == DemoConfig("base").tolerance_km
+    assert call["tolerance"] == 0.006371  # km, as written in the config
 
 
 @pytest.mark.parametrize(
@@ -368,10 +372,56 @@ def test_config_is_required_without_list_choices(monkeypatch, capsys):
     assert "--config" in capsys.readouterr().err
 
 
-def test_run_demo_script_holds_no_track_length_constant():
-    source = (ROOT / "notebooks" / "run_demo.py").read_text()
-    assert "< 2" not in source
-    assert "min_track_points" in source
+class FakeTrajectories:
+    """The decoded tracks of a run: each track has an id and a table of points."""
+
+    def __init__(self, points):
+        self.trajectories = [
+            SimpleNamespace(id=mode, df=list(range(n))) for mode, n in points.items()
+        ]
+
+
+def run_script_with_tracks(monkeypatch, tmp_path, points, min_track_points):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "variant: base\n"
+        "track_modes: [mode, mean]\n"
+        f"min_track_points: {min_track_points}\n"
+    )
+
+    class FakeRun:
+        def __init__(self, config):
+            self.config = config
+
+        def run(self):
+            return "run-root", FakeTrajectories(points)
+
+    module = run_demo_script()
+    monkeypatch.setattr(module, "DemoRun", FakeRun)
+    monkeypatch.setattr("sys.argv", ["run_demo.py", "--config", str(path)])
+    module.main()
+
+
+@pytest.mark.parametrize("min_track_points", [2, 5])
+def test_run_demo_script_checks_the_track_length_from_the_config(
+    monkeypatch, tmp_path, capsys, min_track_points
+):
+    points = {"mode": 5, "mean": 5}
+    run_script_with_tracks(monkeypatch, tmp_path, points, min_track_points)
+    assert "Decoded A19124" in capsys.readouterr().out
+    # one point fewer than the configured minimum fails: no length is fixed in the script
+    with pytest.raises(RuntimeError, match=f"at least {min_track_points} points"):
+        run_script_with_tracks(
+            monkeypatch,
+            tmp_path,
+            {"mode": min_track_points - 1, "mean": 5},
+            min_track_points,
+        )
+
+
+def test_run_demo_script_needs_every_track_mode(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match="trajectories for"):
+        run_script_with_tracks(monkeypatch, tmp_path, {"mode": 5}, 2)
 
 
 def test_unknown_yaml_key_is_refused_by_the_script(monkeypatch, tmp_path, capsys):
@@ -381,3 +431,212 @@ def test_unknown_yaml_key_is_refused_by_the_script(monkeypatch, tmp_path, capsys
     with pytest.raises(SystemExit):
         run_demo_script().main()
     assert "not_a_setting" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Settings reach the library as they are written (km stay km)
+
+
+def test_lengths_reach_optimize_pdf_in_km_as_configured(optimize_calls, emission):
+    config = DemoConfig("base", tolerance_km=0.5, sigma_min_km=0.3)
+    DemoRun(config).fit(emission)
+    (call,) = optimize_calls
+    assert call["tolerance"] == 0.5
+    assert call["sigma_min"] == 0.3
+
+
+def test_emission_stds_reach_the_emission_in_km(monkeypatch):
+    from pangeo_fish import helpers
+
+    seen = {}
+
+    def fake_emission(**kwargs):
+        seen.update(kwargs)
+        return "emission", None
+
+    monkeypatch.setattr(helpers, "compute_emission_pdf", fake_emission)
+    tag = {"tagging_events": SimpleNamespace(ds="events")}
+    config = DemoConfig("base", initial_std_km=1.5, recapture_std_km=2.5)
+    DemoRun(config).temperature(tag, "diff")
+    assert (seen["initial_std"], seen["recapture_std"]) == (1.5, 2.5)
+
+
+def test_old_unit_less_names_are_refused():
+    for old in ("initial_std", "recapture_std", "tolerance", "time_chunk", "dims"):
+        with pytest.raises(TypeError, match=old):
+            DemoConfig("base", **{old: 1})
+
+
+def test_land_barrier_reaches_optimize_pdf(optimize_calls, emission):
+    DemoRun(DemoConfig("base")).fit(emission)
+    DemoRun(DemoConfig("base", land_barrier=True)).fit(emission)
+    assert [call["land_barrier"] for call in optimize_calls] == [False, True]
+
+
+def test_land_barrier_changes_the_experiment_name():
+    default = DemoRun(DemoConfig("base")).experiment
+    assert DemoRun(DemoConfig("base", land_barrier=True)).experiment != default
+
+
+@pytest.mark.parametrize(
+    "method", ["FFTConv", "LargeHealpixConv", "HealpixAnalyseLargeConv"]
+)
+def test_land_barrier_is_refused_without_the_barrier_convolution(method):
+    config = DemoConfig("base", land_barrier=True, conv_method=method)
+    with pytest.raises(ValueError, match="needs conv_method: HealpixAnalyseConv"):
+        config.validate()
+    DemoConfig("base", land_barrier=True).validate()
+
+
+def test_sphere_warns_and_wgs84_does_not():
+    with pytest.warns(UserWarning, match="WGS84 is the default"):
+        DemoConfig("base", ellipsoid="sphere").validate()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        DemoConfig("base").validate()
+
+
+def test_sigma_min_default_is_half_a_cell_with_the_library_floor():
+    from pangeo_fish.sigma import DEFAULT_SIGMA_MIN_KM
+    from pangeo_fish.utils import cell_size_km
+
+    level10 = DemoRun(DemoConfig("base", refinement_level=10))
+    assert level10.grid_sigma_min_km == pytest.approx(cell_size_km(10) / 2)
+    # a cell finer than the floor: the floor of the library applies
+    level16 = DemoRun(DemoConfig("base", refinement_level=16))
+    assert cell_size_km(16) / 2 < DEFAULT_SIGMA_MIN_KM
+    assert level16.grid_sigma_min_km == DEFAULT_SIGMA_MIN_KM
+
+
+def test_sigma_min_km_replaces_the_derived_bound(optimize_calls, emission):
+    # 0.1 km is below the floor of the library and half a cell: it is used as written
+    run = DemoRun(DemoConfig("base", sigma_min_km=0.1))
+    assert run.sigma_min_km_from_grid(emission, 60) == 0.1
+    run.fit(emission)
+    assert optimize_calls[0]["sigma_min"] == 0.1
+    # and the derived bound is lower than that of a coarser grid only through the cell
+    default = DemoRun(DemoConfig("base"))
+    assert default.sigma_min_km_from_grid(emission, 60) > 0.1
+
+
+def test_sigma_min_km_must_be_positive():
+    with pytest.raises(ValueError, match="sigma_min_km"):
+        DemoConfig("base", sigma_min_km=0).validate()
+
+
+def test_chunk_time_is_the_one_chunk_setting(monkeypatch):
+    from pangeo_fish import runstore, storage
+
+    monkeypatch.setattr(storage, "DEFAULT_TIME_CHUNK", 1)
+    monkeypatch.setattr(runstore, "prepare_run", lambda root, **kwargs: root)
+    config = DemoConfig("base", chunk_time=7)
+    run = DemoRun(config)
+    run.prepare()
+    assert storage.DEFAULT_TIME_CHUNK == 7
+    assert run.chunks == {"time": 7, "cells": -1}
+    with pytest.raises(ValueError, match="chunk_time"):
+        DemoConfig("base", chunk_time=-1).validate()
+
+
+def test_grid_dimension_is_not_a_setting():
+    assert "dims" not in {f.name for f in fields(DemoConfig)}
+    assert DemoRun(DemoConfig("base")).dims == ["cells"]
+
+
+# ---------------------------------------------------------------------------
+# The two-sigma bounds and the tide inputs
+
+
+def test_prepare_two_sigma_bounds_follow_the_speed_and_the_fraction(
+    monkeypatch, with_pyfes
+):
+    from pangeo_fish import helpers, runstore
+
+    time = pd.date_range("2022-06-01", periods=4, freq="D")
+    emission = xr.Dataset(
+        {"pdf": (("time", "cells"), np.ones((4, 2)))}, coords={"time": time}
+    )
+    flags = xr.DataArray([0, 1, 0, 1], dims="time", coords={"time": time})
+    stamped = {}
+
+    def fake_stamp(*, pdf, mask, sigma_bounds_dict):
+        stamped.update(mask=mask, bounds=sigma_bounds_dict)
+        return pdf
+
+    monkeypatch.setattr(helpers, "stamp_parameter_indices_from_mask", fake_stamp)
+    monkeypatch.setattr(runstore, "prepare_run", lambda root, **kwargs: "fit-root")
+    monkeypatch.setattr(
+        runstore, "open_source", lambda *a, **k: xr.Dataset({"behav_found": flags})
+    )
+    run = DemoRun(
+        DemoConfig("complete", maximum_speed_km_per_day=40, slow_speed_fraction=0.25)
+    )
+    monkeypatch.setattr(run, "open_step", lambda name: emission)
+    fit_root, _, mask = run.prepare_two_sigma()
+    assert fit_root == "fit-root"
+    assert list(stamped["mask"]) == [0, 1, 0, 1] and mask.dtype == np.int8
+    assert stamped["bounds"][0] == (0, run.maximum_speed)
+    lower, upper = stamped["bounds"][1]
+    assert lower == 0
+    assert upper.to("km / day").magnitude == pytest.approx(10)  # 40 * 0.25
+
+
+def test_prepare_two_sigma_needs_the_tide_behaviour_split():
+    with pytest.raises(ValueError, match="tide_behaviour"):
+        DemoRun(DemoConfig("base")).prepare_two_sigma()
+
+
+def test_tide_flags_are_labelled_by_the_daily_step_of_the_likelihood(
+    monkeypatch, with_pyfes
+):
+    from pangeo_fish import tide_healpix
+
+    hours = pd.date_range("2022-06-01 03:00", periods=24 * 4, freq="h")
+    series = np.arange(hours.size)
+    tag_test = xr.Dataset(
+        {
+            "depth": ("time", np.linspace(5, 9, hours.size)),
+            "tide_found": ("time", np.ones(hours.size)),
+            "behav_found": ("time", (series // 7 % 2).astype(float)),
+        },
+        coords={"time": hours},
+    )
+    seen = {}
+    monkeypatch.setattr(
+        tide_healpix,
+        "still_tag_tide_likelihood",
+        lambda *args, **kwargs: seen.setdefault("likelihood", kwargs) or "likelihood",
+    )
+    monkeypatch.setattr(
+        tide_healpix,
+        "write_tide_pdf_healpix",
+        lambda likelihood, root, behav_found, storage_options=None: seen.update(
+            behav=behav_found
+        ),
+    )
+    run = DemoRun(DemoConfig("complete"))
+    monkeypatch.setattr(run, "tide_constants", lambda path, cell_ids: "constants")
+    run.tide(tag_test, None, None, None)
+    assert seen["likelihood"]["time_step"] == demo_module.TIDE_TIME_STEP == "1D"
+    # the labels the demo wrote with a hard-coded 12 h: T covers (T - 12 h, T + 12 h]
+    expected = tag_test.behav_found.resample(
+        time="1D", offset="12h", closed="right"
+    ).max()
+    expected = expected.assign_coords(time=expected.time + np.timedelta64(12, "h"))
+    xr.testing.assert_identical(seen["behav"], expected)
+
+
+def test_tpxo9_file_comes_from_the_setting(monkeypatch):
+    import fsspec
+
+    opened = []
+    monkeypatch.setattr(fsspec, "open_local", lambda path: opened.append(path) or path)
+    default = DemoConfig("base")
+    DemoRun(default).open_tide_file()
+    assert opened[-1] == f"simplecache::{default.tpxo9_url}"
+    DemoRun(DemoConfig("base", tpxo9_url="/data/tpxo.nc")).open_tide_file()
+    assert opened[-1] == "/data/tpxo.nc"
+    # an explicit source still wins
+    other = DemoConfig("base", tide_model_source="/data/mine.nc")
+    DemoRun(other).open_tide_file()
+    assert opened[-1] == "/data/mine.nc"
