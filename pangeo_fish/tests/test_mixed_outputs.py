@@ -61,9 +61,15 @@ def area_km2(levels):
 def run_with_states(tmp_path, emission, name="run.zarr", **kwargs):
     root = str(tmp_path / name)
     runstore.write_step(emission, root, "combined")
-    params, _ = fit(
-        emission, land_handling="none", save_parameters=True, target_root=root, **kwargs
-    )
+    # random emissions: the fit runs to the upper bound of sigma, and says so
+    with pytest.warns(UserWarning, match="upper bound"):
+        params, _ = fit(
+            emission,
+            land_handling="none",
+            save_parameters=True,
+            target_root=root,
+            **kwargs,
+        )
     return root, params
 
 

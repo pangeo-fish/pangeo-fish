@@ -16,7 +16,6 @@ the ellipsoid of the HEALPix grid is not recorded: assuming 'WGS84'. ...
 
 This holds for the acoustic buffers, the decoding, the predictors (`UpDownGaussian1DHealpix`, `FFTGaussian1DHealpix`, ...), the distances of `check_event_position`, the tide, the bathymetry and `to_healpix`.
 The ellipsoid is looked up in this order: the argument `ellipsoid=` of the function, the `grid_info` of the dataset (`ds.dggs.grid_info`), the attribute of `cell_ids`, the default.
-The functions of `pangeo_fish.healpy` that build coordinates from an `nside` and take no grid data (for example `astronomic_to_cell_ids`) use a sphere as their explicit default instead.
 
 ## A legacy store that was computed on a sphere
 

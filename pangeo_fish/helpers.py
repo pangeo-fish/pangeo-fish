@@ -7,6 +7,7 @@ import re
 import sys
 import warnings
 from collections.abc import Mapping
+from contextlib import ExitStack
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,7 +36,6 @@ from pint_xarray import unit_registry as ureg
 from scipy import ndimage
 from toolz.dicttoolz import valfilter
 from toolz.functoolz import curry  # to change
-from xhealpixify import HealpyGridInfo, HealpyRegridder
 
 import pangeo_fish.distributions as distrib
 from pangeo_fish import runstore, storage
@@ -141,7 +141,6 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "to_healpix",
     "earth_radius_from_ellipsoid",
-    "reshape_to_2d",
     "load_tag",
     "update_stations",
     "compute_detection_time_intervals",
@@ -150,7 +149,6 @@ __all__ = [
     "list_reference_models",
     "compute_diff",
     "open_diff_dataset",
-    "regrid_dataset",
     "estimate_refinement_costs",
     "compute_emission_pdf",
     "compute_acoustic_pdf",
@@ -173,6 +171,7 @@ __all__ = [
     "cell_areas_km2",
     "plot_credible_track",
     "plot_credible_sheet",
+    "create_cluster",
 ]
 
 
@@ -228,6 +227,101 @@ def _healpix_analyse_source():
     }
 
 
+_SCHEDULER_ADDRESS_RE = re.compile(r"tcp://\[?[0-9a-f:.]+\]?:[0-9]+")
+_CLUSTER_SCHEME_RE = re.compile(r"(?P<type>[^:]+):(?P<data>.+)")
+_CLUSTER_SPECS = (
+    '"local", a scheduler address "tcp://<ip>:<port>" or "dask-hpcconfig:<name>"'
+)
+
+
+def create_cluster(spec, *, scale=None, additional_kwargs=None, worker_timeout=300):
+    """Create a dask cluster from a spec, or connect to one, and return a client.
+
+    Parameters
+    ----------
+    spec : str
+        The method of creating a cluster:
+
+        - ``"local"``: a :py:class:`distributed.LocalCluster`
+        - the scheduler address of a running cluster: ``"tcp://<ip>:<port>"``
+        - ``"dask-hpcconfig:<name>"``: the configuration ``name`` of ``dask-hpcconfig``
+          (imported only then)
+
+    scale : int or mapping, optional
+        Scale the cluster after creation (an integer, or the keyword arguments of
+        ``cluster.scale``). Not allowed with a scheduler address.
+    additional_kwargs : mapping, optional
+        Additional keyword arguments passed to the cluster (or to the client, with a
+        scheduler address).
+    worker_timeout : float or None, default: 300
+        Seconds to wait for the first worker on a newly created cluster.
+        The helper closes the cluster if the wait fails. Use None for an
+        unlimited wait.
+
+    Returns
+    -------
+    client : distributed.Client
+        The client of the cluster. With a ``"local"`` or ``"dask-hpcconfig:"`` spec,
+        it has waited for one worker.
+
+    Raises
+    ------
+    ValueError
+        If ``spec`` is not one of the accepted forms, or if ``scale`` is given with
+        a scheduler address or requests zero workers.
+    TimeoutError
+        If no worker starts within ``worker_timeout``.
+    """
+    additional_kwargs = dict(additional_kwargs or {})
+
+    if not isinstance(spec, str):
+        raise ValueError(f"invalid cluster spec {spec!r}: use {_CLUSTER_SPECS}")
+
+    if _SCHEDULER_ADDRESS_RE.fullmatch(spec) is not None:
+        if scale is not None:
+            raise ValueError(
+                "it is impossible to modify the cluster using the scheduler address"
+            )
+        from distributed import Client
+
+        return Client(spec, **additional_kwargs)
+
+    if isinstance(scale, (int, np.integer)) and scale < 1:
+        raise ValueError("scale must request at least one worker")
+    if isinstance(scale, Mapping):
+        # ``cluster.scale(n=0)`` / ``cluster.scale(jobs=0)`` would leave no worker
+        for key in ("n", "jobs"):
+            value = scale.get(key)
+            if isinstance(value, (int, np.integer)) and value < 1:
+                raise ValueError(f"scale[{key!r}] must request at least one worker")
+    if spec == "local":
+        from distributed import LocalCluster
+
+        if scale is None and additional_kwargs.get("n_workers") == 0:
+            raise ValueError("a local cluster must start at least one worker")
+        cluster = LocalCluster(**additional_kwargs)
+    else:
+        match = _CLUSTER_SCHEME_RE.match(spec)
+        if match is None or match.group("type") != "dask-hpcconfig":
+            raise ValueError(f"invalid cluster spec {spec!r}: use {_CLUSTER_SPECS}")
+
+        import dask_hpcconfig
+
+        cluster = dask_hpcconfig.cluster(match.group("data"), **additional_kwargs)
+
+    with ExitStack() as cleanup:
+        cleanup.callback(cluster.close)
+        if isinstance(scale, Mapping):
+            cluster.scale(**scale)
+        elif scale is not None:
+            cluster.scale(scale)
+        client = cluster.get_client()
+        cleanup.callback(client.close)
+        client.wait_for_workers(1, timeout=worker_timeout)
+        cleanup.pop_all()
+    return client
+
+
 def _get_package_versions():
     from importlib.metadata import PackageNotFoundError
 
@@ -240,7 +334,6 @@ def _get_package_versions():
         "healpix-geo",
         "xdggs",
         "xarray",
-        "xhealpixify",
     ]:
         try:
             text = f"{package} == {version(package)}"
@@ -463,11 +556,6 @@ def to_healpix(ds: xr.Dataset) -> xr.Dataset:
     return decoded
 
 
-def reshape_to_2d(ds: xr.Dataset):
-    grid = HealpyGridInfo(level=ds.dggs.grid_info.level)
-    return grid.to_2d(ds)
-
-
 _RESAMPLERS = ("BilinearResampler", "CloughTocherResampler")
 
 
@@ -487,9 +575,6 @@ def __getattr__(name):
     if name in _RESAMPLERS:
         return _resampler(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-# Replace reshape_to_2d
 
 
 # --- utilitaires ------------------------------------------------------------
@@ -2855,9 +2940,11 @@ def compute_diff(
 
     figure = None
     if plot:
+        counts = None
         try:
             diff = diff.compute()
-            figure = _plot_in_figure(diff["diff"].count(["lat", "lon"]))
+            counts = diff["diff"].count(["lat", "lon"])
+            figure = _plot_in_figure(counts)
             [ax] = figure.get_axes()
             ax.set_title("Number of none-zero pixels")
         except Exception:
@@ -2865,6 +2952,9 @@ def compute_diff(
                 "An error occurred when plotting diff.",
                 RuntimeWarning,
             )
+        if counts is not None and "time" in counts.dims:
+            # the counts of the plot are reused: no extra pass over the data
+            _warn_steps_without_diff(counts["time"].values, (counts > 0).values)
     return diff, figure
 
 
@@ -3094,6 +3184,12 @@ def regrid_dataset_hpresample(
                 to_full(resampler_ct.resample(variable).cell_data, variable),
             )
 
+    if "diff" in new_ds and new_ds["diff"].dims == ("time", "cells"):
+        # the regridded values are in memory: this is one cheap pass over them
+        _warn_steps_without_diff(
+            new_ds["time"].values, np.isfinite(new_ds["diff"].values).any(axis=1)
+        )
+
     new_ds = carry_time_bounds(ds, new_ds)
     new_ds["cell_ids"].attrs.update(
         indexing_scheme="nested",
@@ -3129,94 +3225,6 @@ def regrid_dataset_hpresample(
     return new_ds, resampling_info
 
 
-def regrid_dataset(
-    *,
-    ds: xr.Dataset,
-    refinement_level: int,
-    min_vertices=1,
-    dims: list[str] = ["cells"],
-    plot=False,
-    save=False,
-    target_root=".",
-    storage_options: dict = None,
-    **kwargs,
-):
-    """Regrid a dataset as a HEALPix grid, whose primary advantage is that all its cells/pixels cover the same surface area.
-
-    Parameters
-    ----------
-    ds : xarray.Dataset
-        The DST data
-    refinement_level : int
-        Refinement level, resolution of the HEALPix grid
-    min_vertices : int, default: 1
-        Minimum number of vertices for a valid transcription
-    dims : list of str, default: ["cells"]
-        The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``.
-    plot : bool, default: False
-        Whether to return a plot of the dataset
-    save : bool, default: False
-        Whether to save the dataset
-    target_root : str, default: "."
-        The run (see :py:mod:`pangeo_fish.runstore`); step ``"diff"``.
-        Only used if ``save=True``
-    storage_options : mapping, optional
-        Dictionary containing storage options for connecting to the S3 bucket.
-        Only used if ``save=True``
-
-    Returns
-    -------
-    reshaped : xarray.Dataset
-        HEALPix version of `ds`
-    figure : plt.Figure or None
-        The plot of `reshaped`, or None if plot=False
-    """
-
-    grid = HealpyGridInfo(level=refinement_level)
-    target_grid = grid.target_grid(ds).pipe(center_longitude, 0)
-    regridder = HealpyRegridder(
-        ds[["longitude", "latitude", "ocean_mask"]],
-        target_grid,
-        method="bilinear",
-        interpolation_kwargs={"mask": "ocean_mask", "min_vertices": min_vertices},
-    )
-    regridded = regridder.regrid_ds(ds)
-    if dims == ["x", "y"]:
-        raise ValueError("dims can only be ['cells'], ['x','y'] is not used anymore")
-    elif dims == ["cells"]:
-        reshaped = regridded.assign_coords(
-            cell_ids=lambda ds: ds.cell_ids.astype("int64")
-        )
-    else:
-        raise ValueError(f'Unknown dims "{dims}".')
-
-    # adds the attributes found in `ds` as well as `min_vertices`
-    attrs = ds.attrs.copy()
-    attrs.update(_get_package_versions() | {"min_vertices": min_vertices})
-    reshaped = reshaped.assign_attrs(attrs)
-    if "indexing_scheme" not in reshaped["cell_ids"].attrs.keys():
-        reshaped["cell_ids"].attrs["indexing_scheme"] = "nested"
-    # the healpy based grid is a sphere: record it, so that the default ellipsoid
-    # (WGS84) is not applied to cell ids that were computed on a sphere
-    reshaped["cell_ids"].attrs["ellipsoid"] = "sphere"
-
-    if save:
-        _save_step(reshaped, target_root, "diff", storage_options)
-
-    figure = False
-    if plot:
-        try:
-            figure = _plot_in_figure(reshaped["diff"].count(dims))
-            [ax] = figure.get_axes()
-            ax.set_title("Number of none-zero pixels")
-        except Exception:
-            warnings.warn(
-                "An error occurred when plotting the regridded dataset.",
-                RuntimeWarning,
-            )
-    return reshaped, figure
-
-
 def _mask_at_cells(ocean_mask: xr.DataArray, lon, lat):
     """Nearest value of a lat/lon ``ocean_mask`` at the given points."""
     names = {
@@ -3242,7 +3250,7 @@ def estimate_refinement_costs(
 ) -> pd.DataFrame:
     """Estimate grid resolution and cost of each HEALPix refinement level.
 
-    Use it before :func:`regrid_dataset` to choose ``refinement_level``
+    Use it before :func:`regrid_dataset_hpresample` to choose ``refinement_level``
     knowing the number of cells and the memory.
 
     Parameters
@@ -4228,6 +4236,67 @@ def _get_speed(
     return (sigma_ / (timedelta * adjustment_factor)).pint.to("km / h")
 
 
+def _format_times(times, limit=5):
+    """``"2020-01-01T00:00, ... (and 3 more)"`` for the first ``limit`` times."""
+    times = np.asarray(times)
+    shown = ", ".join(str(t)[:16] for t in times[:limit])
+    return shown + (f", ... ({len(times) - limit} more)" if len(times) > limit else "")
+
+
+def _warn_steps_without_diff(time, has_data) -> None:
+    """Warn about the time steps whose temperature difference is all NaN.
+
+    ``has_data`` says, for each value of ``time``, whether the difference has at
+    least one finite value. Already computed counts are enough: nothing is read here.
+    This is a warning, not an error: a step without temperature is legitimate
+    (a gap of the tag record, a segment, a step that only the tide constrains).
+    """
+    time = np.asarray(time)
+    missing = time[~np.asarray(has_data, dtype=bool)]
+    if missing.size == 0:
+        return
+    warnings.warn(
+        f"The temperature difference is NaN everywhere at {missing.size} of"
+        f" {time.size} time step(s) ({_format_times(missing)}). The model may be"
+        " missing data for these times, or the connection to the data server failed."
+        " If the tag has no record there, ignore this warning.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
+def _warn_sigma_at_upper_bound(sigmas, upper_bounds, tolerance, labels=None) -> None:
+    """Warn about the fitted sigmas that sit at the upper bound of their search.
+
+    ``sigmas`` and ``upper_bounds`` are in km (one bound per sigma), ``tolerance`` is
+    the tolerance of the search in km: a sigma within it of the bound counts as at
+    the bound, since the optimizer cannot tell it from the bound. ``labels`` name
+    the sigmas (default: ``sigma`` alone for one sigma, else ``sigma 0, 1, ...``).
+    """
+    sigmas = [float(v) for v in np.atleast_1d(sigmas)]
+    if labels is None:
+        labels = (
+            ["sigma"]
+            if len(sigmas) == 1
+            else [f"sigma {i}" for i in range(len(sigmas))]
+        )
+    lines = [
+        f"{label} = {sigma:.4g} km (upper bound {upper:.4g} km)"
+        for label, sigma, upper in zip(labels, sigmas, upper_bounds)
+        if upper is not None and sigma >= upper - max(float(tolerance), 1e-12)
+    ]
+    if not lines:
+        return
+    warnings.warn(
+        "The fitted sigma is at the upper bound of its search: "
+        + "; ".join(lines)
+        + ". The true optimum may be larger: raise the bound (`maximum_speed`, or"
+        " the entries of `sigma_bounds`; `max_step_km` too if it is set).",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
 def _check_emission_mass(ds: xr.Dataset, variable: str = "pdf") -> None:
     """Raise if a time step of the emission has no probability mass.
 
@@ -4713,18 +4782,19 @@ def optimize_pdf(
     )
 
     sigma_indices = None
+    search_tolerance = tolerance_km
     if final:
         optimized = optimizer.fit_final_pos(ds)
     elif multivariate and predictor_index in ds:
+        if multivariate_xtol is not None:
+            search_tolerance = length_to_km(
+                multivariate_xtol, "multivariate_xtol", min_bare_km=0
+            )
         optimized, sigma_indices = optimizer.fit_multivariate_parameter(
             ds,
             predictor_index,
             maxfev=multivariate_maxfev,
-            xtol=(
-                None
-                if multivariate_xtol is None
-                else length_to_km(multivariate_xtol, "multivariate_xtol", min_bare_km=0)
-            ),
+            xtol=search_tolerance,
             ftol=multivariate_ftol,
         )
     elif predictor_index in ds:
@@ -4759,6 +4829,24 @@ def optimize_pdf(
             kinds=ds.attrs.get("predictor_kinds"),
             values=_sigma_predictor_values(
                 ds, predictor_index, params["sigma"], sigma_indices
+            ),
+        )
+    if not final:
+        values = _sigma_predictor_values(
+            ds, predictor_index, params["sigma"], sigma_indices
+        )
+        if values is None:
+            values = list(range(len(params["sigma"])))
+        free = [k for k, value in enumerate(values) if value not in fixed_sigma]
+        bounds = sigma_bounds_dict or {}
+        _warn_sigma_at_upper_bound(
+            [params["sigma"][k] for k in free],
+            [bounds.get(values[k], (None, max_sigma))[1] for k in free],
+            search_tolerance,
+            labels=(
+                None
+                if len(params["sigma"]) == 1
+                else [f"sigma of predictor value {values[k]}" for k in free]
             ),
         )
     ds = _with_plain_limits(ds)
@@ -5851,7 +5939,6 @@ def open_distributions(
         target_coords = {"latitude": lat_target, "longitude": lon_target}
 
         data = dataset_to_2d(data_hp, resampler_hp2grid, (ny, nx), target_coords)
-        # data = reshape_to_2d(data)
 
     data = data.assign_coords(longitude=center_longitude(data["longitude"], center=0))
     data = data.chunk({d: -1 if d != "time" else chunk_time for d in data.dims})
