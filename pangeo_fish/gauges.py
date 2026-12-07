@@ -683,9 +683,8 @@ def fetch_gauges(
     client = _Client(retries, backoff, pause, timeout)
     series, rows, absent = {}, [], []
     for row in table.to_dict("records"):
-        found = (
-            []
-        )  # (label, Series, source_unit, datum, sensor height, sensor reference)
+        # items: (label, Series, source_unit, datum, sensor height, sensor reference)
+        found = []
         if row["source"] == "hic":
             times, values, unit = _hic_series(client, row, start, end)
             if values:
