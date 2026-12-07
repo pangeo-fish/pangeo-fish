@@ -39,6 +39,7 @@ import pandas as pd
 import scipy.special
 import xarray as xr
 
+from pangeo_fish.leaf_inputs import _align_cells
 from pangeo_fish.lengths import length_to_km
 from pangeo_fish.mixed import LeafSet, read_leaf_set
 from pangeo_fish.pdf import combine_emission_pdf, normal
@@ -86,6 +87,34 @@ def _check_on_leaves(term, leaves, name):
 # --------------------------------------------------------------------------
 
 
+def _leaf_std(std, leaves, water):
+    """``differences_std`` as a float or as a DataArray in the order of the leaves."""
+    if not isinstance(std, xr.DataArray):
+        return std
+    unknown = set(std.dims) - {CELLS, "time"}
+    if unknown:
+        raise ValueError(
+            f"differences_std has the unknown dimensions {sorted(unknown, key=str)}; "
+            "only 'cells' (and 'time') are allowed"
+        )
+    if CELLS not in std.dims:
+        raise ValueError("differences_std as a DataArray needs the dimension 'cells'")
+    if std.sizes[CELLS] != len(leaves.zuniq):
+        raise ValueError(
+            f"differences_std has {std.sizes[CELLS]} cells, the grid has "
+            f"{len(leaves.zuniq)} leaves"
+        )
+    std = _align_cells(leaves.zuniq, std, "differences_std")
+    if "zuniq" in std.coords:
+        std = std.drop_vars("zuniq")
+    bad = ~(np.isfinite(std) & (std > 0)) & water
+    if bool(bad.any()):
+        raise ValueError(
+            "differences_std must be finite and positive on every water leaf"
+        )
+    return std
+
+
 def temperature_term(diff, grid, *, differences_std, missing_leaves="mean"):
     """Temperature likelihood of the leaves, as the uniform ``pdf`` term.
 
@@ -105,8 +134,13 @@ def temperature_term(diff, grid, *, differences_std, missing_leaves="mean"):
         factor if another slice at the same time has evidence.
     grid : xarray.Dataset or LeafSet
         The leaf set; ``diff`` must be on the same leaves in the same order.
-    differences_std : float
-        Standard deviation of the difference.
+    differences_std : float or xarray.DataArray
+        Standard deviation of the difference, positive. A DataArray gives one value per
+        leaf: dimension ``cells`` (in the order of the leaf set, or with a ``zuniq``
+        coordinate, which is aligned to it) and optionally ``time``; land leaves may be
+        NaN. A larger std flattens the pdf: at ``diff = 0`` that leaf gets a lower
+        likelihood than with the base std, which allows more temperature error where
+        every model is biased.
     missing_leaves : {"mean", "nan", "drop_step"}
         What to do with a *water* leaf without model value at a step where other water
         leaves have one (a partial gap; land is always NaN):
@@ -134,7 +168,8 @@ def temperature_term(diff, grid, *, differences_std, missing_leaves="mean"):
     leaves = _as_leaves(grid)
     _check_on_leaves(diff, leaves, "diff")
     water = xr.DataArray(~leaves.blocked, dims=CELLS)
-    pdf = normal(diff, mean=0, std=differences_std, dims=[CELLS]).where(water)
+    std = _leaf_std(differences_std, leaves, water)
+    pdf = normal(diff, mean=0, std=std, dims=[CELLS]).where(water)
     valid = pdf.notnull()
     has = valid.any(CELLS)
     extra_dims = [dim for dim in has.dims if dim != "time"]

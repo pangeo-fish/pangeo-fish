@@ -11,6 +11,7 @@ import healpix_geo.nested
 import numpy as np
 import pandas as pd
 import pytest
+import scipy.stats
 import xarray as xr
 from pint_xarray import unit_registry as ureg
 
@@ -139,6 +140,100 @@ def test_temperature_is_the_uniform_normal_and_flags_missing_steps(grid, leaves)
         lt.temperature_term(
             da.isel(cells=slice(None, None, -1)), grid, differences_std=1
         )
+
+
+def _std_diff(leaves):
+    rng = np.random.default_rng(1)
+    return xr.DataArray(
+        rng.normal(0, 2, (3, len(leaves))),
+        dims=("time", "cells"),
+        coords={"time": times(3), "zuniq": ("cells", leaves.zuniq)},
+    )
+
+
+def _std_values(leaves):
+    std = np.linspace(0.5, 3.0, len(leaves))
+    std[leaves.blocked] = np.nan  # land leaves may be NaN
+    return std
+
+
+def test_temperature_float_std_is_unchanged_by_a_constant_std_array(grid, leaves):
+    da = _std_diff(leaves)
+    as_float = lt.temperature_term(da, grid, differences_std=1.5)
+    const = xr.DataArray(np.full(len(leaves), 1.5), dims="cells")
+    as_array = lt.temperature_term(da, grid, differences_std=const)
+    np.testing.assert_array_equal(as_array.values, as_float.values)
+
+
+def test_temperature_per_leaf_std(grid, leaves):
+    da = _std_diff(leaves)
+    std = _std_values(leaves)
+    term = lt.temperature_term(
+        da, grid, differences_std=xr.DataArray(std, dims="cells")
+    )
+    water = ~leaves.blocked
+    expected = scipy.stats.norm.pdf(da.values[:, water], 0, std[water])
+    np.testing.assert_allclose(term.values[:, water], expected)
+    # a larger std flattens the pdf: lower likelihood at diff = 0
+    zero = da * 0
+    flat = lt.temperature_term(
+        zero, grid, differences_std=xr.DataArray(std, dims="cells")
+    )
+    assert (np.diff(flat.values[0, water]) <= 0).all()
+    # a std that also depends on time
+    std_t = xr.DataArray(
+        np.stack([std, 2 * std, 3 * std]),
+        dims=("time", "cells"),
+        coords={"time": da["time"]},
+    )
+    term_t = lt.temperature_term(da, grid, differences_std=std_t)
+    expected_t = scipy.stats.norm.pdf(
+        da.values[:, water], 0, std_t.values[:, water]
+    )
+    np.testing.assert_allclose(term_t.values[:, water], expected_t)
+
+
+def test_temperature_per_leaf_std_is_aligned_by_zuniq(grid, leaves):
+    da = _std_diff(leaves)
+    std = _std_values(leaves)
+    ordered = lt.temperature_term(
+        da, grid, differences_std=xr.DataArray(std, dims="cells")
+    )
+    perm = np.random.default_rng(2).permutation(len(leaves))
+    shuffled = xr.DataArray(
+        std[perm], dims="cells", coords={"zuniq": ("cells", leaves.zuniq[perm])}
+    )
+    term = lt.temperature_term(da, grid, differences_std=shuffled)
+    np.testing.assert_array_equal(term.values, ordered.values)
+
+
+def test_temperature_per_leaf_std_errors(grid, leaves):
+    da = _std_diff(leaves)
+    std = _std_values(leaves)
+    n = len(leaves)
+    with pytest.raises(ValueError, match="cells"):
+        lt.temperature_term(
+            da, grid, differences_std=xr.DataArray(std[:-1], dims="cells")
+        )
+    with pytest.raises(ValueError, match="unknown dimensions"):
+        lt.temperature_term(
+            da,
+            grid,
+            differences_std=xr.DataArray(np.ones((n, 2)), dims=("cells", "depth")),
+        )
+    water = np.flatnonzero(~leaves.blocked)
+    for bad in (0.0, -1.0, np.nan, np.inf):
+        wrong = std.copy()
+        wrong[water[0]] = bad
+        with pytest.raises(ValueError, match="positive"):
+            lt.temperature_term(
+                da, grid, differences_std=xr.DataArray(wrong, dims="cells")
+            )
+    other = xr.DataArray(
+        std, dims="cells", coords={"zuniq": ("cells", leaves.zuniq + 1)}
+    )
+    with pytest.raises(ValueError, match="different leaf set"):
+        lt.temperature_term(da, grid, differences_std=other)
 
 
 # --------------------------------------------------------------------------
