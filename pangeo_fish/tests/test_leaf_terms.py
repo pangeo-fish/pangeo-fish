@@ -402,6 +402,53 @@ def test_tide_window_on_the_hourly_hmm_steps(
     np.testing.assert_allclose(term.sum("cells").values, 1.0)
 
 
+def test_tide_harmonic_equals_the_cell_likelihood(
+    grid,
+    leaves,
+    synthetic_astronomy,  # noqa: F811
+    monkeypatch,
+):
+    from pangeo_fish.tests.test_tide_healpix import OMEGA_DEG_PER_HOUR
+
+    monkeypatch.setattr(
+        th,
+        "_frequencies_rad_per_hour",
+        lambda names: np.radians([OMEGA_DEG_PER_HOUR[n] for n in names]),
+    )
+    water = np.flatnonzero(~leaves.blocked)
+    source, missing = water[:2]
+    values = random_constants(leaves)
+    values[:, missing] = np.nan + 1j * np.nan
+    const = th.harmonic_constants_dataset(
+        values, ["M2", "S2", "K1", "O1"], th.make_leaf_ids(leaves.zuniq, "WGS84")
+    )
+    record = _synthetic_record(const, source, days=10, noise=0.3)
+    options = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    term = lt.tide_term(
+        record, const, grid, method="harmonic", cell_chunk=17, **options
+    ).compute()
+    ref = th.harmonic_tide_likelihood(
+        record, const, ocean_mask=~leaves.blocked, missing_cells="nan", **options
+    )
+    used = term.has_pdf_tide.values.astype(bool)
+    assert used.any()
+    np.testing.assert_array_equal(used, ref["tide_found"].values.astype(bool))
+    evaluated = np.isfinite(values).all(axis=0) & ~leaves.blocked
+    # the leaves with constants keep the cell likelihood up to the fill normalisation
+    scale = term.values[used][:, evaluated].sum(1) / ref["pdf"].values[used][
+        :, evaluated
+    ].sum(1)
+    np.testing.assert_allclose(
+        term.values[used][:, evaluated],
+        ref["pdf"].values[used][:, evaluated] * scale[:, None],
+        rtol=1e-10,
+    )
+    assert (term.values[used, missing] > 0).all()
+    np.testing.assert_allclose(term.sum("cells"), 1.0)
+    with pytest.raises(ValueError, match="harmonic"):
+        lt.tide_term(record, const, grid, method="other")
+
+
 def test_tide_refuses_constants_on_other_leaves(grid, leaves):
     ids = th.make_leaf_ids(leaves.zuniq[::-1].copy(), "WGS84")
     const = th.harmonic_constants_dataset(

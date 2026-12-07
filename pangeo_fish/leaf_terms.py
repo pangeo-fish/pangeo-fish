@@ -454,11 +454,14 @@ def tide_term(
     cell_chunk=DEFAULT_CELL_CHUNK,
     **kwargs,
 ):
-    """Tide likelihood of a tag on the seabed, on the leaves.
+    """Tide likelihood of the tag depth, on the leaves.
 
     A thin call of :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`
     (``method="still"``) or :func:`pangeo_fish.tide_healpix.pedersen_tide_likelihood`
-    (``"pedersen"``) with the constants of
+    (``"pedersen"``), both for a tag on the seabed, or of
+    :func:`pangeo_fish.tide_healpix.harmonic_tide_likelihood` (``"harmonic"``, a
+    swimming fish: harmonic constants of the depth over several days; it does not
+    use the water column) with the constants of
     :func:`pangeo_fish.leaf_inputs.tide_constants_on_leaves`.  The water column of a
     leaf is its ``depth_mean`` (the depth filled along the water for a leaf without
     pixel) unless ``water_column`` is given, and the allowed cells are the water
@@ -467,7 +470,7 @@ def tide_term(
     per time step.
 
     ``window`` (a pandas offset such as ``"25h"``), ``overlap`` and ``steps`` (the
-    HMM steps) are passed on to both methods: with hourly HMM steps,
+    HMM steps) are passed on to the methods: with hourly HMM steps,
     ``window="25h"`` gives each step the evidence of a 25 h window centred on it,
     tempered by ``step / window`` (``overlap="temper"``, the default; see
     :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`), and ``steps`` makes
@@ -487,7 +490,8 @@ def tide_term(
     -------
     xarray.DataArray
         ``pdf_tide`` on ``(time, cells)`` with ``has_pdf_tide`` (``time``): the
-        ``tide_found`` of the still-tag version, the ``has_likelihood`` of Pedersen's.
+        ``tide_found`` of the still-tag and harmonic versions, the ``has_likelihood``
+        of Pedersen's.
     """
     from pangeo_fish import tide_healpix as th
 
@@ -528,8 +532,13 @@ def tide_term(
             depth, constants, water_column, ocean_mask=mask, **kwargs
         )
         flag = lik["has_likelihood"]
+    elif method == "harmonic":
+        lik = th.harmonic_tide_likelihood(depth, constants, ocean_mask=mask, **kwargs)
+        flag = lik["tide_found"]
     else:
-        raise ValueError(f"method must be 'still' or 'pedersen', got {method!r}")
+        raise ValueError(
+            f"method must be 'still', 'pedersen' or 'harmonic', got {method!r}"
+        )
     out = lik["pdf"].rename("pdf_tide")
     evaluated = lik["ocean_mask"]
     missing = mask & ~evaluated & (flag > 0)
