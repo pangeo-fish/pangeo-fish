@@ -1,6 +1,7 @@
 import atexit
 import shutil
 import tempfile
+import uuid
 from dataclasses import dataclass
 
 import zarr
@@ -28,8 +29,8 @@ class ChunkedEstimator(EagerEstimator):
     - ``score`` and ``score_final_pos`` (the sigma search) write nothing: they keep
       the previous state and the normalizations only.
     - ``predict_proba`` writes the forward predictions, the filtered and the
-      smoothed states to a Zarr group (``scratch``), one chunk along time at a
-      time, and returns the smoothed states read lazily from there.
+      smoothed states to a group of its own in ``scratch``, one chunk along time at
+      a time, and returns the smoothed states read lazily from there.
 
     Parameters
     ----------
@@ -37,9 +38,11 @@ class ChunkedEstimator(EagerEstimator):
         As for :py:class:`EagerEstimator`.
     scratch : str or zarr storage, optional
         Where ``predict_proba`` writes its arrays (a local path, an fsspec URL or a
-        Zarr store). They are overwritten by every call. Default: a new temporary
-        directory per call, removed when Python exits (the returned states are
-        read from it).
+        Zarr store). It is opened as it is, never cleared: every call adds a new
+        group (``pangeo-fish-states-<id>``) and leaves it there, because the
+        returned states are read from it (remove it when they are no longer
+        needed). Default: a new temporary directory per call, removed when Python
+        exits.
     """
 
     scratch: object | None = None
@@ -49,7 +52,10 @@ class ChunkedEstimator(EagerEstimator):
             path = tempfile.mkdtemp(prefix="pangeo-fish-states-")
             _remove_at_exit(path)
             return zarr.open_group(path, mode="w")
-        return zarr.open_group(self.scratch, mode="w")
+        # whatever is already there stays; each call writes to a group of its own,
+        # so that the states returned by an earlier call are not overwritten
+        root = zarr.open_group(self.scratch, mode="a")
+        return root.create_group(f"pangeo-fish-states-{uuid.uuid4().hex}")
 
     def _forward_backward_algorithm(self, X, *, spatial_dims=None, temporal_dims=None):
         if self.sigma is None:

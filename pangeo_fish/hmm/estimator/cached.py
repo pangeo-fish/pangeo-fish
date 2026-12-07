@@ -18,6 +18,38 @@ from pangeo_fish.lengths import length_to_km
 from pangeo_fish.storage import _with_dggs_attrs
 
 
+def _same_values(source, stored):
+    """Whether the lazy variables of ``source`` hold the values of ``stored``.
+
+    The comparison reads one chunk along the first dimension of each variable at a
+    time, from both sides. Variables in memory are not compared (the dask token
+    hashes their data).
+    """
+    for name, variable in source.data_vars.items():
+        if variable.chunks is None:
+            continue
+        if name not in stored.data_vars or stored[name].dims != variable.dims:
+            return False
+        if variable.ndim == 0:
+            blocks = [{}]
+        else:
+            dim = variable.dims[0]
+            starts = np.cumsum((0,) + variable.chunks[0][:-1]).tolist()
+            blocks = [
+                {dim: slice(start, start + size)}
+                for start, size in zip(starts, variable.chunks[0])
+            ]
+        for block in blocks:
+            a = variable.isel(block).values
+            b = stored[name].isel(block).values
+            if a.shape != b.shape:
+                return False
+            equal_nan = a.dtype.kind in "fc" and b.dtype.kind in "fc"
+            if not np.array_equal(a, b, equal_nan=equal_nan):
+                return False
+    return True
+
+
 def _cache_store(cache):
     if isinstance(cache, (str, os.PathLike)):
         return LocalStore(cache)
@@ -34,10 +66,15 @@ class CachedEstimator:
     that wouldn't fit into memory otherwise, even on very big machines.
 
     The emission (``X.fillna(0)``) is written once to the group ``emission`` of the
-    cache and reused as long as the data does not change (a dask token kept in the
-    attributes of the cache), so the sigma search does not write it again for every
-    sigma. The filters then read it one chunk along time at a time (the same code
-    as :py:class:`ChunkedEstimator`: :py:func:`pangeo_fish.hmm.filter.score` and
+    cache and reused as long as the data does not change, so the sigma search does
+    not write it again for every sigma. A dask token kept in the attributes of the
+    cache tells when the dataset changed, but the token of a lazy variable names its
+    tasks, not the data behind them (a store changed in place keeps its token): the
+    values of the lazy variables are therefore compared with the cached ones, one
+    chunk along time at a time (one read of the source per call, no write), before
+    the cache is reused. The filters then read the cache one chunk along time at a
+    time (the same code as :py:class:`ChunkedEstimator`:
+    :py:func:`pangeo_fish.hmm.filter.score` and
     :py:func:`pangeo_fish.hmm.filter.forward_backward_chunked`); the score writes
     nothing, ``predict_proba`` writes its arrays to the group ``forward_backward``.
 
@@ -90,14 +127,23 @@ class CachedEstimator:
     def _cached_emission(self, X, cache_store, dims):
         """The emission written to the group ``emission`` of the cache, read lazily.
 
-        It is written only when the cache holds no emission or another one.
+        It is written only when the cache holds no emission or another one: another
+        token, or other values in the lazy variables (see the class docstring).
         """
         X_ = _with_dggs_attrs(X).transpose(*dims)
         token = dask.base.tokenize(X_)
         root = zarr.open_group(
             cache_store, mode="a", zarr_format=2, use_consolidated=False
         )
-        if root.attrs.get("emission_token") != token or "emission" not in root:
+        current = root.attrs.get("emission_token") == token and "emission" in root
+        if current:
+            current = _same_values(
+                X_,
+                xr.open_zarr(
+                    cache_store, group="emission", consolidated=False, chunks={}
+                ),
+            )
+        if not current:
             X_.to_zarr(
                 cache_store,
                 group="emission",
@@ -138,6 +184,7 @@ class CachedEstimator:
                 predictor_indices=self._predictor_indices(emission),
                 predictors=[self.predictor_factory(sigma=self.sigma)],
                 include_first=False,
+                empty_value=np.inf,
                 progress=progress,
             )
         return value if not np.isnan(value) else np.inf
@@ -159,17 +206,23 @@ class CachedEstimator:
         root = zarr.open_group(
             cache_store, mode="a", zarr_format=2, use_consolidated=False
         )
-        smoothed = forward_backward_chunked(
+        smoothed, predictions = forward_backward_chunked(
             emission=emission["pdf"].data,
             mask=emission["mask"].data,
             initial_probability=emission["initial"].data,
             predictor_indices=self._predictor_indices(emission),
             predictors=[self.predictor_factory(sigma=self.sigma)],
             scratch=root.create_group("forward_backward", overwrite=True),
+            backward_predictions=True,
             progress=progress,
         )
 
-        return emission["pdf"].copy(data=smoothed).rename("states").to_dataset()
+        return xr.Dataset(
+            {
+                "states": emission["pdf"].copy(data=smoothed),
+                "predictions": emission["pdf"].copy(data=predictions),
+            }
+        )
 
     def predict_proba(
         self, X, *, cache=None, spatial_dims=None, temporal_dims=None, progress=None
@@ -197,8 +250,9 @@ class CachedEstimator:
 
         Returns
         -------
-        state_probabilities : xarray.DataArray
-            The computed state probabilities
+        state_probabilities : xarray.Dataset
+            The ``states`` (smoothed) and the backward ``predictions``, read lazily
+            from the cache.
 
         Notes
         -----

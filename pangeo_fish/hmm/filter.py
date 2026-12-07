@@ -70,6 +70,7 @@ def score(
     mask=None,
     *,
     include_first=True,
+    empty_value=1e6,
     progress=False,
 ):
     """Score of a single pass (forwards) of the spatial HMM filter
@@ -94,6 +95,11 @@ def score(
         Whether the normalization of step 0 (``sum(initial * emission[0])``) is
         part of the score. It does not depend on sigma; ``CachedEstimator``
         leaves it out (its score is ``-log P(emission[1:])``).
+    empty_value : float, default: 1e6
+        The score of a sequence that is impossible (a time step whose product of
+        the prediction with the emission is empty), returned with a warning: a
+        finite penalty for the optimizer. ``numpy.inf`` returns infinity, without a
+        warning (what ``CachedEstimator`` gave).
     progress : bool, default: False
         Whether to show a progress bar over the chunks along time.
 
@@ -122,11 +128,12 @@ def score(
 
             normalization_factor = np.sum(updated)
             if normalization_factor == 0:
-                warnings.warn(
-                    f"Empty product of the prediction with the true distribution at step {time_index + 1}.",
-                    RuntimeWarning,
-                )
-                return 1e6
+                if np.isfinite(empty_value):
+                    warnings.warn(
+                        f"Empty product of the prediction with the true distribution at step {time_index + 1}.",
+                        RuntimeWarning,
+                    )
+                return empty_value
             normalizations.append(normalization_factor)
             previous = updated / normalization_factor
 
@@ -380,6 +387,7 @@ def forward_backward_chunked(
     scratch,
     mask=None,
     *,
+    backward_predictions=False,
     progress=False,
 ):
     """Forward-backward pass, one chunk along time at a time, through a Zarr group
@@ -404,10 +412,15 @@ def forward_backward_chunked(
     initial_probability : array-like
         The state at step 0, as in :py:func:`forward`.
     scratch : zarr.Group
-        Group to write ``predictions``, ``filtered`` and ``smoothed`` to (they
-        are overwritten).
+        Group to write ``predictions``, ``filtered`` and ``smoothed`` (and
+        ``backward_predictions`` if asked) to. They are overwritten: give a group
+        of its own.
     mask : array-like, optional
         A mask to apply after each step. No shadowing yet.
+    backward_predictions : bool, default: False
+        Whether to keep the backward predictions too (the first array that
+        :py:func:`backward` returns), in ``scratch["backward_predictions"]``. It is
+        one more array of the size of the emission, so it is only written on demand.
     progress : bool, default: False
         Whether to show progress bars over the chunks (forwards, then backwards).
 
@@ -415,6 +428,9 @@ def forward_backward_chunked(
     -------
     smoothed : dask.array.Array
         The smoothed states, read lazily from ``scratch["smoothed"]``.
+    backward_predictions : dask.array.Array
+        Only with ``backward_predictions=True``, as a second value: the backward
+        predictions, read lazily from ``scratch["backward_predictions"]``.
     """
     eps = 2.204e-16**20
 
@@ -444,6 +460,9 @@ def forward_backward_chunked(
     predictions = create("predictions")
     filtered = create("filtered")
     smoothed = create("smoothed")
+    backward_predicted = (
+        create("backward_predictions") if backward_predictions else None
+    )
 
     # forwards: chunk by chunk, keeping the last state of the previous chunk
     previous = None
@@ -484,10 +503,13 @@ def forward_backward_chunked(
         states_block = filtered[start:stop]
         predictions_next = predictions[start + 1 : min(stop + 1, n_max)]
         block_smoothed = np.empty_like(states_block)
+        block_backward = np.empty_like(states_block) if backward_predictions else None
         for offset in range(stop - start - 1, -1, -1):
             time_index = start + offset
             if time_index == n_max - 1:
                 block_smoothed[offset] = states_block[offset]
+                if backward_predictions:
+                    block_backward[offset] = states_block[offset]
             else:
                 ratio = following / (predictions_next[offset] + eps)
                 predictor = predictors[predictor_indices[time_index]]
@@ -496,9 +518,15 @@ def forward_backward_chunked(
                 )
                 backward_prediction = predict_backward(ratio, mask=None)
                 normalized = backward_prediction / np.sum(backward_prediction)
+                if backward_predictions:
+                    block_backward[offset] = normalized
                 updated = normalized * states_block[offset]
                 block_smoothed[offset] = updated / np.sum(updated)
             following = block_smoothed[offset]
         smoothed[start:stop] = block_smoothed
+        if backward_predictions:
+            backward_predicted[start:stop] = block_backward
 
+    if backward_predictions:
+        return da.from_zarr(smoothed), da.from_zarr(backward_predicted)
     return da.from_zarr(smoothed)

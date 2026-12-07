@@ -2,8 +2,22 @@
 
 By default `optimize_pdf` and `compute_states` load the whole emission (all the
 time steps, all the cells) in memory. When it does not fit, pass
-`in_memory=False`: the emission is then read one chunk along time at a time, and
-only one such chunk (all the cells of its time steps) has to fit in memory.
+`in_memory=False`: the emission is then read one chunk along time at a time, so
+that the emission itself is never held whole. `chunk_memory_limit` bounds the size
+of one such chunk (all the cells of its time steps) of the emission as it is
+stored; it is not the peak memory (see below).
+
+## Memory and disk
+
+- Peak memory: the smoother holds about three buffers of one chunk along time at
+  once, in float64 whatever the dtype of the emission (the chunk of the emission
+  read, the predictions and the filtered states of the forward pass; the filtered
+  states, the next predictions and the smoothed states of the backward pass), one
+  more with the backward predictions (`CachedEstimator`). Keep the chunk well below
+  your memory divided by that, not just below `chunk_memory_limit`.
+- Scratch disk: `predictions`, `filtered` and `smoothed`, each of the size of the
+  emission in float64 (twice the size of a float32 emission); the command line
+  keeps one more array, `backward_predictions`.
 
 ## How it works
 
@@ -16,8 +30,9 @@ only one such chunk (all the cells of its time steps) has to fit in memory.
   {py:func}`pangeo_fish.hmm.filter.forward_backward_chunked`) writes the forward
   predictions and the filtered states to a scratch Zarr group, chunk by chunk,
   then reads them back from the last chunk to the first and writes the smoothed
-  states. `compute_states` writes these into the run (step `states`) and removes
-  the scratch group.
+  states. `compute_states` writes these into the run (step `states`), reads them
+  back from there (with all the variables written, for example `sigma`, and the
+  requested chunks) and removes the scratch directory.
 - The results are the same as in memory (the tests compare the sigma and the
   states on uniform and mixed-level grids, with one or several sigmas).
 
@@ -46,8 +61,10 @@ states = helpers.compute_states(
   allowed. A larger chunk, for example the whole time axis in one chunk, raises a
   `ValueError` before the HMM starts, saying how many time steps fit.
 - `scratch` (in `compute_states`) chooses where the forward-backward arrays go
-  (about three times the size of the emission), for example the scratch disk of a
-  cluster. The default is a temporary directory.
+  (see "Memory and disk"), for example the scratch disk of a cluster. It is never
+  cleared: each call writes a group `pangeo-fish-states-<id>` of its own into it
+  and leaves it (with `save=False` the returned states are read from it). The
+  default is a temporary directory.
 
 ## Costs
 
@@ -65,5 +82,10 @@ same filters: `_forward_zarr` and `_backward_zarr` are removed. Its emission is 
 lazy combination of the likelihood terms, so `CachedEstimator` writes it once to
 the group `emission` of its cache (again only when the data changes, not for every
 sigma), reads it from there chunk by chunk, and writes the forward-backward arrays
-to the group `forward_backward`. Its score is `-log P(emission[1:])` as before (the
-normalization of step 0, which does not depend on sigma, is left out).
+to the group `forward_backward`. Because the token of a lazy variable does not
+change when the data behind it does, the cache is reused only after its values were
+compared with the source, one chunk along time at a time (a read of the source,
+no write). `predict_proba` returns `states` and, as before, the backward
+`predictions`. The score is `-log P(emission[1:])` as before (the normalization of
+step 0, which does not depend on sigma, is left out), and infinity for an
+impossible sequence.
