@@ -474,6 +474,26 @@ def _hic_series(client, row, start, end):
 
 _RWS_SHORTEST_REQUEST = pd.Timedelta("1D")
 
+# Columns of the stations table of fetch_gauges, the same whether a station has data or not.
+_FETCHED_COLUMNS = [
+    "name",
+    "station_name",
+    "source",
+    "station_id",
+    "series_id",
+    "lon",
+    "lat",
+    "variable",
+    "unit",
+    "source_unit",
+    "datum",
+    "sensor_height",
+    "sensor_reference",
+    "first_time",
+    "last_time",
+    "n",
+]
+
 
 def _rws_answers(client, body_for, start, end):
     """The answers of ``[start, end)`` asked one month at a time.
@@ -730,7 +750,7 @@ def fetch_gauges(
                     "n": len(one),
                 }
             )
-    stations = pd.DataFrame(rows)
+    stations = pd.DataFrame(rows, columns=_FETCHED_COLUMNS)
     if rows:
         values = pd.concat(series, axis=1).sort_index()
         values.columns.name = None
@@ -739,19 +759,7 @@ def fetch_gauges(
         values.index.name = "time"
     else:
         values = pd.DataFrame(index=pd.DatetimeIndex([], name="time"))
-        stations = pd.DataFrame(
-            columns=[
-                "name",
-                "lon",
-                "lat",
-                "variable",
-                "unit",
-                "datum",
-                "sensor_height",
-                "sensor_reference",
-                "n",
-            ]
-        )
+        stations = pd.DataFrame(columns=_FETCHED_COLUMNS)
     datums = dict(zip(stations["name"], stations["datum"])) if rows else {}
     if variable == "water_level" and len(set(datums.values())) > 1:
         import warnings

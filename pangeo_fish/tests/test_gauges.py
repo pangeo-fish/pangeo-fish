@@ -492,6 +492,8 @@ def test_rws_temperature_sensors_204_and_month_requests(monkeypatch, sleeps):
         and empty.stations.empty
         and empty.values.attrs["no_data"] == ["rws:rin"]
     )
+    # the empty table has the columns of a filled one
+    assert list(empty.stations.columns) == list(got.stations.columns)
 
 
 def test_rws_unsuccessful_response_is_not_empty_data(monkeypatch, sleeps):
