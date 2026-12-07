@@ -205,6 +205,7 @@ See :ref:`tide-methods` for the Complete demo selector, the comparison of the
    pedersen_covariance
    cell_bathymetry
    still_tag_tide_likelihood
+   harmonic_tide_likelihood
    write_tide_pdf_healpix
    harmonic_analysis
    constants_misfit

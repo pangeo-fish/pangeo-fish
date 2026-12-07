@@ -192,6 +192,43 @@ for this package:
 - ``D_c`` assumes that GEBCO refers to mean sea level, which may not hold near
   the coast.
 
+Swimming fish: multi-day harmonic constants
+-------------------------------------------
+
+The ``healpix`` and ``pedersen`` likelihoods assume that, within a window of
+about a day, the tag depth follows the water level of one cell: a tag lying
+still on the seabed. A fish that swims up and down by several metres hides the
+tide at that scale, but the tide often shows over several days
+(pangeo-fish#418). :func:`pangeo_fish.tide_healpix.harmonic_tide_likelihood`
+uses it:
+
+- in a window of several days (``window="5D"``, centred on each HMM step, the
+  overlapping windows tempered by ``step / window``), the hourly means of the
+  depth are fitted with ``constituents`` (``M2``, ``K1``, ``M4`` by default);
+- the complex ``M2`` constant ``T`` of the tag and its standard error ``s``
+  (moving-block bootstrap of the residuals, or least squares with an AR(1)
+  effective sample size) are compared with the tide of each cell **fitted the
+  same way on the same window**. The cell's predicted tide (all the constituents
+  of the constants) goes through the same least squares, so a constituent that
+  the window cannot separate from M2 (S2 below 14.8 days) is aliased in the tag
+  and in the cells alike;
+- the fish damps the tide, or adds to it with vertical moves locked to the tide,
+  so the cell's constant ``C`` is scaled by its best gain ``g >= 0`` (bounded by
+  ``max_gain`` when given):
+  ``log L_c = -0.5 min_g |T - g C_c|^2 / (s^2 + (|T| model_phase_sd)^2)``.
+  In practice this is a likelihood of the phase, which also rules out cells
+  without tide;
+- only windows with ``|T| / s >= min_snr`` (default 3) are evidence; the others
+  get a uniform pdf.
+
+On the twaite shad A19845 of the SHAD study (Scheldt, May–June 2023), 5-day
+windows place the fish in the Zeeschelde near Dendermonde (M2 phase 121–134°
+against 124° at the gauge) while the temperature-only tracks are at the
+Westerschelde mouth, and follow its descent of the estuary. In the last five days
+the fish stays at 4–10 m and the depth carries no tide. Along the Dutch coast the
+M2 phase grows northward, so a phase can match places far apart: the movement
+model, not this term, separates them.
+
 Comparing the two methods
 -------------------------
 
