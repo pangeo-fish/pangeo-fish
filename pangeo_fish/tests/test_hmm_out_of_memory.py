@@ -480,51 +480,6 @@ def test_forward_backward_chunked_of_a_float32_emission(hmm, tmp_path):
     )
 
 
-# --- the command line estimator runs on the same code ------------------------------
-
-
-def test_cached_estimator_writes_the_emission_once(hmm, tmp_path, monkeypatch):
-    """``CachedEstimator`` (the command line) uses the same chunk-wise filters: the
-    emission is written once for the whole sigma search, not once per sigma, and
-    written again only when the data changes."""
-    from pangeo_fish.hmm.estimator import CachedEstimator
-
-    one = {"predictors": hmm["predictors"][:1]}
-    one["predictor_indices"] = np.zeros(N_STEPS, dtype=np.int32)
-    ds = _xr_dataset(hmm | one, chunks=4).drop_vars("predictor_index")
-    writes = []
-    original = xr.Dataset.to_zarr
-
-    def counting(self, *args, **kwargs):
-        writes.append(kwargs.get("group"))
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(xr.Dataset, "to_zarr", counting)
-    estimator = CachedEstimator(
-        lambda sigma: hmm["predictors"][0], sigma=1.0, cache=tmp_path / "c.zarr"
-    )
-    dims = {"spatial_dims": ["cells"], "temporal_dims": ["time"]}
-    scores = [estimator.set_params(sigma=s).score(ds, **dims) for s in (1.0, 2.0, 3.0)]
-    states = estimator.predict_proba(ds, **dims).compute()
-
-    assert writes == ["emission"]
-    # -log P(emission[1:]): the eager score without the normalization of step 0
-    expected = score(**(hmm | one)) + np.log(
-        np.sum(hmm["initial_probability"] * hmm["emission"][0])
-    )
-    np.testing.assert_allclose(scores, expected, rtol=1e-12)
-    np.testing.assert_allclose(
-        states["states"].values,
-        forward_backward(**(hmm | one)),
-        rtol=1e-12,
-    )
-
-    changed = ds.copy(deep=True)
-    changed["pdf"][2, 0] = 0.5
-    estimator.score(changed, **dims)
-    assert writes == ["emission", "emission"]
-
-
 # --- review findings of round 1 --------------------------------------------------
 
 
@@ -603,27 +558,6 @@ def test_compute_states_out_of_memory_two_sigmas_saved(emission, tmp_path):
     assert states.attrs["sigma"] == expected.attrs["sigma"]
 
 
-def test_cached_estimator_does_not_reuse_a_stale_cache(hmm, tmp_path):
-    """The graph of a lazily opened store does not change when its data does."""
-    from pangeo_fish.hmm.estimator import CachedEstimator
-
-    ds = _xr_dataset(hmm).drop_vars("predictor_index").chunk({"time": 4})
-    source = tmp_path / "source.zarr"
-    ds.to_zarr(source, zarr_format=2)
-    lazy = xr.open_zarr(source)
-    estimator = CachedEstimator(
-        lambda sigma: hmm["predictors"][0], sigma=1.0, cache=tmp_path / "c.zarr"
-    )
-    dims = {"spatial_dims": ["cells"], "temporal_dims": ["time"]}
-    before = estimator.score(lazy, **dims)
-
-    pdf = zarr.open_group(source, mode="r+", zarr_format=2)["pdf"]
-    pdf[1] = pdf[1] * 0.5  # a likelihood of the second transition, in place
-    after = estimator.score(lazy, **dims)
-
-    np.testing.assert_allclose(after - before, np.log(2), rtol=1e-10)
-
-
 def test_optimize_pdf_leaves_unrelated_lazy_maps_alone(emission):
     def fail():
         raise AssertionError("an unrelated map was read")
@@ -653,51 +587,6 @@ def test_chunk_size_is_checked_before_anything_is_read(emission):
         _optimize(ds, in_memory=False, chunk_memory_limit=1000)
 
 
-def test_cached_estimator_predict_proba_keeps_the_backward_predictions(hmm, tmp_path):
-    from pangeo_fish.hmm.estimator import CachedEstimator
-    from pangeo_fish.hmm.filter import backward, forward
-
-    one = hmm | {
-        "predictors": hmm["predictors"][:1],
-        "predictor_indices": np.zeros(N_STEPS, dtype=np.int32),
-    }
-    ds = _xr_dataset(one, chunks=4).drop_vars("predictor_index")
-    estimator = CachedEstimator(
-        lambda sigma: hmm["predictors"][0], sigma=1.0, cache=tmp_path / "c.zarr"
-    )
-    result = estimator.predict_proba(
-        ds, spatial_dims=["cells"], temporal_dims=["time"]
-    ).compute()
-
-    predictions, states = forward(**{k: v for k, v in one.items()})
-    expected, smoothed = backward(
-        states, predictions, one["predictors"], one["predictor_indices"]
-    )
-    np.testing.assert_allclose(result["states"].values, smoothed, rtol=1e-12)
-    np.testing.assert_allclose(result["predictions"].values, expected, rtol=1e-12)
-
-
-def test_forward_backward_chunked_backward_predictions_are_optional(hmm, tmp_path):
-    from pangeo_fish.hmm.filter import backward, forward
-
-    group = zarr.open_group(tmp_path / "a.zarr", mode="w")
-    forward_backward_chunked(**hmm, scratch=group)
-    assert "backward_predictions" not in group
-
-    group = zarr.open_group(tmp_path / "b.zarr", mode="w")
-    smoothed, predictions = forward_backward_chunked(
-        **(hmm | {"emission": _lazy(hmm["emission"], 4)}),
-        scratch=group,
-        backward_predictions=True,
-    )
-    fwd_predictions, states = forward(**hmm)
-    expected, _ = backward(
-        states, fwd_predictions, hmm["predictors"], hmm["predictor_indices"]
-    )
-    np.testing.assert_allclose(predictions.compute(), expected, rtol=1e-12)
-    np.testing.assert_allclose(smoothed.compute(), forward_backward(**hmm), rtol=1e-12)
-
-
 class _Identity:
     def predict(self, x, mask=None):
         return x
@@ -712,26 +601,6 @@ def _impossible():
         "predictors": [_Identity()],
         "predictor_indices": np.zeros(2, dtype=np.int32),
     }
-
-
-def test_cached_estimator_scores_an_impossible_sequence_as_infinity(tmp_path):
-    from pangeo_fish.hmm.estimator import CachedEstimator
-
-    impossible = _impossible()
-    ds = xr.Dataset(
-        {
-            "pdf": (("time", "cells"), impossible["emission"]),
-            "initial": ("cells", impossible["initial_probability"]),
-            "mask": ("cells", np.ones(2, dtype=bool)),
-        }
-    ).chunk({"time": 1})
-    estimator = CachedEstimator(
-        lambda sigma: _Identity(), sigma=1.0, cache=tmp_path / "c.zarr"
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        value = estimator.score(ds, spatial_dims=["cells"], temporal_dims=["time"])
-    assert value == np.inf
 
 
 def test_the_eager_penalty_is_unchanged():

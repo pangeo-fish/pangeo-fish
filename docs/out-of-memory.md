@@ -12,12 +12,11 @@ stored; it is not the peak memory (see below).
 - Peak memory: the smoother holds about three buffers of one chunk along time at
   once, in float64 whatever the dtype of the emission (the chunk of the emission
   read, the predictions and the filtered states of the forward pass; the filtered
-  states, the next predictions and the smoothed states of the backward pass), one
-  more with the backward predictions (`CachedEstimator`). Keep the chunk well below
-  your memory divided by that, not just below `chunk_memory_limit`.
+  states, the next predictions and the smoothed states of the backward pass). Keep
+  the chunk well below your memory divided by that, not just below
+  `chunk_memory_limit`.
 - Scratch disk: `predictions`, `filtered` and `smoothed`, each of the size of the
-  emission in float64 (twice the size of a float32 emission); the command line
-  keeps one more array, `backward_predictions`.
+  emission in float64 (twice the size of a float32 emission).
 
 ## How it works
 
@@ -74,18 +73,3 @@ states = helpers.compute_states(
 - `_check_emission_mass` reads the emission once before the search.
 - `decode_trajectories` is not changed: it still loads the emission in memory,
   whatever the track mode (a possible follow-up).
-
-## The command line
-
-The command line (`pangeo_fish/cli`) uses `CachedEstimator`, which now runs on the
-same filters: `_forward_zarr` and `_backward_zarr` are removed. Its emission is a
-lazy combination of the likelihood terms, so `CachedEstimator` writes it once to
-the group `emission` of its cache (again only when the data changes, not for every
-sigma), reads it from there chunk by chunk, and writes the forward-backward arrays
-to the group `forward_backward`. Because the token of a lazy variable does not
-change when the data behind it does, the cache is reused only after its values were
-compared with the source, one chunk along time at a time (a read of the source,
-no write). `predict_proba` returns `states` and, as before, the backward
-`predictions`. The score is `-log P(emission[1:])` as before (the normalization of
-step 0, which does not depend on sigma, is left out), and infinity for an
-impossible sequence.

@@ -277,7 +277,6 @@ Estimators
 
    EagerEstimator
    ChunkedEstimator
-   CachedEstimator
 
 
 Predictors
