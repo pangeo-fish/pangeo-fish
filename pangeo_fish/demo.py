@@ -5,6 +5,96 @@ from importlib.util import find_spec
 from math import pi, sqrt
 from pathlib import Path
 
+#: Every setting that is a choice: the allowed values and what each one does.
+#: ``DemoConfig.validate`` checks the settings against this table, the YAML files
+#: of ``notebooks/`` list the same values in their comments, and
+#: ``python notebooks/run_demo.py --list-choices`` prints it.
+CHOICES = {
+    "variant": {
+        "base": "temperature and acoustic evidence, one sigma",
+        "complete": "adds bathymetry and tide evidence, and a sigma for each behaviour",
+    },
+    "copernicus_model_name": {
+        "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m": "IBI reanalysis, ~3 km, daily, 1993 -> (default)",
+        "cmems_mod_glo_phy_my_0.083deg_P1D-m": "GLORYS12 reanalysis, global, ~9 km, daily, 1993 ->",
+        "cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m": "global analysis/forecast, ~9 km, daily, 2022-06 ->",
+        "cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i": "global analysis/forecast, ~9 km, 6-hourly, 2022-06 -> (no tides in sea level)",
+        "cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m": "IBI analysis/forecast, ~3 km, hourly, last ~2 years only",
+        "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i": "North-West Shelf analysis/forecast, 1.5 km, hourly, last ~2 years only",
+    },
+    "conv_method": {
+        "HealpixAnalyseConv": (
+            "healpix-analyse sparse operator, CPU only, kernel grows about 4x per "
+            "level; sigma goes to healpix-analyse in metres: WGS84-correct (default)"
+        ),
+        "HealpixAnalyseLargeConv": (
+            "healpix-analyse LargeConv in PyTorch, for large sigma only (it refuses a "
+            "sigma below about 2 to 3 cells, 13 to 19 km at level 10, so the sigma "
+            "search of the demos fails); sigma goes to healpix-analyse in metres: "
+            "WGS84-correct"
+        ),
+        "FFTConv": (
+            "legacy: calls HealPixFFTConv of healpix-analyse (domain radius up to "
+            "10 degrees) but converts sigma to radians on a sphere with a hand-written "
+            "radius: only an approximation on WGS84"
+        ),
+        "LargeHealpixConv": (
+            "legacy: calls LargeConv of healpix-analyse but converts sigma to radians "
+            "on a sphere with a hand-written radius: only an approximation on WGS84"
+        ),
+    },
+    "score": {
+        "forward": "sigma maximises the forward log-likelihood of the whole track (default)",
+        "final_position": (
+            "sigma matches the predicted final state to the observed final position "
+            "(optimize_pdf(final=True)); needs sigma_split: none"
+        ),
+    },
+    "sigma_split": {
+        "none": "one sigma for the whole track",
+        "tide_behaviour": "one sigma per behaviour; the days of tidal behaviour found in the depth record get the second sigma (needs use_tide)",
+    },
+    "sigma_search": {
+        "joint": "all sigmas searched together on the whole-track score (default)",
+        "independent": "one search per behaviour",
+    },
+    "tide_method": {
+        "healpix": "tide shape on each cell, unknown mean depth per day, error tide_sigma_m",
+        "pedersen": "Gaussian likelihood of the depth around water depth + predicted tide (Pedersen et al. 2008)",
+    },
+    "tide_model": {
+        "tpxo9": "TPXO9 demo dataset from Ifremer",
+        "fes2022b": "FES2022b ocean tide elevations from AVISO (needs your own files)",
+    },
+    "track_modes": {
+        "viterbi_healpix": "highest-scoring path with the HEALPix movement kernels",
+        "mode": "most probable cell at each time step",
+        "mean": "mean position at each time step",
+        "viterbi": "Viterbi decoding (uniform grid only)",
+        "viterbi_posterior": "posterior Viterbi (mixed-level grids)",
+    },
+    "additional_track_quantities": {
+        "speed": "speed to the previous point (km/h)",
+        "distance": "distance to the previous point (km)",
+    },
+}
+
+
+def describe_choices():
+    """The table of choices as text, for ``run_demo.py --list-choices``."""
+    lines = []
+    for name, values in CHOICES.items():
+        lines.append(f"{name}:")
+        lines.extend(f"  {value}: {text}" for value, text in values.items())
+    return "\n".join(lines)
+
+
+def _check_choice(name, value):
+    if value not in CHOICES[name]:
+        raise ValueError(
+            f"{name} must be one of {sorted(CHOICES[name])}, got {value!r}"
+        )
+
 
 @dataclass
 class DemoConfig:
@@ -38,14 +128,26 @@ class DemoConfig:
     adjustment_factor: float = 1
     truncate: float = 5
     tolerance: float = 0.006371
+    conv_method: str = "HealpixAnalyseConv"
+    score: str = "forward"
+    sigma_split: str | None = None
+    sigma_search: str = "joint"
+    slow_speed_fraction: float = 0.5
+    use_acoustic: bool = True
+    use_bathymetry: bool | None = None
+    use_tide: bool | None = None
     track_modes: list[str] = field(
         default_factory=lambda: ["viterbi_healpix", "mode", "mean"]
     )
     additional_track_quantities: list[str] = field(
         default_factory=lambda: ["speed", "distance"]
     )
+    min_track_points: int = 2
     bathy_url: str = "https://data-taos.ifremer.fr/demo/database/gebco_2024_new.zarr/"
     bathy_storage_options: dict | None = None
+    bathy_max_depth_m: float = 1000
+    bathy_depth_bin_size_m: float = 2
+    bathy_batch_size: int = 10000
     tide_method: str = "healpix"
     tide_model: str = "tpxo9"
     tide_model_source: str | None = None
@@ -54,6 +156,17 @@ class DemoConfig:
     tide_constituents: list[str] | None = None
     tide_sigma_m: float = 2.0
     tide_min_samples: int = 6
+
+    def __post_init__(self):
+        # None = the default of the variant: Complete uses bathymetry and tide and a
+        # sigma per behaviour, Base uses none of them.
+        complete = self.variant == "complete"
+        if self.use_bathymetry is None:
+            self.use_bathymetry = complete
+        if self.use_tide is None:
+            self.use_tide = complete
+        if self.sigma_split is None:
+            self.sigma_split = "tide_behaviour" if self.use_tide else "none"
 
     @classmethod
     def from_notebook(cls, variant, namespace):
@@ -68,18 +181,39 @@ class DemoConfig:
         )
 
     def validate(self):
-        if self.variant not in {"base", "complete"}:
-            raise ValueError('variant must be "base" or "complete"')
+        _check_choice("variant", self.variant)
         if self.dims != ["cells"]:
             raise ValueError('The demos require dims=["cells"]')
         if self.overwrite and self.redo_from is not None:
             raise ValueError("Set only one of overwrite and redo_from")
-        if self.variant == "base":
+        if self.ref_url is None:
+            _check_choice("copernicus_model_name", self.copernicus_model_name)
+        for name in ("conv_method", "score", "sigma_split", "sigma_search"):
+            _check_choice(name, getattr(self, name))
+        for mode in self.track_modes:
+            _check_choice("track_modes", mode)
+        for quantity in self.additional_track_quantities:
+            _check_choice("additional_track_quantities", quantity)
+        if self.min_track_points < 1:
+            raise ValueError("min_track_points must be at least 1")
+        if not 0 < self.slow_speed_fraction <= 1:
+            raise ValueError("slow_speed_fraction must be in ]0, 1]")
+        if self.variant == "base" and (self.use_bathymetry or self.use_tide):
+            raise ValueError(
+                "Base has no bathymetry or tide: use variant complete for them"
+            )
+        if self.sigma_split == "tide_behaviour" and not self.use_tide:
+            raise ValueError("sigma_split: tide_behaviour needs use_tide: true")
+        if self.score == "final_position" and self.sigma_split != "none":
+            raise ValueError(
+                "score: final_position cannot fit several sigmas: set sigma_split: none"
+            )
+        if self.use_bathymetry and not self.bathy_url:
+            raise ValueError("Set bathy_url to use bathymetry")
+        if not self.use_tide:
             return
-        if self.tide_method not in {"healpix", "pedersen"}:
-            raise ValueError('tide_method must be "healpix" or "pedersen"')
-        if self.tide_model not in {"tpxo9", "fes2022b"}:
-            raise ValueError('tide_model must be "tpxo9" or "fes2022b"')
+        _check_choice("tide_method", self.tide_method)
+        _check_choice("tide_model", self.tide_model)
         if self.tide_constants_store and (
             self.tide_model != "fes2022b" or self.tide_model_source
         ):
@@ -100,7 +234,7 @@ class DemoConfig:
                 )
         if find_spec("pyfes") is None:
             raise ImportError(
-                "Complete needs pyfes: conda install -c conda-forge pyfes"
+                "The tide evidence needs pyfes: conda install -c conda-forge pyfes"
             )
 
 
@@ -124,11 +258,26 @@ class DemoRun:
         )
         self.grid_sigma_min_km = max(0.6371, half_cell_km)
         self.chunks = {"time": config.chunk_time, "cells": -1}
-        evidence = (
-            "temp_acoustic_bathy_tide"
-            if config.variant == "complete"
-            else "temp_acoustic"
+        evidence = "_".join(
+            ["temp"]
+            + [
+                name
+                for name, used in (
+                    ("acoustic", config.use_acoustic),
+                    ("bathy", config.use_bathymetry),
+                    ("tide", config.use_tide),
+                )
+                if used
+            ]
         )
+        # a run is only added to: settings that change the fit get their own name
+        if config.score == "final_position":
+            evidence += "_finalpos"
+        if config.use_tide and config.sigma_split == "none":
+            evidence += "_onesigma"
+        # the default method adds no suffix
+        if config.conv_method != DemoConfig.conv_method:
+            evidence += f"_{config.conv_method}"
         self.experiment = config.experiment or runstore.experiment_id(
             f"level{config.refinement_level}", evidence
         )
@@ -276,8 +425,8 @@ class DemoRun:
         return compute_healpix_histogram_region_bin_size(
             subset,
             nside=2**s.refinement_level,
-            max_depth_m=1000,
-            depth_bin_size=2,
+            max_depth_m=s.bathy_max_depth_m,
+            depth_bin_size=s.bathy_depth_bin_size_m,
             ellipsoid=s.ellipsoid,
         )
 
@@ -296,7 +445,7 @@ class DemoRun:
             histogram,
             observations.chunk({"time": self.config.chunk_time}),
             self.target_root,
-            batch_size=10000,
+            batch_size=self.config.bathy_batch_size,
         )
         return weights / weights.sum(dim="cells", skipna=True)
 
@@ -435,7 +584,11 @@ class DemoRun:
         self.write_step(combined, "combined")
         return combined
 
-    def fft_sigma_min_km(self, emission, speed_km_per_day):
+    def sigma_min_km_from_grid(self, emission, speed_km_per_day):
+        """Lower bound of the sigma search, in km: the grid and the time step set it.
+
+        The same bound is used for every ``conv_method``.
+        """
         from pangeo_fish.utils import temporal_resolution
 
         step = temporal_resolution(emission["time"]).pint.quantify().pint.to("day")
@@ -453,6 +606,8 @@ class DemoRun:
         from pangeo_fish.helpers import stamp_parameter_indices_from_mask
 
         s = self.config
+        if s.sigma_split != "tide_behaviour":
+            raise ValueError('prepare_two_sigma needs sigma_split: "tide_behaviour"')
         fit_root = runstore.prepare_run(
             runstore.variant_path(self.target_root, "two_sigma"),
             overwrite=s.overwrite or s.redo_from is not None,
@@ -469,7 +624,7 @@ class DemoRun:
             mask=mask,
             sigma_bounds_dict={
                 0: (0, self.maximum_speed),
-                1: (0, self.maximum_speed / 2),
+                1: (0, self.maximum_speed * s.slow_speed_fraction),
             },
         )
         return fit_root, pdf, mask
@@ -479,24 +634,25 @@ class DemoRun:
         from pangeo_fish.helpers import optimize_pdf
 
         s = self.config
-        multivariate = fit_root is not None
-        speed = s.maximum_speed_km_per_day / (2 if multivariate else 1)
+        split = fit_root is not None
+        speed = s.maximum_speed_km_per_day * (s.slow_speed_fraction if split else 1)
         result = optimize_pdf(
             ds=emission,
-            sigma_min=self.fft_sigma_min_km(emission, speed),
+            sigma_min=self.sigma_min_km_from_grid(emission, speed),
             adjustment_factor=s.adjustment_factor,
             truncate=s.truncate,
             maximum_speed=self.maximum_speed,
             tolerance=s.tolerance,
             dims=s.dims,
             single_behav=True,
-            multivariate=multivariate,
+            multivariate=split and s.sigma_search == "joint",
+            final=s.score == "final_position",
             save_parameters=True,
             storage_options=s.storage_options,
             target_root=fit_root or self.target_root,
-            conv_method="FFTConv",
+            conv_method=s.conv_method,
         )
-        if multivariate:
+        if split:
             parameters, updated_emission = result
             updated_emission.attrs.pop("sigma_bounds", None)
             runstore.write_step(
@@ -579,13 +735,16 @@ class DemoRun:
         self.write_step(regridded.chunk(self.chunks), "diff")
         emission = self.temperature(tag, self.open_step("diff"))
         self.write_step(emission.chunk(self.chunks).persist(), "emission")
-        self.write_step(self.acoustic(tag, self.open_step("emission")), "acoustic")
-        if s.variant == "complete":
+        if s.use_acoustic:
+            self.write_step(self.acoustic(tag, self.open_step("emission")), "acoustic")
+        if s.use_bathymetry or s.use_tide:
             subset = self.subset_bathymetry(self.open_bathymetry())
+        if s.use_bathymetry:
             histogram = self.bathymetry_histogram(subset)
             self.write_step(
                 self.bathymetry(histogram, model, tag_log).compute(), "bathy"
             )
+        if s.use_tide:
             terms = runstore.open_terms(
                 self.target_root, storage_options=s.storage_options
             )
@@ -597,7 +756,7 @@ class DemoRun:
             runstore.open_terms(self.target_root, storage_options=s.storage_options)
         )
         fit_root = None
-        if s.variant == "complete":
+        if s.sigma_split == "tide_behaviour":
             fit_root, emission, _ = self.prepare_two_sigma()
         else:
             emission = self.open_step("combined").chunk(self.chunks)

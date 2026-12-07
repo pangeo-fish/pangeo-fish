@@ -1,13 +1,28 @@
+# Base configuration: temperature and acoustic evidence, one sigma, kept simple.
+# Only what a user plausibly changes is written here; every other setting takes the
+# default of pangeo_fish.demo.DemoConfig. notebooks/complete.yaml lists all settings
+# with their allowed values; `python notebooks/run_demo.py --list-choices` prints
+# the allowed values of every choice.
+
 variant: base
 tag_name: A19124
-scratch_root: ./demo-results/base
-refinement_level: 10
-copernicus_model_name: cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m
-bbox:
-  latitude: [46, 51.5]
-  longitude: [-7, 0]
+
+# Tag files: public read-only mirror on the Pangeo@EOSC MinIO (the default of
+# DemoConfig is https://data-taos.ifremer.fr/demo/tag/tag/).
 tag_root: s3://todaka-pangeo-fish-demo/tag
 tag_storage_options:
   anon: true
   client_kwargs:
     endpoint_url: https://pangeo-eosc-minioapi.vm.fedcloud.eu
+
+# Where the results are written (relative paths are read from the working directory).
+scratch_root: ./demo-results/base
+
+# Copernicus Marine model (IBI reanalysis, ~3 km, daily; others in complete.yaml).
+copernicus_model_name: cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m
+# Study area in degrees.
+bbox:
+  latitude: [46, 51.5]
+  longitude: [-7, 0]
+# HEALPix refinement level (10 = cells of ~6.4 km).
+refinement_level: 10

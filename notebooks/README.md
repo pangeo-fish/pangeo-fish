@@ -43,6 +43,32 @@ python notebooks/run_demo.py --config notebooks/base.yaml
 python notebooks/run_demo.py --config notebooks/complete.yaml
 ```
 
+Every choice of the demo is a setting of the YAML file; the script holds no
+constants other than argparse defaults. Two presets are provided:
+
+- [`base.yaml`](base.yaml) is the simple configuration: the Base variant with only
+  what a user plausibly changes (tag and where to read it, results folder, model,
+  study area, HEALPix level). Everything else takes the defaults of
+  `pangeo_fish.demo.DemoConfig`.
+- [`complete.yaml`](complete.yaml) lists every setting of the Complete variant,
+  grouped by section (tag data, run storage, ocean model, grid, emission terms,
+  evidence switches, bathymetry, tide, movement and sigma, tracks). Each setting is
+  commented with its unit (km, m, degrees) and, for a choice, its allowed values
+  and what each one does. It also says which combinations are refused.
+
+Print the choices with their allowed values (it needs no `--config`):
+
+```bash
+python notebooks/run_demo.py --list-choices
+```
+
+Choices include the convolution (`conv_method`), what the sigma search maximises
+(`score`), how many sigmas are fitted (`sigma_split`, `sigma_search`), the evidence
+used (`use_acoustic`, `use_bathymetry`, `use_tide`), the tide method and model, the
+ocean model and the decoded tracks. A key that is left out takes its default; an
+unknown key or a value outside the allowed list is refused with the allowed values
+in the message. The notebooks keep the same names for the settings they expose.
+
 The Complete preset needs `pyfes` from conda-forge, as the Complete notebook
 does. Copy a preset to change the tag, model, grid, input sources or run-store
 location. Paths relative to the repository root are resolved from the current

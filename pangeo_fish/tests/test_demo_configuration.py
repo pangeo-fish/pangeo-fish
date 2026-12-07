@@ -1,9 +1,13 @@
 """Keep the two maintained demos comparable and safe to parameterize."""
 
+import importlib.util
 import json
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
+import xarray as xr
+import yaml
 
 from ci.demo_configuration import (
     DEFAULT_TAG_SOURCE,
@@ -11,7 +15,8 @@ from ci.demo_configuration import (
     demo_settings,
     tag_source_parameters,
 )
-from pangeo_fish.demo import DemoConfig
+from pangeo_fish import demo as demo_module
+from pangeo_fish.demo import CHOICES, DemoConfig, DemoRun, describe_choices
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,6 +32,8 @@ def test_common_defaults_are_identical():
     complete, _ = demo_settings(load_demo("complete"))
     assert base.pop("scratch_root") == "./test/wgs84/level10"
     assert complete.pop("scratch_root") == "./test/wgs84"
+    # settings that mean nothing are not parameters
+    assert "relative_depth_threshold" not in base | complete
     assert complete.pop("tide_method") == "healpix"
     assert complete.pop("tide_model") == "tpxo9"
     assert complete.pop("tide_model_source") is None
@@ -101,3 +108,272 @@ def test_default_tag_source_is_used_when_none_is_given():
 def test_unknown_tag_source_is_rejected():
     with pytest.raises(ValueError, match="Unknown tag source"):
         tag_source_parameters("elsewhere")
+
+
+# ---------------------------------------------------------------------------
+# Choices, YAML presets and the batch runner
+
+
+@pytest.fixture
+def with_pyfes(monkeypatch):
+    """Let validate() pass its pyfes check where pyfes is not installed."""
+    monkeypatch.setattr(demo_module, "find_spec", lambda name: object())
+
+
+def load_yaml(name):
+    return yaml.safe_load((ROOT / "notebooks" / f"{name}.yaml").read_text())
+
+
+@pytest.mark.parametrize(
+    "setting, value",
+    [
+        ("variant", "full"),
+        ("conv_method", "Gaussian"),
+        ("score", "backward"),
+        ("sigma_split", "three"),
+        ("sigma_search", "greedy"),
+        ("copernicus_model_name", "not-a-model"),
+        ("track_modes", ["mode", "median"]),
+        ("additional_track_quantities", ["speed", "heading"]),
+    ],
+)
+def test_bad_choice_is_refused_with_the_allowed_values(setting, value):
+    with pytest.raises(ValueError) as error:
+        DemoConfig(**{"variant": "base", setting: value}).validate()
+    message = str(error.value)
+    key = "track_modes" if setting == "track_modes" else setting
+    assert key in message
+    assert all(allowed in message for allowed in CHOICES[key])
+
+
+def test_bad_tide_choice_is_refused_with_the_allowed_values(with_pyfes):
+    with pytest.raises(ValueError) as error:
+        DemoConfig("complete", tide_method="fourier").validate()
+    assert all(allowed in str(error.value) for allowed in CHOICES["tide_method"])
+
+
+def test_reference_url_skips_the_copernicus_model_choice():
+    DemoConfig("base", ref_url="s3://bucket/model", copernicus_model_name="x").validate()
+
+
+def test_final_position_with_tide_behaviour_is_refused(with_pyfes):
+    config = DemoConfig("complete", score="final_position")
+    assert config.sigma_split == "tide_behaviour"
+    with pytest.raises(ValueError, match="sigma_split: none"):
+        config.validate()
+
+
+def test_tide_behaviour_needs_tide(with_pyfes):
+    with pytest.raises(ValueError, match="needs use_tide"):
+        DemoConfig("complete", use_tide=False, sigma_split="tide_behaviour").validate()
+
+
+def test_base_has_no_bathymetry_or_tide():
+    assert not DemoConfig("base").use_bathymetry
+    assert not DemoConfig("base").use_tide
+    assert DemoConfig("base").sigma_split == "none"
+    with pytest.raises(ValueError, match="Base has no bathymetry or tide"):
+        DemoConfig("base", use_tide=True).validate()
+    with pytest.raises(ValueError, match="Base has no bathymetry or tide"):
+        DemoConfig("base", use_bathymetry=True).validate()
+
+
+def test_variant_defaults_of_the_evidence_switches():
+    complete = DemoConfig("complete")
+    assert (complete.use_bathymetry, complete.use_tide) == (True, True)
+    assert complete.sigma_split == "tide_behaviour"
+    assert DemoConfig("complete", use_tide=False).sigma_split == "none"
+
+
+@pytest.mark.parametrize("value", [0, -0.1, 1.5])
+def test_slow_speed_fraction_must_be_in_zero_one(value):
+    with pytest.raises(ValueError, match="slow_speed_fraction"):
+        DemoConfig("base", slow_speed_fraction=value).validate()
+
+
+def test_min_track_points_must_be_positive():
+    with pytest.raises(ValueError, match="min_track_points"):
+        DemoConfig("base", min_track_points=0).validate()
+
+
+def test_experiment_name_follows_the_evidence_and_the_choices(with_pyfes):
+    default = DemoRun(DemoConfig("complete")).experiment
+    assert "tide" in default and "bathy" in default
+    assert "onesigma" not in default and "Conv" not in default
+    no_tide = DemoRun(DemoConfig("complete", use_tide=False)).experiment
+    assert "tide" not in no_tide and "bathy" in no_tide
+    one_sigma = DemoRun(DemoConfig("complete", sigma_split="none")).experiment
+    assert "tide" in one_sigma and one_sigma != default
+    final = DemoRun(
+        DemoConfig("base", score="final_position", conv_method="LargeHealpixConv")
+    ).experiment
+    assert "finalpos" in final and "LargeHealpixConv" in final
+    assert DemoRun(DemoConfig("base", conv_method="FFTConv")).experiment.endswith(
+        "_FFTConv"
+    )
+    assert "Conv" not in DemoRun(DemoConfig("base")).experiment
+    assert DemoRun(DemoConfig("base", experiment="mine")).experiment == "mine"
+
+
+@pytest.fixture
+def optimize_calls(monkeypatch):
+    """Replace the HMM by a recorder: nothing is computed."""
+    from pangeo_fish import helpers, runstore
+
+    calls = []
+
+    def fake_optimize_pdf(**kwargs):
+        calls.append(kwargs)
+        if kwargs["multivariate"] or kwargs["target_root"].endswith("two_sigma"):
+            return {"sigma": 1}, xr.Dataset(attrs={"sigma_bounds": "x"})
+        return {"sigma": 1}
+
+    monkeypatch.setattr(helpers, "optimize_pdf", fake_optimize_pdf)
+    monkeypatch.setattr(runstore, "write_step", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runstore, "write_resampling_info", lambda *a, **k: None)
+    return calls
+
+
+@pytest.fixture
+def emission():
+    time = xr.date_range("2022-06-01", periods=4, freq="D", use_cftime=False)
+    return xr.Dataset(coords={"time": time})
+
+
+def test_final_position_passes_final_true_to_optimize_pdf(optimize_calls, emission):
+    config = DemoConfig("base", score="final_position", conv_method="LargeHealpixConv")
+    config.validate()
+    DemoRun(config).fit(emission)
+    (call,) = optimize_calls
+    assert call["final"] is True
+    assert call["conv_method"] == "LargeHealpixConv"
+    assert call["multivariate"] is False
+
+
+def test_default_convolution_is_wgs84_correct_and_legacy_ones_are_marked():
+    assert DemoConfig("base").conv_method == "HealpixAnalyseConv"
+    methods = CHOICES["conv_method"]
+    assert set(methods) == {
+        "HealpixAnalyseConv",
+        "HealpixAnalyseLargeConv",
+        "FFTConv",
+        "LargeHealpixConv",
+    }
+    assert [m for m, text in methods.items() if "(default)" in text] == [
+        "HealpixAnalyseConv"
+    ]
+    assert [m for m, text in methods.items() if text.startswith("legacy")] == [
+        "FFTConv",
+        "LargeHealpixConv",
+    ]
+
+
+def test_forward_score_is_the_default(optimize_calls, emission):
+    DemoRun(DemoConfig("base")).fit(emission)
+    (call,) = optimize_calls
+    assert call["final"] is False
+    assert call["conv_method"] == "HealpixAnalyseConv"
+    assert call["tolerance"] == DemoConfig("base").tolerance
+
+
+@pytest.mark.parametrize(
+    "search, multivariate", [("joint", True), ("independent", False)]
+)
+def test_sigma_search_selects_multivariate(
+    optimize_calls, emission, with_pyfes, search, multivariate
+):
+    run = DemoRun(DemoConfig("complete", sigma_search=search))
+    run.fit(emission, fit_root="two_sigma", resampling_info={})
+    (call,) = optimize_calls
+    assert call["multivariate"] is multivariate
+    assert call["single_behav"] is True
+
+
+def test_slow_speed_fraction_scales_the_second_sigma(
+    optimize_calls, emission, with_pyfes
+):
+    config = DemoConfig("complete", slow_speed_fraction=0.25)
+    run = DemoRun(config)
+    run.fit(emission, fit_root="two_sigma", resampling_info={})
+    # the upper limit of the search is the speed times the time step
+    expected = run.sigma_min_km_from_grid(emission, config.maximum_speed_km_per_day * 0.25)
+    assert optimize_calls[0]["sigma_min"] == expected
+
+
+def test_both_yaml_presets_load_and_validate(with_pyfes):
+    for name, variant in (("base", "base"), ("complete", "complete")):
+        settings = load_yaml(name)
+        assert isinstance(settings, dict)
+        config = DemoConfig(**settings)
+        assert config.variant == variant
+        config.validate()
+        DemoRun(config)
+
+
+@pytest.mark.parametrize("name", ["base", "complete"])
+def test_every_yaml_key_is_a_demo_config_field(name):
+    assert set(load_yaml(name)) <= {f.name for f in fields(DemoConfig)}
+
+
+def test_complete_yaml_lists_every_setting_and_every_choice():
+    text = (ROOT / "notebooks" / "complete.yaml").read_text()
+    settings = load_yaml("complete")
+    left_out = {"dims", "relative_depth_threshold"}  # meaningless settings
+    assert {f.name for f in fields(DemoConfig)} - left_out == set(settings)
+    for name, values in CHOICES.items():
+        assert f"# Allowed values for {name}:" in text
+        for value, meaning in values.items():
+            assert f"#   {value}: {meaning}" in text
+    # the values that are chosen are allowed ones
+    for name in ("variant", "conv_method", "score", "sigma_split", "sigma_search"):
+        assert settings[name] in CHOICES[name]
+    for mode in settings["track_modes"]:
+        assert mode in CHOICES["track_modes"]
+
+
+def test_base_yaml_stays_simple():
+    complete = load_yaml("complete")
+    base = load_yaml("base")
+    assert len(base) < len(complete) / 2
+    assert "use_tide" not in base and "use_bathymetry" not in base
+
+
+def run_demo_script():
+    spec = importlib.util.spec_from_file_location(
+        "run_demo", ROOT / "notebooks" / "run_demo.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_list_choices_prints_every_choice_without_a_config(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["run_demo.py", "--list-choices"])
+    run_demo_script().main()
+    output = capsys.readouterr().out
+    assert output.strip() == describe_choices()
+    for name, values in CHOICES.items():
+        assert f"{name}:" in output
+        assert all(value in output for value in values)
+
+
+def test_config_is_required_without_list_choices(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["run_demo.py"])
+    with pytest.raises(SystemExit):
+        run_demo_script().main()
+    assert "--config" in capsys.readouterr().err
+
+
+def test_run_demo_script_holds_no_track_length_constant():
+    source = (ROOT / "notebooks" / "run_demo.py").read_text()
+    assert "< 2" not in source
+    assert "min_track_points" in source
+
+
+def test_unknown_yaml_key_is_refused_by_the_script(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "bad.yaml"
+    path.write_text("variant: base\nnot_a_setting: 1\n")
+    monkeypatch.setattr("sys.argv", ["run_demo.py", "--config", str(path)])
+    with pytest.raises(SystemExit):
+        run_demo_script().main()
+    assert "not_a_setting" in capsys.readouterr().err

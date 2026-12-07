@@ -6,13 +6,18 @@ from pathlib import Path
 
 import yaml
 
-from pangeo_fish.demo import DemoConfig, DemoRun
+from pangeo_fish.demo import DemoConfig, DemoRun, describe_choices
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--config", required=True, type=Path, help="Base or Complete YAML settings"
+        "--config", type=Path, help="Base or Complete YAML settings (see notebooks/)"
+    )
+    parser.add_argument(
+        "--list-choices",
+        action="store_true",
+        help="print every setting that is a choice, with its allowed values, and exit",
     )
     parser.add_argument(
         "--output-root", help="override scratch_root from the YAML file"
@@ -21,6 +26,11 @@ def main():
         "--summary", type=Path, help="write a JSON summary of the decoded tracks"
     )
     args = parser.parse_args()
+    if args.list_choices:
+        print(describe_choices())
+        return
+    if args.config is None:
+        parser.error("--config is required (or use --list-choices)")
 
     try:
         settings = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -39,8 +49,12 @@ def main():
     with dask.config.set(scheduler="threads"):
         root, trajectories = demo.run()
     tracks = {str(track.id): len(track.df) for track in trajectories.trajectories}
-    if set(tracks) != set(config.track_modes) or min(tracks.values(), default=0) < 2:
-        raise RuntimeError(f"Expected decoded trajectories for {config.track_modes!r}")
+    shortest = min(tracks.values(), default=0)
+    if set(tracks) != set(config.track_modes) or shortest < config.min_track_points:
+        raise RuntimeError(
+            f"Expected decoded trajectories for {config.track_modes!r}, "
+            f"each with at least {config.min_track_points} points"
+        )
     summary = {
         "variant": config.variant,
         "tag_name": config.tag_name,

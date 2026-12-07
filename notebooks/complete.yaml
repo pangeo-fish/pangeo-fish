@@ -1,17 +1,246 @@
+# Complete configuration: every setting of the demo, with its allowed values.
+#
+# Run it with:  python notebooks/run_demo.py --config notebooks/complete.yaml
+# The choices (allowed values) are also printed by:
+#   python notebooks/run_demo.py --list-choices
+# Every key below is a field of pangeo_fish.demo.DemoConfig; unknown keys are
+# refused. A key that is left out takes the default of DemoConfig. The values
+# written here are the defaults of the Complete variant.
+# Units are written in each comment: distances of the movement in km, depths in m,
+# coordinates in degrees, temperatures in degrees Celsius.
+#
+# Combinations that are refused:
+#   - variant base with use_bathymetry or use_tide true (Base has no bathymetry or tide).
+#   - sigma_split tide_behaviour without use_tide true.
+#   - score final_position unless sigma_split is none (it cannot fit several sigmas).
+#   - tide_model fes2022b without a FES2022b source (tide_model_source or tide_constants_store).
+#   - overwrite true together with redo_from.
+
+# ---------------------------------------------------------------- variant
+# Which demo this file runs.
+# Allowed values for variant:
+#   base: temperature and acoustic evidence, one sigma
+#   complete: adds bathymetry and tide evidence, and a sigma for each behaviour
 variant: complete
+
+# ---------------------------------------------------------------- tag data
+# Tag identifier.
 tag_name: A19124
-scratch_root: ./demo-results/complete
-refinement_level: 10
-copernicus_model_name: cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m
-bbox:
-  latitude: [46, 51.5]
-  longitude: [-7, 0]
+# Where the tag files are read from: a public URL, a local path or an s3:// path.
+# The default of DemoConfig is the data-taos server of Ifremer
+# (https://data-taos.ifremer.fr/demo/tag/tag/); here the public read-only mirror
+# on the Pangeo@EOSC MinIO is used because data-taos is often unreachable.
 tag_root: s3://todaka-pangeo-fish-demo/tag
+# Options of the file system of tag_root (fsspec); null for none.
 tag_storage_options:
   anon: true
   client_kwargs:
     endpoint_url: https://pangeo-eosc-minioapi.vm.fedcloud.eu
+
+# ---------------------------------------------------------------- run storage
+# Folder or s3:// path of the results. All runs of a project share one Zarr store
+# <scratch_root>/<project_name>.zarr with one group <tag_name>/<experiment> per run.
+# Use a fresh folder after a run on another grid. Relative paths are read from the
+# current working directory; run_demo.py --output-root overrides it.
+scratch_root: ./demo-results/complete
+# Connection options for reading and writing scratch_root (fsspec); null for none.
+storage_options: null
+# Name of the project (the Zarr store).
+project_name: pangeo-fish-demo
+# Name of this run; null builds it from the grid and the evidence used, and from
+# the settings that change the fit and differ from the defaults (score, sigma_split
+# none with tide, a conv_method other than the default).
+experiment: null
+# A run is only added to: results it already has are never replaced.
+# true deletes the whole run first and writes it again.
+overwrite: false
+# Or delete one step of the run and the steps that depend on it, then compute again
+# from there (not together with overwrite). One of the steps of the run store:
+# model_grid, diff, emission, bathy, acoustic, light, segments, tide_source,
+# tag_record, tide_variants, tide, combined, parameters, states, tracks.
+# null keeps every stored result and resumes.
+redo_from: null
+# Time steps per storage chunk (1 = one map per chunk; raise to group maps).
+time_chunk: 1
+# Number of time steps processed together.
+# 1 = one time step per chunk; -1 = all time steps in one chunk.
+chunk_time: 1
+
+# ---------------------------------------------------------------- ocean model
+# Copernicus Marine model that gives the reference temperature. The login is checked
+# before the run (copernicusmarine login). Coverage and caveats:
+# https://pangeo-fish.readthedocs.io/en/latest/copernicus-models.html
+# Allowed values for copernicus_model_name:
+#   cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m: IBI reanalysis, ~3 km, daily, 1993 -> (default)
+#   cmems_mod_glo_phy_my_0.083deg_P1D-m: GLORYS12 reanalysis, global, ~9 km, daily, 1993 ->
+#   cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m: global analysis/forecast, ~9 km, daily, 2022-06 ->
+#   cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i: global analysis/forecast, ~9 km, 6-hourly, 2022-06 -> (no tides in sea level)
+#   cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m: IBI analysis/forecast, ~3 km, hourly, last ~2 years only
+#   cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i: North-West Shelf analysis/forecast, 1.5 km, hourly, last ~2 years only
+# The two hourly models only cover the last ~2 years: choose a tag whose dates and
+# study area they cover.
+copernicus_model_name: cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m
+# Path or URL of a stored model read instead of Copernicus Marine (no login then): an
+# intake catalog (.yaml), a parquet reference (.parq), a .zarr store or an Icechunk
+# repository. null reads copernicus_model_name from Copernicus Marine.
+ref_url: null
+# Study area in degrees: model loading, regridding, bathymetry and tide constants.
+bbox:
+  latitude: [46, 51.5]
+  longitude: [-7, 0]
+
+# ---------------------------------------------------------------- grid
+# HEALPix refinement level. Each level divides the cell area by 4; the number of
+# cells is 12 * 4**refinement_level. Equivalent cell size (sqrt of the cell area on
+# the WGS84 ellipsoid): level 9 ~12.7 km, level 10 ~6.4 km, level 12 ~1.6 km.
+# Finer levels cost more cells and more computation.
+refinement_level: 10
+# Earth shape of the HEALPix grid. Keep WGS84 (FES2022b tide requires it).
+ellipsoid: WGS84
+# Land/sea separation. The model ocean mask (1 sea, 0 land) is interpolated to each
+# HEALPix cell, giving a value between 0 and 1 near the coast; a cell is kept as sea
+# when this value is at least mask_threshold. Range 0 to 1:
+#   0 keeps every cell that touches the sea (widest coast), 0.25 is a little wider
+#   than the model coastline, 0.5 roughly follows it, 1 keeps only cells surrounded
+#   by sea points. Smaller values keep more coastal cells.
+mask_threshold: 0.25
+
+# ---------------------------------------------------------------- emission terms
+# Temperature: standard deviation (degrees Celsius) of the Gaussian of the difference
+# between the tag and the model temperature; larger values allow wider differences.
+differences_std: 0.75
+# Spread around the known release and recapture positions: standard deviation of a
+# Gaussian of the distance to the position, in km (a bare number below 0.1 km is
+# refused). Smaller than one cell at level 10, so the position is effectively the
+# release (or recapture) cell. Keep the defaults.
+initial_std: 0.6371
+recapture_std: 0.6371
+# Acoustic: maximum detection distance around each receiver, in metres.
+receiver_buffer_m: 2000
+
+# ---------------------------------------------------------------- evidence switches
+# Which evidence enters the likelihood (the temperature is always used).
+# Acoustic detections of the tag.
+use_acoustic: true
+# Bathymetry: compares the depth record with the seabed depth. null = the default of
+# the variant (true for complete, false for base); base refuses true.
+use_bathymetry: true
+# Tide: compares the depth record with the predicted tide (needs pyfes from
+# conda-forge: conda install -c conda-forge pyfes). null = the default of the
+# variant (true for complete, false for base); base refuses true.
+use_tide: true
+
+# ---------------------------------------------------------------- bathymetry
+# Used when use_bathymetry is true (and its seabed subset also by the pedersen tide).
+# GEBCO 2024 Zarr: a URL or a local store.
 bathy_url: https://data-taos.ifremer.fr/demo/database/gebco_2024_new.zarr/
-tide_model: tpxo9
+# Connection options for bathy_url (fsspec), for example {anon: true} or a custom
+# S3 endpoint; null for none.
+bathy_storage_options: null
+# Depth, in metres, of the last bin of the depth histogram of each cell: it holds the
+# probability of all deeper seabeds.
+bathy_max_depth_m: 1000
+# Width of the depth bins of that histogram, in metres (the last bin can be shorter).
+bathy_depth_bin_size_m: 2
+# Number of cells computed at once when the bathymetry likelihood is built.
+bathy_batch_size: 10000
+
+# ---------------------------------------------------------------- tide
+# Used when use_tide is true.
+# Allowed values for tide_method:
+#   healpix: tide shape on each cell, unknown mean depth per day, error tide_sigma_m
+#   pedersen: Gaussian likelihood of the depth around water depth + predicted tide (Pedersen et al. 2008)
+# Its error parameters (pedersen) follow the MATLAB code and are not calibrated yet.
 tide_method: healpix
+# Allowed values for tide_model:
+#   tpxo9: TPXO9 demo dataset from Ifremer
+#   fes2022b: FES2022b ocean tide elevations from AVISO (needs your own files)
+tide_model: tpxo9
+# Tide source, one of two (fes2022b only for the second):
+# tide_model_source: path or URL of the NetCDF file with the harmonic constants;
+#   null uses the public TPXO9 file for tpxo9; for fes2022b give your local .nc path.
 tide_model_source: null
+# tide_constants_store: precomputed HEALPix harmonic constants, a local Zarr path
+#   or s3://bucket/path.zarr; needs tide_model fes2022b and no tide_model_source.
+tide_constants_store: null
+# S3-compatible endpoint for an s3:// tide_constants_store; null uses the
+# environment's S3 configuration (credentials from the AWS configuration, e.g.
+# AWS_PROFILE).
+tide_s3_endpoint: null
+# Tidal constituents to use (a list, fes2022b only); null uses all stored ones.
+tide_constituents: null
+# tide_method healpix only: model error of the tide in metres, and the minimum number
+# of valid hourly samples in a day.
+tide_sigma_m: 2.0
+tide_min_samples: 6
+
+# ---------------------------------------------------------------- movement (sigma)
+# The movement parameter sigma is a distance in km per time step.
+# Convolution used for the movement kernel.
+# FFTConv and LargeHealpixConv are legacy paths: they call healpix-analyse classes
+# (HealPixFFTConv, LargeConv) but convert sigma to radians on a sphere with a
+# hand-written radius, so they are only an approximation on WGS84. HealpixAnalyseConv
+# and HealpixAnalyseLargeConv pass sigma in metres to healpix-analyse and are
+# WGS84-correct. HealpixAnalyseLargeConv refuses a sigma below 2 to 3 cells or above
+# about 31 cells (level 10; measured on the demo area: it fails at 3.2 km and 10 km,
+# works at 20 km and 60 km), and the sigma search starts near 3 km: keep it for runs
+# whose sigma is known to be large. HealpixAnalyseConv works for every sigma but its
+# kernel grows with sigma and the level (measured on the demo area at level 10 with
+# truncate 4: building the operator takes 1 s at 3 km and 37 s at 60 km, about 6 GB
+# of memory at 60 km).
+# Allowed values for conv_method:
+#   HealpixAnalyseConv: healpix-analyse sparse operator, CPU only, kernel grows about 4x per level; sigma goes to healpix-analyse in metres: WGS84-correct (default)
+#   HealpixAnalyseLargeConv: healpix-analyse LargeConv in PyTorch, for large sigma only (it refuses a sigma below about 2 to 3 cells, 13 to 19 km at level 10, so the sigma search of the demos fails); sigma goes to healpix-analyse in metres: WGS84-correct
+#   FFTConv: legacy: calls HealPixFFTConv of healpix-analyse (domain radius up to 10 degrees) but converts sigma to radians on a sphere with a hand-written radius: only an approximation on WGS84
+#   LargeHealpixConv: legacy: calls LargeConv of healpix-analyse but converts sigma to radians on a sphere with a hand-written radius: only an approximation on WGS84
+conv_method: HealpixAnalyseConv
+# What the sigma search maximises.
+# Allowed values for score:
+#   forward: sigma maximises the forward log-likelihood of the whole track (default)
+#   final_position: sigma matches the predicted final state to the observed final position (optimize_pdf(final=True)); needs sigma_split: none
+score: forward
+# How many sigmas are fitted. null = tide_behaviour when use_tide is true, otherwise none.
+# Allowed values for sigma_split:
+#   none: one sigma for the whole track
+#   tide_behaviour: one sigma per behaviour; the days of tidal behaviour found in the depth record get the second sigma (needs use_tide)
+sigma_split: tide_behaviour
+# How several sigmas are searched (only with sigma_split tide_behaviour).
+# Allowed values for sigma_search:
+#   joint: all sigmas searched together on the whole-track score (default)
+#   independent: one search per behaviour
+sigma_search: joint
+# Share of maximum_speed_km_per_day that bounds the second sigma (tidal behaviour
+# days), a number in ]0, 1]: 0.5 means half of the speed of the first sigma.
+slow_speed_fraction: 0.5
+# Speed scale in km per day that sets the upper search limit of sigma. It is not a
+# strict limit on every movement.
+maximum_speed_km_per_day: 60
+# Multiplier of the upper limit of the sigmas tried (1 uses the limit set by
+# maximum_speed_km_per_day and the model time step; 2 doubles it). It does not
+# multiply the fitted movement.
+adjustment_factor: 1
+# Kernel radius in multiples of sigma. Used by FFTConv and HealpixAnalyseConv (the
+# default); ignored by HealpixAnalyseLargeConv and LargeHealpixConv, whose kernel is not
+# set by a radius in sigmas (pangeo_fish/hmm/prediction.py, optimize_pdf in helpers.py).
+truncate: 5
+# Numerical precision of the sigma search, in km.
+tolerance: 0.006371
+
+# ---------------------------------------------------------------- tracks
+# Trajectory summaries to decode, a list. The track_modes are also used in the plots.
+# Allowed values for track_modes:
+#   viterbi_healpix: highest-scoring path with the HEALPix movement kernels
+#   mode: most probable cell at each time step
+#   mean: mean position at each time step
+#   viterbi: Viterbi decoding (uniform grid only)
+#   viterbi_posterior: posterior Viterbi (mixed-level grids)
+track_modes: [viterbi_healpix, mode, mean]
+# Extra quantities computed along each track, a list.
+# Allowed values for additional_track_quantities:
+#   speed: speed to the previous point (km/h)
+#   distance: distance to the previous point (km)
+additional_track_quantities: [speed, distance]
+# run_demo.py fails when a decoded track has fewer points than this.
+min_track_points: 2
+
+# Not listed: dims (always ["cells"]) and relative_depth_threshold (no longer used).

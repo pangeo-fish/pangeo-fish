@@ -42,8 +42,8 @@ def main():
             "import xarray as xr\n"
             'hourly = xr.Dataset(coords={"time": pd.date_range("2020-01-01", periods=4, freq="h")})\n'
             'daily = xr.Dataset(coords={"time": pd.date_range("2020-01-01", periods=4, freq="D")})\n'
-            "assert math.isclose(demo.fft_sigma_min_km(hourly, 33), 33 / 48)\n"
-            "assert demo.fft_sigma_min_km(daily, 33) == demo.grid_sigma_min_km\n"
+            "assert math.isclose(demo.sigma_min_km_from_grid(hourly, 33), 33 / 48)\n"
+            "assert demo.sigma_min_km_from_grid(daily, 33) == demo.grid_sigma_min_km\n"
             'print("papermill-test-password")'
         )
     )
