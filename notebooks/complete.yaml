@@ -113,8 +113,8 @@ differences_std: 0.75
 # Gaussian of the distance to the position, in km (a bare number below 0.1 km is
 # refused). Smaller than one cell at level 10, so the position is effectively the
 # release (or recapture) cell. Keep the defaults.
-initial_std: 0.6371
-recapture_std: 0.6371
+initial_std_km: 0.6371
+recapture_std_km: 0.6371
 # Acoustic: maximum detection distance around each receiver, in metres.
 receiver_buffer_m: 2000
 
@@ -224,7 +224,7 @@ adjustment_factor: 1
 # set by a radius in sigmas (pangeo_fish/hmm/prediction.py, optimize_pdf in helpers.py).
 truncate: 5
 # Numerical precision of the sigma search, in km.
-tolerance: 0.006371
+tolerance_km: 0.006371
 
 # ---------------------------------------------------------------- tracks
 # Trajectory summaries to decode, a list. The track_modes are also used in the plots.

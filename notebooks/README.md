@@ -9,14 +9,14 @@ Both demos use public tag A19124 by default. Copernicus Marine credentials are
 required for reference ocean-model data. Run each notebook from top to bottom.
 The defaults shared by the demos are identical except for their output folders:
 
-| Setting                              | Both demos                       |
-| ------------------------------------ | -------------------------------- |
-| BBOX                                 | Latitude 46–51.5, longitude −7–0 |
-| HEALPix refinement level             | 10 (approximately 6.4 km)        |
-| Optimization tolerance               | `0.006371` km                    |
-| Convolution (`conv_method`)          | `HealpixAnalyseConv`             |
-| Main trajectories                    | Viterbi, mode, mean              |
-| Manual-sigma comparison trajectories | mode, mean                       |
+| Setting                                 | Both demos                       |
+| --------------------------------------- | -------------------------------- |
+| BBOX                                    | Latitude 46–51.5, longitude −7–0 |
+| HEALPix refinement level                | 10 (approximately 6.4 km)        |
+| Optimization tolerance (`tolerance_km`) | `0.006371` km                    |
+| Convolution (`conv_method`)             | `HealpixAnalyseConv`             |
+| Main trajectories                       | Viterbi, mode, mean              |
+| Manual-sigma comparison trajectories    | mode, mean                       |
 
 In the Complete demo's **Study settings**, `tide_method = "healpix"` (default)
 compares the shape of the tide with the depth record, with a model error

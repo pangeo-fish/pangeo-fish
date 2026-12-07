@@ -48,8 +48,8 @@ def test_common_defaults_are_identical():
     assert base["ellipsoid"] == "WGS84"
     assert base["bbox"] == {"latitude": [46, 51.5], "longitude": [-7, 0]}
     assert base["refinement_level"] == 10
-    assert base["tolerance"] == 0.006371  # km (1e-6 rad before)
-    assert base["initial_std"] == base["recapture_std"] == 0.6371  # km (1e-4 rad)
+    assert base["tolerance_km"] == 0.006371  # km (1e-6 rad before)
+    assert base["initial_std_km"] == base["recapture_std_km"] == 0.6371  # km (1e-4 rad)
     assert base["track_modes"] == ["viterbi_healpix", "mode", "mean"]
     assert base["comparison_track_modes"] == ["mode", "mean"]
 
@@ -275,7 +275,7 @@ def test_forward_score_is_the_default(optimize_calls, emission):
     (call,) = optimize_calls
     assert call["final"] is False
     assert call["conv_method"] == "HealpixAnalyseConv"
-    assert call["tolerance"] == DemoConfig("base").tolerance
+    assert call["tolerance"] == DemoConfig("base").tolerance_km
 
 
 @pytest.mark.parametrize(

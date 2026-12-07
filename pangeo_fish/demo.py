@@ -121,13 +121,13 @@ class DemoConfig:
     ellipsoid: str = "WGS84"
     mask_threshold: float = 0.25
     differences_std: float = 0.75
-    initial_std: float = 0.6371
-    recapture_std: float = 0.6371
+    initial_std_km: float = 0.6371
+    recapture_std_km: float = 0.6371
     receiver_buffer_m: float = 2000
     maximum_speed_km_per_day: float = 60
     adjustment_factor: float = 1
     truncate: float = 5
-    tolerance: float = 0.006371
+    tolerance_km: float = 0.006371
     conv_method: str = "HealpixAnalyseConv"
     score: str = "forward"
     sigma_split: str | None = None
@@ -374,8 +374,8 @@ class DemoRun:
             diff_ds=difference,
             events_ds=tag["tagging_events"].ds,
             differences_std=s.differences_std,
-            initial_std=s.initial_std,
-            recapture_std=s.recapture_std,
+            initial_std=s.initial_std_km,
+            recapture_std=s.recapture_std_km,
             dims=s.dims,
             chunk_time=s.chunk_time,
         )
@@ -642,7 +642,7 @@ class DemoRun:
             adjustment_factor=s.adjustment_factor,
             truncate=s.truncate,
             maximum_speed=self.maximum_speed,
-            tolerance=s.tolerance,
+            tolerance=s.tolerance_km,
             dims=s.dims,
             single_behav=True,
             multivariate=split and s.sigma_search == "joint",
