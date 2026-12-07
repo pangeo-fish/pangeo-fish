@@ -12,6 +12,8 @@ from ci.demo_configuration import (
     tag_source_parameters,
 )
 
+from pangeo_fish.demo import DemoConfig
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -34,6 +36,8 @@ def test_common_defaults_are_identical():
     assert complete.pop("tide_constituents") is None
     assert complete.pop("tide_sigma_m") == 2.0
     assert complete.pop("tide_min_samples") == 6
+    assert complete.pop("bathy_url") == DemoConfig("complete").bathy_url
+    assert complete.pop("bathy_storage_options") is None
     assert base == complete
     assert base["ellipsoid"] == "WGS84"
     assert base["bbox"] == {"latitude": [46, 51.5], "longitude": [-7, 0]}

@@ -143,26 +143,20 @@ def test_tide_writer(tmp_path, monkeypatch, step):
     assert actual.cell_ids.attrs["level"] == 0
 
 
-def test_complete_demo_behaviour_mask_tolerates_days_missing_from_tide_store():
-    import json
-    from pathlib import Path
+def test_complete_demo_behaviour_mask_tolerates_days_missing_from_tide_store(
+    monkeypatch, tmp_path, emissions
+):
+    from pangeo_fish import demo, runstore
 
-    path = Path(__file__).parents[2] / "notebooks" / "pangeo-fish-complete-demo.ipynb"
-    sources = [
-        "".join(cell["source"])
-        for cell in json.loads(path.read_text())["cells"]
-        if cell["cell_type"] == "code"
-    ]
-    cell = next(s for s in sources if "tide_daily.behav_found" in s)
-    assert "tide_daily.behav_found.sel(time=emission.time)" not in cell
-    assert "reindex(" in cell and "fill_value=0" in cell
+    monkeypatch.setattr(demo, "find_spec", lambda name: object())
+    run = demo.DemoRun(demo.DemoConfig("complete", scratch_root=str(tmp_path)))
+    time = pd.date_range("2024-01-01", periods=3)
+    emission = emissions.assign_coords(time=time)
+    run.write_step(emission, "combined")
+    tide = xr.Dataset({"behav_found": ("time", [1, 1])}, coords={"time": time[:2]})
+    runstore.write_source(tide, run.target_root, "sources/tide")
 
-    flags = xr.DataArray(
-        [1, 1], dims="time", coords={"time": pd.date_range("2024-01-01", periods=2)}
-    )
-    target = pd.date_range("2024-01-01", periods=3)
-    with pytest.raises(KeyError):
-        flags.sel(time=target)
-    np.testing.assert_array_equal(
-        flags.reindex(time=target, fill_value=0).values, [1, 1, 0]
-    )
+    _, fit_input, mask = run.prepare_two_sigma()
+
+    np.testing.assert_array_equal(mask, [1, 1, 0])
+    np.testing.assert_array_equal(fit_input.predictor_index, [1, 1, 0])

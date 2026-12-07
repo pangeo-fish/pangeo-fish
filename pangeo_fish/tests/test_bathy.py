@@ -454,6 +454,7 @@ def test_pressure_on_other_cells_is_refused():
 @pytest.mark.parametrize("rerun", [False, True])
 def test_complete_demo_writes_the_bathymetry_term(tmp_path, rerun):
     from pangeo_fish import runstore
+    from pangeo_fish.demo import DemoConfig, DemoRun
 
     notebook = (
         Path(__file__).resolve().parents[2]
@@ -464,8 +465,8 @@ def test_complete_demo_writes_the_bathymetry_term(tmp_path, rerun):
     sources = [
         "".join(cell["source"])
         for cell in cells
-        if "runstore.write_step(" in "".join(cell["source"])
-        and '"bathy"' in "".join(cell["source"])
+        if "demo.write_step(bathy_pdf" in "".join(cell["source"])
+        or 'if "pdf_bathy" not in current_total.data_vars' in "".join(cell["source"])
     ]
     coords = {
         "cell_ids": (
@@ -492,7 +493,8 @@ def test_complete_demo_writes_the_bathymetry_term(tmp_path, rerun):
         {"pdf_bathy": (("time", "cells"), [[0.5, 0.3, 0.2], [0.8, 0.15, 0.05]])},
         coords=coords,
     )
-    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    demo = DemoRun(DemoConfig("base", scratch_root=str(tmp_path)))
+    run = demo.target_root
     runstore.write_step(emission, run, "emission")
     expected = new_bathy
     if rerun:  # a bathymetry term written earlier is kept: a run is only added to
@@ -500,6 +502,7 @@ def test_complete_demo_writes_the_bathymetry_term(tmp_path, rerun):
         runstore.write_step(expected, run, "bathy")
     namespace = {
         "runstore": runstore,
+        "demo": demo,
         "bathy_pdf": new_bathy,
         "target_root": run,
         "storage_options": None,
