@@ -126,7 +126,13 @@ def test_create_cluster_rejects_a_scheduler_address_with_a_path(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "kwargs", [{"scale": 0}, {"additional_kwargs": {"n_workers": 0}}]
+    "kwargs",
+    [
+        {"scale": 0},
+        {"scale": {"n": 0}},
+        {"scale": {"jobs": 0}},
+        {"additional_kwargs": {"n_workers": 0}},
+    ],
 )
 def test_create_cluster_rejects_a_local_cluster_without_workers(monkeypatch, kwargs):
     import distributed

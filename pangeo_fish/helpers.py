@@ -280,6 +280,12 @@ def create_cluster(spec, *, scale=None, additional_kwargs=None, worker_timeout=3
 
     if isinstance(scale, (int, np.integer)) and scale < 1:
         raise ValueError("scale must request at least one worker")
+    if isinstance(scale, Mapping):
+        # ``cluster.scale(n=0)`` / ``cluster.scale(jobs=0)`` would leave no worker
+        for key in ("n", "jobs"):
+            value = scale.get(key)
+            if isinstance(value, (int, np.integer)) and value < 1:
+                raise ValueError(f"scale[{key!r}] must request at least one worker")
     if spec == "local":
         from distributed import LocalCluster
 
