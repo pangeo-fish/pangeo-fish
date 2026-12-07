@@ -947,3 +947,36 @@ def test_default_is_not_worse_than_one_sigma(two_regimes, tmp_path):
 
     assert len(default["sigma"]) == 2
     assert default_loglik >= single_loglik - 1e-6
+
+
+def test_single_sigma_refuses_a_sigma_min_above_the_upper_bound(emission):
+    """One day, 2 km / day: the upper bound is 2 km, below sigma_min = 3.18 km."""
+    with pytest.raises(ValueError, match="sigma_min=3.18 km") as error:
+        optimize_pdf(
+            ds=emission,
+            sigma_min=3.18,
+            adjustment_factor=1,
+            truncate=4.0,
+            maximum_speed=ureg.Quantity(2, "km / day"),
+            tolerance=1e-3 * KM,
+            conv_method="FFTConv",
+        )
+    message = str(error.value)
+    assert "maximum_speed" in message
+    assert "time step" in message
+    assert "no sigma can be searched" in message
+
+
+def test_sigma_min_just_below_the_upper_bound_is_searched(emission):
+    params, _ = optimize_pdf(
+        ds=emission,
+        sigma_min=1.0,
+        adjustment_factor=1,
+        truncate=4.0,
+        maximum_speed=ureg.Quantity(2, "km / day"),
+        tolerance=1e-3 * KM,
+        conv_method="FFTConv",
+    )
+    assert (
+        1.0 * (1 - 1e-6) <= float(np.atleast_1d(params["sigma"])[0]) <= 2.0 * (1 + 1e-6)
+    )

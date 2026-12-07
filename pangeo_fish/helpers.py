@@ -5026,6 +5026,15 @@ def optimize_pdf(
                     )
                 sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
 
+    if sigma_bounds_dict is None and not final and sigma_min_km >= max_sigma:
+        raise ValueError(
+            f"The upper bound of sigma is {max_sigma:g} km (maximum_speed="
+            f"{maximum_speed:~P}, times the time step of {_time_step_seconds(ds):g} s"
+            f" and adjustment_factor={adjustment_factor:g}), not above the lower "
+            f"bound sigma_min={float(sigma_min_km):g} km: no sigma can be searched. "
+            "Raise maximum_speed or lower sigma_min."
+        )
+
     settings = _fit_settings(
         input_data=_data_fingerprint(ds),
         adjustment_factor=adjustment_factor,

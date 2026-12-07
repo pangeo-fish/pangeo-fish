@@ -264,6 +264,7 @@ Each evaluation of the joint search runs the filter over the whole sequence: wit
 A fitted sigma at or near the lower bound (`sigma_min`, 0.6371 km) means that no movement could be resolved at this grid level; it must not be reported as a fitted speed.
 Measured on shad A19845 at HEALPix level 11 with `LargeHealpixConv`: the kernel is the identity for sigma up to 0.64 km, and it delivers only 0.32 and 0.77 of the requested width at 0.96 km and 1.27 km.
 Below about one cell the value of sigma therefore follows the lower bound, not the data.
+FFTConv: the demos pass half a cell as `sigma_min`, lowered when the hourly step's upper bound is smaller.
 
 Multi-sigma mode starts when the dataset has a `predictor_index` variable, one integer per time step.
 The values must be exactly `0, 1, ..., K-1`, because the filter, `compute_states` and the Viterbi decoder pick the sigma by the value: any other numbering raises a `ValueError`.
@@ -280,6 +281,7 @@ Sigma is searched in km per time step, from `sigma_min` (default 0.6371 km) to `
 No Earth radius is involved: the upper bound is the distance covered in one time step, exactly speed times time step.
 Earlier versions divided it by the semi-major axis of the ellipsoid and converted the result with the authalic radius, so on WGS84 the upper bound is now 0.11 % larger.
 `sigma_min` and `tolerance` are lengths in km, as numbers or as `pint` lengths.
+If `sigma_min` is not below the upper bound (single sigma, or several sigmas without `sigma_bounds`), `optimize_pdf` raises a `ValueError` that names `sigma_min`, `maximum_speed` and the time step; with `sigma_bounds`, the same holds for each behaviour.
 The default `sigma_min` is the `1e-4` rad lower bound of the versions that searched sigma in radians (1e-4 x 6371 km), so that the lower bound, and the fits that end on it, do not change; the former `tolerance` of `1e-6` rad is about 0.006371 km.
 The `earth_radius` argument is ignored (a `FutureWarning` says so).
 In multi-sigma mode with `sigma_bounds`, each behaviour has its own upper bound, and the lower bound stays `sigma_min`.
