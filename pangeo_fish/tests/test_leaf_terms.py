@@ -447,6 +447,10 @@ def test_tide_harmonic_equals_the_cell_likelihood(
     np.testing.assert_allclose(term.sum("cells"), 1.0)
     with pytest.raises(ValueError, match="harmonic"):
         lt.tide_term(record, const, grid, method="other")
+    with pytest.raises(ValueError, match="water_column"):
+        lt.tide_term(
+            record, const, grid, method="harmonic", water_column=1.0, **options
+        )
 
 
 def test_tide_refuses_constants_on_other_leaves(grid, leaves):

@@ -1320,9 +1320,10 @@ def harmonic_tide_likelihood(
     any cell with some tide can match the amplitude, and only a cell with no tide at
     all (``C = 0``) gets the full ``|T|^2``. ``max_gain`` is the only amplitude
     constraint; set it where cells with very little tide (near an amphidromic point,
-    far up a river) must not match a large tag signal. A window is evidence only if ``|T| / s >=
-    min_snr``; other windows, and windows with less than ``min_coverage`` of their
-    samples, get a uniform pdf.
+    far up a river) must not match a large tag signal.
+
+    A window is evidence only if ``|T| / s >= min_snr``; other windows, and windows
+    with less than ``min_coverage`` of their samples, get a uniform pdf.
 
     Parameters
     ----------
@@ -1353,7 +1354,9 @@ def harmonic_tide_likelihood(
     errors : {"bootstrap", "ar1"}, default "bootstrap"
         Standard error of ``T``: moving-block bootstrap of the residuals (``block``
         long blocks, ``n_boot`` resamples, ``seed``; ``n_boot`` at least 2), or
-        least squares with AR(1) noise (its spectrum at each constituent frequency).
+        least squares with AR(1) noise (its spectrum at each constituent frequency;
+        the lag-1 correlation is taken over the ``freq`` means as they come, across
+        gaps left by ``valid``).
     min_snr : float, default 3.0
         Detection threshold on ``|T| / s``. Lower thresholds let noise windows
         through with an arbitrary phase.
@@ -2345,7 +2348,8 @@ def harmonic_analysis(
         Also return standard errors: moving-block bootstrap of the residuals
         (``block`` long blocks, ``n_boot`` resamples, ``seed``; needs ``freq``), or
         least squares with AR(1) noise, its spectrum taken at each constituent
-        frequency (attribute ``residual_lag1_correlation``).
+        frequency (attribute ``residual_lag1_correlation``). With ``freq=None`` the
+        sample spacing is the median one, an approximation for irregular samples.
         Default: none.
 
     Returns
@@ -2378,6 +2382,8 @@ def harmonic_analysis(
                 "errors='bootstrap' needs freq (the block is in freq steps)"
             )
         block_n = 1 if freq is None else _n_steps(block, freq)
+        if len(series) < 2:
+            raise ValueError("standard errors need at least 2 samples")
         if freq is None:  # irregular samples: the median spacing
             step_h = (
                 float(np.median(np.diff(_seconds_since(series.index, series.index[0]))))

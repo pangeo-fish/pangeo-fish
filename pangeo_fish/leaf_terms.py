@@ -503,6 +503,8 @@ def tide_term(
     if cell_chunk < 1:
         raise ValueError("cell_chunk must be positive")
     constants = constants.chunk({CELLS: cell_chunk, th.CONSTITUENT_DIM: -1})
+    if method == "harmonic" and water_column is not None:
+        raise ValueError("method='harmonic' does not use water_column")
     if water_column is None:
         water_column = xr.DataArray(
             np.asarray(grid["depth_mean"].values, float),
