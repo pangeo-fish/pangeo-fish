@@ -11,7 +11,6 @@ from ci.demo_configuration import (
     demo_settings,
     tag_source_parameters,
 )
-
 from pangeo_fish.demo import DemoConfig
 
 ROOT = Path(__file__).resolve().parents[2]
