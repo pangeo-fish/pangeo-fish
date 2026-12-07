@@ -323,7 +323,6 @@ Which library receives the width, by `conv_method`:
 The legacy conversion (`pangeo_fish.hmm.legacy_radians`) divides by the radius of the sphere that has the area of the grid ellipsoid (6371.007 km for WGS84): exact on a sphere, an approximation on WGS84.
 Those three predictors are to be replaced by `healpix-analyse` (issues #258, #259 and #270).
 Inside `healpix-analyse`, `LargeConv.from_gaussian(sigma_m=...)` converts metres with the library's own cell size.
-Legacy paths that are not changed: the planar command line (`pangeo_fish/cli/main.py`, `cli/prepare.py`) works in pixels and writes parameters without `sigma_units`, which the reader would take as radians.
 
 Viterbi transition tables: the candidate cells of each source are the disk of a number of rings chosen from the smallest spacing between neighbouring centres.
 The disk is not guaranteed to hold every cell within 4 sigma, near base-face boundaries in particular.
