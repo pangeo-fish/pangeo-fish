@@ -103,10 +103,13 @@ def test_optimize_pdf_passes_csr_backend_to_the_kernels(monkeypatch):
 
     monkeypatch.setattr(helpers, "MixedWaterKernels", Spy)
     emission, _ = make_emission()
-    fit(emission, csr_backend="gather")
+    # random emissions: the fit runs to the upper bound of sigma, and says so
+    with pytest.warns(UserWarning, match="upper bound"):
+        fit(emission, csr_backend="gather")
     assert made and all(k.csr_backend == "gather" for k in made)
     made.clear()
-    params, _ = fit(emission)
+    with pytest.warns(UserWarning, match="upper bound"):
+        params, _ = fit(emission)
     assert made and all(k.settings["csr_backend"] == "scipy" for k in made)
     assert params["predictor_factory"]["kwargs"]["csr_backend"] == "scipy"
 

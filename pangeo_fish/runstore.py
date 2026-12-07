@@ -325,8 +325,9 @@ INCOMPLETE_ATTR = "pangeo_fish_incomplete"
 #: rewritten); other values are refused like any stored variable.
 SHARED = ("initial", "final", "mask", *_LEAF_SET_VARIABLES)
 
-#: Coordinates every step of a run shares (checked by :py:func:`_check_same_coords`).
-_GRID_COORDS = ("time", "cell_ids", "zuniq")
+#: Coordinates every step of a run shares (checked by :py:func:`_check_same_coords`;
+#: :py:data:`pangeo_fish.storage.PADDING` goes with ``cell_ids``).
+_GRID_COORDS = ("time", "cell_ids", "zuniq", storage.PADDING)
 
 
 class RunStoreError(ValueError):
@@ -694,9 +695,16 @@ def write_step(
     # before anything is created: a plain folder may hold entries of the user
     _check_names_free(loc, group, list(ds.variables), stored, storage_options)
     same = []  # stored with the same values: not rewritten
+    # the chunk layout of the cells is the run's: parent cells at the level of
+    # its first step, or (runs of earlier versions) size-based chunks
+    chunk_level = None
     if complete:
         existing = _open_group_dataset(loc, group, storage_options)
         existing = existing.drop_vars([n for n in leftovers if n in existing.variables])
+        stored_level = storage.stored_chunk_level(existing)
+        if stored_level is not None:
+            chunk_level = stored_level
+        existing = storage.drop_padding(existing)
         try:
             _check_same_coords(existing, ds, target_root)
             taken = []
@@ -791,11 +799,15 @@ def write_step(
     # metadata and chunks) but are not written again
     keep = [n for n in same if n in _GRID_COORDS or n in ds.dims]
     to_write = ds.drop_vars([n for n in same if n not in keep])
-    created = [n for n in to_write.variables if n not in keep]
     if gridless:
         prepared = _prepare_gridless(to_write)
     else:
-        prepared = storage.prepare_dggs_zarr(to_write, time_chunk=time_chunk)
+        prepared = storage.prepare_dggs_zarr(
+            to_write, time_chunk=time_chunk, chunk_level=chunk_level
+        )
+        if storage.has_padding(prepared) and storage.PADDING in complete:
+            keep.append(storage.PADDING)  # stored with the cells
+    created = [n for n in prepared.variables if n not in keep]
     stored_attrs = _run_attrs(loc, group, storage_options) if exists else {}
     added = _step_attrs(
         prepared.attrs,
@@ -1645,8 +1657,9 @@ def write_source(
             # large stores: write by blocks of ``step`` time steps
             prepared = storage.with_dggs_metadata(data)
             cells = prepared.attrs["dggs"]["spatial_dimension"]
+            prepared, cells_per_chunk = storage.pad_to_parents(prepared)
             storage.write_time_blocks(
-                prepared.chunk({cells: -1}),
+                prepared.chunk({cells: cells_per_chunk or -1}),
                 loc.store,
                 step=step,
                 group=path,
@@ -1747,7 +1760,7 @@ def _refuse_if_deleting_run(loc, target_root, storage_options):
 
 def _child_owners(loc, group):
     run_group = _group(loc)
-    return _group_owners(group[len(run_group) + 1 :])
+    return _group_owners(group[len(run_group) + 1 :] if run_group else group)
 
 
 def _check_child_free(loc, group, what, target_root, storage_options):
@@ -1998,6 +2011,10 @@ def _track_dataset(traj, time):
     for name, units in (("longitude", "degrees_east"), ("latitude", "degrees_north")):
         if name in ds:
             ds[name].attrs.setdefault("units", units)
+    # which mode the track is (the name of the group), and what it was decoded from
+    ds.attrs["track_mode"] = str(traj.id)
+    if "track_input" in traj.df.attrs:
+        ds.attrs["track_input"] = str(traj.df.attrs["track_input"])
     return ds
 
 
@@ -2015,7 +2032,66 @@ def _run_time(loc, storage_options):
         run.close()
 
 
-def write_tracks(trajectories, target_root, *, storage_options=None):
+def _same_track(stored, ds):
+    """Whether the stored track group holds the dataset ``ds``: same values and
+    the same attributes (``track_mode``, ``track_input``, ...).
+
+    The writer adds attributes of its own (``Conventions``): only the attributes
+    of ``ds`` are compared. Times are compared as nanoseconds, the unit of a
+    stored track, whatever the unit of the new one.
+    """
+    stored = stored.load()
+
+    def same_value(a, b):
+        return bool(np.array_equal(np.asarray(a), np.asarray(b)))
+
+    # attributes both ways (a track written without ``track_input`` is not the one
+    # written with it); only ``Conventions``, which the writer adds, is ignored
+    stored_attrs = {
+        key: value
+        for key, value in stored.attrs.items()
+        if key != "Conventions" or "Conventions" in ds.attrs
+    }
+    if stored_attrs.keys() != ds.attrs.keys() or not all(
+        same_value(stored_attrs[key], value) for key, value in ds.attrs.items()
+    ):
+        return False
+    if set(stored.variables) != set(ds.variables):
+        return False
+    for name in ds.variables:
+        # the writer adds CF attributes (``standard_name``, ...) to a variable: the
+        # attributes of the new variable must be stored as they are
+        if not all(
+            key in stored[name].attrs and same_value(stored[name].attrs[key], value)
+            for key, value in ds[name].attrs.items()
+        ):
+            return False
+        # equal values of another dtype are another track; times are compared by
+        # value below (a stored track has nanoseconds whatever the new unit)
+        kinds = {stored[name].dtype.kind, ds[name].dtype.kind}
+        if kinds <= {"M"} or kinds <= {"m"} or kinds <= set("OUST"):
+            continue  # strings come back from the store as another string dtype
+        if stored[name].dtype != ds[name].dtype:
+            return False
+
+    def plain(data):
+        data = data.drop_attrs()
+        for name in list(data.variables):
+            kind = data[name].dtype.kind
+            if kind not in "mM":
+                continue
+            unit = "datetime64[ns]" if kind == "M" else "timedelta64[ns]"
+            cast = data[name].astype(unit)
+            if name in data.coords:
+                data = data.assign_coords({name: cast})
+            else:
+                data = data.assign({name: cast})
+        return data
+
+    return plain(stored).equals(plain(ds))
+
+
+def write_tracks(trajectories, target_root, *, storage_options=None, reuse=True):
     """Write decoded tracks to ``tracks/<name>`` of the run.
 
     Each track (``mean``, ``mode``, ``viterbi_healpix``, ...) is one group with
@@ -2025,10 +2101,15 @@ def write_tracks(trajectories, target_root, *, storage_options=None):
     run has no ``time`` yet) on its own dimension ``track_time``, so that the
     project still opens as a DataTree.
 
-    A track the run already has, or two tracks with the same name, are refused
-    (:py:class:`RunExistsError`) before any track is written. The tracks of one
-    call are written all or none: if one fails, those written before it are
-    deleted.
+    Two tracks with the same name in one call are refused. With ``reuse=True``
+    (the default) a track the run already has, with the same values and the same
+    attributes (``track_mode``, ``track_input``), is not written again: writing
+    the same tracks twice changes nothing. A track the run has with other values
+    or attributes is refused (:py:class:`RunExistsError`) before any track is
+    written; delete it first (:py:func:`delete_from_step` or ``prepare_run(...,
+    redo_from="tracks")``). With ``reuse=False`` any track the run already has is
+    refused. The new tracks of one call are written all or none: if one fails,
+    those written before it are deleted.
     """
     loc = run_location(target_root)
     tracks = list(getattr(trajectories, "trajectories", [trajectories]))
@@ -2040,12 +2121,41 @@ def write_tracks(trajectories, target_root, *, storage_options=None):
         )
     _refuse_if_deleting_run(loc, target_root, storage_options)
     groups = [_group(loc, f"tracks/{traj.id}") for traj in tracks]
-    for traj, group in zip(tracks, groups):
-        _check_child_free(
-            loc, group, f"the track {traj.id!r}", target_root, storage_options
-        )
-    _ensure_group(loc, _group(loc), storage_options, run=True)
     time = _run_time(loc, storage_options)
+    datasets = [_track_dataset(traj, time) for traj in tracks]
+    todo, different = [], []
+    for traj, group, ds in zip(tracks, groups, datasets):
+        stored = None
+        if (
+            reuse
+            and _group_exists(loc, group, storage_options)
+            and not _group_incomplete(loc, group, storage_options)
+        ):
+            stored = _open_group_dataset(loc, group, storage_options)
+        if stored is None:
+            _check_child_free(
+                loc, group, f"the track {traj.id!r}", target_root, storage_options
+            )
+            todo.append((group, ds))
+            continue
+        try:
+            if not _same_track(stored, ds):
+                different.append(str(traj.id))
+        finally:
+            stored.close()
+    if different:
+        raise RunExistsError(
+            f"{target_root} already has the tracks {different} stored with other"
+            " values or attributes: a run is only added to, its results are never"
+            " replaced. Delete them first with"
+            ' pangeo_fish.runstore.delete_from_step(target_root, "tracks") (in a'
+            ' notebook: runstore.prepare_run(target_root, redo_from="tracks") in the'
+            " first cells), or write the tracks to a new run (another experiment id,"
+            " or pangeo_fish.runstore.variant_path)"
+        )
+    if not todo:
+        return
+    _ensure_group(loc, _group(loc), storage_options, run=True)
 
     def write_to(data, path):
         return storage.write_plain_zarr(
@@ -2058,15 +2168,8 @@ def write_tracks(trajectories, target_root, *, storage_options=None):
 
     done = []
     try:
-        for traj, group in zip(tracks, groups):
-            _write_child(
-                loc,
-                group,
-                _track_dataset(traj, time),
-                write_to,
-                target_root,
-                storage_options,
-            )
+        for group, ds in todo:
+            _write_child(loc, group, ds, write_to, target_root, storage_options)
             done.append(group)
     except BaseException:
         for group in done:
@@ -2197,6 +2300,14 @@ def open_project(project_store, *, storage_options=None, consolidated=False):
         if any(k in node.attrs for k in (PENDING_ATTR, REDO_ATTR, STEP_RECORD_ATTR)):
             # attributes of a killed write or of a step being deleted, the record
             node.attrs = _public_attrs(dict(node.attrs))
+    if any(storage.PADDING in n.variables for n in tree.subtree):
+        # the cells added to fill the parent-cell chunks are not data
+        tree = xr.DataTree.from_dict(
+            {
+                n.path: storage.drop_padding(n.to_dataset(inherit=False))
+                for n in tree.subtree
+            }
+        )
     bad_groups = [
         n.path
         for n in tree.subtree

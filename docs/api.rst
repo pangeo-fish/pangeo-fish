@@ -2,6 +2,21 @@ API Reference
 =============
 
 
+Migrating from the legacy CLI and grid helpers
+----------------------------------------------
+
+The ``pangeo-fish`` command and ``python -m pangeo_fish`` entry point were removed.
+Use the Python helpers and the demo notebook for current workflows. The
+`archive/old-cli <https://github.com/pangeo-fish/pangeo-fish/tree/archive/old-cli>`_
+tag preserves the old command.
+
+Use :func:`pangeo_fish.helpers.regrid_dataset_hpresample` in place of
+``regrid_dataset``. The ``reshape_to_2d`` helper and
+``pangeo_fish.healpy`` module were removed. Pass longitude and latitude in
+degrees to :func:`pangeo_fish.acoustic.buffer_points_cells` in place of
+Cartesian ``positions``.
+
+
 High-level Functions
 --------------------
 
@@ -11,7 +26,7 @@ High-level Functions
    :toctree: generated
 
    to_healpix
-   reshape_to_2d
+   create_cluster
    load_tag
    update_stations
    plot_tag
@@ -20,7 +35,7 @@ High-level Functions
    regular_grid_from_2d_lat_lon
    compute_diff
    open_diff_dataset
-   regrid_dataset
+   regrid_dataset_hpresample
    estimate_refinement_costs
    compute_emission_pdf
    compute_acoustic_pdf
@@ -144,10 +159,6 @@ Grid Manipulation
    :toctree: generated
 
    grid.center_longitude
-   healpy.geographic_to_astronomic
-   healpy.astronomic_to_cartesian
-   healpy.astronomic_to_cell_ids
-   healpy.buffer_points
 
 
 Emission Computations
@@ -157,6 +168,7 @@ Emission Computations
 .. autosummary::
    :toctree: generated
 
+   acoustic.buffer_points_cells
    acoustic.emission_probability
    pdf.normal
    pdf.combine_emission_pdf
@@ -340,6 +352,10 @@ Trajectory Generation
    mean_track
    modal_track
    viterbi
+   mean_track_mixed
+   modal_track_mixed
+   mixed_states_density
+   viterbi_posterior_mixed
 
 
 HMM Filtering
@@ -409,6 +425,12 @@ HEALPix Zarr stores
    open_healpix_zarr
    with_dggs_metadata
    prepare_dggs_zarr
+   pad_to_parents
+   has_padding
+   drop_padding
+   stored_chunk_level
+   default_chunk_level
+   chunk_summary
    write_plain_zarr
 
 .. currentmodule:: pangeo_fish.dggs
