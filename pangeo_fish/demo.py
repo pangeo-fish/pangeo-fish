@@ -1,5 +1,6 @@
 """Computational stages for the Base and Complete demonstrations."""
 
+import warnings
 from dataclasses import dataclass, field, fields
 from importlib.util import find_spec
 from pathlib import Path
@@ -39,7 +40,7 @@ CHOICES = {
     "conv_method": {
         "HealpixAnalyseConv": (
             "healpix-analyse sparse operator, CPU only, kernel grows about 4x per "
-            "level; sigma goes to healpix-analyse in metres: WGS84-correct (default)"
+            "level; sigma goes to healpix-analyse in metres: WGS84-correct, any sigma (default)"
         ),
         "HealpixAnalyseLargeConv": (
             "healpix-analyse LargeConv in PyTorch, for large sigma only (it refuses a "
@@ -80,10 +81,25 @@ CHOICES = {
         "tpxo9": "TPXO9 demo dataset from Ifremer",
         "fes2022b": "FES2022b ocean tide elevations from AVISO (needs your own files)",
     },
+    "ellipsoid": {
+        "WGS84": "Earth shape of the HEALPix grid and of every length (default)",
+        "sphere": (
+            "regression tests only, with a warning: WGS84 is the default and the "
+            "one to use for studies"
+        ),
+    },
+    "land_barrier": {
+        "false": "the movement kernel crosses land (default)",
+        "true": (
+            "no probability crosses land: islands, headlands, narrow channels; "
+            "needs conv_method HealpixAnalyseConv"
+        ),
+    },
     "sigma_min_km": {
         "null": (
             "half a cell, at least 0.6371 km (DEFAULT_SIGMA_MIN_KM) and at most half "
-            "of the upper limit of the search (default)"
+            "of the upper limit of the search: the search does not try movements the "
+            "grid cannot resolve (default)"
         ),
         "<km>": "a number, in km: the lower bound of the sigma search, replacing that rule",
     },
@@ -138,6 +154,7 @@ class DemoConfig:
     relative_depth_threshold: float = 0
     refinement_level: int = 10
     ellipsoid: str = "WGS84"
+    land_barrier: bool = False
     mask_threshold: float = 0.25
     differences_std: float = 0.75
     initial_std_km: float = 0.6371
@@ -222,6 +239,18 @@ class DemoConfig:
             )
         if self.min_track_points < 1:
             raise ValueError("min_track_points must be at least 1")
+        if self.ellipsoid == "sphere":
+            warnings.warn(
+                'ellipsoid="sphere" is for regression tests: WGS84 is the default '
+                "and the one to use for studies",
+                UserWarning,
+                stacklevel=2,
+            )
+        if self.land_barrier and self.conv_method != "HealpixAnalyseConv":
+            raise ValueError(
+                "land_barrier: true needs conv_method: HealpixAnalyseConv "
+                f"(the other methods ignore it), got {self.conv_method}"
+            )
         if self.sigma_min_km is not None and self.sigma_min_km <= 0:
             raise ValueError("sigma_min_km must be positive (km) or null")
         if not 0 < self.slow_speed_fraction <= 1:
@@ -311,6 +340,8 @@ class DemoRun:
             evidence += "_finalpos"
         if config.use_tide and config.sigma_split == "none":
             evidence += "_onesigma"
+        if config.land_barrier:
+            evidence += "_landbarrier"
         # the default method adds no suffix
         if config.conv_method != DemoConfig.conv_method:
             evidence += f"_{config.conv_method}"
@@ -688,6 +719,7 @@ class DemoRun:
             dims=self.dims,
             multivariate=split and s.sigma_search == "joint",
             final=s.score == "final_position",
+            land_barrier=s.land_barrier,
             save_parameters=True,
             storage_options=s.storage_options,
             target_root=fit_root or self.target_root,

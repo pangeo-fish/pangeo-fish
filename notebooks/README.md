@@ -18,6 +18,20 @@ The defaults shared by the demos are identical except for their output folders:
 | Main trajectories                       | Viterbi, mode, mean              |
 | Manual-sigma comparison trajectories    | mode, mean                       |
 
+Three defaults are decided and not to be changed silently:
+
+- `conv_method` is `HealpixAnalyseConv` (the demos used `FFTConv` before): it passes sigma to
+  healpix-analyse in metres, so it is exact on WGS84, and it works for every sigma.
+- The lower bound of the sigma search is half a cell (3.2 km at level 10, never below
+  0.6371 km): the search does not try movements that the grid cannot resolve. Set
+  `sigma_min_km` (km) to replace this rule.
+- `ellipsoid` is `WGS84`. `sphere` is accepted for regression tests only and gives a
+  `UserWarning` (WGS84 is the default and the one to use for studies); the Pacific
+  salmon and the turtle runs are always WGS84.
+
+For islands, headlands and narrow channels set `land_barrier: true` (only with
+`HealpixAnalyseConv`, see the [convolution guide](../docs/choosing-conv-method.md)).
+
 In the Complete demo's **Study settings**, `tide_method = "healpix"` (default)
 compares the shape of the tide with the depth record, with a model error
 `tide_sigma_m`. `tide_method = "pedersen"` uses the tide likelihood of

@@ -14,6 +14,7 @@
 #   - sigma_split tide_behaviour without use_tide true.
 #   - score final_position unless sigma_split is none (it cannot fit several sigmas).
 #   - tide_model fes2022b without a FES2022b source (tide_model_source or tide_constants_store).
+#   - land_barrier true with a conv_method other than HealpixAnalyseConv.
 #   - overwrite true together with redo_from.
 
 # ---------------------------------------------------------------- variant
@@ -93,7 +94,13 @@ bbox:
 # the WGS84 ellipsoid): level 9 ~12.7 km, level 10 ~6.4 km, level 12 ~1.6 km.
 # Finer levels cost more cells and more computation.
 refinement_level: 10
-# Earth shape of the HEALPix grid. Keep WGS84 (FES2022b tide requires it).
+# Earth shape of the HEALPix grid and of every length. WGS84 is the default and the
+# one to use for studies (FES2022b tide requires it; the Pacific salmon and the turtle
+# runs are always WGS84). sphere is accepted for regression tests only and gives a
+# UserWarning.
+# Allowed values for ellipsoid:
+#   WGS84: Earth shape of the HEALPix grid and of every length (default)
+#   sphere: regression tests only, with a warning: WGS84 is the default and the one to use for studies
 ellipsoid: WGS84
 # Land/sea separation. The model ocean mask (1 sea, 0 land) is interpolated to each
 # HEALPix cell, giving a value between 0 and 1 near the coast; a cell is kept as sea
@@ -177,7 +184,8 @@ tide_min_samples: 6
 
 # ---------------------------------------------------------------- movement (sigma)
 # The movement parameter sigma is a distance in km per time step.
-# Convolution used for the movement kernel.
+# Convolution used for the movement kernel. HealpixAnalyseConv is the default (the
+# maintainer's choice, 2026-12): it is exact on WGS84 and works for every sigma.
 # FFTConv and LargeHealpixConv are legacy paths: they call healpix-analyse classes
 # (HealPixFFTConv, LargeConv) but convert sigma to radians on a sphere with a
 # hand-written radius, so they are only an approximation on WGS84. HealpixAnalyseConv
@@ -190,11 +198,19 @@ tide_min_samples: 6
 # truncate 4: building the operator takes 1 s at 3 km and 37 s at 60 km, about 6 GB
 # of memory at 60 km).
 # Allowed values for conv_method:
-#   HealpixAnalyseConv: healpix-analyse sparse operator, CPU only, kernel grows about 4x per level; sigma goes to healpix-analyse in metres: WGS84-correct (default)
+#   HealpixAnalyseConv: healpix-analyse sparse operator, CPU only, kernel grows about 4x per level; sigma goes to healpix-analyse in metres: WGS84-correct, any sigma (default)
 #   HealpixAnalyseLargeConv: healpix-analyse LargeConv in PyTorch, for large sigma only (it refuses a sigma below about 2 to 3 cells, 13 to 19 km at level 10, so the sigma search of the demos fails); sigma goes to healpix-analyse in metres: WGS84-correct
 #   FFTConv: legacy: calls HealPixFFTConv of healpix-analyse (domain radius up to 10 degrees) but converts sigma to radians on a sphere with a hand-written radius: only an approximation on WGS84
 #   LargeHealpixConv: legacy: calls LargeConv of healpix-analyse but converts sigma to radians on a sphere with a hand-written radius: only an approximation on WGS84
 conv_method: HealpixAnalyseConv
+# Whether the movement kernel stays in the water: with true, no probability crosses
+# land (islands, headlands, narrow channels); it is slower. Only for conv_method
+# HealpixAnalyseConv (refused with the others). The fitted value is stored with the
+# parameters, so the states and the tracks use it too.
+# Allowed values for land_barrier:
+#   false: the movement kernel crosses land (default)
+#   true: no probability crosses land: islands, headlands, narrow channels; needs conv_method HealpixAnalyseConv
+land_barrier: false
 # What the sigma search maximises.
 # Allowed values for score:
 #   forward: sigma maximises the forward log-likelihood of the whole track (default)
@@ -226,12 +242,13 @@ adjustment_factor: 1
 truncate: 5
 # Numerical precision of the sigma search, in km.
 tolerance_km: 0.006371
-# Lower bound of the sigma search, in km.
+# Lower bound of the sigma search, in km. The default is half a cell (the maintainer's
+# choice, 2026-12): the search does not try movements that the grid cannot resolve.
 # Allowed values for sigma_min_km:
-#   null: half a cell, at least 0.6371 km (DEFAULT_SIGMA_MIN_KM) and at most half of the upper limit of the search (default)
+#   null: half a cell, at least 0.6371 km (DEFAULT_SIGMA_MIN_KM) and at most half of the upper limit of the search: the search does not try movements the grid cannot resolve (default)
 #   <km>: a number, in km: the lower bound of the sigma search, replacing that rule
-# The default is half a cell (3.2 km at level 10) so that the search does not try
-# movements that the grid cannot resolve; a smaller number, for example 0.6371, allows them.
+# At level 10 the default is 3.2 km; a smaller number, for example 0.6371, allows
+# smaller movements.
 sigma_min_km: null
 
 # ---------------------------------------------------------------- tracks
