@@ -237,8 +237,8 @@ def _no_fit(monkeypatch):
 
 
 def test_optimize_pdf_reuses_the_stored_fit(
-    emission, tmp_path, monkeypatch
-):  # noqa: F811
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     kw = dict(save_parameters=True, target_root=run)
     first, ds_first = _optimize(emission, "FFTConv", "cpu", **kw)
@@ -428,8 +428,8 @@ def test_optimize_pdf_reuse_false_fits(emission, tmp_path, monkeypatch):  # noqa
 
 @pytest.mark.filterwarnings("ignore:A .predictor_index. entry:RuntimeWarning")
 def test_compute_states_reuses_the_stored_states(
-    emission, tmp_path, monkeypatch
-):  # noqa: F811
+    emission, tmp_path, monkeypatch  # noqa: F811
+):
     run = _write_run(emission, tmp_path, "FFTConv")
     chunks = {"time": -1}
     first = helpers.compute_states(ds=emission, target_root=run, chunks=chunks)
