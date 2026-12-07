@@ -225,6 +225,13 @@ adjustment_factor: 1
 truncate: 5
 # Numerical precision of the sigma search, in km.
 tolerance_km: 0.006371
+# Lower bound of the sigma search, in km.
+# Allowed values for sigma_min_km:
+#   null: half a cell, at least 0.6371 km (DEFAULT_SIGMA_MIN_KM) and at most half of the upper limit of the search (default)
+#   <km>: a number, in km: the lower bound of the sigma search, replacing that rule
+# The default is half a cell (3.2 km at level 10) so that the search does not try
+# movements that the grid cannot resolve; a smaller number, for example 0.6371, allows them.
+sigma_min_km: null
 
 # ---------------------------------------------------------------- tracks
 # Trajectory summaries to decode, a list. The track_modes are also used in the plots.

@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass, field, fields
 from importlib.util import find_spec
-from math import pi, sqrt
 from pathlib import Path
 
 #: Every setting that is a choice: the allowed values and what each one does.
@@ -66,6 +65,13 @@ CHOICES = {
         "tpxo9": "TPXO9 demo dataset from Ifremer",
         "fes2022b": "FES2022b ocean tide elevations from AVISO (needs your own files)",
     },
+    "sigma_min_km": {
+        "null": (
+            "half a cell, at least 0.6371 km (DEFAULT_SIGMA_MIN_KM) and at most half "
+            "of the upper limit of the search (default)"
+        ),
+        "<km>": "a number, in km: the lower bound of the sigma search, replacing that rule",
+    },
     "track_modes": {
         "viterbi_healpix": "highest-scoring path with the HEALPix movement kernels",
         "mode": "most probable cell at each time step",
@@ -128,6 +134,7 @@ class DemoConfig:
     adjustment_factor: float = 1
     truncate: float = 5
     tolerance_km: float = 0.006371
+    sigma_min_km: float | None = None
     conv_method: str = "HealpixAnalyseConv"
     score: str = "forward"
     sigma_split: str | None = None
@@ -196,6 +203,8 @@ class DemoConfig:
             _check_choice("additional_track_quantities", quantity)
         if self.min_track_points < 1:
             raise ValueError("min_track_points must be at least 1")
+        if self.sigma_min_km is not None and self.sigma_min_km <= 0:
+            raise ValueError("sigma_min_km must be positive (km) or null")
         if not 0 < self.slow_speed_fraction <= 1:
             raise ValueError("slow_speed_fraction must be in ]0, 1]")
         if self.variant == "base" and (self.use_bathymetry or self.use_tide):
@@ -245,18 +254,21 @@ class DemoRun:
         from pint_xarray import unit_registry as ureg
 
         from pangeo_fish import runstore
-        from pangeo_fish.utils import authalic_radius
+        from pangeo_fish.sigma import DEFAULT_SIGMA_MIN_KM
+        from pangeo_fish.utils import cell_size_km
 
         config.validate()
         self.config = config
         self.receiver_buffer = ureg.Quantity(config.receiver_buffer_m, "m")
         self.maximum_speed = ureg.Quantity(config.maximum_speed_km_per_day, "km / day")
-        half_cell_km = (
-            authalic_radius(config.ellipsoid)
-            * sqrt(pi / 3)
-            / (2000 * 2**config.refinement_level)
+        # lower bound of the sigma search: half a cell, never below the default
+        # lower bound of the library; sigma_min_km replaces both
+        half_cell_km = cell_size_km(config.refinement_level, config.ellipsoid) / 2
+        self.grid_sigma_min_km = (
+            max(DEFAULT_SIGMA_MIN_KM, half_cell_km)
+            if config.sigma_min_km is None
+            else config.sigma_min_km
         )
-        self.grid_sigma_min_km = max(0.6371, half_cell_km)
         self.chunks = {"time": config.chunk_time, "cells": -1}
         evidence = "_".join(
             ["temp"]
@@ -587,8 +599,13 @@ class DemoRun:
     def sigma_min_km_from_grid(self, emission, speed_km_per_day):
         """Lower bound of the sigma search, in km: the grid and the time step set it.
 
-        The same bound is used for every ``conv_method``.
+        The same bound is used for every ``conv_method``. By default it is half a
+        cell, at least ``DEFAULT_SIGMA_MIN_KM``, and at most half of the upper limit
+        of the search (so the lower bound stays below it at small time steps);
+        ``sigma_min_km`` replaces the whole rule.
         """
+        if self.config.sigma_min_km is not None:
+            return self.config.sigma_min_km
         from pangeo_fish.utils import temporal_resolution
 
         step = temporal_resolution(emission["time"]).pint.quantify().pint.to("day")
