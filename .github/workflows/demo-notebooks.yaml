@@ -16,6 +16,9 @@ on:
       - "pyproject.toml"
       - "notebooks/pangeo-fish-base-demo.ipynb"
       - "notebooks/pangeo-fish-complete-demo.ipynb"
+      - "notebooks/run_demo.py"
+      - "notebooks/base.yaml"
+      - "notebooks/complete.yaml"
   pull_request:
     branches: [main, DEV, PRE_RELEASE]
     paths:
@@ -31,6 +34,9 @@ on:
       - "pyproject.toml"
       - "notebooks/pangeo-fish-base-demo.ipynb"
       - "notebooks/pangeo-fish-complete-demo.ipynb"
+      - "notebooks/run_demo.py"
+      - "notebooks/base.yaml"
+      - "notebooks/complete.yaml"
   workflow_dispatch:
     inputs:
       dataset_case:
@@ -138,6 +144,7 @@ jobs:
             demo-results/${{ matrix.notebook }}/before.json
             demo-results/${{ matrix.notebook }}/after.json
             demo-results/${{ matrix.notebook }}/comparison.json
+            demo-results/${{ matrix.notebook }}/script-summary.json
       - uses: actions/upload-artifact@v7
         if: always() && steps.credentials.outputs.available == 'true'
         with:
@@ -148,6 +155,8 @@ jobs:
             demo-results/${{ matrix.notebook }}/before.json
             demo-results/${{ matrix.notebook }}/after.json
             demo-results/${{ matrix.notebook }}/comparison.json
+            demo-results/${{ matrix.notebook }}/script-summary.json
             demo-results/${{ matrix.notebook }}/conda-changes.txt
             demo-results/${{ matrix.notebook }}/install-pyfes.log
             demo-results/${{ matrix.notebook }}/executed.ipynb
+            demo-results/${{ matrix.notebook }}/script.log

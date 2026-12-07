@@ -1,0 +1,606 @@
+"""Computational stages for the Base and Complete demonstrations."""
+
+from dataclasses import dataclass, field, fields
+from importlib.util import find_spec
+from math import pi, sqrt
+from pathlib import Path
+
+
+@dataclass
+class DemoConfig:
+    variant: str
+    tag_name: str = "A19124"
+    tag_root: str = "https://data-taos.ifremer.fr/demo/tag/tag/"
+    tag_storage_options: dict | None = None
+    scratch_root: str = "./demo-results"
+    storage_options: dict | None = None
+    project_name: str = "pangeo-fish-demo"
+    experiment: str | None = None
+    overwrite: bool = False
+    redo_from: str | None = None
+    time_chunk: int = 1
+    chunk_time: int = 1
+    copernicus_model_name: str = "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m"
+    ref_url: str | None = None
+    bbox: dict = field(
+        default_factory=lambda: {"latitude": [46, 51.5], "longitude": [-7, 0]}
+    )
+    relative_depth_threshold: float = 0
+    dims: list[str] = field(default_factory=lambda: ["cells"])
+    refinement_level: int = 10
+    ellipsoid: str = "WGS84"
+    mask_threshold: float = 0.25
+    differences_std: float = 0.75
+    initial_std: float = 0.6371
+    recapture_std: float = 0.6371
+    receiver_buffer_m: float = 2000
+    maximum_speed_km_per_day: float = 60
+    adjustment_factor: float = 1
+    truncate: float = 5
+    tolerance: float = 0.006371
+    track_modes: list[str] = field(
+        default_factory=lambda: ["viterbi_healpix", "mode", "mean"]
+    )
+    additional_track_quantities: list[str] = field(
+        default_factory=lambda: ["speed", "distance"]
+    )
+    bathy_url: str = "https://data-taos.ifremer.fr/demo/database/gebco_2024_new.zarr/"
+    bathy_storage_options: dict | None = None
+    tide_method: str = "healpix"
+    tide_model: str = "tpxo9"
+    tide_model_source: str | None = None
+    tide_constants_store: str | None = None
+    tide_s3_endpoint: str | None = None
+    tide_constituents: list[str] | None = None
+    tide_sigma_m: float = 2.0
+    tide_min_samples: int = 6
+
+    @classmethod
+    def from_notebook(cls, variant, namespace):
+        """Use the effective Papermill settings, excluding display-only settings."""
+        return cls(
+            variant=variant,
+            **{
+                f.name: namespace[f.name]
+                for f in fields(cls)
+                if f.name != "variant" and f.name in namespace
+            },
+        )
+
+    def validate(self):
+        if self.variant not in {"base", "complete"}:
+            raise ValueError('variant must be "base" or "complete"')
+        if self.dims != ["cells"]:
+            raise ValueError('The demos require dims=["cells"]')
+        if self.overwrite and self.redo_from is not None:
+            raise ValueError("Set only one of overwrite and redo_from")
+        if self.variant == "base":
+            return
+        if self.tide_method not in {"healpix", "pedersen"}:
+            raise ValueError('tide_method must be "healpix" or "pedersen"')
+        if self.tide_model not in {"tpxo9", "fes2022b"}:
+            raise ValueError('tide_model must be "tpxo9" or "fes2022b"')
+        if self.tide_constants_store and (
+            self.tide_model != "fes2022b" or self.tide_model_source
+        ):
+            raise ValueError("Select FES2022b and specify only one tide source")
+        if self.tide_constituents is not None and (
+            self.tide_model != "fes2022b" or not self.tide_constituents
+        ):
+            raise ValueError("tide_constituents must be a nonempty list for FES2022b")
+        if self.tide_model == "fes2022b":
+            if self.ellipsoid != "WGS84":
+                raise ValueError('FES2022b requires ellipsoid="WGS84"')
+            if not self.tide_constants_store and (
+                not self.tide_model_source
+                or not Path(self.tide_model_source).expanduser().is_file()
+            ):
+                raise ValueError(
+                    "Set tide_model_source to your FES2022b NetCDF or set tide_constants_store"
+                )
+        if find_spec("pyfes") is None:
+            raise ImportError(
+                "Complete needs pyfes: conda install -c conda-forge pyfes"
+            )
+
+
+class DemoRun:
+    """One configured demo run, with stages shared by notebooks and batch jobs."""
+
+    def __init__(self, config):
+        from pint_xarray import unit_registry as ureg
+
+        from pangeo_fish import runstore
+        from pangeo_fish.utils import authalic_radius
+
+        config.validate()
+        self.config = config
+        self.receiver_buffer = ureg.Quantity(config.receiver_buffer_m, "m")
+        self.maximum_speed = ureg.Quantity(config.maximum_speed_km_per_day, "km / day")
+        half_cell_km = (
+            authalic_radius(config.ellipsoid)
+            * sqrt(pi / 3)
+            / (2000 * 2**config.refinement_level)
+        )
+        self.grid_sigma_min_km = max(0.6371, half_cell_km)
+        self.chunks = {"time": config.chunk_time, "cells": -1}
+        evidence = (
+            "temp_acoustic_bathy_tide"
+            if config.variant == "complete"
+            else "temp_acoustic"
+        )
+        self.experiment = config.experiment or runstore.experiment_id(
+            f"level{config.refinement_level}", evidence
+        )
+        self.target_root = runstore.run_path(
+            f"{config.scratch_root}/{config.project_name}.zarr",
+            config.tag_name,
+            self.experiment,
+        )
+
+    def prepare(self):
+        from pangeo_fish import runstore, storage
+
+        s = self.config
+        storage.DEFAULT_TIME_CHUNK = s.time_chunk
+        return runstore.prepare_run(
+            self.target_root,
+            overwrite=s.overwrite,
+            redo_from=s.redo_from,
+            storage_options=s.storage_options,
+        )
+
+    def authenticate(self):
+        if self.config.ref_url is None:
+            import copernicusmarine
+
+            if not copernicusmarine.login(check_credentials_valid=True):
+                raise RuntimeError(
+                    "No valid Copernicus Marine credentials. Run `copernicusmarine login` "
+                    "in a terminal or configure the job's credentials before running the demo."
+                )
+
+    def load_tag(self):
+        from pangeo_fish.helpers import load_tag
+
+        s = self.config
+        tag, tag_log, time_slice = load_tag(
+            tag_root=s.tag_root,
+            tag_name=s.tag_name,
+            storage_options=s.tag_storage_options,
+        )
+        if s.variant == "complete" and {"Depth", "Temp"}.issubset(tag["dst"].data_vars):
+            names = {"Depth": "pressure", "Temp": "temperature"}
+            dst = tag["dst"].to_dataset().rename(names)
+            dst["pressure"] = -dst["pressure"]
+            tag["dst"] = dst
+            tag_log = tag_log.rename(names)
+            tag_log["pressure"] = -tag_log["pressure"]
+        return tag, tag_log, time_slice
+
+    def load_model(self, tag_log, time_slice):
+        from pangeo_fish.helpers import load_model
+
+        s = self.config
+        return load_model(
+            uri=s.ref_url,
+            tag_log=tag_log,
+            time_slice=time_slice,
+            bbox=s.bbox | {"max_depth": tag_log["pressure"].max()},
+            chunk_time=s.chunk_time,
+            remote_options={},
+            copernicus_model_name=s.copernicus_model_name,
+        )
+
+    def temperature_difference(self, model, tag_log):
+        from pangeo_fish.helpers import compute_diff
+
+        s = self.config
+        difference, _ = compute_diff(
+            reference_model=model,
+            tag_log=tag_log,
+            relative_depth_threshold=s.relative_depth_threshold,
+            chunk_time=s.chunk_time,
+        )
+        return difference.compute()
+
+    def regrid(self, difference):
+        from pangeo_fish.helpers import regrid_dataset_hpresample
+
+        s = self.config
+        regridded, info = regrid_dataset_hpresample(
+            ds=difference,
+            refinement_level=s.refinement_level,
+            ellipsoid=s.ellipsoid,
+            dims=s.dims,
+            mask_threshold=s.mask_threshold,
+        )
+        return regridded, info | {"bbox": s.bbox}
+
+    def temperature(self, tag, difference):
+        from pangeo_fish.helpers import compute_emission_pdf
+
+        s = self.config
+        emission, _ = compute_emission_pdf(
+            diff_ds=difference,
+            events_ds=tag["tagging_events"].ds,
+            differences_std=s.differences_std,
+            initial_std=s.initial_std,
+            recapture_std=s.recapture_std,
+            dims=s.dims,
+            chunk_time=s.chunk_time,
+        )
+        return emission
+
+    def acoustic(self, tag, emission):
+        from pangeo_fish.helpers import compute_acoustic_pdf
+
+        s = self.config
+        pdf, _ = compute_acoustic_pdf(
+            emission_ds=emission,
+            tag=tag,
+            receiver_buffer=self.receiver_buffer,
+            chunk_time=s.chunk_time,
+            dims=s.dims,
+        )
+        return pdf.persist()
+
+    def open_bathymetry(self):
+        import xarray as xr
+
+        s = self.config
+        bathy = xr.open_dataset(
+            s.bathy_url,
+            engine="zarr",
+            chunks={},
+            storage_options=s.bathy_storage_options,
+            consolidated=True,
+        )
+        axes = {"lat": "latitude", "lon": "longitude"}
+        return bathy.rename(
+            {old: new for old, new in axes.items() if old in bathy.coords}
+        )
+
+    def subset_bathymetry(self, bathy):
+        return bathy.sel(
+            {
+                dim: slice(bounds[0] - 0.1, bounds[1] + 0.1)
+                for dim, bounds in self.config.bbox.items()
+            }
+        )
+
+    def bathymetry_histogram(self, subset):
+        from pangeo_fish.bathy import compute_healpix_histogram_region_bin_size
+
+        s = self.config
+        return compute_healpix_histogram_region_bin_size(
+            subset,
+            nside=2**s.refinement_level,
+            max_depth_m=1000,
+            depth_bin_size=2,
+            ellipsoid=s.ellipsoid,
+        )
+
+    def bathymetry(self, histogram, model, tag_log):
+        from pangeo_fish.bathy import batch_compute_pdf_bathy
+        from pangeo_fish.cf import bounds_to_bins
+        from pangeo_fish.tags import reshape_by_bins
+
+        bins = (
+            model.cf.add_bounds(["time"], output_dim="bounds")
+            .pipe(bounds_to_bins, bounds_dim="bounds")
+            .get("time_bins")
+        )
+        observations = reshape_by_bins(tag_log, dim="time", bins=bins, other_dim="obs")
+        weights = batch_compute_pdf_bathy(
+            histogram,
+            observations.chunk({"time": self.config.chunk_time}),
+            self.target_root,
+            batch_size=10000,
+        )
+        return weights / weights.sum(dim="cells", skipna=True)
+
+    def detect_tide(self, tag_log):
+        from pangeo_fish.tide import detect_tide
+
+        return detect_tide(tag_log, self.config.tag_name)
+
+    def open_tide_file(self):
+        import fsspec
+
+        s = self.config
+        if s.tide_constants_store:
+            return None
+        source = s.tide_model_source or (
+            "https://data-taos.ifremer.fr/demo/database/Subset_NS_EC_forTMD30_21_2_2025.nc"
+        )
+        if s.tide_model == "fes2022b":
+            source = str(Path(source).expanduser())
+        if source.startswith(("https://", "http://", "s3://")):
+            source = f"simplecache::{source}"
+        return fsspec.open_local(source)
+
+    def tide_constants(self, path, cell_ids):
+        from pangeo_fish.tide_healpix import (
+            PHASE_CONVENTION,
+            constants_to_healpix,
+            fes2022b_constants_to_healpix,
+            latlon_constants_from_tmd,
+            open_harmonic_constants,
+        )
+
+        s = self.config
+        if s.tide_constants_store:
+            options = None
+            if s.tide_constants_store.startswith("s3://"):
+                options = {"config_kwargs": {"s3": {"addressing_style": "path"}}}
+                if s.tide_s3_endpoint:
+                    options["endpoint_url"] = s.tide_s3_endpoint
+            with open_harmonic_constants(
+                s.tide_constants_store,
+                cell_ids=cell_ids,
+                constituents=s.tide_constituents,
+                storage_options=options,
+                ellipsoid="WGS84",
+                require_all_cells=True,
+            ) as stored:
+                if stored.attrs.get("tide_model") != s.tide_model:
+                    raise ValueError(f"Expected harmonic constants from {s.tide_model}")
+                for name in ("tide_real", "tide_imag"):
+                    attrs = stored[name].attrs
+                    if (
+                        attrs.get("units") != "m"
+                        or attrs.get("phase_convention") != PHASE_CONVENTION
+                    ):
+                        raise ValueError(
+                            f"Unexpected units or phase convention for {name}"
+                        )
+                return stored.load()
+        if s.tide_model == "fes2022b":
+            return fes2022b_constants_to_healpix(
+                path, cell_ids, constituents=s.tide_constituents
+            )
+        return constants_to_healpix(
+            latlon_constants_from_tmd(path, bbox=s.bbox), cell_ids
+        )
+
+    def tide(self, tag_test, tide_file, subset_bathy, cell_ids):
+        import numpy as np
+
+        from pangeo_fish.tide import check_tide_method, check_tide_sigma
+        from pangeo_fish.tide_healpix import (
+            cell_bathymetry,
+            pedersen_tide_likelihood,
+            still_tag_tide_likelihood,
+            write_tide_pdf_healpix,
+        )
+
+        s = self.config
+        check_tide_method(s.tide_method)
+        check_tide_sigma(s.tide_method, s.tide_sigma_m)
+        constants = self.tide_constants(tide_file, cell_ids)
+        if s.tide_method == "pedersen":
+            bathy_cells = cell_bathymetry(subset_bathy.elevation, cell_ids)
+            likelihood = pedersen_tide_likelihood(
+                tag_test.depth.to_series(),
+                constants,
+                bathy_cells.water_column,
+                tide_found=tag_test.tide_found.to_series(),
+                rmse=tag_test.rmse_tide.to_series(),
+                window_hours=tag_test.attrs["tideFL"],
+                bathy_variance=bathy_cells.bathy_variance,
+            )
+        else:
+            likelihood = still_tag_tide_likelihood(
+                tag_test.depth.to_series(),
+                constants,
+                sigma=s.tide_sigma_m,
+                valid=(tag_test.tide_found > 0).to_series(),
+                min_samples=s.tide_min_samples,
+            )
+        # Label T covers (T - 12 h, T + 12 h], matching the daily likelihood.
+        behaviour = tag_test.behav_found.resample(
+            time="1D", offset="12h", closed="right"
+        ).max()
+        behaviour = behaviour.assign_coords(
+            time=behaviour.time + np.timedelta64(12, "h")
+        )
+        write_tide_pdf_healpix(
+            likelihood,
+            self.target_root,
+            behav_found=behaviour,
+            storage_options=s.storage_options,
+        )
+
+    def merge_tide(self):
+        from pangeo_fish import runstore
+        from pangeo_fish.tide import merge_tide_with_total
+
+        s = self.config
+        terms, _, _ = merge_tide_with_total(
+            self.target_root, s.storage_options, save=True
+        )
+        terms["pdf_tide"] = terms["pdf_tide"].clip(min=0)
+        attrs = {"tide_method": s.tide_method, "tide_model": s.tide_model}
+        terms.attrs.update(attrs)
+        runstore.write_run_attrs(
+            self.target_root, attrs, storage_options=s.storage_options
+        )
+        return terms
+
+    def combine(self, terms):
+        from pangeo_fish.helpers import normalize_pdf
+
+        combined, _ = normalize_pdf(ds=terms, chunks=self.chunks, dims=self.config.dims)
+        self.write_step(combined, "combined")
+        return combined
+
+    def fft_sigma_min_km(self, emission, speed_km_per_day):
+        from pangeo_fish.utils import temporal_resolution
+
+        step = temporal_resolution(emission["time"]).pint.quantify().pint.to("day")
+        upper_km = (
+            speed_km_per_day
+            * float(step.pint.magnitude)
+            * self.config.adjustment_factor
+        )
+        return min(self.grid_sigma_min_km, 0.5 * upper_km)
+
+    def prepare_two_sigma(self):
+        import numpy as np
+
+        from pangeo_fish import runstore
+        from pangeo_fish.helpers import stamp_parameter_indices_from_mask
+
+        s = self.config
+        fit_root = runstore.prepare_run(
+            runstore.variant_path(self.target_root, "two_sigma"),
+            overwrite=s.overwrite or s.redo_from is not None,
+            storage_options=s.storage_options,
+        )
+        emission = self.open_step("combined").chunk(self.chunks)
+        tide = runstore.open_source(
+            self.target_root, "sources/tide", storage_options=s.storage_options
+        )
+        mask = tide.behav_found.reindex(time=emission.time, fill_value=0).values
+        mask = (mask > 0).astype(np.int8)
+        pdf = stamp_parameter_indices_from_mask(
+            pdf=emission,
+            mask=mask,
+            sigma_bounds_dict={
+                0: (0, self.maximum_speed),
+                1: (0, self.maximum_speed / 2),
+            },
+        )
+        return fit_root, pdf, mask
+
+    def fit(self, emission, *, fit_root=None, resampling_info=None):
+        from pangeo_fish import runstore
+        from pangeo_fish.helpers import optimize_pdf
+
+        s = self.config
+        multivariate = fit_root is not None
+        speed = s.maximum_speed_km_per_day / (2 if multivariate else 1)
+        result = optimize_pdf(
+            ds=emission,
+            sigma_min=self.fft_sigma_min_km(emission, speed),
+            adjustment_factor=s.adjustment_factor,
+            truncate=s.truncate,
+            maximum_speed=self.maximum_speed,
+            tolerance=s.tolerance,
+            dims=s.dims,
+            single_behav=True,
+            multivariate=multivariate,
+            save_parameters=True,
+            storage_options=s.storage_options,
+            target_root=fit_root or self.target_root,
+            conv_method="FFTConv",
+        )
+        if multivariate:
+            parameters, updated_emission = result
+            updated_emission.attrs.pop("sigma_bounds", None)
+            runstore.write_step(
+                updated_emission,
+                fit_root,
+                "combined",
+                storage_options=s.storage_options,
+            )
+            runstore.write_resampling_info(
+                fit_root, resampling_info, storage_options=s.storage_options
+            )
+            return parameters
+        return result
+
+    def states(self, fit_root=None):
+        from pangeo_fish.helpers import compute_states
+
+        return compute_states(
+            target_root=fit_root or self.target_root,
+            storage_options=self.config.storage_options,
+            chunks=self.chunks,
+            save=True,
+        )
+
+    def decode(self, fit_root=None):
+        from pangeo_fish.helpers import decode_trajectories
+
+        s = self.config
+        return decode_trajectories(
+            target_root=fit_root or self.target_root,
+            storage_options=s.storage_options,
+            chunks=self.chunks,
+            track_modes=s.track_modes,
+            additional_track_quantities=s.additional_track_quantities,
+            save=True,
+        )
+
+    def open_step(self, name):
+        from pangeo_fish import runstore
+
+        return runstore.open_step(
+            self.target_root, name, storage_options=self.config.storage_options
+        )
+
+    def write_step(self, dataset, name):
+        from pangeo_fish import runstore
+
+        return runstore.write_step(
+            dataset, self.target_root, name, storage_options=self.config.storage_options
+        )
+
+    def open_model_difference(self):
+        from pangeo_fish.helpers import open_diff_dataset
+
+        return open_diff_dataset(
+            target_root=self.target_root, storage_options=self.config.storage_options
+        )
+
+    def run(self):
+        """Execute through trajectory decoding and return the fitted run and tracks."""
+        from pangeo_fish import runstore
+
+        s = self.config
+        self.authenticate()
+        self.prepare()
+        tag, tag_log, time_slice = self.load_tag()
+        model = self.load_model(tag_log, time_slice)
+        difference = self.temperature_difference(model, tag_log)
+        runstore.write_source(
+            difference,
+            self.target_root,
+            "model_grid",
+            storage_options=s.storage_options,
+        )
+        difference = self.open_model_difference()
+        regridded, info = self.regrid(difference)
+        runstore.write_resampling_info(
+            self.target_root, info, storage_options=s.storage_options
+        )
+        self.write_step(regridded.chunk(self.chunks), "diff")
+        emission = self.temperature(tag, self.open_step("diff"))
+        self.write_step(emission.chunk(self.chunks).persist(), "emission")
+        self.write_step(self.acoustic(tag, self.open_step("emission")), "acoustic")
+        if s.variant == "complete":
+            subset = self.subset_bathymetry(self.open_bathymetry())
+            histogram = self.bathymetry_histogram(subset)
+            self.write_step(
+                self.bathymetry(histogram, model, tag_log).compute(), "bathy"
+            )
+            terms = runstore.open_terms(
+                self.target_root, storage_options=s.storage_options
+            )
+            self.tide(
+                self.detect_tide(tag_log), self.open_tide_file(), subset, terms.cell_ids
+            )
+            self.merge_tide()
+        self.combine(
+            runstore.open_terms(self.target_root, storage_options=s.storage_options)
+        )
+        fit_root = None
+        if s.variant == "complete":
+            fit_root, emission, _ = self.prepare_two_sigma()
+        else:
+            emission = self.open_step("combined").chunk(self.chunks)
+        self.fit(emission, fit_root=fit_root, resampling_info=info)
+        self.states(fit_root)
+        return fit_root or self.target_root, self.decode(fit_root)

@@ -32,6 +32,24 @@ manual-sigma appendix uses a separate `comparison_track_modes` setting in both
 demos; Viterbi with the appendix's large manually chosen sigma can require very
 large transition tables.
 
+## Run from a YAML configuration
+
+The Base and Complete notebooks and the batch runner call the same analysis
+stages. Run a preset from the repository root to compute and save trajectories
+without starting Jupyter:
+
+```bash
+python notebooks/run_demo.py --config notebooks/base.yaml
+python notebooks/run_demo.py --config notebooks/complete.yaml
+```
+
+The Complete preset needs `pyfes` from conda-forge, as the Complete notebook
+does. Copy a preset to change the tag, model, grid, input sources or run-store
+location. Paths relative to the repository root are resolved from the current
+working directory. Use `--output-root` to direct a run to scratch storage, for
+example on Slurm, and `--summary` to write the decoded track counts as JSON.
+Set up Copernicus authentication before running either preset.
+
 ## Run with Papermill
 
 Install the optional notebook tools in the same environment as your kernel.
@@ -97,7 +115,9 @@ execution-step limit and a 55-minute job limit, so runtime can be measured befor
 adding it to automatic checks. A19124 runs both demos. Per-cell timings, effective
 settings, source hashes and partial notebooks are retained, including on failure.
 CI uses the pinned image in `ci/notebook-image.txt` and installs with dependencies
-using `pip install -e '.[notebooks]'` before executing through Papermill.
+using `pip install -e '.[notebooks]'`. Each job executes its notebook through
+Papermill and runs its YAML preset through trajectory decoding in a separate
+output directory.
 
 Configure Copernicus Marine authentication in your environment before running;
 never pass credentials as notebook parameters or commit them in parameter files.

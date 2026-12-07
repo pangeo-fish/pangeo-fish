@@ -1,0 +1,17 @@
+variant: complete
+tag_name: A19124
+scratch_root: ./demo-results/complete
+refinement_level: 10
+copernicus_model_name: cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m
+bbox:
+  latitude: [46, 51.5]
+  longitude: [-7, 0]
+tag_root: s3://todaka-pangeo-fish-demo/tag
+tag_storage_options:
+  anon: true
+  client_kwargs:
+    endpoint_url: https://pangeo-eosc-minioapi.vm.fedcloud.eu
+bathy_url: https://data-taos.ifremer.fr/demo/database/gebco_2024_new.zarr/
+tide_model: tpxo9
+tide_method: healpix
+tide_model_source: null
