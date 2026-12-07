@@ -81,7 +81,7 @@ def check_pressure_units(values, units=None, name="pressure"):
         )
 
 
-TIDE_METHODS = ("pedersen", "healpix", "legacy")
+TIDE_METHODS = ("pedersen", "healpix", "harmonic", "legacy")
 
 
 def check_tide_method(tide_method):
@@ -99,7 +99,7 @@ def check_tide_method(tide_method):
         warnings.warn(
             "tide_method='legacy' is incorrect and kept only to reproduce old runs: it"
             " does not compute a tidal likelihood. Use tide_method='pedersen'"
-            " (Pedersen et al. 2008) or 'healpix'.",
+            " (Pedersen et al. 2008), 'healpix' or 'harmonic'.",
             UserWarning,
             stacklevel=2,
         )
@@ -110,17 +110,19 @@ def check_tide_sigma(tide_method, tide_sigma_m, default=2.0):
 
     The legacy method (``tide_pdf``) estimates the observation error from the
     data and uses a fixed 2 m fallback; ``tide_method="pedersen"`` takes its
-    covariance from the Pedersen et al. parameters; only ``tide_method="healpix"``
-    reads ``tide_sigma_m``. A value equal to the demo default (2.0) is not reported.
+    covariance from the Pedersen et al. parameters; ``tide_method="harmonic"``
+    takes the error of the fitted constants from the tag depth (``errors``,
+    ``model_phase_sd``); only ``tide_method="healpix"`` reads ``tide_sigma_m``. A
+    value equal to the demo default (2.0) is not reported.
     """
-    if tide_method in ("legacy", "pedersen") and (
+    if tide_method in ("legacy", "pedersen", "harmonic") and (
         tide_sigma_m is not None and float(tide_sigma_m) != default
     ):
-        what = (
-            "it uses a fixed fallback of 2.0 m"
-            if tide_method == "legacy"
-            else "its covariance has its own parameters"
-        )
+        what = {
+            "legacy": "it uses a fixed fallback of 2.0 m",
+            "pedersen": "its covariance has its own parameters",
+            "harmonic": "its error comes from the fit of the tag depth",
+        }[tide_method]
         warnings.warn(
             f"tide_sigma_m={tide_sigma_m} is ignored by tide_method='{tide_method}' "
             f"({what}). Use tide_method='healpix' to set the model error.",
@@ -1175,19 +1177,28 @@ def merge_tide_with_total(
     return merged, tide_mask, behav_mask
 
 
-STORABLE_TIDE_METHODS = ("still", "pedersen")
+STORABLE_TIDE_METHODS = ("still", "pedersen", "harmonic")
 
 
 def compute_tide_likelihoods(
-    depth, constants, tide_methods, *, still_kwargs=None, pedersen_kwargs=None
+    depth,
+    constants,
+    tide_methods,
+    *,
+    still_kwargs=None,
+    pedersen_kwargs=None,
+    harmonic_kwargs=None,
 ):
     """Compute the daily tide likelihood of each method in ``tide_methods``.
 
     ``"still"`` is :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`
     (``still_kwargs``, which must give ``sigma``) and ``"pedersen"`` is
-    :func:`pangeo_fish.tide_healpix.pedersen_tide_likelihood` (``pedersen_kwargs``).
-    The Pedersen likelihood needs the ``tide_found`` of the still-tag computation,
-    so the still-tag likelihood is computed first, also when ``"still"`` is not
+    :func:`pangeo_fish.tide_healpix.pedersen_tide_likelihood` (``pedersen_kwargs``);
+    ``"harmonic"`` is :func:`pangeo_fish.tide_healpix.harmonic_tide_likelihood`
+    (``harmonic_kwargs``), for a fish that swims: it needs neither a water column
+    nor the ``tide_found`` of the still-tag computation. The Pedersen likelihood
+    needs the ``tide_found`` of the still-tag computation, so the still-tag
+    likelihood is computed first, also when ``"still"`` is not
     requested (it is then used for ``tide_found`` and not returned); a
     ``tide_found`` in ``pedersen_kwargs`` is used instead.
 
@@ -1195,7 +1206,10 @@ def compute_tide_likelihoods(
     steps, for the labels of the HMM) both methods give one likelihood per output
     step, from a window centred on the step, tempered by ``step / window`` (see
     :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`): ``window``,
-    ``overlap`` and ``steps`` are passed on to the Pedersen likelihood.
+    ``overlap`` and ``steps`` are passed on to the Pedersen likelihood. The harmonic
+    likelihood takes only the ``time_step`` and ``steps`` of ``still_kwargs`` (so
+    that the labels agree); its ``window`` (default ``"5D"``, several days are needed
+    to separate the constituents) and ``overlap`` are its own, in ``harmonic_kwargs``.
 
     Returns
     -------
@@ -1207,6 +1221,13 @@ def compute_tide_likelihoods(
     methods = _check_tide_methods(tide_methods)
     still_kwargs = dict(still_kwargs or {})
     pedersen_kwargs = dict(pedersen_kwargs or {})
+    harmonic_kwargs = dict(harmonic_kwargs or {})
+    if "harmonic" in methods:
+        # the same time labels as the still-tag likelihood (not its window: a 25 h
+        # window cannot separate the constituents)
+        for key in ("time_step", "steps"):
+            if key in still_kwargs and key not in harmonic_kwargs:
+                harmonic_kwargs[key] = still_kwargs[key]
     if "pedersen" in methods:
         # the same time labels and water column as the still-tag likelihood, so that
         # the two methods describe the same days (set them in pedersen_kwargs to
@@ -1239,6 +1260,10 @@ def compute_tide_likelihoods(
     for method in methods:
         if method == "still":
             out[method] = still
+        elif method == "harmonic":
+            out[method] = tide_healpix.harmonic_tide_likelihood(
+                depth, constants, **harmonic_kwargs
+            )
         else:
             out[method] = tide_healpix.pedersen_tide_likelihood(
                 depth, constants, **pedersen_kwargs

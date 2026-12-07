@@ -227,6 +227,14 @@ On a leaf set, :func:`pangeo_fish.leaf_terms.tide_term` with ``method="harmonic"
 calls it with the water leaves as ``ocean_mask`` and fills the leaves without
 constants as for the other methods.
 
+On the regular grid, ``tide.compute_tide_likelihoods(depth, constants, "harmonic",
+harmonic_kwargs=...)`` computes it with the other stored methods (``"still"``,
+``"pedersen"``) and ``tide.write_tide_terms`` stores it, as ``pdf_tide_harmonic`` or
+as the ``pdf_tide`` the HMM uses (``tide_method="harmonic"``). It needs neither a
+water column nor the ``tide_found`` of the still-tag computation. It takes the
+``time_step`` and ``steps`` of ``still_kwargs`` so that the labels agree, but not
+the ``window``: its own default is ``"5D"``, set it in ``harmonic_kwargs``.
+
 Where the tide phase grows along a coast, one phase can match places far
 apart: the movement model, not this term, separates them. A fish that stays
 near the surface carries no tide in its depth, and the term then gives no

@@ -1147,3 +1147,74 @@ def test_harmonic_analysis_ar1_red_noise(synthetic_astronomy, synthetic_frequenc
     fits = np.asarray(fits)
     spread = np.sqrt(0.5 * (np.var(fits.real) + np.var(fits.imag)))
     assert 0.7 * spread < np.mean(ses) < 1.5 * spread
+
+
+def test_compute_tide_likelihoods_harmonic(synthetic_astronomy, synthetic_frequencies):
+    """``"harmonic"`` is stored like the other methods, without a water column."""
+    from pangeo_fish import tide
+
+    phases = np.arange(0, 360, 15.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 5)
+    kwargs = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    out = tide.compute_tide_likelihoods(
+        record, const, "harmonic", harmonic_kwargs=kwargs
+    )
+    assert list(out) == ["harmonic"]
+    direct = th.harmonic_tide_likelihood(record, const, **kwargs)
+    xr.testing.assert_equal(out["harmonic"]["pdf"], direct["pdf"])
+    found = out["harmonic"]["tide_found"].values == 1
+    assert found.sum() >= 6
+    assert (out["harmonic"]["pdf"].argmax("cells").values[found] == 5).all()
+    # the daily store of the run takes it as it takes the still-tag likelihood
+    daily = th.daily_tide_dataset(out["harmonic"], np.zeros(direct.sizes["time"]))
+    assert {"pdf", "tide_found", "has_likelihood", "behav_found"} <= set(daily)
+
+
+def test_compute_tide_likelihoods_harmonic_takes_the_labels_of_still_kwargs(
+    synthetic_astronomy, synthetic_frequencies
+):
+    from pangeo_fish import tide
+
+    phases = np.arange(0, 360, 30.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 2)
+    base = dict(window="5D", constituents=("M2", "K1"))
+    daily = tide.compute_tide_likelihoods(
+        record,
+        const,
+        ["harmonic"],
+        still_kwargs=dict(time_step="1D", window="25h"),
+        harmonic_kwargs=base,
+    )["harmonic"]
+    assert daily.attrs["window"] == "5D"  # the window of the still tag is not taken
+    assert np.diff(daily["time"].values).max() == np.timedelta64(1, "D")
+    own = tide.compute_tide_likelihoods(
+        record,
+        const,
+        ["harmonic"],
+        still_kwargs=dict(time_step="1D"),
+        harmonic_kwargs=base | dict(time_step="2D"),
+    )["harmonic"]
+    assert np.diff(own["time"].values).max() == np.timedelta64(2, "D")
+
+
+def test_tide_method_names_include_harmonic():
+    from pangeo_fish import tide
+
+    assert "harmonic" in tide.TIDE_METHODS
+    assert "harmonic" in tide.STORABLE_TIDE_METHODS
+    with pytest.raises(ValueError, match="harmonic"):
+        tide.compute_tide_likelihoods(None, None, "nope")
+    with pytest.raises(ValueError, match="distinct"):
+        tide.compute_tide_likelihoods(None, None, ("harmonic", "harmonic"))
+
+
+def test_harmonic_tide_method_checks(recwarn):
+    from pangeo_fish import tide
+
+    tide.check_tide_method("harmonic")
+    tide.check_tide_sigma("harmonic", 2.0)
+    assert not recwarn.list
+    with pytest.warns(UserWarning, match="ignored by tide_method='harmonic'"):
+        tide.check_tide_sigma("harmonic", 1.0)
