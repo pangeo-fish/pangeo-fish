@@ -1192,22 +1192,26 @@ def still_tag_tide_likelihood(
 HARMONIC_ERRORS = ("bootstrap", "ar1")
 
 
-def _fit_errors(design, values, coef, errors, block, n_boot, seed):
+def _fit_errors(design, values, coef, errors, block, n_boot, seed, omega):
     """Covariance of the least-squares coefficients.
 
-    ``"ar1"``: the least-squares covariance with the residual variance inflated by
-    ``n / n_eff``, ``n_eff = n (1 - r1) / (1 + r1)`` (``r1`` the lag-1 correlation of
-    the residuals). ``"bootstrap"``: moving-block bootstrap of the residuals
-    (``block`` samples per block, ``n_boot`` resamples). Returns ``(cov, n_eff)``.
+    ``"ar1"``: the least-squares covariance (residual variance with ``n - p``
+    degrees of freedom) with each coefficient scaled by the AR(1) noise spectrum at
+    its frequency relative to white noise, ``(1 - r^2) / (1 + r^2 - 2 r cos(omega))``
+    (``r`` the lag-1 correlation of the residuals, ``omega`` the frequency of the
+    column in radians per sample, 0 for the mean). ``"bootstrap"``: moving-block
+    bootstrap of the residuals (``block`` samples per block, ``n_boot``
+    resamples). Returns ``(cov, r)``.
     """
     resid = values - design @ coef
-    n = len(resid)
+    n, p = design.shape
     r1 = float(np.corrcoef(resid[:-1], resid[1:])[0, 1]) if n > 2 else 0.0
     r1 = 0.0 if not np.isfinite(r1) else min(max(r1, 0.0), 0.99)
-    n_eff = n * (1 - r1) / (1 + r1)
     if errors == "ar1":
         xtx = np.linalg.pinv(design.T @ design)
-        return xtx * resid.var() * n / n_eff, n_eff
+        s2 = float(resid @ resid) / max(n - p, 1)
+        factor = (1 - r1**2) / (1 + r1**2 - 2 * r1 * np.cos(np.asarray(omega)))
+        return xtx * s2 * np.sqrt(np.outer(factor, factor)), r1
     rng = np.random.default_rng(seed)
     block = int(min(max(block, 1), n))
     n_blocks = int(np.ceil(n / block))
@@ -1218,12 +1222,20 @@ def _fit_errors(design, values, coef, errors, block, n_boot, seed):
         starts = rng.integers(0, n - block + 1, n_blocks)
         rb = np.concatenate([resid[s : s + block] for s in starts])[:n]
         boots[i] = pinv @ (fitted + rb)
-    return np.cov(boots, rowvar=False), n_eff
+    return np.cov(boots, rowvar=False), r1
 
 
-def _check_errors(errors):
+def _check_errors(errors, n_boot=None):
     if errors not in HARMONIC_ERRORS:
         raise ValueError(f"errors must be one of {HARMONIC_ERRORS}, got {errors!r}")
+    if errors == "bootstrap" and n_boot is not None and n_boot < 2:
+        raise ValueError(f"n_boot must be at least 2, got {n_boot}")
+
+
+def _column_omega(constituents, step_hours):
+    """Frequency (radians per sample) of each design column: mean, cosines, sines."""
+    omega = _frequencies_rad_per_hour(constituents) * step_hours
+    return np.concatenate([[0.0], omega, omega])
 
 
 def _n_steps(length, freq):
@@ -1304,8 +1316,11 @@ def harmonic_tide_likelihood(
         log L_c = -0.5 * min_g |T - g C_c|^2 / v * tempering,
         v = s^2 + (|T| * model_phase_sd)^2
 
-    This is a phase likelihood that also penalises cells with almost no tide (a cell
-    with ``C = 0`` gets ``|T|^2``). A window is evidence only if ``|T| / s >=
+    With the gain free (``max_gain=None``) this is a likelihood of the phase only:
+    any cell with some tide can match the amplitude, and only a cell with no tide at
+    all (``C = 0``) gets the full ``|T|^2``. ``max_gain`` is the only amplitude
+    constraint; set it where cells with very little tide (near an amphidromic point,
+    far up a river) must not match a large tag signal. A window is evidence only if ``|T| / s >=
     min_snr``; other windows, and windows with less than ``min_coverage`` of their
     samples, get a uniform pdf.
 
@@ -1337,11 +1352,11 @@ def harmonic_tide_likelihood(
         Minimum share of the ``freq`` means of a full window.
     errors : {"bootstrap", "ar1"}, default "bootstrap"
         Standard error of ``T``: moving-block bootstrap of the residuals (``block``
-        long blocks, ``n_boot`` resamples, ``seed``), or least squares with an AR(1)
-        effective sample size.
+        long blocks, ``n_boot`` resamples, ``seed``; ``n_boot`` at least 2), or
+        least squares with AR(1) noise (its spectrum at each constituent frequency).
     min_snr : float, default 3.0
-        Detection threshold on ``|T| / s``. On SHAD tag A19845 a threshold of 2
-        let through a noise window with an implausible phase.
+        Detection threshold on ``|T| / s``. Lower thresholds let noise windows
+        through with an arbitrary phase.
     model_phase_sd : float, default 5.0
         Error of the tide constants, as a phase (degrees): FES2022b against tide
         gauges of the North Sea coast is within a few degrees.
@@ -1361,7 +1376,7 @@ def harmonic_tide_likelihood(
     """
     _check_missing_cells(missing_cells)
     _check_overlap(overlap)
-    _check_errors(errors)
+    _check_errors(errors, n_boot)
     constituents = list(constituents)
     if target not in constituents:
         raise ValueError(f"target {target!r} is not among the constituents")
@@ -1404,16 +1419,19 @@ def harmonic_tide_likelihood(
     block_n = _n_steps(block, freq)
     n_win = len(starts)
     n_samples = last_in - first_in
+    n_c = len(constituents)
+    eligible = np.flatnonzero(n_samples >= max(min_coverage * full, 2 * n_c + 2))
 
     model_names = [str(c) for c in constants[CONSTITUENT_DIM].values]
-    fit_basis = _bin_nodal_basis(series, hourly, freq, constituents)
-    fit_cos = fit_basis["fcos"].transpose("time", CONSTITUENT_DIM).values
-    fit_sin = fit_basis["fsin"].transpose("time", CONSTITUENT_DIM).values
-    cell_basis = _bin_nodal_basis(series, hourly, freq, model_names)
-    cell_cos = cell_basis["fcos"].transpose("time", CONSTITUENT_DIM).values
-    cell_sin = cell_basis["fsin"].transpose("time", CONSTITUENT_DIM).values
+    if eligible.size:  # else no sample is left (valid all False): uniform pdf
+        fit_basis = _bin_nodal_basis(series, hourly, freq, constituents)
+        fit_cos = fit_basis["fcos"].transpose("time", CONSTITUENT_DIM).values
+        fit_sin = fit_basis["fsin"].transpose("time", CONSTITUENT_DIM).values
+        cell_basis = _bin_nodal_basis(series, hourly, freq, model_names)
+        cell_cos = cell_basis["fcos"].transpose("time", CONSTITUENT_DIM).values
+        cell_sin = cell_basis["fsin"].transpose("time", CONSTITUENT_DIM).values
+    omega = _column_omega(constituents, int(_step_ns(freq).astype(np.int64)) / 3.6e12)
     j = constituents.index(target)
-    n_c = len(constituents)
     amp = np.full(n_win, np.nan)
     pha = np.full(n_win, np.nan)
     pse = np.full(n_win, np.nan)
@@ -1421,18 +1439,20 @@ def harmonic_tide_likelihood(
     used = np.zeros(n_win, bool)
     windows = []
     phase_sd = np.radians(model_phase_sd)
-    for w in np.flatnonzero(n_samples >= max(min_coverage * full, 2 * n_c + 2)):
+    for w in eligible:
         i0, i1 = int(first_in[w]), int(last_in[w])
         y = hourly.values[i0:i1]
         design = np.column_stack([np.ones(i1 - i0), fit_cos[i0:i1], fit_sin[i0:i1]])
         coef, *_ = np.linalg.lstsq(design, y, rcond=None)
-        cov, _ = _fit_errors(design, y, coef, errors, block_n, n_boot, seed + int(w))
+        cov, _ = _fit_errors(
+            design, y, coef, errors, block_n, n_boot, seed + int(w), omega
+        )
         tag = coef[1 + j] + 1j * coef[1 + n_c + j]
         se = float(np.sqrt(0.5 * (cov[1 + j, 1 + j] + cov[1 + n_c + j, 1 + n_c + j])))
         amp[w], pha[w] = abs(tag), np.degrees(np.angle(tag)) % 360
         pse[w] = np.degrees(np.arctan2(se, abs(tag)))
         snr[w] = abs(tag) / se if se > 0 else np.inf
-        if snr[w] < min_snr:
+        if not snr[w] >= min_snr:  # a NaN standard error is not evidence
             continue
         rows = np.linalg.pinv(design)[[1 + j, 1 + n_c + j]]  # (2, samples)
         op = np.concatenate([rows @ cell_cos[i0:i1], rows @ cell_sin[i0:i1]], axis=1)
@@ -1489,7 +1509,7 @@ def harmonic_tide_likelihood(
         attrs={
             "method": "harmonic",
             "window": str(window),
-            "constituents": constituents,
+            "constituents": ",".join(constituents),
             "target": target,
             "errors": errors,
             "min_snr": float(min_snr),
@@ -2324,7 +2344,8 @@ def harmonic_analysis(
     errors : {"bootstrap", "ar1"}, optional
         Also return standard errors: moving-block bootstrap of the residuals
         (``block`` long blocks, ``n_boot`` resamples, ``seed``; needs ``freq``), or
-        least squares with an AR(1) effective sample size (attribute ``n_eff``).
+        least squares with AR(1) noise, its spectrum taken at each constituent
+        frequency (attribute ``residual_lag1_correlation``).
         Default: none.
 
     Returns
@@ -2351,14 +2372,28 @@ def harmonic_analysis(
     dims = CONSTITUENT_DIM
     extra, extra_attrs = {}, {}
     if errors is not None:
-        _check_errors(errors)
+        _check_errors(errors, n_boot)
         if errors == "bootstrap" and freq is None:
             raise ValueError(
                 "errors='bootstrap' needs freq (the block is in freq steps)"
             )
         block_n = 1 if freq is None else _n_steps(block, freq)
-        cov, n_eff = _fit_errors(
-            design, series.values, coef, errors, block_n, n_boot, seed
+        if freq is None:  # irregular samples: the median spacing
+            step_h = (
+                float(np.median(np.diff(_seconds_since(series.index, series.index[0]))))
+                / 3600.0
+            )
+        else:
+            step_h = int(_step_ns(freq).astype(np.int64)) / 3.6e12
+        cov, r1 = _fit_errors(
+            design,
+            series.values,
+            coef,
+            errors,
+            block_n,
+            n_boot,
+            seed,
+            _column_omega(constituents, step_h),
         )
         se = np.sqrt(0.5 * (np.diag(cov)[1 : 1 + n] + np.diag(cov)[1 + n :]))
         extra = {
@@ -2369,7 +2404,7 @@ def harmonic_analysis(
                 {"units": "degree"},
             ),
         }
-        extra_attrs = {"errors": errors, "n_eff": float(n_eff)}
+        extra_attrs = {"errors": errors, "residual_lag1_correlation": float(r1)}
     return xr.Dataset(
         {
             "tide_real": (dims, c.real, {"units": "m"}),

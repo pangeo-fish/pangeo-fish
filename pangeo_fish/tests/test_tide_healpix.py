@@ -1080,3 +1080,70 @@ def test_harmonic_analysis_standard_error(
     assert fit.attrs["errors"] == errors
     with pytest.raises(ValueError, match="errors"):
         th.harmonic_analysis(pd.Series(eta, index=times), ["M2"], errors="other")
+
+
+def test_harmonic_likelihood_valid(synthetic_astronomy, synthetic_frequencies):
+    phases = np.arange(0, 360, 45.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 2)
+    kwargs = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    none = th.harmonic_tide_likelihood(
+        record, const, valid=pd.Series(False, index=record.index), **kwargs
+    )
+    assert (none["tide_found"].values == 0).all()
+    np.testing.assert_allclose(none["pdf"].values, 1.0 / phases.size)
+    assert none.attrs["constituents"] == "M2,K1"
+    # the first half only: windows in the second half have no samples
+    half = pd.Series(record.index < record.index[record.size // 2], index=record.index)
+    part = th.harmonic_tide_likelihood(record, const, valid=half, **kwargs)
+    found = part["tide_found"].values == 1
+    assert found.any() and not found[-3:].any()
+    assert (part["pdf"].argmax("cells").values[found] == 2).all()
+
+
+def test_harmonic_likelihood_dask_matches_memory(
+    synthetic_astronomy, synthetic_frequencies
+):
+    phases = np.arange(0, 360, 30.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 4)
+    kwargs = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    eager = th.harmonic_tide_likelihood(record, const, **kwargs)
+    lazy = th.harmonic_tide_likelihood(record, const.chunk({"cells": 5}), **kwargs)
+    assert lazy["pdf"].chunks is not None
+    np.testing.assert_allclose(lazy["pdf"].values, eager["pdf"].values, atol=1e-12)
+
+
+def test_harmonic_errors_checked(synthetic_astronomy, synthetic_frequencies):
+    const = _constants_from_phases([0.0], [1.0])
+    record = _swimming_record(const, 0)
+    with pytest.raises(ValueError, match="n_boot"):
+        th.harmonic_tide_likelihood(
+            record, const, window="5D", constituents=("M2", "K1"), n_boot=1
+        )
+    with pytest.raises(ValueError, match="n_boot"):
+        th.harmonic_analysis(record, ["M2", "K1"], errors="bootstrap", n_boot=1)
+
+
+def test_harmonic_analysis_ar1_red_noise(synthetic_astronomy, synthetic_frequencies):
+    # AR(1) noise with r = 0.9 is red: its spectrum at M2 is far below that at
+    # zero frequency, so the M2 standard error must not be inflated by (1+r)/(1-r)
+    const = _constants_from_phases([40.0], [1.0])
+    times = pd.date_range("2023-08-01T00:30", periods=30 * 24, freq="1h")
+    eta = th.predict_tide(const, times.values).values[:, 0]
+    fits, ses = [], []
+    for seed in range(30):
+        rng = np.random.default_rng(seed)
+        noise = np.empty(times.size)
+        noise[0] = rng.normal()
+        for k in range(1, times.size):
+            noise[k] = 0.9 * noise[k - 1] + np.sqrt(1 - 0.81) * rng.normal()
+        fit = th.harmonic_analysis(
+            pd.Series(eta + 0.5 * noise, index=times), ["M2", "K1"], errors="ar1"
+        )
+        m2 = fit.sel(constituent="M2")
+        fits.append(complex(m2["tide_real"]) + 1j * float(m2["tide_imag"]))
+        ses.append(float(m2["standard_error"]))
+    fits = np.asarray(fits)
+    spread = np.sqrt(0.5 * (np.var(fits.real) + np.var(fits.imag)))
+    assert 0.7 * spread < np.mean(ses) < 1.5 * spread
