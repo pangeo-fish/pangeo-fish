@@ -977,6 +977,6 @@ def test_sigma_min_just_below_the_upper_bound_is_searched(emission):
         tolerance=1e-3 * KM,
         conv_method="FFTConv",
     )
-    assert 1.0 * (1 - 1e-6) <= float(np.atleast_1d(params["sigma"])[0]) <= 2.0 * (
-        1 + 1e-6
+    assert (
+        1.0 * (1 - 1e-6) <= float(np.atleast_1d(params["sigma"])[0]) <= 2.0 * (1 + 1e-6)
     )
