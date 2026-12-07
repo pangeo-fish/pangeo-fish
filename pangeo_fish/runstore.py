@@ -1798,8 +1798,37 @@ def _same_track(stored, ds):
     stored track, whatever the unit of the new one.
     """
     stored = stored.load()
-    for key, value in ds.attrs.items():
-        if key not in stored.attrs or stored.attrs[key] != value:
+
+    def same_value(a, b):
+        return bool(np.array_equal(np.asarray(a), np.asarray(b)))
+
+    # attributes both ways (a track written without ``track_input`` is not the one
+    # written with it); only ``Conventions``, which the writer adds, is ignored
+    stored_attrs = {
+        key: value
+        for key, value in stored.attrs.items()
+        if key != "Conventions" or "Conventions" in ds.attrs
+    }
+    if stored_attrs.keys() != ds.attrs.keys() or not all(
+        same_value(stored_attrs[key], value) for key, value in ds.attrs.items()
+    ):
+        return False
+    if set(stored.variables) != set(ds.variables):
+        return False
+    for name in ds.variables:
+        # the writer adds CF attributes (``standard_name``, ...) to a variable: the
+        # attributes of the new variable must be stored as they are
+        if not all(
+            key in stored[name].attrs and same_value(stored[name].attrs[key], value)
+            for key, value in ds[name].attrs.items()
+        ):
+            return False
+        # equal values of another dtype are another track; times are compared by
+        # value below (a stored track has nanoseconds whatever the new unit)
+        kinds = {stored[name].dtype.kind, ds[name].dtype.kind}
+        if kinds <= {"M"} or kinds <= {"m"}:
+            continue
+        if stored[name].dtype != ds[name].dtype:
             return False
 
     def plain(data):

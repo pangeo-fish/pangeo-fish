@@ -664,6 +664,29 @@ def test_write_tracks_with_other_attributes_is_refused(tmp_path):
     assert _stored_tracks(tmp_path) == {"mean"}
 
 
+def test_write_tracks_without_the_provenance_is_refused(tmp_path):
+    run, track, collection = _reuse_run(tmp_path)
+    runstore.write_tracks(collection(track("mean")), run)
+    other = track("mean")
+    del other.df.attrs["track_input"]  # same values, the provenance is gone
+    with pytest.raises(runstore.RunExistsError, match="'mean'"):
+        runstore.write_tracks(collection(other), run)
+    stored = runstore.open_project(tmp_path / "p.zarr")["T/e/tracks/mean"]
+    assert stored.attrs["track_input"] == "states"
+
+
+def test_write_tracks_with_another_dtype_is_refused(tmp_path):
+    run, track, collection = _reuse_run(tmp_path)
+    narrow = track("mean")
+    narrow.df["speed"] = np.array([1.0, 2.0, 3.0], dtype="float32")
+    runstore.write_tracks(collection(narrow), run)
+    wide = track("mean")
+    wide.df["speed"] = np.array([1.0, 2.0, 3.0], dtype="float64")  # equal values
+    with pytest.raises(runstore.RunExistsError, match="'mean'"):
+        runstore.write_tracks(collection(wide), run)
+    runstore.write_tracks(collection(narrow), run)  # the same one is still a no-op
+
+
 def test_write_tracks_writes_the_new_one_next_to_an_identical_one(tmp_path):
     run, track, collection = _reuse_run(tmp_path)
     runstore.write_tracks(collection(track("mean")), run)

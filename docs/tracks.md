@@ -26,8 +26,13 @@ the fish was at: with a bimodal cloud it lies between the two parts, possibly on
 land, and its steps can be shorter or longer than a fish moves. It is a good
 summary of where the probability is, and a poor trajectory. On a mixed grid the
 longitudes are taken relative to the most probable leaf of the step, so that a
-cloud across the 0 or 180 degree meridian is not averaged across the globe.
+cloud across the 0 or 180 degree meridian is not averaged across the globe. The
+mass on blocked (land) leaves is left out of the mean and of that anchor; an error
+says so if a step has no mass on a water leaf.
 (The uniform `mean` is unchanged and does not do this.)
+
+On a mixed grid `mean`, `mode` and `viterbi_posterior` need at least two time steps
+in the states: a trajectory has two positions or more.
 
 ## mode
 

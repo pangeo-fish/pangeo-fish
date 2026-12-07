@@ -340,10 +340,34 @@ def test_mixed_mean_across_the_zero_meridian(river):
 
 
 def test_mixed_mean_with_no_mass_raises(river):
-    with pytest.raises(ValueError, match="step 1 sum to zero"):
+    with pytest.raises(ValueError, match="step 1 have no mass on a water leaf"):
         mean_track_mixed(
             make_states(river, np.eye(2, len(river))[[0, 0]] * [[1], [0]]), river
         )
+
+
+def test_mixed_mean_ignores_the_mass_on_blocked_leaves(river):
+    """Fails if blocked (land) leaves count in the mean or choose its longitude anchor."""
+    water = np.flatnonzero(~river.blocked)[:2]
+    land = np.flatnonzero(river.blocked)
+    assert land.size and water.size == 2
+    masses = np.zeros((2, len(river)))
+    masses[:, land[0]] = 0.9  # most of the mass sits on land
+    masses[:, water[0]] = 0.06
+    masses[:, water[1]] = 0.04
+    track = mean_track_mixed(make_states(river, masses), river)
+    lon, lat = hand_centres(river)
+    expected = masses[:, water] @ lat[water] / masses[:, water].sum(axis=1)
+    np.testing.assert_allclose(track["latitude"].values, expected, rtol=1e-12)
+    expected = masses[:, water] @ lon[water] / masses[:, water].sum(axis=1)
+    np.testing.assert_allclose(track["longitude"].values, expected, rtol=1e-12)
+
+
+def test_mixed_mean_with_all_the_mass_on_land_raises(river):
+    masses = np.zeros((2, len(river)))
+    masses[:, np.flatnonzero(river.blocked)[0]] = 1.0
+    with pytest.raises(ValueError, match="no mass on a water leaf"):
+        mean_track_mixed(make_states(river, masses), river)
 
 
 def test_mixed_mode_is_the_leaf_of_the_largest_density(river):
@@ -811,6 +835,22 @@ def test_posterior_viterbi_helper_requires_two_time_steps(mixed_run, counter):
             states=states.isel(time=window),
             chunks=CHUNKS,
             track_modes=["viterbi_posterior"],
+            save=False,
+        )
+    assert "_build_estimator" not in counter.calls
+
+
+@pytest.mark.parametrize("mode", ["mean", "mode", "viterbi_posterior"])
+def test_mixed_states_modes_require_two_time_steps(mixed_run, counter, mode):
+    root, emission, _, states = mixed_run
+    window = slice(0, 1)
+    with pytest.raises(ValueError, match="at least two time steps"):
+        helpers.decode_trajectories(
+            ds=emission.isel(time=window),
+            target_root=root,
+            states=states.isel(time=window),
+            chunks=CHUNKS,
+            track_modes=[mode],
             save=False,
         )
     assert "_build_estimator" not in counter.calls

@@ -1014,13 +1014,20 @@ def mean_track_mixed(states, leaf_set):
     Raises
     ------
     ValueError
-        If the states of a step sum to zero.
+        If the states of a step have no mass on a water (unblocked) leaf.
     """
-    masses = _leaf_masses(states, leaf_set)
+    # blocked leaves (land) carry no position: their mass is not part of the mean
+    masses = np.where(
+        np.asarray(leaf_set.blocked, dtype=bool)[None, :],
+        0.0,
+        _leaf_masses(states, leaf_set),
+    )
     total = masses.sum(axis=1)
     if not (total > 0).all():
         step = int(np.flatnonzero(~(total > 0))[0])
-        raise ValueError(f"the states of step {step} sum to zero: no mean position")
+        raise ValueError(
+            f"the states of step {step} have no mass on a water leaf: no mean position"
+        )
     # an offset of at most 180 degrees to the most probable leaf, then back
     anchor = leaf_set.lon[masses.argmax(axis=1)]
     offset = (leaf_set.lon[None, :] - anchor[:, None] + 180.0) % 360.0 - 180.0

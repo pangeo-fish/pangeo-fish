@@ -5501,9 +5501,10 @@ def decode_trajectories(
     ValueError
         If ``states`` is None and ``target_root`` is not provided, if a mode is
         unknown, if the states and emission use different grid types, or if
-        ``"viterbi"`` is asked on a mixed-level grid. For
-        ``"viterbi_posterior"``, the states and emission must have identical
-        ordered time coordinates with at least two time steps.
+        ``"viterbi"`` is asked on a mixed-level grid, or if the states have fewer
+        than two time steps on a mixed-level grid (``"mean"``, ``"mode"`` and
+        ``"viterbi_posterior"``). For ``"viterbi_posterior"``, the states and
+        emission must have identical ordered time coordinates.
     NotImplementedError
         For ``"viterbi_posterior"`` on a uniform grid.
 
@@ -5583,6 +5584,12 @@ def decode_trajectories(
             ' "viterbi_healpix", "mean" or "mode".'
         )
 
+    if mixed and needs_states and states.sizes["time"] < 2:
+        # a trajectory needs two positions: the error here, not MovingPandas'
+        raise ValueError(
+            f"the track modes {sorted(set(modes) & _STATES_MODES)} on a mixed-level"
+            " grid need at least two time steps to return a trajectory"
+        )
     if "viterbi_posterior" in modes:
         if not states["time"].variable.equals(emission["time"].variable):
             raise ValueError(
