@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ast
 import atexit
+import hashlib
 import inspect
+import json
 import logging
 import os
 import re
@@ -50,7 +53,12 @@ from pangeo_fish.credible_region import (
     plot_credible_sheet,
     plot_credible_track,
 )
-from pangeo_fish.dggs import for_explore, resolve_ellipsoid, zuniq_ellipsoid
+from pangeo_fish.dggs import (
+    canonical_ellipsoid,
+    for_explore,
+    resolve_ellipsoid,
+    zuniq_ellipsoid,
+)
 from pangeo_fish.diff import check_aggregate, diff_z
 from pangeo_fish.drycells import _apply_min_water_depth
 from pangeo_fish.grid import center_longitude
@@ -4466,6 +4474,181 @@ def _sigma_predictor_values(ds, predictor_index, sigmas, sigma_indices):
     return values if len(values) == len(sigmas) else None
 
 
+def _grid_identity(var):
+    """The attributes of a grid coordinate that identify the grid: level, indexing scheme and canonical ellipsoid."""
+    attrs = dict(var.attrs)
+    out = {k: attrs.get(k) for k in ("level", "indexing_scheme")}
+    ellipsoid = attrs.get("ellipsoid")
+    if ellipsoid is not None:
+        try:
+            ellipsoid = canonical_ellipsoid(ellipsoid)
+        except (ValueError, TypeError):
+            ellipsoid = str(ellipsoid)
+    out["ellipsoid"] = ellipsoid
+    return out
+
+
+def _hmm_inputs(ds, variable="pdf"):
+    """The names of the variables of ``ds`` that the HMM reads.
+
+    The emission (``variable``), the inputs of the filters (``mask``, ``initial``,
+    ``final``, ``predictor_index``) and every variable or coordinate of at most one
+    dimension (the time, the cells, their flags): what ``_emission_for_memory``
+    loads or reads. Any other map is not used by the fit or the states.
+    """
+    return [
+        name
+        for name in ds.variables
+        if name == variable
+        or (name in _FILTER_INPUTS and name != "time_bnds")
+        or ds[name].ndim <= 1
+    ]
+
+
+def _data_fingerprint(ds, **extra):
+    """A hash of the content of ``ds`` (and of ``extra``), to tell whether a stored result was computed from it.
+
+    The variables the HMM reads count (see :py:func:`_hmm_inputs`): name, dims, dtype
+    and values (floats must be bitwise equal). Another map (a diagnostic
+    ``(time, cells)`` variable) is neither read nor hashed, so it stays lazy with
+    ``in_memory=False``. A lazy variable is read one chunk along its first
+    dimension at a time, never whole; the hash is the same as for the computed
+    one. It is made on a canonical form, so that
+    the same content hashes the same whether it is in memory or read back from the
+    run: times are nanoseconds, and a grid coordinate (``cell_ids``, ``zuniq``)
+    counts by its level, indexing scheme and canonical ellipsoid only.
+    ``extra``: JSON-safe values.
+    """
+    digest = hashlib.blake2b(digest_size=20)
+    for name in sorted(_hmm_inputs(ds), key=str):
+        var = ds[name].variable
+        kind = var.dtype.kind
+        dtype = np.dtype(f"{kind}8[ns]") if kind in "mM" else var.dtype
+        digest.update(repr((str(name), var.dims, var.shape, str(dtype))).encode())
+        if kind in "OUST":
+            digest.update(repr(var.values.tolist()).encode())
+        else:
+            # a lazy variable is read one chunk along its first dimension at a
+            # time (the bytes are those of the whole array, in C order)
+            blocks = var.chunks[0] if var.chunks is not None and var.ndim else (None,)
+            start = 0
+            for size in blocks:
+                part = var
+                if size is not None:
+                    part = var.isel({var.dims[0]: slice(start, start + size)})
+                    start += size
+                values = part.values
+                if kind in "mM":
+                    values = values.astype(dtype)
+                digest.update(np.ascontiguousarray(values).tobytes())
+        if name in ("cell_ids", "zuniq"):
+            digest.update(json.dumps(_grid_identity(var), sort_keys=True).encode())
+    digest.update(json.dumps(storage._json_safe(extra), sort_keys=True).encode())
+    return digest.hexdigest()
+
+
+def _fit_settings(*, maximum_speed, sigma_bounds, fixed_sigma, **settings):
+    """The settings of an :py:func:`optimize_pdf` call that change the fit, JSON-safe.
+
+    Lengths are floats in km (``maximum_speed`` keeps its own units), the bounds
+    are ``{predictor value: [lower, upper]}`` in km per time step.
+    """
+    if hasattr(maximum_speed, "magnitude"):
+        maximum_speed = {
+            "magnitude": float(maximum_speed.magnitude),
+            "units": str(maximum_speed.units),
+        }
+    for key, value in settings.items():
+        if value is not None and not isinstance(
+            value, (bool, int, float, str, list, dict)
+        ):
+            settings[key] = float(value)  # numpy scalars, lengths in km
+    settings["maximum_speed"] = maximum_speed
+    settings["sigma_bounds"] = (
+        None
+        if sigma_bounds is None
+        else {str(i): [float(lo), float(hi)] for i, (lo, hi) in sigma_bounds.items()}
+    )
+    settings["fixed_sigma"] = {str(i): float(v) for i, v in fixed_sigma.items()}
+    return storage._json_safe(settings)
+
+
+def _stored_parameters_for(target_root, storage_options, settings):
+    """The parameters stored in the run if they were fitted with ``settings``, else ``None``.
+
+    Raises :py:class:`pangeo_fish.runstore.RunExistsError` if they were fitted
+    with other settings. Parameters stored without settings give ``None``.
+    """
+    stored = runstore.read_run_attrs(target_root, storage_options=storage_options).get(
+        runstore.PARAMETERS_ATTR
+    )
+    if not isinstance(stored, dict) or "settings" not in stored:
+        return None
+    if "input_data" not in stored["settings"]:
+        return None  # fitted from data that cannot be compared: fit (as without reuse)
+    if runstore._same_json(stored["settings"], settings):
+        return stored
+    changed = sorted(
+        k
+        for k in set(stored["settings"]) | set(settings)
+        if not runstore._same_json(stored["settings"].get(k), settings.get(k))
+    )
+    changed = ["input data" if k == "input_data" else k for k in changed]
+    raise runstore.RunExistsError(
+        f"{target_root} already has parameters fitted with other settings or"
+        f" input data ({changed}): fitting again would give others. To fit again, delete the"
+        " parameters and what depends on them with"
+        ' pangeo_fish.runstore.delete_from_step(target_root, "parameters") (in a'
+        ' notebook: runstore.prepare_run(target_root, redo_from="parameters") in the'
+        " first cells); or write to a new run (another experiment id)."
+    )
+
+
+def _stored_without_settings(target_root, storage_options):
+    """The parameters of the run if they are stored without ``settings`` (an earlier version), else ``None``."""
+    stored = runstore.read_run_attrs(target_root, storage_options=storage_options).get(
+        runstore.PARAMETERS_ATTR
+    )
+    return stored if isinstance(stored, dict) and "settings" not in stored else None
+
+
+_DICT_LITERAL = re.compile(r"\{[^{}]*\}")
+
+
+def _sorted_dict_literals(value):
+    """``value`` with the dict literals inside its strings written with sorted keys.
+
+    ``str`` of the ellipsoid (a dict that xdggs builds with its keys in a varying
+    order) is part of the ``predictor_factory`` entry of the parameters: two fits
+    of the same data would not compare equal otherwise.
+    """
+    if isinstance(value, str):
+
+        def fix(match):
+            try:
+                found = ast.literal_eval(match.group(0))
+            except (ValueError, SyntaxError):
+                return match.group(0)
+            if not isinstance(found, dict):
+                return match.group(0)
+            return str(dict(sorted(found.items(), key=lambda item: str(item[0]))))
+
+        return _DICT_LITERAL.sub(fix, value)
+    if isinstance(value, dict):
+        return {k: _sorted_dict_literals(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sorted_dict_literals(v) for v in value]
+    return value
+
+
+def _same_fit(stored, params):
+    """Whether two parameter dictionaries hold the same fit (key order of embedded dicts aside)."""
+    return runstore._same_json(
+        _sorted_dict_literals(storage._json_safe(stored)),
+        _sorted_dict_literals(storage._json_safe(params)),
+    )
+
+
 def optimize_pdf(
     *,
     ds: xr.Dataset,
@@ -4496,6 +4679,7 @@ def optimize_pdf(
     max_step_km: float | pint.Quantity | None = None,
     kernel_cache_size: int | None = None,
     csr_backend: str | None = None,
+    reuse: bool = True,
     in_memory: bool = True,
     chunk_memory_limit: int | str = DEFAULT_CHUNK_MEMORY_LIMIT,
     **kwargs,
@@ -4666,6 +4850,26 @@ def optimize_pdf(
         starts.
      save_parameters : bool, default: False
          Whether to store the results as the ``parameters`` attribute of the run
+     reuse : bool, default: True
+         With ``save_parameters=True``: if the run already has ``parameters``
+         recorded with the same call settings and the same input data
+         (``params["settings"]``: the bounds, tolerance, speed, convolution and fit
+         options, and ``input_data``, a hash of the variables of ``ds`` the fit
+         reads: likelihoods, initial and final positions, mask, predictor index,
+         time axis and grid; floats must be bitwise equal, another map is not
+         hashed),
+         the fit is skipped and the stored parameters are returned (running a
+         notebook again with unchanged settings and data). Stored with other
+         settings or other data, the call raises
+         :py:class:`pangeo_fish.runstore.RunExistsError` before fitting (use
+         ``runstore.prepare_run(target_root, redo_from="parameters")`` to fit
+         again). Parameters stored without settings (an earlier version) are
+         neither reused nor refused here: the fit runs, the same result is accepted
+         (nothing is written) and another one refused with
+         :py:class:`~pangeo_fish.runstore.RunExistsError`.
+         ``reuse=False`` always fits.
+         With ``in_memory=False`` the hash is made one chunk along time at a time:
+         the emission is never loaded whole.
      target_root : str, default: "."
          The run (see :py:mod:`pangeo_fish.runstore`)
          Only used if ``save_parameters=True``
@@ -4822,125 +5026,170 @@ def optimize_pdf(
                     )
                 sigma_bounds_dict[i] = (sigma_min_km, max_sigma_i)
 
-    # The largest sigma the optimiser can try bounds the convolution kernel.
-    largest_sigma = max(
-        [max_sigma]
-        + [upper for _, upper in (sigma_bounds_dict or {}).values()]
-        + list(fixed_sigma.values())
-    )
-    if kernel_cache_size is None:
-        n_sigmas = np.unique(ds[predictor_index].values).size if several_sigmas else 1
-        # the joint search changes one sigma at a time: an evaluation needs the
-        # K sigmas in use and the trial one, else the LRU drops one still needed
-        kernel_cache_size = max(3, int(n_sigmas) + (1 if multivariate else 0))
-    predictor_factory = _get_predictor_factory(
-        ds=ds,
+    settings = _fit_settings(
+        input_data=_data_fingerprint(ds),
+        adjustment_factor=adjustment_factor,
         truncate=truncate,
+        maximum_speed=maximum_speed,
+        tolerance_km=tolerance_km,
+        sigma_min_km=sigma_min_km,
         dims=dims,
         conv_method=conv_method,
-        ellipsoid=ellipsoid,
-        max_sigma=largest_sigma,
+        ellipsoid=None if ellipsoid is None else canonical_ellipsoid(ellipsoid),
+        final=final,
+        single_behav=single_behav,
+        multivariate=multivariate,
+        multivariate_maxfev=multivariate_maxfev,
+        # only the joint search reads it (a value that is not used is not checked)
+        multivariate_xtol=(
+            None
+            if multivariate_xtol is None
+            or final
+            or not (multivariate and predictor_index in ds)
+            else length_to_km(multivariate_xtol, "multivariate_xtol", min_bare_km=0)
+        ),
+        multivariate_ftol=multivariate_ftol,
         normalization=normalization,
         land_barrier=land_barrier,
         projection=projection,
-        device=device,
         land_handling=land_handling,
         shortest_path=shortest_path,
-        max_step_km=max_step_km,
-        kernel_cache_size=kernel_cache_size,
-        csr_backend=csr_backend,
-    )
-    if mixed:
-        if several_sigmas and max_step_km is None:
-            logger.info(
-                "Mixed-level grid: every new sigma is a kernel build over the whole"
-                " leaf set (kept in a cache of %d sigma(s)).",
-                kernel_cache_size,
-            )
-
-    estimator = EagerEstimator(
-        sigma=None,
-        predictor_factory=predictor_factory,
-        spatial_dims=["cells"] if mixed else None,
-    )
-    # ds.attrs["max_sigma"] = max_sigma  # limitation of the helper
-
-    optimizer = EagerBoundsSearch(
-        estimator,
-        (sigma_min_km, max_sigma),
-        optimizer_kwargs={"disp": 3, "xtol": tolerance_km},
+        max_step_km=cap_km,
+        max_sigma=max_sigma,
         sigma_bounds=sigma_bounds_dict,
-        **({"fixed_sigma": fixed_sigma} if fixed_sigma else {}),
+        fixed_sigma=fixed_sigma,
+        several_sigmas=several_sigmas,
     )
+    stored_params = None
+    if reuse and save_parameters:
+        stored_params = _stored_parameters_for(target_root, storage_options, settings)
 
-    sigma_indices = None
-    search_tolerance = tolerance_km
-    if final:
-        optimized = optimizer.fit_final_pos(ds)
-    elif multivariate and predictor_index in ds:
-        if multivariate_xtol is not None:
-            search_tolerance = length_to_km(
-                multivariate_xtol, "multivariate_xtol", min_bare_km=0
+    if stored_params is None:
+        # The largest sigma the optimiser can try bounds the convolution kernel.
+        largest_sigma = max(
+            [max_sigma]
+            + [upper for _, upper in (sigma_bounds_dict or {}).values()]
+            + list(fixed_sigma.values())
+        )
+        if kernel_cache_size is None:
+            n_sigmas = (
+                np.unique(ds[predictor_index].values).size if several_sigmas else 1
             )
-        optimized, sigma_indices = optimizer.fit_multivariate_parameter(
-            ds,
-            predictor_index,
-            maxfev=multivariate_maxfev,
-            xtol=search_tolerance,
-            ftol=multivariate_ftol,
+            # the joint search changes one sigma at a time: an evaluation needs the
+            # K sigmas in use and the trial one, else the LRU drops one still needed
+            kernel_cache_size = max(3, int(n_sigmas) + (1 if multivariate else 0))
+        predictor_factory = _get_predictor_factory(
+            ds=ds,
+            truncate=truncate,
+            dims=dims,
+            conv_method=conv_method,
+            ellipsoid=ellipsoid,
+            max_sigma=largest_sigma,
+            normalization=normalization,
+            land_barrier=land_barrier,
+            projection=projection,
+            device=device,
+            land_handling=land_handling,
+            shortest_path=shortest_path,
+            max_step_km=max_step_km,
+            kernel_cache_size=kernel_cache_size,
+            csr_backend=csr_backend,
         )
-    elif predictor_index in ds:
-        optimized, sigma_indices = optimizer.fit_multiple_single_parameters(
-            ds, predictor_index, single_behav=single_behav
-        )
-    else:
-        optimized = optimizer.fit_single_parameter(ds)
+        if mixed:
+            if several_sigmas and max_step_km is None:
+                logger.info(
+                    "Mixed-level grid: every new sigma is a kernel build over the whole"
+                    " leaf set (kept in a cache of %d sigma(s)).",
+                    kernel_cache_size,
+                )
 
-    params = optimized.to_dict()  # type: dict
-    params = _update_params_dict(factory=predictor_factory, params=params)
-    params.update(unit_keys(params["sigma"], _time_step_seconds(ds)))
-    if multivariate and predictor_index in ds:
-        result = optimizer.multivariate_result
-        params["optimizer"] = {
-            "success": bool(result.success),
-            "nfev": int(result.nfev),
-            "message": str(result.message),
-        }
-    params.update(_get_package_versions())
-    if mixed:
-        leaves = _factory_kernels(predictor_factory).leaf_set
-        params["healpix_analyse"] = _healpix_analyse_source()
-        params["leaf_set"] = {
-            "n_leaves": len(leaves),
-            "n_blocked": int(leaves.blocked.sum()),
-        }
-        params["stuck_leaves"] = _stuck_leaves_by_sigma(
-            _factory_kernels(predictor_factory),
-            params["sigma"],
-            fixed=fixed_sigma,
-            kinds=ds.attrs.get("predictor_kinds"),
-            values=_sigma_predictor_values(
+        estimator = EagerEstimator(
+            sigma=None,
+            predictor_factory=predictor_factory,
+            spatial_dims=["cells"] if mixed else None,
+        )
+        # ds.attrs["max_sigma"] = max_sigma  # limitation of the helper
+
+        optimizer = EagerBoundsSearch(
+            estimator,
+            (sigma_min_km, max_sigma),
+            optimizer_kwargs={"disp": 3, "xtol": tolerance_km},
+            sigma_bounds=sigma_bounds_dict,
+            **({"fixed_sigma": fixed_sigma} if fixed_sigma else {}),
+        )
+
+        sigma_indices = None
+        search_tolerance = tolerance_km
+        if final:
+            optimized = optimizer.fit_final_pos(ds)
+        elif multivariate and predictor_index in ds:
+            if multivariate_xtol is not None:
+                search_tolerance = length_to_km(
+                    multivariate_xtol, "multivariate_xtol", min_bare_km=0
+                )
+            optimized, sigma_indices = optimizer.fit_multivariate_parameter(
+                ds,
+                predictor_index,
+                maxfev=multivariate_maxfev,
+                xtol=search_tolerance,
+                ftol=multivariate_ftol,
+            )
+        elif predictor_index in ds:
+            optimized, sigma_indices = optimizer.fit_multiple_single_parameters(
+                ds, predictor_index, single_behav=single_behav
+            )
+        else:
+            optimized = optimizer.fit_single_parameter(ds)
+
+        params = optimized.to_dict()  # type: dict
+        params = _update_params_dict(factory=predictor_factory, params=params)
+        params.update(unit_keys(params["sigma"], _time_step_seconds(ds)))
+        if multivariate and predictor_index in ds:
+            result = optimizer.multivariate_result
+            params["optimizer"] = {
+                "success": bool(result.success),
+                "nfev": int(result.nfev),
+                "message": str(result.message),
+            }
+        params.update(_get_package_versions())
+        if mixed:
+            leaves = _factory_kernels(predictor_factory).leaf_set
+            params["healpix_analyse"] = _healpix_analyse_source()
+            params["leaf_set"] = {
+                "n_leaves": len(leaves),
+                "n_blocked": int(leaves.blocked.sum()),
+            }
+            params["stuck_leaves"] = _stuck_leaves_by_sigma(
+                _factory_kernels(predictor_factory),
+                params["sigma"],
+                fixed=fixed_sigma,
+                kinds=ds.attrs.get("predictor_kinds"),
+                values=_sigma_predictor_values(
+                    ds, predictor_index, params["sigma"], sigma_indices
+                ),
+            )
+        if not final:
+            values = _sigma_predictor_values(
                 ds, predictor_index, params["sigma"], sigma_indices
-            ),
-        )
-    if not final:
-        values = _sigma_predictor_values(
-            ds, predictor_index, params["sigma"], sigma_indices
-        )
-        if values is None:
-            values = list(range(len(params["sigma"])))
-        free = [k for k, value in enumerate(values) if value not in fixed_sigma]
-        bounds = sigma_bounds_dict or {}
-        _warn_sigma_at_upper_bound(
-            [params["sigma"][k] for k in free],
-            [bounds.get(values[k], (None, max_sigma))[1] for k in free],
-            search_tolerance,
-            labels=(
-                None
-                if len(params["sigma"]) == 1
-                else [f"sigma of predictor value {values[k]}" for k in free]
-            ),
-        )
+            )
+            if values is None:
+                values = list(range(len(params["sigma"])))
+            free = [k for k, value in enumerate(values) if value not in fixed_sigma]
+            bounds = sigma_bounds_dict or {}
+            _warn_sigma_at_upper_bound(
+                [params["sigma"][k] for k in free],
+                [bounds.get(values[k], (None, max_sigma))[1] for k in free],
+                search_tolerance,
+                labels=(
+                    None
+                    if len(params["sigma"]) == 1
+                    else [f"sigma of predictor value {values[k]}" for k in free]
+                ),
+            )
+    else:
+        params = stored_params
+        sigma_indices = stored_params.get("sigma_indices")
+
     ds = _with_plain_limits(ds)
     ds = ds.assign_attrs(
         ds.attrs
@@ -4960,11 +5209,23 @@ def optimize_pdf(
         )
 
     # adds sigma time indices in `params` in case of multi-sigma minimization
+    if stored_params is not None:
+        return params, ds  # the stored parameters: nothing to save
+
     if predictor_index in ds:
         params["sigma_indices"] = sigma_indices
         if fixed_sigma:
             # the sigmas that were held fixed (km per time step, by predictor value)
             params["fixed_sigma"] = {str(i): float(v) for i, v in fixed_sigma.items()}
+    if save_parameters:
+        stored = _stored_without_settings(target_root, storage_options)
+        if stored is not None:
+            # parameters fitted by an earlier version (no settings): the same result
+            # is accepted as it is (nothing written), another one refused
+            if not _same_fit(stored, params):
+                _save_parameters(params, target_root, storage_options)  # refuses
+            return params, ds
+    params["settings"] = settings
 
     if save_parameters:
         _save_parameters(params, target_root, storage_options)
@@ -5470,6 +5731,56 @@ def _add_states_density(states, emission, estimator, ellipsoid):
     return states.assign(states_density=density)
 
 
+def _stored_states(target_root, storage_options, chunks, density):
+    """The ``states`` stored in the run (as opened by the run store), or ``None`` if it has none.
+
+    The dataset has the variables of the stored step, with ``sigma`` (and
+    ``states_density``) when the store has them, whichever layout the run has.
+    Raises :py:class:`pangeo_fish.runstore.RunExistsError` if they were computed
+    with another ``density`` than asked for.
+    """
+    stored = runstore.open_step(
+        target_root, "states", storage_options=storage_options, chunks=chunks
+    )
+    if stored is None:
+        return None
+    recorded = stored["states"].attrs.get("density_requested")
+    wanted = "default" if density is None else str(bool(density))
+    # states of an earlier version did not record it: the variable tells
+    if recorded is None:
+        recorded = (
+            wanted
+            if density is None or bool(density) == ("states_density" in stored)
+            else "other"
+        )
+    if recorded != wanted:
+        raise runstore.RunExistsError(
+            f"{target_root} already has states computed with density={recorded!r},"
+            f" not {wanted!r}: to compute them again, delete them with"
+            ' pangeo_fish.runstore.delete_from_step(target_root, "states") (in a'
+            ' notebook: runstore.prepare_run(target_root, redo_from="states") in the'
+            " first cells), or write to a new run (another experiment id)"
+        )
+    return _states_sigma_in_km(stored)
+
+
+def _states_inputs(emission, ellipsoid, target_root, storage_options):
+    """A hash of what the states are computed from: the emission, the ellipsoid asked for and the parameters of the run."""
+    override = None
+    if ellipsoid is not None:
+        try:
+            override = canonical_ellipsoid(ellipsoid)
+            recorded = emission[
+                "zuniq" if "zuniq" in emission.coords else "cell_ids"
+            ].attrs.get("ellipsoid")
+            if recorded is not None and canonical_ellipsoid(recorded) == override:
+                override = None  # the grid's own ellipsoid
+        except (ValueError, TypeError):
+            override = str(ellipsoid)
+    params = runstore.read_parameters(target_root, storage_options=storage_options)
+    return _data_fingerprint(emission, ellipsoid=override, parameters=params)
+
+
 def compute_states(
     *,
     ds=None,
@@ -5480,6 +5791,7 @@ def compute_states(
     save=True,
     device: str | torch.device = "cpu",
     density: bool | None = None,
+    reuse: bool = True,
     in_memory: bool = True,
     chunk_memory_limit: int | str = DEFAULT_CHUNK_MEMORY_LIMIT,
     scratch=None,
@@ -5529,6 +5841,31 @@ def compute_states(
         fine one for the same density). On a uniform grid the cells have equal
         areas, mass and density differ by a constant, and the default output is
         unchanged; ``density=True`` adds the variable there too.
+    reuse : bool, default: True
+        With ``save=True`` and a ``target_root``: if the run already has
+        ``states`` (complete), they are returned without computing again (running
+        a notebook again with unchanged settings), as the run store opens them
+        (with ``sigma`` and ``states_density`` when it has them). Without ``ds``
+        and ``ellipsoid`` the emission is the run's own and the states are
+        reused as they are: the run store deletes ``states`` whenever
+        ``parameters`` or ``combined`` are redone
+        (``prepare_run(..., redo_from=...)``). With a ``ds`` or an ``ellipsoid``
+        they are reused only if they were computed from the same emission
+        (hash of its content, recorded as the attribute ``input_data`` of the
+        stored ``states``, with the ellipsoid asked for and the parameters of the
+        run; the variables the HMM reads count); else the states are computed and the
+        write refuses them if they differ. States stored without that record (an
+        earlier version) are returned if the states computed hold the same values. The ``density`` asked
+        for is recorded on the stored ``states`` (attribute ``density_requested``);
+        a call with another one raises :py:class:`pangeo_fish.runstore.RunExistsError`.
+        ``reuse=False`` always computes (and the write refuses states that differ).
+        With ``in_memory=False`` the stored states are returned before anything
+        heavy is done when there is no ``ds`` and no ``ellipsoid``. With a ``ds``
+        or an ``ellipsoid`` the hash of the emission is made one chunk along time
+        at a time (the emission stays lazy). The comparison with states stored
+        without a record of their inputs also reads one chunk along time of both
+        at a time, but needs the states computed first (the forward-backward pass
+        runs).
     in_memory : bool, default: True
         Whether the emission is loaded in memory (the default). With False, the
         combined emission is read lazily from the run (or ``ds`` is used as it
@@ -5574,6 +5911,13 @@ def compute_states(
     pangeo_fish.hmm.estimator.EagerEstimator.predict_proba
     """
     _check_device(device)  # before loading the emission
+    stored = None
+    if reuse and save and target_root is not None:
+        stored = _stored_states(target_root, storage_options, chunks, density)
+        if stored is not None and ds is None and ellipsoid is None:
+            # the emission is the run's own: nothing else can have changed it
+            # (redoing ``combined`` or ``parameters`` deletes the states)
+            return stored
     emission = _load_emission(
         ds,
         target_root,
@@ -5583,6 +5927,11 @@ def compute_states(
         chunk_memory_limit=chunk_memory_limit,
     )
     emission = _with_plain_limits(emission)
+    inputs = None
+    if save and target_root is not None:
+        inputs = _states_inputs(emission, ellipsoid, target_root, storage_options)
+        if stored is not None and stored["states"].attrs.get("input_data") == inputs:
+            return stored  # computed from this emission, ellipsoid and parameters
     estimator, emission, params = _build_estimator(
         emission, target_root, storage_options, ellipsoid, device=device
     )
@@ -5628,24 +5977,38 @@ def compute_states(
         )
 
     mixed = _is_mixed_grid(emission)
+    density_arg = density
     if density is None:
         density = mixed
     if mixed:
         states["states"].attrs["long_name"] = "probability mass per leaf"
+    requested = "default" if density_arg is None else str(bool(density_arg))
     if density:
         states = _add_states_density(states, emission, estimator, ellipsoid)
 
+    states["states"].attrs["density_requested"] = requested
+    if inputs is not None:
+        states["states"].attrs["input_data"] = inputs
     states = _with_dggs_attrs(states)
 
+    if (
+        stored is not None
+        and "input_data" not in stored["states"].attrs
+        and _same_states(stored, states)
+    ):
+        if scratch_dir is not None:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+        return stored  # stored by an earlier version (no record of its inputs): same values
+
     if save:
-        stored = _save_step(states, target_root, "states", storage_options)
-        if scratch_dir is not None and stored is not None:
+        written = _save_step(states, target_root, "states", storage_options)
+        if scratch_dir is not None and written is not None:
             # read the saved arrays from the run, with the chunks asked for; the
             # other variables, the attributes and the coordinates stay as they are
             names = [n for n in ("states", "states_density") if n in states.data_vars]
-            if names and all(n in stored.data_vars for n in names):
+            if names and all(n in written.data_vars for n in names):
                 for name in names:
-                    chunked = stored[name].transpose(*states[name].dims)
+                    chunked = written[name].transpose(*states[name].dims)
                     chunked = chunked.chunk(
                         {d: c for d, c in chunks.items() if d in chunked.dims}
                     )
@@ -5654,6 +6017,35 @@ def compute_states(
                 shutil.rmtree(scratch_dir, ignore_errors=True)
 
     return states
+
+
+def _same_states(stored, states, rtol=1e-6):
+    """Whether the stored states hold the values just computed (the density too, if both have it).
+
+    The two are compared one chunk along the first dimension at a time (the
+    chunks of ``states`` if it is lazy), never whole.
+    """
+    for name in ("states", "states_density"):
+        if (name in stored.data_vars) != (name in states.data_vars):
+            return False
+        if name in stored.data_vars:
+            a, b = stored[name], states[name]
+            if a.dims != b.dims or a.shape != b.shape:
+                return False
+            blocks = b.chunks[0] if b.chunks is not None and b.ndim else (a.shape[:1])
+            start = 0
+            for size in blocks:
+                part = {a.dims[0]: slice(start, start + size)} if a.ndim else {}
+                start += size
+                if not np.allclose(
+                    a.isel(part).values,
+                    b.isel(part).values,
+                    rtol=rtol,
+                    atol=0,
+                    equal_nan=True,
+                ):
+                    return False
+    return True
 
 
 #: The track modes of :py:func:`decode_trajectories`.
@@ -6182,6 +6574,7 @@ def render_frames(*, ds: xr.Dataset, time_slice: slice = None, **kwargs):
 
 
 def _render_video(frames_fp: list[str], video_fn: str, extension="gif", fps=10) -> str:
+
     def _is_format_available(format_name: str):
         formats = iio.config.known_plugins.keys()
         return format_name in formats
