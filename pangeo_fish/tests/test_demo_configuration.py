@@ -646,17 +646,62 @@ def test_tide_flags_go_to_the_step_that_contains_them(monkeypatch, with_pyfes):
     assert list(flags) == [0, 1]  # 00:30 is in the next step, not in June 1
 
 
+def test_tide_flag_values_follow_the_day_not_a_centred_window(monkeypatch, with_pyfes):
+    # 18:00 of June 1 is in [June 1, June 2). A centred window (T - 12 h, T + 12 h]
+    # labelled T = June 2 would take it (and 06:00 of June 2 would go to June 2 too).
+    tag_test = tag_with_flags(
+        ["2022-06-01 06:00", "2022-06-01 18:00", "2022-06-02 06:00"], [0, 1, 0]
+    )
+    flags = run_tide_stage(monkeypatch, tag_test)["behav"].to_series()
+    assert flags[pd.Timestamp("2022-06-01")] == 1
+    assert flags[pd.Timestamp("2022-06-02")] == 0
+
+
+def test_tide_flags_around_noon_all_belong_to_the_same_day(monkeypatch, with_pyfes):
+    # 12:00 is the edge of the centred windows of earlier versions: here it is
+    # inside the day, like the samples just before and after it
+    tag_test = tag_with_flags(
+        [
+            "2022-06-01 11:59",
+            "2022-06-01 12:00",
+            "2022-06-01 12:01",
+            "2022-06-02 11:59",
+            "2022-06-02 12:00",
+            "2022-06-02 12:01",
+        ],
+        [1, 0, 0, 0, 0, 1],
+    )
+    flags = run_tide_stage(monkeypatch, tag_test)["behav"].to_series()
+    assert list(flags.index) == [pd.Timestamp("2022-06-01"), pd.Timestamp("2022-06-02")]
+    assert list(flags) == [1, 1]
+    for day, kept in (("2022-06-01", [0, 1]), ("2022-06-02", [1, 0])):
+        only = tag_with_flags(
+            [f"{day} 11:59", f"{day} 12:00", f"{day} 12:01"], [1, 0, 0]
+        )
+        assert list(run_tide_stage(monkeypatch, only)["behav"]) == [1]
+        only = tag_with_flags(
+            [f"{day} 11:59", f"{day} 12:00", f"{day} 12:01"], [0, 0, 1]
+        )
+        assert list(run_tide_stage(monkeypatch, only)["behav"]) == [1]
+
+
 def test_tide_flag_times_are_the_labels_of_the_likelihood(monkeypatch, with_pyfes):
     from pangeo_fish.tide_healpix import _output_steps
 
     hours = pd.date_range("2022-06-01 03:00", periods=24 * 4, freq="h")
-    tag_test = tag_with_flags(hours, np.arange(hours.size) // 7 % 2)
+    # flags at 18:00 of June 1 and at 13:00 of June 3 (both after noon)
+    marked = pd.to_datetime(["2022-06-01 18:00", "2022-06-03 13:00"])
+    tag_test = tag_with_flags(hours, hours.isin(marked))
     flags = run_tide_stage(monkeypatch, tag_test)["behav"]
     # the output steps of the likelihood (start labels) for the same record
     _, labels, _, _ = _output_steps(
         None, demo_module.TIDE_TIME_STEP, hours[0], hours[-1]
     )
     assert pd.DatetimeIndex(flags.time.values).equals(labels)
+    # and the values are the daily maxima of the flags of the same days
+    expected = tag_test.behav_found.to_series().groupby(hours.floor("D")).max()
+    assert list(flags.values) == list(expected.values)
+    assert list(expected.values) == [1, 0, 1, 0, 0]
 
 
 def test_tpxo9_file_comes_from_the_setting(monkeypatch):
