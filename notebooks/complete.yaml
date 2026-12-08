@@ -14,7 +14,8 @@
 #   - sigma_split tide_behaviour without use_tide true.
 #   - score final_position unless sigma_split is none (it cannot fit several sigmas).
 #   - tide_model fes2022b without a FES2022b source (tide_model_source or tide_constants_store).
-#   - land_barrier true with a conv_method other than HealpixAnalyseConv.
+#   - land_barrier true with a conv_method other than HealpixAnalyseConv (the default,
+#     FFTConv, has no land barrier: set conv_method too).
 #   - overwrite true together with redo_from.
 
 # ---------------------------------------------------------------- variant
@@ -50,7 +51,7 @@ storage_options: null
 project_name: pangeo-fish-demo
 # Name of this run; null builds it from the grid and the evidence used, and from
 # the settings that change the fit and differ from the defaults (score, sigma_split
-# none with tide, a conv_method other than the default).
+# none with tide, land_barrier, a conv_method other than the default FFTConv).
 experiment: null
 # A run is only added to: results it already has are never replaced.
 # true deletes the whole run first and writes it again.
@@ -189,13 +190,16 @@ tide_min_samples: 6
 
 # ---------------------------------------------------------------- movement (sigma)
 # The movement parameter sigma is a distance in km per time step.
-# Convolution used for the movement kernel. HealpixAnalyseConv is the default (the
-# maintainer's choice, 2026-12): it is exact on WGS84 and works for every sigma.
-# FFTConv and LargeHealpixConv are legacy paths: they call healpix-analyse classes
-# (HealPixFFTConv, LargeConv) but convert sigma to radians on a sphere with a
-# hand-written radius, so they are only an approximation on WGS84. HealpixAnalyseConv
-# and HealpixAnalyseLargeConv pass sigma in metres to healpix-analyse and are
-# WGS84-correct. HealpixAnalyseLargeConv refuses a sigma below 2 to 3 cells or above
+# Convolution used for the movement kernel. FFTConv is the default, as in
+# optimize_pdf and in docs/choosing-conv-method.md (fast, smooth in sigma, the choice
+# of the measured demos). FFTConv and LargeHealpixConv call healpix-analyse classes
+# (HealPixFFTConv, LargeConv) but convert sigma from km to radians with the legacy
+# conversion of pangeo_fish.hmm.legacy_radians (authalic radius), which is only an
+# approximation on WGS84; FFTConv needs a domain of radius up to 10 degrees and has no
+# land barrier. HealpixAnalyseConv and HealpixAnalyseLargeConv pass sigma in metres to
+# healpix-analyse and are WGS84-correct: choose HealpixAnalyseConv for a land barrier,
+# small movements, or an exact kernel; HealpixAnalyseLargeConv for a domain larger than
+# 10 degrees. HealpixAnalyseLargeConv refuses a sigma below 2 to 3 cells or above
 # about 31 cells (level 10; measured on the demo area: it fails at 3.2 km and 10 km,
 # works at 20 km and 60 km), and the sigma search starts near 3 km: keep it for runs
 # whose sigma is known to be large. HealpixAnalyseConv works for every sigma but its
@@ -203,11 +207,11 @@ tide_min_samples: 6
 # truncate 4: building the operator takes 1 s at 3 km and 37 s at 60 km, about 6 GB
 # of memory at 60 km).
 # Allowed values for conv_method:
-#   HealpixAnalyseConv: healpix-analyse sparse operator, CPU only, kernel grows about 4x per level; sigma goes to healpix-analyse in metres: WGS84-correct, any sigma (default)
+#   FFTConv: calls HealPixFFTConv of healpix-analyse (domain radius up to 10 degrees, no land barrier); sigma goes from km to radians with the legacy conversion of pangeo_fish.hmm.legacy_radians (authalic radius), an approximation on WGS84; the default of optimize_pdf and the choice of docs/choosing-conv-method.md (default)
+#   HealpixAnalyseConv: healpix-analyse sparse operator, CPU only, kernel grows about 4x per level; sigma goes to healpix-analyse in metres: WGS84-correct, any sigma; the only one with land_barrier
 #   HealpixAnalyseLargeConv: healpix-analyse LargeConv in PyTorch, for large sigma only (it refuses a sigma below about 2 to 3 cells, 13 to 19 km at level 10, so the sigma search of the demos fails); sigma goes to healpix-analyse in metres: WGS84-correct
-#   FFTConv: legacy: calls HealPixFFTConv of healpix-analyse (domain radius up to 10 degrees) but converts sigma to radians on a sphere with a hand-written radius: only an approximation on WGS84
-#   LargeHealpixConv: legacy: calls LargeConv of healpix-analyse but converts sigma to radians on a sphere with a hand-written radius: only an approximation on WGS84
-conv_method: HealpixAnalyseConv
+#   LargeHealpixConv: calls LargeConv of healpix-analyse (PyTorch, large sigma); sigma goes from km to radians with the legacy conversion of pangeo_fish.hmm.legacy_radians (authalic radius), an approximation on WGS84
+conv_method: FFTConv
 # Whether the movement kernel stays in the water: with true, no probability crosses
 # land (islands, headlands, narrow channels); it is slower. Only for conv_method
 # HealpixAnalyseConv (refused with the others). The fitted value is stored with the

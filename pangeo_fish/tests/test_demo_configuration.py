@@ -214,10 +214,16 @@ def test_experiment_name_follows_the_evidence_and_the_choices(with_pyfes):
         DemoConfig("base", score="final_position", conv_method="LargeHealpixConv")
     ).experiment
     assert "finalpos" in final and "LargeHealpixConv" in final
-    assert DemoRun(DemoConfig("base", conv_method="FFTConv")).experiment.endswith(
-        "_FFTConv"
-    )
+    # the default method (FFTConv) adds no suffix, any other one does
     assert "Conv" not in DemoRun(DemoConfig("base")).experiment
+    assert "Conv" not in DemoRun(DemoConfig("base", conv_method="FFTConv")).experiment
+    assert DemoRun(
+        DemoConfig("base", conv_method="HealpixAnalyseConv")
+    ).experiment.endswith("_HealpixAnalyseConv")
+    barrier = DemoRun(
+        DemoConfig("base", conv_method="HealpixAnalyseConv", land_barrier=True)
+    ).experiment
+    assert barrier.endswith("_landbarrier_HealpixAnalyseConv")
     assert DemoRun(DemoConfig("base", experiment="mine")).experiment == "mine"
 
 
@@ -256,8 +262,16 @@ def test_final_position_passes_final_true_to_optimize_pdf(optimize_calls, emissi
     assert call["multivariate"] is False
 
 
-def test_default_convolution_is_wgs84_correct_and_legacy_ones_are_marked():
-    assert DemoConfig("base").conv_method == "HealpixAnalyseConv"
+def test_default_convolution_is_fftconv_like_optimize_pdf_and_the_docs():
+    import inspect
+
+    from pangeo_fish import helpers
+
+    assert DemoConfig("base").conv_method == "FFTConv"
+    assert (
+        inspect.signature(helpers.optimize_pdf).parameters["conv_method"].default
+        == DemoConfig("base").conv_method
+    )
     methods = CHOICES["conv_method"]
     assert set(methods) == {
         "HealpixAnalyseConv",
@@ -265,20 +279,20 @@ def test_default_convolution_is_wgs84_correct_and_legacy_ones_are_marked():
         "FFTConv",
         "LargeHealpixConv",
     }
-    assert [m for m, text in methods.items() if "(default)" in text] == [
-        "HealpixAnalyseConv"
-    ]
-    assert [m for m, text in methods.items() if text.startswith("legacy")] == [
-        "FFTConv",
-        "LargeHealpixConv",
-    ]
+    assert [m for m, text in methods.items() if "(default)" in text] == ["FFTConv"]
+    # the two that convert sigma to radians say so, and say they call healpix-analyse
+    converted = [m for m, text in methods.items() if "legacy conversion" in text]
+    assert converted == ["FFTConv", "LargeHealpixConv"]
+    assert all("healpix-analyse" in methods[m] for m in converted)
+    assert not any(text.startswith("legacy") for text in methods.values())
+    assert "WGS84-correct" in methods["HealpixAnalyseConv"]
 
 
 def test_forward_score_is_the_default(optimize_calls, emission):
     DemoRun(DemoConfig("base")).fit(emission)
     (call,) = optimize_calls
     assert call["final"] is False
-    assert call["conv_method"] == "HealpixAnalyseConv"
+    assert call["conv_method"] == "FFTConv"
     assert call["tolerance"] == 0.006371  # km, as written in the config
 
 
@@ -469,13 +483,16 @@ def test_old_unit_less_names_are_refused():
 
 def test_land_barrier_reaches_optimize_pdf(optimize_calls, emission):
     DemoRun(DemoConfig("base")).fit(emission)
-    DemoRun(DemoConfig("base", land_barrier=True)).fit(emission)
+    barrier = DemoConfig("base", conv_method="HealpixAnalyseConv", land_barrier=True)
+    DemoRun(barrier).fit(emission)
     assert [call["land_barrier"] for call in optimize_calls] == [False, True]
+    assert optimize_calls[1]["conv_method"] == "HealpixAnalyseConv"
 
 
 def test_land_barrier_changes_the_experiment_name():
     default = DemoRun(DemoConfig("base")).experiment
-    assert DemoRun(DemoConfig("base", land_barrier=True)).experiment != default
+    config = DemoConfig("base", conv_method="HealpixAnalyseConv", land_barrier=True)
+    assert "_landbarrier" in DemoRun(config).experiment != default
 
 
 @pytest.mark.parametrize(
@@ -485,7 +502,17 @@ def test_land_barrier_is_refused_without_the_barrier_convolution(method):
     config = DemoConfig("base", land_barrier=True, conv_method=method)
     with pytest.raises(ValueError, match="needs conv_method: HealpixAnalyseConv"):
         config.validate()
-    DemoConfig("base", land_barrier=True).validate()
+
+
+def test_land_barrier_is_refused_with_the_default_convolution():
+    # the default is FFTConv, which has no barrier: the user must choose the method
+    assert DemoConfig("base").conv_method == "FFTConv"
+    with pytest.raises(ValueError, match="needs conv_method: HealpixAnalyseConv"):
+        DemoConfig("base", land_barrier=True).validate()
+
+
+def test_land_barrier_is_accepted_with_healpix_analyse_conv():
+    DemoConfig("base", land_barrier=True, conv_method="HealpixAnalyseConv").validate()
 
 
 def test_sphere_warns_and_wgs84_does_not():
@@ -749,3 +776,15 @@ def test_bathymetry_margin_must_not_be_negative():
     with pytest.raises(ValueError, match="bathy_margin_deg"):
         DemoConfig("base", bathy_margin_deg=-0.1).validate()
     DemoConfig("base", bathy_margin_deg=0).validate()
+
+
+def test_presets_and_readme_state_the_default_convolution():
+    default = DemoConfig("base").conv_method
+    assert load_yaml("complete")["conv_method"] == default
+    assert "conv_method" not in load_yaml("base")  # takes the default
+    readme = (ROOT / "notebooks" / "README.md").read_text()
+    (row,) = [
+        line for line in readme.splitlines() if "Convolution (`conv_method`)" in line
+    ]
+    assert f"`{default}`" in row
+    assert f"`conv_method` is `{default}`" in readme

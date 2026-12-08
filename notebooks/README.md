@@ -14,14 +14,21 @@ The defaults shared by the demos are identical except for their output folders:
 | BBOX                                    | Latitude 46–51.5, longitude −7–0 |
 | HEALPix refinement level                | 10 (approximately 6.4 km)        |
 | Optimization tolerance (`tolerance_km`) | `0.006371` km                    |
-| Convolution (`conv_method`)             | `HealpixAnalyseConv`             |
+| Convolution (`conv_method`)             | `FFTConv`                        |
 | Main trajectories                       | Viterbi, mode, mean              |
 | Manual-sigma comparison trajectories    | mode, mean                       |
 
 Three defaults are decided and not to be changed silently:
 
-- `conv_method` is `HealpixAnalyseConv` (the demos used `FFTConv` before): it passes sigma to
-  healpix-analyse in metres, so it is exact on WGS84, and it works for every sigma.
+- `conv_method` is `FFTConv`, as in `optimize_pdf` and in the
+  [convolution guide](../docs/choosing-conv-method.md), which recommends it with
+  measurements (fast, smooth in sigma). It calls `HealPixFFTConv` of healpix-analyse;
+  only the conversion of sigma from km to radians is the legacy one
+  (`pangeo_fish.hmm.legacy_radians`, authalic radius), an approximation on WGS84. It
+  needs a domain of radius up to 10 degrees and has no land barrier. Choose
+  `HealpixAnalyseConv` in the YAML file for a land barrier, small movements or an
+  exact kernel (sigma in metres, WGS84-correct, slower), and `HealpixAnalyseLargeConv`
+  for a domain larger than 10 degrees.
 - The lower bound of the sigma search is half a cell (3.2 km at level 10, never below
   0.6371 km): the search does not try movements that the grid cannot resolve. Set
   `sigma_min_km` (km) to replace this rule.
@@ -29,8 +36,12 @@ Three defaults are decided and not to be changed silently:
   `UserWarning` (WGS84 is the default and the one to use for studies); the Pacific
   salmon and the turtle runs are always WGS84.
 
-For islands, headlands and narrow channels set `land_barrier: true` (only with
-`HealpixAnalyseConv`, see the [convolution guide](../docs/choosing-conv-method.md)).
+For islands, headlands and narrow channels set `conv_method: HealpixAnalyseConv` and
+`land_barrier: true` (the barrier needs that convolution, see the
+[convolution guide](../docs/choosing-conv-method.md)).
+
+A run whose `conv_method` is not the default gets the method in its name
+(`..._HealpixAnalyseConv`), after `_landbarrier` when the barrier is on.
 
 In the Complete demo's **Study settings**, `tide_method = "healpix"` (default)
 compares the shape of the tide with the depth record, with a model error

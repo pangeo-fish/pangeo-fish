@@ -39,9 +39,17 @@ CHOICES = {
         "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i": "North-West Shelf analysis/forecast, 1.5 km, hourly, last ~2 years only",
     },
     "conv_method": {
+        "FFTConv": (
+            "calls HealPixFFTConv of healpix-analyse (domain radius up to 10 degrees, "
+            "no land barrier); sigma goes from km to radians with the legacy "
+            "conversion of pangeo_fish.hmm.legacy_radians (authalic radius), an "
+            "approximation on WGS84; the default of optimize_pdf and the choice of "
+            "docs/choosing-conv-method.md (default)"
+        ),
         "HealpixAnalyseConv": (
             "healpix-analyse sparse operator, CPU only, kernel grows about 4x per "
-            "level; sigma goes to healpix-analyse in metres: WGS84-correct, any sigma (default)"
+            "level; sigma goes to healpix-analyse in metres: WGS84-correct, any sigma; "
+            "the only one with land_barrier"
         ),
         "HealpixAnalyseLargeConv": (
             "healpix-analyse LargeConv in PyTorch, for large sigma only (it refuses a "
@@ -49,14 +57,10 @@ CHOICES = {
             "search of the demos fails); sigma goes to healpix-analyse in metres: "
             "WGS84-correct"
         ),
-        "FFTConv": (
-            "legacy: calls HealPixFFTConv of healpix-analyse (domain radius up to "
-            "10 degrees) but converts sigma to radians on a sphere with a hand-written "
-            "radius: only an approximation on WGS84"
-        ),
         "LargeHealpixConv": (
-            "legacy: calls LargeConv of healpix-analyse but converts sigma to radians "
-            "on a sphere with a hand-written radius: only an approximation on WGS84"
+            "calls LargeConv of healpix-analyse (PyTorch, large sigma); sigma goes "
+            "from km to radians with the legacy conversion of "
+            "pangeo_fish.hmm.legacy_radians (authalic radius), an approximation on WGS84"
         ),
     },
     "score": {
@@ -173,7 +177,7 @@ class DemoConfig:
     truncate: float = 5
     tolerance_km: float = 0.006371
     sigma_min_km: float | None = None
-    conv_method: str = "HealpixAnalyseConv"
+    conv_method: str = "FFTConv"
     score: str = "forward"
     sigma_split: str | None = None
     sigma_search: str = "joint"
