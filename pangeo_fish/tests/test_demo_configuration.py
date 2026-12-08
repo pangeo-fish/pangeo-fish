@@ -640,3 +640,34 @@ def test_tpxo9_file_comes_from_the_setting(monkeypatch):
     other = DemoConfig("base", tide_model_source="/data/mine.nc")
     DemoRun(other).open_tide_file()
     assert opened[-1] == "/data/mine.nc"
+
+
+@pytest.mark.parametrize("margin", [0, 0.1, 0.5])
+def test_bathymetry_is_cut_with_the_configured_margin(margin):
+    latitude = np.round(np.arange(45, 53, 0.05), 2)
+    longitude = np.round(np.arange(-8, 1, 0.05), 2)
+    bathy = xr.Dataset(
+        {
+            "elevation": (
+                ("latitude", "longitude"),
+                np.zeros((latitude.size, longitude.size)),
+            )
+        },
+        coords={"latitude": latitude, "longitude": longitude},
+    )
+    config = DemoConfig(
+        "base",
+        bbox={"latitude": [46, 51.5], "longitude": [-7, 0]},
+        bathy_margin_deg=margin,
+    )
+    subset = DemoRun(config).subset_bathymetry(bathy)
+    assert subset.latitude.min() == pytest.approx(46 - margin, abs=0.05)
+    assert subset.latitude.max() == pytest.approx(51.5 + margin, abs=0.05)
+    assert subset.longitude.min() == pytest.approx(-7 - margin, abs=0.05)
+    assert subset.longitude.max() == pytest.approx(0 + margin, abs=0.05)
+
+
+def test_bathymetry_margin_must_not_be_negative():
+    with pytest.raises(ValueError, match="bathy_margin_deg"):
+        DemoConfig("base", bathy_margin_deg=-0.1).validate()
+    DemoConfig("base", bathy_margin_deg=0).validate()

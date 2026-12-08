@@ -142,6 +142,11 @@ bathy_url: https://data-taos.ifremer.fr/demo/database/gebco_2024_new.zarr/
 # Connection options for bathy_url (fsspec), for example {anon: true} or a custom
 # S3 endpoint; null for none.
 bathy_storage_options: null
+# Margin, in degrees, added on each side of bbox when the bathymetry is cut, so that
+# the cells at the edge of the study area have seabed data.
+# Allowed values for bathy_margin_deg:
+#   <degrees>: a number of at least 0: the margin added around bbox when the bathymetry is cut, so that the cells at the edge of the study area have seabed data (default 0.1)
+bathy_margin_deg: 0.1
 # Depth, in metres, of the last bin of the depth histogram of each cell: it holds the
 # probability of all deeper seabeds.
 bathy_max_depth_m: 1000

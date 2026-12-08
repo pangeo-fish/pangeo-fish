@@ -103,6 +103,13 @@ CHOICES = {
         ),
         "<km>": "a number, in km: the lower bound of the sigma search, replacing that rule",
     },
+    "bathy_margin_deg": {
+        "<degrees>": (
+            "a number of at least 0: the margin added around bbox when the "
+            "bathymetry is cut, so that the cells at the edge of the study area "
+            "have seabed data (default 0.1)"
+        ),
+    },
     "track_modes": {
         "viterbi_healpix": "highest-scoring path with the HEALPix movement kernels",
         "mode": "most probable cell at each time step",
@@ -182,6 +189,7 @@ class DemoConfig:
     min_track_points: int = 2
     bathy_url: str = "https://data-taos.ifremer.fr/demo/database/gebco_2024_new.zarr/"
     bathy_storage_options: dict | None = None
+    bathy_margin_deg: float = 0.1
     bathy_max_depth_m: float = 1000
     bathy_depth_bin_size_m: float = 2
     bathy_batch_size: int = 10000
@@ -265,6 +273,8 @@ class DemoConfig:
             raise ValueError(
                 "score: final_position cannot fit several sigmas: set sigma_split: none"
             )
+        if self.bathy_margin_deg < 0:
+            raise ValueError("bathy_margin_deg must be at least 0 (degrees)")
         if self.use_bathymetry and not self.bathy_url:
             raise ValueError("Set bathy_url to use bathymetry")
         if not self.use_tide:
@@ -478,9 +488,10 @@ class DemoRun:
         )
 
     def subset_bathymetry(self, bathy):
+        margin = self.config.bathy_margin_deg
         return bathy.sel(
             {
-                dim: slice(bounds[0] - 0.1, bounds[1] + 0.1)
+                dim: slice(bounds[0] - margin, bounds[1] + margin)
                 for dim, bounds in self.config.bbox.items()
             }
         )

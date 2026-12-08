@@ -85,12 +85,14 @@ Choices include the convolution (`conv_method`), what the sigma search maximises
 (`score`), how many sigmas are fitted (`sigma_split`, `sigma_search`), the evidence
 used (`use_acoustic`, `use_bathymetry`, `use_tide`), the tide method and model, the
 ocean model and the decoded tracks.
-Other settings the YAML file sets: the time steps per chunk (`chunk_time`, one value
-for the run store and the computation), the lower bound of the sigma search
-(`sigma_min_km`, in km; `null` is half a cell, at least 0.6371 km) and the public
-TPXO9 file read when `tide_model` is `tpxo9` (`tpxo9_url`). Lengths carry their unit
-in the name (`initial_std_km`, `recapture_std_km`, `tolerance_km`, `sigma_min_km`,
-`receiver_buffer_m`). A key that is left out takes its default; an
+
+Other settings of the YAML file: the margin around `bbox` where the bathymetry is cut
+(`bathy_margin_deg`, in degrees, at least 0, default 0.1), the time steps per chunk
+(`chunk_time`, one value for the run store and the computation), the lower bound of
+the sigma search (`sigma_min_km`, in km; `null` is half a cell, at least 0.6371 km)
+and the public TPXO9 file read when `tide_model` is `tpxo9` (`tpxo9_url`). Lengths
+carry their unit in the name (`initial_std_km`, `recapture_std_km`, `tolerance_km`,
+`sigma_min_km`, `receiver_buffer_m`). A key that is left out takes its default; an
 unknown key or a value outside the allowed list is refused with the allowed values
 in the message. The notebooks keep the same names for the settings they expose.
 
