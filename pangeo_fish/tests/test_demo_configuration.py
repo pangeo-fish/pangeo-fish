@@ -586,44 +586,77 @@ def test_prepare_two_sigma_needs_the_tide_behaviour_split():
         DemoRun(DemoConfig("base")).prepare_two_sigma()
 
 
-def test_tide_flags_are_labelled_by_the_daily_step_of_the_likelihood(
-    monkeypatch, with_pyfes
-):
+def run_tide_stage(monkeypatch, tag_test, method="healpix"):
+    """Run ``DemoRun.tide`` with the likelihood and the writer replaced by recorders."""
     from pangeo_fish import tide_healpix
 
-    hours = pd.date_range("2022-06-01 03:00", periods=24 * 4, freq="h")
-    series = np.arange(hours.size)
-    tag_test = xr.Dataset(
-        {
-            "depth": ("time", np.linspace(5, 9, hours.size)),
-            "tide_found": ("time", np.ones(hours.size)),
-            "behav_found": ("time", (series // 7 % 2).astype(float)),
-        },
-        coords={"time": hours},
-    )
     seen = {}
-    monkeypatch.setattr(
-        tide_healpix,
-        "still_tag_tide_likelihood",
-        lambda *args, **kwargs: seen.setdefault("likelihood", kwargs) or "likelihood",
-    )
-    monkeypatch.setattr(
-        tide_healpix,
-        "write_tide_pdf_healpix",
-        lambda likelihood, root, behav_found, storage_options=None: seen.update(
-            behav=behav_found
-        ),
-    )
-    run = DemoRun(DemoConfig("complete"))
+
+    def fake_likelihood(*args, **kwargs):
+        seen["likelihood"] = kwargs
+        return "likelihood"
+
+    def fake_write(likelihood, root, behav_found, storage_options=None):
+        seen["behav"] = behav_found
+
+    monkeypatch.setattr(tide_healpix, "still_tag_tide_likelihood", fake_likelihood)
+    monkeypatch.setattr(tide_healpix, "write_tide_pdf_healpix", fake_write)
+    run = DemoRun(DemoConfig("complete", tide_method=method))
     monkeypatch.setattr(run, "tide_constants", lambda path, cell_ids: "constants")
     run.tide(tag_test, None, None, None)
+    return seen
+
+
+def tag_with_flags(times, flags):
+    times = pd.DatetimeIndex(times)
+    return xr.Dataset(
+        {
+            "depth": ("time", np.linspace(5, 9, times.size)),
+            "tide_found": ("time", np.ones(times.size)),
+            "behav_found": ("time", np.asarray(flags, dtype=float)),
+        },
+        coords={"time": times},
+    )
+
+
+def test_tide_flags_go_to_the_step_that_contains_them(monkeypatch, with_pyfes):
+    # a flag belongs to [T, T + 1 day) and is labelled by T, as the HMM steps are:
+    # 23:00 of day D is in D, 00:30 of day D + 1 is in D + 1
+    tag_test = tag_with_flags(
+        [
+            "2022-06-01 00:00",
+            "2022-06-01 23:00",
+            "2022-06-02 00:30",
+            "2022-06-02 11:00",
+        ],
+        [1, 0, 0, 0],
+    )
+    seen = run_tide_stage(monkeypatch, tag_test)
     assert seen["likelihood"]["time_step"] == demo_module.TIDE_TIME_STEP == "1D"
-    # the labels the demo wrote with a hard-coded 12 h: T covers (T - 12 h, T + 12 h]
-    expected = tag_test.behav_found.resample(
-        time="1D", offset="12h", closed="right"
-    ).max()
-    expected = expected.assign_coords(time=expected.time + np.timedelta64(12, "h"))
-    xr.testing.assert_identical(seen["behav"], expected)
+    flags = seen["behav"].to_series()
+    assert list(flags.index) == [
+        pd.Timestamp("2022-06-01"),
+        pd.Timestamp("2022-06-02"),
+    ]
+    assert list(flags) == [1, 0]  # the 1 at 00:00 of June 1 stays on June 1
+    late = tag_with_flags(
+        ["2022-06-01 05:00", "2022-06-01 23:00", "2022-06-02 00:30"], [0, 0, 1]
+    )
+    flags = run_tide_stage(monkeypatch, late)["behav"].to_series()
+    assert list(flags) == [0, 1]  # 00:30 is in the next step, not in June 1
+
+
+def test_tide_flag_times_are_the_labels_of_the_likelihood(monkeypatch, with_pyfes):
+    from pangeo_fish.tide_healpix import _output_steps
+
+    hours = pd.date_range("2022-06-01 03:00", periods=24 * 4, freq="h")
+    tag_test = tag_with_flags(hours, np.arange(hours.size) // 7 % 2)
+    flags = run_tide_stage(monkeypatch, tag_test)["behav"]
+    # the output steps of the likelihood (start labels) for the same record
+    _, labels, _, _ = _output_steps(
+        None, demo_module.TIDE_TIME_STEP, hours[0], hours[-1]
+    )
+    assert pd.DatetimeIndex(flags.time.values).equals(labels)
 
 
 def test_tpxo9_file_comes_from_the_setting(monkeypatch):

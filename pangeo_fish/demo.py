@@ -11,8 +11,9 @@ DIMS = ("cells",)
 
 #: Time step of the tide likelihood and of its behaviour flags. It is fixed by the
 #: daily store ``sources/tide`` that ``write_tide_pdf_healpix`` writes and
-#: ``merge_tide_with_total`` reads, so it is not a choice. Label ``T`` of a step covers
-#: ``(T - step / 2, T + step / 2]``, as the temperature emission does.
+#: ``merge_tide_with_total`` reads, so it is not a choice. Label ``T`` of a step is its
+#: start and the step is ``[T, T + step)``, as for the HMM steps of
+#: ``pangeo_fish.time_steps.hmm_time_steps`` (``time_label="start"``).
 TIDE_TIME_STEP = "1D"
 
 #: The sigma search never starts above this share of its upper limit (see
@@ -590,8 +591,6 @@ class DemoRun:
         )
 
     def tide(self, tag_test, tide_file, subset_bathy, cell_ids):
-        import pandas as pd
-
         from pangeo_fish.tide import check_tide_method, check_tide_sigma
         from pangeo_fish.tide_healpix import (
             cell_bathymetry,
@@ -625,14 +624,12 @@ class DemoRun:
                 min_samples=s.tide_min_samples,
                 time_step=TIDE_TIME_STEP,
             )
-        # Label T covers (T - step / 2, T + step / 2], matching the likelihood.
-        half_step = pd.to_timedelta(TIDE_TIME_STEP) / 2
+        # The flag of the step [T, T + step) is labelled by its start T, as the
+        # likelihood and the HMM steps are (the likelihood floors the times of the
+        # tag to the step from the epoch, as ``origin="epoch"`` does here).
         behaviour = tag_test.behav_found.resample(
-            time=TIDE_TIME_STEP, offset=half_step, closed="right"
+            time=TIDE_TIME_STEP, origin="epoch"
         ).max()
-        behaviour = behaviour.assign_coords(
-            time=behaviour.time + half_step.to_timedelta64()
-        )
         write_tide_pdf_healpix(
             likelihood,
             self.target_root,
