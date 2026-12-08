@@ -235,6 +235,16 @@ sigma_split: tide_behaviour
 #   joint: all sigmas searched together on the whole-track score (default)
 #   independent: one search per behaviour
 sigma_search: joint
+# Settings of the joint search (only with sigma_search joint).
+# Precision of each sigma in the line searches, in km. It does not decide when the
+# search stops (multivariate_ftol does).
+multivariate_xtol_km: 1.0
+# Stop when the log-likelihood changes by less than this fraction (relative, no
+# unit; 1e-4 of a log-likelihood of a few hundred is a few hundredths).
+multivariate_ftol: 1.0e-4
+# Maximum number of evaluations of the whole-track score; null = 200 per sigma.
+# A search that reaches it warns (OptimizationNotConvergedWarning).
+multivariate_maxfev: null
 # Share of maximum_speed_km_per_day that bounds the second sigma (tidal behaviour
 # days), a number in ]0, 1]: 0.5 means half of the speed of the first sigma.
 slow_speed_fraction: 0.5

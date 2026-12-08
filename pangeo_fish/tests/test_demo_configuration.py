@@ -309,6 +309,28 @@ def test_sigma_search_selects_multivariate(
     assert "single_behav" not in call  # the default of optimize_pdf: one per behaviour
 
 
+def test_joint_search_settings_are_passed_on(optimize_calls, emission, with_pyfes):
+    config = DemoConfig("complete", multivariate_maxfev=50)
+    DemoRun(config).fit(emission, fit_root="two_sigma", resampling_info={})
+    (call,) = optimize_calls
+    assert call["multivariate_xtol"] == 1.0
+    assert call["multivariate_ftol"] == 1e-4
+    assert call["multivariate_maxfev"] == 50
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("multivariate_xtol_km", 0),
+        ("multivariate_ftol", -1),
+        ("multivariate_maxfev", 0),
+    ],
+)
+def test_joint_search_settings_are_checked(name, value):
+    with pytest.raises(ValueError, match=name):
+        DemoConfig("complete", **{name: value}).validate()
+
+
 def test_slow_speed_fraction_scales_the_second_sigma(
     optimize_calls, emission, with_pyfes
 ):

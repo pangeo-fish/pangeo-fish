@@ -181,6 +181,9 @@ class DemoConfig:
     score: str = "forward"
     sigma_split: str | None = None
     sigma_search: str = "joint"
+    multivariate_xtol_km: float = 1.0
+    multivariate_ftol: float = 1e-4
+    multivariate_maxfev: int | None = None
     slow_speed_fraction: float = 0.5
     use_acoustic: bool = True
     use_bathymetry: bool | None = None
@@ -250,6 +253,12 @@ class DemoConfig:
                 "chunk_time must be at least 1: it is the number of time steps of a "
                 "chunk, in the run store and in the computation"
             )
+        if not self.multivariate_xtol_km > 0:
+            raise ValueError("multivariate_xtol_km must be positive (km)")
+        if not self.multivariate_ftol > 0:
+            raise ValueError("multivariate_ftol must be positive")
+        if self.multivariate_maxfev is not None and self.multivariate_maxfev < 1:
+            raise ValueError("multivariate_maxfev must be at least 1, or null")
         if self.min_track_points < 1:
             raise ValueError("min_track_points must be at least 1")
         if self.ellipsoid == "sphere":
@@ -730,6 +739,9 @@ class DemoRun:
             tolerance=s.tolerance_km,
             dims=self.dims,
             multivariate=split and s.sigma_search == "joint",
+            multivariate_xtol=s.multivariate_xtol_km,
+            multivariate_ftol=s.multivariate_ftol,
+            multivariate_maxfev=s.multivariate_maxfev,
             final=s.score == "final_position",
             land_barrier=s.land_barrier,
             save_parameters=True,
