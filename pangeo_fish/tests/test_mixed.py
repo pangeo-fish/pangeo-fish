@@ -83,8 +83,8 @@ def test_leaf_set_is_accepted_by_the_library_operator():
             leaves.ids,
             sigma_m=5.0e5,
             blocked=leaves.blocked,
-            wet_fraction=leaves.wet_fraction,
-            water_contacts=leaves.contacts,
+            open_fraction=leaves.wet_fraction,
+            passages=leaves.contacts,
             ellipsoid=leaves.ellipsoid,
         )
     assert op.row_offsets.size == len(leaves) + 1

@@ -7,7 +7,7 @@ call it and what to keep. Lengths go to the library in metres.
 Two ways to build the operator of a sigma, chosen by ``max_step_km``:
 
 * ``max_step_km`` given: the distances through water are computed once, up to that
-  radius (``multiorder_water_distances``), and the operator of each sigma is made
+  radius (``multiorder_obstacle_distances``), and the operator of each sigma is made
   from them (``multiorder_filter_operator_from_distances``) with
   ``truncate = max_step_km / sigma``. The weights are the ones of a direct build.
 * ``max_step_km`` not given: the kernel radius follows sigma (``truncate`` times
@@ -91,7 +91,7 @@ class MixedWaterKernels:
     ----------
     leaf_set : pangeo_fish.mixed.LeafSet
         From :py:func:`pangeo_fish.mixed.read_leaf_set`. Its ``blocked``,
-        ``wet_fraction`` and ``contacts`` go to the library unchanged.
+        ``wet_fraction`` and ``contacts`` are passed as ``open_fraction`` and ``passages``.
     land_handling : {"lattice", "none"}, default: "lattice"
         ``"lattice"``: ``correction="lattice"`` with the blocked leaves as land
         (dry leaves are in the set). ``"none"``: no lattice correction; the leaves
@@ -214,8 +214,8 @@ class MixedWaterKernels:
             "correction": "lattice" if land_handling == "lattice" else "none",
             "blocked": leaf_set.blocked,
             "shortest_path": shortest_path,
-            "wet_fraction": leaf_set.wet_fraction,
-            "water_contacts": leaf_set.contacts,
+            "open_fraction": leaf_set.wet_fraction,
+            "passages": leaf_set.contacts,
             "ellipsoid": leaf_set.ellipsoid,
         }
         self._entries: OrderedDict[float, _Entry] = OrderedDict()
@@ -225,7 +225,7 @@ class MixedWaterKernels:
             import healpix_analyse
 
             try:
-                self._distances = healpix_analyse.multiorder_water_distances(
+                self._distances = healpix_analyse.multiorder_obstacle_distances(
                     leaf_set.levels,
                     leaf_set.ids,
                     max_distance_m=self.max_step_km * 1000.0,
