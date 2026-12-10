@@ -101,7 +101,11 @@ ocean model and the decoded tracks.
 
 Other settings of the YAML file: the margin around `bbox` where the bathymetry is cut
 (`bathy_margin_deg`, in degrees, at least 0, default 0.1), the time steps per chunk
-(`chunk_time`, one value for the run store and the computation), the lower bound of
+(`chunk_time`, one value for the run store and the computation), whether the sigma
+search and the states load the combined emission in memory (`in_memory`, default
+`true`; `false` reads it from the run store one chunk along time at a time, for a run
+that does not fit in memory, with `chunk_memory_limit`, default `2GiB`, as the largest
+chunk along time allowed; the decoding of the tracks still loads it), the lower bound of
 the sigma search (`sigma_min_km`, in km; `null` is half a cell, at least 0.6371 km)
 and the public TPXO9 file read when `tide_model` is `tpxo9` (`tpxo9_url`). Lengths
 carry their unit in the name (`initial_std_km`, `recapture_std_km`, `tolerance_km`,

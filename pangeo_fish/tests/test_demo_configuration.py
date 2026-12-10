@@ -612,6 +612,61 @@ def test_chunk_time_is_the_one_chunk_setting(monkeypatch):
         DemoConfig("base", chunk_time=-1).validate()
 
 
+def test_in_memory_defaults_are_those_of_the_library():
+    import inspect
+
+    from pangeo_fish import helpers
+
+    config = DemoConfig("base")
+    assert config.in_memory is True
+    assert config.chunk_memory_limit == helpers.DEFAULT_CHUNK_MEMORY_LIMIT
+    for function in (helpers.optimize_pdf, helpers.compute_states):
+        parameters = inspect.signature(function).parameters
+        assert parameters["in_memory"].default is config.in_memory
+        assert parameters["chunk_memory_limit"].default == config.chunk_memory_limit
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"in_memory": False}, {"in_memory": False, "chunk_memory_limit": "500MiB"}],
+)
+def test_in_memory_settings_reach_the_sigma_search_and_the_states(
+    optimize_calls, emission, monkeypatch, settings
+):
+    from pangeo_fish import helpers
+
+    states_calls = []
+    monkeypatch.setattr(
+        helpers, "compute_states", lambda **kwargs: states_calls.append(kwargs)
+    )
+    config = DemoConfig("base", **settings)
+    config.validate()
+    run = DemoRun(config)
+    run.fit(emission)
+    run.states()
+    expected = {"in_memory": True, "chunk_memory_limit": "2GiB"} | settings
+    for call in (*optimize_calls, *states_calls):
+        assert {name: call[name] for name in expected} == expected
+    assert len(optimize_calls) == len(states_calls) == 1
+
+
+@pytest.mark.parametrize("value", ["2GiB", "500MiB", 2**30])
+def test_chunk_memory_limit_accepts_bytes_and_sizes(value):
+    DemoConfig("base", in_memory=False, chunk_memory_limit=value).validate()
+
+
+@pytest.mark.parametrize("value", [0, -1, "0GiB", "plenty", 1.5, True, None])
+def test_chunk_memory_limit_must_be_a_positive_size(value):
+    with pytest.raises(ValueError, match="chunk_memory_limit"):
+        DemoConfig("base", chunk_memory_limit=value).validate()
+
+
+@pytest.mark.parametrize("value", ["false", 0, None])
+def test_in_memory_must_be_a_boolean(value):
+    with pytest.raises(ValueError, match="in_memory"):
+        DemoConfig("base", in_memory=value).validate()
+
+
 def test_grid_dimension_is_not_a_setting():
     assert "dims" not in {f.name for f in fields(DemoConfig)}
     assert DemoRun(DemoConfig("base")).dims == ["cells"]

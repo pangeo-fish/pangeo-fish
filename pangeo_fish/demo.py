@@ -159,6 +159,8 @@ class DemoConfig:
     overwrite: bool = False
     redo_from: str | None = None
     chunk_time: int = 1
+    in_memory: bool = True
+    chunk_memory_limit: int | str = "2GiB"
     copernicus_model_name: str = "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m"
     ref_url: str | None = None
     virtual_chunks: dict | None = None
@@ -241,6 +243,25 @@ class DemoConfig:
             },
         )
 
+    def _chunk_memory_limit_bytes(self):
+        """``chunk_memory_limit`` in bytes; a ``ValueError`` if it is not a size."""
+        from dask.utils import parse_bytes
+
+        limit = self.chunk_memory_limit
+        message = (
+            "chunk_memory_limit must be a positive number of bytes or a size such "
+            f'as "2GiB" or "500MiB", got {limit!r}'
+        )
+        if isinstance(limit, bool) or not isinstance(limit, (int, str)):
+            raise ValueError(message)
+        try:
+            size = parse_bytes(limit) if isinstance(limit, str) else limit
+        except ValueError:
+            raise ValueError(message) from None
+        if size <= 0:
+            raise ValueError(message)
+        return size
+
     def validate(self):
         _check_choice("variant", self.variant)
         if self.overwrite and self.redo_from is not None:
@@ -260,6 +281,9 @@ class DemoConfig:
                 "chunk_time must be at least 1: it is the number of time steps of a "
                 "chunk, in the run store and in the computation"
             )
+        if not isinstance(self.in_memory, bool):
+            raise ValueError("in_memory must be true or false")
+        self._chunk_memory_limit_bytes()
         if not self.multivariate_xtol_km > 0:
             raise ValueError("multivariate_xtol_km must be positive (km)")
         if not self.multivariate_ftol > 0:
@@ -761,6 +785,8 @@ class DemoRun:
             storage_options=s.storage_options,
             target_root=fit_root or self.target_root,
             conv_method=s.conv_method,
+            in_memory=s.in_memory,
+            chunk_memory_limit=s.chunk_memory_limit,
         )
         if split:
             parameters, updated_emission = result
@@ -780,11 +806,14 @@ class DemoRun:
     def states(self, fit_root=None):
         from pangeo_fish.helpers import compute_states
 
+        s = self.config
         return compute_states(
             target_root=fit_root or self.target_root,
-            storage_options=self.config.storage_options,
+            storage_options=s.storage_options,
             chunks=self.chunks,
             save=True,
+            in_memory=s.in_memory,
+            chunk_memory_limit=s.chunk_memory_limit,
         )
 
     def decode(self, fit_root=None):

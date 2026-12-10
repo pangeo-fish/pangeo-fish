@@ -65,6 +65,15 @@ redo_from: null
 # Time steps per chunk, in the run store and in the computation (1 = one map per
 # chunk; raise to group maps; at least 1).
 chunk_time: 1
+# Whether the sigma search and the states load the combined emission in memory.
+# false reads it from the run store one chunk along time at a time (slower, for a
+# run whose emission does not fit in memory; same sigma and same states). The
+# decoding of the tracks still loads it.
+in_memory: true
+# Only with in_memory: false. Largest chunk along time of the emission allowed
+# (bytes, or a size such as 2GiB or 500MiB); a larger one is refused with the number
+# of time steps that fit: lower chunk_time or raise this.
+chunk_memory_limit: 2GiB
 
 # ---------------------------------------------------------------- ocean model
 # Copernicus Marine model that gives the reference temperature. The login is checked
