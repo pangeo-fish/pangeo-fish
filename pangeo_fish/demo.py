@@ -161,6 +161,7 @@ class DemoConfig:
     chunk_time: int = 1
     copernicus_model_name: str = "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m"
     ref_url: str | None = None
+    virtual_chunks: dict | None = None
     bbox: dict = field(
         default_factory=lambda: {"latitude": [46, 51.5], "longitude": [-7, 0]}
     )
@@ -246,6 +247,8 @@ class DemoConfig:
             raise ValueError("Set only one of overwrite and redo_from")
         if self.ref_url is None:
             _check_choice("copernicus_model_name", self.copernicus_model_name)
+        if self.virtual_chunks is not None and self.ref_url is None:
+            raise ValueError("virtual_chunks needs ref_url (an Icechunk repository)")
         for name in ("conv_method", "score", "sigma_split", "sigma_search"):
             _check_choice(name, getattr(self, name))
         for mode in self.track_modes:
@@ -439,6 +442,7 @@ class DemoRun:
             chunk_time=s.chunk_time,
             remote_options={},
             copernicus_model_name=s.copernicus_model_name,
+            virtual_chunks=s.virtual_chunks,
         )
 
     def temperature_difference(self, model, tag_log):

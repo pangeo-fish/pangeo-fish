@@ -85,6 +85,11 @@ copernicus_model_name: cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m
 # intake catalog (.yaml), a parquet reference (.parq), a .zarr store or an Icechunk
 # repository. null reads copernicus_model_name from Copernicus Marine.
 ref_url: null
+# Icechunk repositories of virtual references (for example MARC): maps the name of
+# each virtual chunk container to where its files are read from. {marc: null} reads
+# the files over HTTPS as recorded, {marc: /path/to/the/files/} reads a local copy.
+# null: nothing is authorized. Only with ref_url.
+virtual_chunks: null
 # Study area in degrees: model loading, regridding, bathymetry and tide constants.
 bbox:
   latitude: [47.8, 49.2]

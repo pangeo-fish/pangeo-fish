@@ -164,6 +164,27 @@ def test_reference_url_skips_the_copernicus_model_choice():
     ).validate()
 
 
+def test_virtual_chunks_need_a_reference_url():
+    DemoConfig(
+        "base", ref_url="s3://bucket/model", virtual_chunks={"marc": None}
+    ).validate()
+    with pytest.raises(ValueError, match="needs ref_url"):
+        DemoConfig("base", virtual_chunks={"marc": None}).validate()
+
+
+def test_virtual_chunks_reach_load_model(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(
+        "pangeo_fish.helpers.load_model", lambda **kw: seen.update(kw) or "model"
+    )
+    run = DemoRun(
+        DemoConfig("base", ref_url="s3://bucket/model", virtual_chunks={"marc": None})
+    )
+    tag_log = xr.Dataset({"pressure": ("time", [1.0, 2.0])})
+    assert run.load_model(tag_log, slice(None)) == "model"
+    assert seen["virtual_chunks"] == {"marc": None}
+
+
 def test_final_position_with_tide_behaviour_is_refused(with_pyfes):
     config = DemoConfig("complete", score="final_position")
     assert config.sigma_split == "tide_behaviour"

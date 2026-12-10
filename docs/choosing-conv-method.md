@@ -182,4 +182,4 @@ The GPU tests run only when PyTorch sees a CUDA device. The CI has no GPU, so th
 
 ## Last word
 
-How well small regional temperature differences pin down the position depends on the observation (emission) model and the reference model, not on the convolution. See [Choosing a Copernicus Marine ocean model](copernicus-models.md) for the reference model.
+How well small regional temperature differences pin down the position depends on the observation (emission) model and the reference model, not on the convolution. See [Choosing the reference ocean model](choosing-a-model.md) for the reference model.
