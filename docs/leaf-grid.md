@@ -2,7 +2,7 @@
 
 A mixed-level grid covers the region with HEALPix cells ("leaves") of different levels: coarse in the open sea, fine along the coast and in rivers. `pangeo_fish.leaf_grid.build_leaf_set` builds it, so a study does not have to.
 
-It holds no grid algorithm. The optimal tree, the rules, the 2:1 balance, the aggregation of depth, the water shares, the water contacts and the water component are `healpix-analyse` functions (branch `FISH`); the cells of a box and the centres come from `healpix-geo`. The ellipsoid is always `"WGS84"` and is passed to every call. The movement on the grid is chosen with `conv_method="HealpixAnalyseMixedConv"` (see {doc}`choosing-conv-method`).
+It holds no grid algorithm. The optimal tree, the rules, the 2:1 balance, the aggregation of depth, the water shares (`open_fraction_from_polygons`), the water contacts (`passages_from_polygons`) and the water component (`reachable_leaves`) are `healpix-analyse` functions (water is the open area, land the obstacle); the cells of a box and the centres come from `healpix-geo`. The ellipsoid is always `"WGS84"` and is passed to every call. The movement on the grid is chosen with `conv_method="HealpixAnalyseMixedConv"` (see {doc}`choosing-conv-method`).
 
 ## Example
 

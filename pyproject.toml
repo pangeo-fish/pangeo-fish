@@ -70,9 +70,11 @@ dependencies = [
   # deep learning (runs on the CPU by default; install the CPU-only build of torch
   # first to avoid the CUDA download, see docs/installation.md)
   "torch>=2.7,<3",
-  # direct reference to the FISH branch (mixed-level operators and the FISH additions);
-  # PyPI refuses a release of pangeo-fish while this reference is here
-  "healpix-analyse @ git+https://github.com/GRID4EARTH/healpix-analyse@FISH",
+  # direct reference to the main commit that merged FISH (GRID4EARTH/healpix-analyse#143,
+  # efe61c1): no release holds the mixed-level operators yet. Replace with a version
+  # (>= the first release after 2026-12-08) when there is one: PyPI refuses a release
+  # of pangeo-fish while this reference is here
+  "healpix-analyse @ git+https://github.com/GRID4EARTH/healpix-analyse@efe61c103be55c89b7b07509a5ed7c5da8ae020d",
   "healpix-geo>=0.5",
   "healpix-resample>=2026.11.2,<2027",
 ]
