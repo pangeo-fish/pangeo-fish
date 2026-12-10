@@ -34,7 +34,7 @@ def load_demo(name):
 def test_common_defaults_are_identical():
     base, _ = demo_settings(load_demo("base"))
     complete, _ = demo_settings(load_demo("complete"))
-    assert base.pop("scratch_root") == "./test/wgs84/level10"
+    assert base.pop("scratch_root") == "./test/wgs84/level11"
     assert complete.pop("scratch_root") == "./test/wgs84"
     # settings that mean nothing are not parameters
     assert "relative_depth_threshold" not in base | complete
@@ -50,8 +50,10 @@ def test_common_defaults_are_identical():
     assert complete.pop("bathy_storage_options") is None
     assert base == complete
     assert base["ellipsoid"] == "WGS84"
-    assert base["bbox"] == {"latitude": [46, 51.5], "longitude": [-7, 0]}
-    assert base["refinement_level"] == 10
+    assert base["bbox"] == {"latitude": [47.8, 49.2], "longitude": [-6.2, -3.8]}
+    assert base["refinement_level"] == 11
+    assert base["conv_method"] == "HealpixAnalyseConv"
+    assert base["land_barrier"] is False
     assert base["tolerance_km"] == 0.006371  # km (1e-6 rad before)
     assert base["initial_std_km"] == base["recapture_std_km"] == 0.6371  # km (1e-4 rad)
     assert base["track_modes"] == ["viterbi_healpix", "mode", "mean"]
@@ -426,6 +428,8 @@ def run_script_with_tracks(monkeypatch, tmp_path, points, min_track_points):
     )
 
     class FakeRun:
+        report_folder = None
+
         def __init__(self, config):
             self.config = config
 
@@ -800,13 +804,59 @@ def test_bathymetry_margin_must_not_be_negative():
     DemoConfig("base", bathy_margin_deg=0).validate()
 
 
-def test_presets_and_readme_state_the_default_convolution():
-    default = DemoConfig("base").conv_method
-    assert load_yaml("complete")["conv_method"] == default
-    assert "conv_method" not in load_yaml("base")  # takes the default
+def test_presets_and_readme_state_the_demo_convolution():
+    # the demos choose HealpixAnalyseConv (small domain, land barrier possible); the
+    # default of DemoConfig stays FFTConv
+    assert DemoConfig("base").conv_method == "FFTConv"
+    assert load_yaml("complete")["conv_method"] == "HealpixAnalyseConv"
+    assert load_yaml("base")["conv_method"] == "HealpixAnalyseConv"
     readme = (ROOT / "notebooks" / "README.md").read_text()
     (row,) = [
         line for line in readme.splitlines() if "Convolution (`conv_method`)" in line
     ]
-    assert f"`{default}`" in row
-    assert f"`conv_method` is `{default}`" in readme
+    assert "`HealpixAnalyseConv`" in row
+    assert "`conv_method` is `HealpixAnalyseConv` in both demos" in readme
+
+
+def test_report_is_off_in_the_library_and_on_in_the_demo_files():
+    assert DemoConfig("base").report is False
+    assert load_yaml("base")["report"] is True
+    assert load_yaml("complete")["report"] is True
+    assert load_yaml("complete")["report_video"] is True
+
+
+def test_video_time_step_must_be_positive():
+    with pytest.raises(ValueError, match="video_time_step"):
+        DemoConfig("base", video_time_step=0).validate()
+    DemoConfig("base", video_time_step=3).validate()
+
+
+def test_run_demo_report_option_overrides_the_yaml(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "run_demo", ROOT / "notebooks" / "run_demo.py"
+    )
+    run_demo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_demo)
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    class FakeRun:
+        def __init__(self, config):
+            seen["report"] = config.report
+            raise Stop
+
+    monkeypatch.setattr(run_demo, "DemoRun", FakeRun)
+    for flag, expected in (("--report", True), ("--no-report", False)):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["run_demo.py", "--config", str(ROOT / "notebooks" / "base.yaml"), flag],
+        )
+        with pytest.raises(Stop):
+            run_demo.main()
+        assert seen["report"] is expected

@@ -22,7 +22,13 @@ scratch_root: ./demo-results/base
 copernicus_model_name: cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m
 # Study area in degrees.
 bbox:
-  latitude: [46, 51.5]
-  longitude: [-7, 0]
-# HEALPix refinement level (10 = cells of ~6.4 km).
-refinement_level: 10
+  latitude: [47.8, 49.2]
+  longitude: [-6.2, -3.8]
+# HEALPix refinement level (11 = cells of ~3.2 km: Ouessant and Molene are kept as land).
+refinement_level: 11
+# Convolution of the movement kernel: exact WGS84 operator of healpix-analyse, the
+# one that can keep the kernel out of land (land_barrier, see complete.yaml).
+conv_method: HealpixAnalyseConv
+
+# Figures and video of the run in <scratch_root>/<project_name>-files/<tag>/<experiment>.
+report: true

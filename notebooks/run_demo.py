@@ -25,6 +25,13 @@ def main():
     parser.add_argument(
         "--summary", type=Path, help="write a JSON summary of the decoded tracks"
     )
+    parser.add_argument(
+        "--report",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="write the figures and the video of the run in its files folder "
+        "(<project>-files/<tag>/<experiment>); overrides report in the YAML file",
+    )
     args = parser.parse_args()
     if args.list_choices:
         print(describe_choices())
@@ -39,6 +46,8 @@ def main():
         config = DemoConfig(**settings)
         if args.output_root is not None:
             config.scratch_root = args.output_root
+        if args.report is not None:
+            config.report = args.report
         demo = DemoRun(config)
     except (OSError, TypeError, ValueError, ImportError, yaml.YAMLError) as error:
         parser.error(str(error))
@@ -61,10 +70,14 @@ def main():
         "run": root,
         "tracks": tracks,
     }
+    if demo.report_folder:
+        summary["report"] = demo.report_folder
     if args.summary:
         args.summary.parent.mkdir(parents=True, exist_ok=True)
         args.summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"Decoded {config.tag_name}: {tracks} in {root}", flush=True)
+    if demo.report_folder:
+        print(f"Figures and video in {demo.report_folder}", flush=True)
 
 
 if __name__ == "__main__":

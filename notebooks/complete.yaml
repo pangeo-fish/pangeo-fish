@@ -86,15 +86,15 @@ copernicus_model_name: cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m
 ref_url: null
 # Study area in degrees: model loading, regridding, bathymetry and tide constants.
 bbox:
-  latitude: [46, 51.5]
-  longitude: [-7, 0]
+  latitude: [47.8, 49.2]
+  longitude: [-6.2, -3.8]
 
 # ---------------------------------------------------------------- grid
 # HEALPix refinement level. Each level divides the cell area by 4; the number of
 # cells is 12 * 4**refinement_level. Equivalent cell size (sqrt of the cell area on
 # the WGS84 ellipsoid): level 9 ~12.7 km, level 10 ~6.4 km, level 12 ~1.6 km.
 # Finer levels cost more cells and more computation.
-refinement_level: 10
+refinement_level: 11
 # Earth shape of the HEALPix grid and of every length. WGS84 is the default and the
 # one to use for studies (FES2022b tide requires it; the Pacific salmon and the turtle
 # runs are always WGS84). sphere is accepted for regression tests only and gives a
@@ -211,7 +211,7 @@ tide_min_samples: 6
 #   HealpixAnalyseConv: healpix-analyse sparse operator, CPU only, kernel grows about 4x per level; sigma goes to healpix-analyse in metres: WGS84-correct, any sigma; the only one with land_barrier
 #   HealpixAnalyseLargeConv: healpix-analyse LargeConv in PyTorch, for large sigma only (it refuses a sigma below about 2 to 3 cells, 13 to 19 km at level 10, so the sigma search of the demos fails); sigma goes to healpix-analyse in metres: WGS84-correct
 #   LargeHealpixConv: calls LargeConv of healpix-analyse (PyTorch, large sigma); sigma goes from km to radians with the legacy conversion of pangeo_fish.hmm.legacy_radians (authalic radius), an approximation on WGS84
-conv_method: FFTConv
+conv_method: HealpixAnalyseConv
 # Whether the movement kernel stays in the water: with true, no probability crosses
 # land (islands, headlands, narrow channels); it is slower. Only for conv_method
 # HealpixAnalyseConv (refused with the others). The fitted value is stored with the
@@ -286,6 +286,19 @@ track_modes: [viterbi_healpix, mode, mean]
 additional_track_quantities: [speed, distance]
 # run_demo.py fails when a decoded track has fewer points than this.
 min_track_points: 2
+
+# ---------------------------------------------------------------- results folder
+# Write the figures and the video of the run in its files folder,
+# <scratch_root>/<project_name>-files/<tag_name>/<experiment> (next to the Zarr store):
+# the tag plot (tags.html), the tracks (trajectories.html), the credible regions
+# (credible_track.png, credible_sheet.png, credible_region.csv) and the video of the
+# distributions (states.mp4). They are made with the helpers of the notebooks.
+# run_demo.py --report / --no-report overrides it.
+report: true
+# Make the video of the distributions (needs imageio[ffmpeg]; it is the slowest part).
+report_video: true
+# Data time steps between the frames of the video (1 = every step, 3 = every third).
+video_time_step: 1
 
 # Not listed: relative_depth_threshold (no longer used).
 # Not settings, because the library fixes them: the grid dimension (cells), the daily

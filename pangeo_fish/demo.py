@@ -195,6 +195,9 @@ class DemoConfig:
         default_factory=lambda: ["speed", "distance"]
     )
     min_track_points: int = 2
+    report: bool = False
+    report_video: bool = True
+    video_time_step: int = 1
     bathy_url: str = "https://data-taos.ifremer.fr/demo/database/gebco_2024_new.zarr/"
     bathy_storage_options: dict | None = None
     bathy_margin_deg: float = 0.1
@@ -261,6 +264,8 @@ class DemoConfig:
             raise ValueError("multivariate_maxfev must be at least 1, or null")
         if self.min_track_points < 1:
             raise ValueError("min_track_points must be at least 1")
+        if self.video_time_step < 1:
+            raise ValueError("video_time_step must be at least 1")
         if self.ellipsoid == "sphere":
             warnings.warn(
                 'ellipsoid="sphere" is for regression tests: WGS84 is the default '
@@ -325,6 +330,9 @@ class DemoConfig:
 
 class DemoRun:
     """One configured demo run, with stages shared by notebooks and batch jobs."""
+
+    #: folder of the figures and the video, set by ``run`` when ``report`` is true
+    report_folder = None
 
     def __init__(self, config):
         from pint_xarray import unit_registry as ureg
@@ -808,6 +816,96 @@ class DemoRun:
             target_root=self.target_root, storage_options=self.config.storage_options
         )
 
+    def make_report(self, fit_root, trajectories, tag, tag_log):
+        """Write the figures and the video of the decoded run in its files folder.
+
+        It calls the helpers of the notebooks: the tag plot, the track comparison,
+        the credible-region maps and the video of the distributions. The folder is
+        ``pangeo_fish.runstore.files_root`` of the fitted run; its path is returned.
+        """
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        from pangeo_fish import runstore
+        from pangeo_fish.helpers import (
+            cell_areas_km2,
+            credible_region,
+            credible_region_table,
+            open_distributions,
+            plot_credible_sheet,
+            plot_credible_track,
+            plot_tag,
+            plot_trajectories,
+            render_distributions,
+        )
+
+        s = self.config
+        root = fit_root or self.target_root
+        folder = Path(runstore.files_root(root))
+        folder.mkdir(parents=True, exist_ok=True)
+        plot_tag(
+            tag=tag,
+            tag_log=tag_log,
+            save_html=True,
+            storage_options=s.storage_options,
+            target_root=root,
+        )
+        plot_trajectories(
+            target_root=f"{root}",
+            track_modes=s.track_modes,
+            storage_options=s.storage_options,
+            save_html=True,
+        )
+        states = self.states(fit_root)
+        grid = states.assign(mask=self.open_step("combined")["mask"])
+        viterbi = trajectories.get_trajectory("viterbi_healpix")
+        region = credible_region(states["states"], mass=0.95, area=cell_areas_km2(grid))
+        credible_region_table(grid, region, viterbi).to_csv(
+            folder / "credible_region.csv"
+        )
+        figure = plot_credible_track(grid, region, viterbi)
+        figure.savefig(folder / "credible_track.png", dpi=130, bbox_inches="tight")
+        plt.close(figure)
+        t0 = grid["time"].values[0]
+        figure = plot_credible_sheet(
+            grid, region, viterbi, start=t0, end=t0 + np.timedelta64(13, "D")
+        )
+        figure.savefig(folder / "credible_sheet.png", dpi=130, bbox_inches="tight")
+        plt.close(figure)
+        if s.report_video:
+            data = open_distributions(
+                target_root=root,
+                storage_options=s.storage_options,
+                chunks=self.chunks,
+                chunk_time=s.chunk_time,
+            )
+            lon_2d, lat_2d = np.meshgrid(data["longitude"].values, data["latitude"].values)
+            data = data.rename({"latitude": "y", "longitude": "x"}).assign_coords(
+                longitude=(("y", "x"), lon_2d), latitude=(("y", "x"), lat_2d)
+            )
+            frames = folder / "frames"
+            try:
+                render_distributions(
+                    data=data,
+                    output_path=f"{folder}/states",
+                    xlim=s.bbox["longitude"],
+                    ylim=s.bbox["latitude"],
+                    time_step=s.video_time_step,
+                    extension="mp4",
+                    frames_dir=f"{folder}/frames",
+                    remove_frames=True,
+                    storage_options=s.storage_options,
+                )
+            except ImportError as error:
+                warnings.warn(
+                    f"The video was not written: {error} (install imageio[ffmpeg])",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if frames.is_dir() and not any(frames.iterdir()):
+                frames.rmdir()
+        return str(folder)
+
     def run(self):
         """Execute through trajectory decoding and return the fitted run and tracks."""
         from pangeo_fish import runstore
@@ -859,4 +957,7 @@ class DemoRun:
             emission = self.open_step("combined").chunk(self.chunks)
         self.fit(emission, fit_root=fit_root, resampling_info=info)
         self.states(fit_root)
-        return fit_root or self.target_root, self.decode(fit_root)
+        trajectories = self.decode(fit_root)
+        if s.report:
+            self.report_folder = self.make_report(fit_root, trajectories, tag, tag_log)
+        return fit_root or self.target_root, trajectories
