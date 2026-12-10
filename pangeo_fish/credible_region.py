@@ -708,9 +708,7 @@ def _draw_coast(ax, coastline, grid, ds):
             if part.geom_type == "Polygon":
                 xs, ys = (np.asarray(v, dtype="float64") for v in part.exterior.xy)
                 for turn in turns:
-                    ax.fill(
-                        xs + turn, ys, facecolor="0.85", edgecolor="none", zorder=1
-                    )
+                    ax.fill(xs + turn, ys, facecolor="0.85", edgecolor="none", zorder=1)
                     lines.append(np.column_stack([xs + turn, ys]))
             elif part.geom_type in ("LineString", "LinearRing"):
                 line = np.column_stack(part.xy)
