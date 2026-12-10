@@ -5,12 +5,14 @@ import configparser
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import nbformat
 import papermill as pm
+import yaml
 from demo_configuration import demo_settings, tag_source_parameters
 from papermill.iorw import LocalHandler, papermill_io
 
@@ -58,7 +60,37 @@ def check_saved_states(work):
     return results
 
 
-def main(name):
+def run_configured_demo(name, parameters, output, redact):
+    """Use the CLI entry point with the same tag and source overrides as Papermill."""
+    preset = Path(f"notebooks/{name}.yaml")
+    config = yaml.safe_load(preset.read_text(encoding="utf-8")) | parameters
+    config_path = output / "script-config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    summary_path = output / "script-summary.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "notebooks/run_demo.py",
+            "--config",
+            str(config_path),
+            "--output-root",
+            str(output / "script-work"),
+            "--summary",
+            str(summary_path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    (output / "script.log").write_text(redact(result.stdout), encoding="utf-8")
+    if result.returncode:
+        print(redact(result.stdout)[-5000:], flush=True)
+        raise RuntimeError(f"The {name} YAML demo exited with code {result.returncode}")
+    return json.loads(summary_path.read_text(encoding="utf-8"))
+
+
+def main(name, *, verify_script=False):
     if name not in {"base", "complete"}:
         raise ValueError("Only base and complete demos are supported")
     source = Path(f"notebooks/pangeo-fish-{name}-demo.ipynb")
@@ -72,6 +104,16 @@ def main(name):
     # An empty DEMO_TAG_SOURCE means the default of ci/demo_configuration.py.
     tag_source = tag_source_parameters(os.environ.get("DEMO_TAG_SOURCE"))
     settings, parameters = settings | tag_source, parameters | tag_source
+    if name == "complete":
+        sources = {
+            key: value
+            for key, env in (
+                ("bathy_url", "DEMO_BATHY_URL"),
+                ("tide_model_source", "DEMO_TIDE_MODEL_SOURCE"),
+            )
+            if (value := os.environ.get(env))
+        }
+        settings, parameters = settings | sources, parameters | sources
     if settings["tag_name"] == "A18828" and name != "base":
         raise ValueError("A18828 trials are restricted to base-demo")
     # Stored outputs are not evidence of this run.
@@ -106,11 +148,16 @@ def main(name):
         (output / "executed.ipynb").write_text(redact(nbformat.writes(notebook)))
 
     if credentials:
-        folder = Path.home() / ".copernicusmarine"
-        folder.mkdir(exist_ok=True)
+        credential_root = Path(
+            os.environ.get("COPERNICUSMARINE_CREDENTIALS_DIRECTORY") or Path.home()
+        )
+        folder = credential_root / ".copernicusmarine"
+        folder.mkdir(mode=0o700, exist_ok=True)
         path = folder / ".copernicusmarine-credentials"
-        path.write_text(credentials)
-        path.chmod(0o600)
+        # Create with restricted permissions and leave any existing login alone.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(credentials)
     summary = {
         "notebook": str(source),
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
@@ -163,6 +210,10 @@ def main(name):
         )
         summary["code_cells"] = sum(c.cell_type == "code" for c in notebook.cells)
         summary["saved_states_checks"] = check_saved_states(work)
+        if verify_script:
+            summary["script_verification"] = run_configured_demo(
+                name, parameters, output, redact
+            )
         summary["status"] = "passed"
     except Exception as error:
         summary["status"] = "failed"
@@ -180,4 +231,4 @@ def main(name):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], verify_script=True)

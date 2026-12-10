@@ -12,6 +12,7 @@ Welcome to pangeo-fish's documentation!
     time-steps
     ellipsoid
     output-layout
+    choosing-a-model
     copernicus-models
     other-models
     choosing-conv-method

@@ -29,7 +29,8 @@ def demo_settings(notebook, tag_name="A19124"):
 # Where the demo tag files are read from. "eosc-minio" is the public read-only
 # mirror of the data-taos demo tags on the Pangeo@EOSC MinIO. It is the default
 # because data-taos.ifremer.fr is often unreachable. Only the tag files are
-# mirrored: the complete demo still reads bathymetry and tides from data-taos.
+# mirrored. A repo can override Complete inputs with DEMO_BATHY_URL and
+# DEMO_TIDE_MODEL_SOURCE.
 #
 # To switch the default back, swap the two lines below. The manual run
 # (workflow_dispatch) has its own default in
