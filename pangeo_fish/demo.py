@@ -879,7 +879,9 @@ class DemoRun:
                 chunks=self.chunks,
                 chunk_time=s.chunk_time,
             )
-            lon_2d, lat_2d = np.meshgrid(data["longitude"].values, data["latitude"].values)
+            lon_2d, lat_2d = np.meshgrid(
+                data["longitude"].values, data["latitude"].values
+            )
             data = data.rename({"latitude": "y", "longitude": "x"}).assign_coords(
                 longitude=(("y", "x"), lon_2d), latitude=(("y", "x"), lat_2d)
             )

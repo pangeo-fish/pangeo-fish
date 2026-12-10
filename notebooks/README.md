@@ -9,15 +9,15 @@ Both demos use public tag A19124 by default. Copernicus Marine credentials are
 required for reference ocean-model data. Run each notebook from top to bottom.
 The defaults shared by the demos are identical except for their output folders:
 
-| Setting                                 | Both demos                       |
-| --------------------------------------- | -------------------------------- |
+| Setting                                 | Both demos                                                 |
+| --------------------------------------- | ---------------------------------------------------------- |
 | BBOX                                    | Latitude 47.8–49.2, longitude −6.2–−3.8 (Ouessant, Molène) |
-| HEALPix refinement level                | 11 (approximately 3.2 km)        |
-| Optimization tolerance (`tolerance_km`) | `0.006371` km                    |
-| Convolution (`conv_method`)             | `HealpixAnalyseConv`             |
-| Land barrier (`land_barrier`)           | `false`                          |
-| Main trajectories                       | Viterbi, mode, mean              |
-| Manual-sigma comparison trajectories    | mode, mean                       |
+| HEALPix refinement level                | 11 (approximately 3.2 km)                                  |
+| Optimization tolerance (`tolerance_km`) | `0.006371` km                                              |
+| Convolution (`conv_method`)             | `HealpixAnalyseConv`                                       |
+| Land barrier (`land_barrier`)           | `false`                                                    |
+| Main trajectories                       | Viterbi, mode, mean                                        |
+| Manual-sigma comparison trajectories    | mode, mean                                                 |
 
 Three defaults are decided and not to be changed silently:
 
