@@ -131,7 +131,8 @@ from pangeo_fish.time_steps import (
     select_model_windows,
 )
 from pangeo_fish.utils import (
-    authalic_radius,
+    cell_size_km,
+    cell_size_rad,
     ellipsoid_radius,
     haversine_distance,
     temporal_resolution,
@@ -3171,7 +3172,7 @@ def regrid_dataset_hpresample(
             "latitude": ("cells", lat_out),
             "longitude": ("cells", lon_out),
             "time": ds.time.values,
-            "resolution": np.sqrt(4 * np.pi / (12 * nside**2)),
+            "resolution": cell_size_rad(refinement_level),
         },
     )
 
@@ -3317,7 +3318,6 @@ def estimate_refinement_costs(
     iterations, plotting and hardware are not modelled.
     """
     n_steps = int(n_steps)
-    radius_km = _authalic_radius(ellipsoid).to("km").magnitude
     box = (
         bbox["longitude"][0],
         bbox["latitude"][0],
@@ -3343,7 +3343,7 @@ def estimate_refinement_costs(
         rows.append(
             {
                 "refinement_level": level,
-                "cell_size_km": radius_km * _healpix_resolution_radians(level),
+                "cell_size_km": cell_size_km(level, ellipsoid),
                 "n_cells": n_cells,
                 "ocean_share": ocean_share,
                 "n_ocean_cells": n_ocean,
@@ -4171,21 +4171,6 @@ def _earth_radius_from_grid(ds: xr.Dataset) -> pint.Quantity:
     except Exception:
         ellipsoid = ds["cell_ids"].attrs.get("ellipsoid")
     return earth_radius_from_ellipsoid(ellipsoid)
-
-
-def _authalic_radius(ellipsoid=None) -> pint.Quantity:
-    """Radius of the sphere with the same area as ``ellipsoid``.
-
-    HEALPix cells have equal areas on this sphere, so it is the radius to use
-    for cell sizes and for the conversion of ``sigma`` between km and radians (see
-    :py:func:`pangeo_fish.utils.authalic_radius`).
-    """
-    return ureg.Quantity(authalic_radius(ellipsoid), "m").to("km")
-
-
-def _healpix_resolution_radians(level: int) -> float:
-    """Mean HEALPix cell size in radians at ``level`` (square root of the cell area)."""
-    return float(np.sqrt(4 * np.pi / (12 * 4 ** int(level))))
 
 
 def _states_sigma_in_km(states):

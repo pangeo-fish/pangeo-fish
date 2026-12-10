@@ -48,7 +48,8 @@ dependencies = [
   "cdshealpix",
   "dask-image",
   "dask-hpcconfig",
-  # distributed / parallel
+  # distributed / parallel and demo configuration
+  "pyyaml",
   "dask",
   "distributed",
   "flox",

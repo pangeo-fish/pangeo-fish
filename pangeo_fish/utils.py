@@ -22,6 +22,8 @@ __all__ = [
     "ellipsoid_params",
     "ellipsoid_radius",
     "authalic_radius",
+    "cell_size_rad",
+    "cell_size_km",
     "reindex_ds",
 ]
 
@@ -201,6 +203,35 @@ def authalic_radius(ellipsoid=None) -> float:
     # authalic latitude factor q at the pole (Snyder 1987, eq. 3-12)
     q_p = (1 - e2) * (1 / (1 - e2) + np.log((1 + e) / (1 - e)) / (2 * e))
     return float(a * np.sqrt(q_p / 2))
+
+
+def cell_size_rad(level: int) -> float:
+    """Mean HEALPix cell size at ``level``, in radians of the unit sphere.
+
+    The square root of the cell area, ``sqrt(pi / 3) / 2**level``. Multiply by a
+    radius for a length; for the cell size of an ellipsoid in km use
+    :py:func:`cell_size_km`.
+    """
+    return float(np.sqrt(np.pi / 3) / 2 ** int(level))
+
+
+def cell_size_km(level: int, ellipsoid: str = "WGS84") -> float:
+    """Mean HEALPix cell size at ``level``, in km, on ``ellipsoid``.
+
+    The square root of the equal cell area given by
+    :py:func:`healpix_analyse.healpix_cell_area` (the surface of the ellipsoid
+    divided by ``12 * 4**level``): about 6.37 km at level 10 on WGS84.
+
+    Parameters
+    ----------
+    level : int
+        HEALPix refinement level.
+    ellipsoid : str, default: "WGS84"
+        Name of the ellipsoid of the grid, as for ``healpix-geo``.
+    """
+    from healpix_analyse import healpix_cell_area
+
+    return float(np.sqrt(healpix_cell_area(int(level), ellipsoid=ellipsoid)) / 1000)
 
 
 def haversine_distance(
