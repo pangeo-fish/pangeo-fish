@@ -12,14 +12,14 @@ rest of the workflow does not change.
 
 ## The sources
 
-| Source | `load_model` | Demo setting (`DemoConfig`, YAML) | Details |
-| ------ | ------------ | --------------------------------- | ------- |
-| Copernicus Marine product (login needed, no download) | `uri=None`, `copernicus_model_name=<dataset_id>` | `copernicus_model_name`, with `ref_url: null` | {doc}`copernicus-models` |
-| Zarr store, local or remote | `uri="....zarr"`, `remote_options`, `variable_names` | `ref_url` | {doc}`copernicus-models` (last section) |
-| Intake catalogue (`.yaml`) or parquet reference (`.parq`) | `uri=...` | `ref_url` | `load_model` docstring |
-| Icechunk repository (local path, `s3://`, `http(s)://`) | `uri=...`, `uri_format`, `branch` / `tag` / `snapshot_id` | `ref_url` | {doc}`other-models` |
-| Icechunk repository of virtual references (MARC) | `uri=...`, `virtual_chunks={"marc": None}` | `ref_url` and `virtual_chunks` | {doc}`other-models` |
-| Terrain-following levels (MARS3D, JCOPE-T) | `vertical_coordinate="sigma"` (also detected from the CF attributes) | detected from the store | {doc}`other-models` |
+| Source                                                    | `load_model`                                                         | Demo setting (`DemoConfig`, YAML)             | Details                                 |
+| --------------------------------------------------------- | -------------------------------------------------------------------- | --------------------------------------------- | --------------------------------------- |
+| Copernicus Marine product (login needed, no download)     | `uri=None`, `copernicus_model_name=<dataset_id>`                     | `copernicus_model_name`, with `ref_url: null` | {doc}`copernicus-models`                |
+| Zarr store, local or remote                               | `uri="....zarr"`, `remote_options`, `variable_names`                 | `ref_url`                                     | {doc}`copernicus-models` (last section) |
+| Intake catalogue (`.yaml`) or parquet reference (`.parq`) | `uri=...`                                                            | `ref_url`                                     | `load_model` docstring                  |
+| Icechunk repository (local path, `s3://`, `http(s)://`)   | `uri=...`, `uri_format`, `branch` / `tag` / `snapshot_id`            | `ref_url`                                     | {doc}`other-models`                     |
+| Icechunk repository of virtual references (MARC)          | `uri=...`, `virtual_chunks={"marc": None}`                           | `ref_url` and `virtual_chunks`                | {doc}`other-models`                     |
+| Terrain-following levels (MARS3D, JCOPE-T)                | `vertical_coordinate="sigma"` (also detected from the CF attributes) | detected from the store                       | {doc}`other-models`                     |
 
 With `ref_url` set, the demo reads the stored model and does not log in to
 Copernicus Marine; `copernicus_model_name` is then ignored.
