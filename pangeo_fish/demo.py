@@ -36,6 +36,7 @@ CHOICES = {
         "cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m": "global analysis/forecast, ~9 km, daily, 2022-06 ->",
         "cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i": "global analysis/forecast, ~9 km, 6-hourly, 2022-06 -> (no tides in sea level)",
         "cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m": "IBI analysis/forecast, ~3 km, hourly, last ~2 years only",
+        "cmems_mod_nws_phy-t_my_7km-3D_P1D-m": "North-West Shelf reanalysis, ~7 km, daily, 1993 ->",
         "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i": "North-West Shelf analysis/forecast, 1.5 km, hourly, last ~2 years only",
     },
     "conv_method": {
