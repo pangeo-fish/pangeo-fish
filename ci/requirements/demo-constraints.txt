@@ -5,8 +5,8 @@
 # Regenerate after a deliberate upgrade: run the demo workflow without
 # constraints and copy the packages that differ between before.json and
 # after.json in its demo-results artifact (pangeo-fish itself excluded).
-# healpix-analyse is not pinned here: pyproject.toml refers to its FISH branch
-# (a direct reference), and a pin to the 2026.11.1 release would conflict with it.
+# healpix-analyse is not pinned here: pyproject.toml refers to a main commit
+# (a direct reference), and a pin to a release would conflict with it.
 # Source: tinaok/pangeo-fish run 44437293711 (2026-11-19).
 altair==6.3.0
 arcosparse==0.5.1

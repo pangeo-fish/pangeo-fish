@@ -4,7 +4,7 @@ A leaf set (see :func:`pangeo_fish.leaf_grid.build_leaf_set`) is a dataset on th
 dimension ``cells`` identified by ``zuniq``.  The functions here put the inputs of
 the model on its leaves.  They call ``healpix_analyse`` for every grid operation
 (``aggregate_to_leaves``, ``field_to_leaves``, ``source_ids_for_leaves``,
-``interpolate_along_water``); lengths are in metres and the ellipsoid is the one
+``interpolate_around_obstacles``); lengths are in metres and the ellipsoid is the one
 of the leaf set.
 
 Contents
@@ -66,12 +66,12 @@ def _spread(leaves, values, known):
     dtype = complex if np.iscomplexobj(values) else float
     if not known.any():
         return np.full(values.shape, np.nan, dtype=dtype)
-    return _ha().interpolate_along_water(
+    return _ha().interpolate_around_obstacles(
         zuniq=leaves.zuniq,
-        water_contacts=leaves.contacts,
+        passages=leaves.contacts,
         known_leaves=np.flatnonzero(known),
         known_values=values[known],
-        wet_fraction=leaves.wet_fraction,
+        open_fraction=leaves.wet_fraction,
         blocked=leaves.blocked,
         ellipsoid=leaves.ellipsoid,
     )
@@ -106,7 +106,7 @@ def fill_leaf_depth(grid, *, fill="nearest"):
 
     A narrow river leaf is water by the polygons and can have ``depth_count == 0``
     (no depth pixel centre inside it).  With ``fill="nearest"`` its ``depth_mean``
-    is taken along the water (``healpix_analyse.interpolate_along_water`` on the
+    is taken along the water (``healpix_analyse.interpolate_around_obstacles`` on the
     water contacts: on a river, the linear interpolation in length between the
     nearest leaves that have a depth, and the value of the last one beyond), so a
     river leaf never takes the depth of water that land separates from it.
@@ -743,7 +743,7 @@ def tide_constants_on_leaves(
     fill : {"nearest", None}
         Water leaves without constants (a river leaf beyond the model mesh) take
         them along the water from the leaves that have some:
-        ``healpix_analyse.interpolate_along_water`` on the complex constants
+        ``healpix_analyse.interpolate_around_obstacles`` on the complex constants
         (amplitude and unwrapped phase).  ``None`` leaves NaN.
 
     Returns
@@ -961,12 +961,12 @@ def _weights(leaves, slots, ellipsoid):
 
 
 def _spread_known(leaves, slots, values):
-    return _ha().interpolate_along_water(
+    return _ha().interpolate_around_obstacles(
         zuniq=leaves.zuniq,
-        water_contacts=leaves.contacts,
+        passages=leaves.contacts,
         known_leaves=slots,
         known_values=values,
-        wet_fraction=leaves.wet_fraction,
+        open_fraction=leaves.wet_fraction,
         blocked=leaves.blocked,
         ellipsoid=leaves.ellipsoid,
     )
@@ -979,7 +979,7 @@ def station_values_on_leaves(values, stations, grid, *, max_distance_m, region=N
     """Values measured at stations, interpolated along the water onto the leaves.
 
     Each station is put on a water leaf (:func:`stations_to_leaves`), and at every step
-    ``healpix_analyse.interpolate_along_water`` spreads the station values over the
+    ``healpix_analyse.interpolate_around_obstacles`` spreads the station values over the
     water graph of the leaf set (harmonic field, conductance 1 / length: linear in
     the length along a river between two stations, the last value beyond them).
     Complex values (tidal constants) go through amplitude and unwrapped phase.
@@ -1107,15 +1107,18 @@ def station_values_on_leaves(values, stations, grid, *, max_distance_m, region=N
 def river_leaf_mask(grid, polygons, *, min_fraction=0.5, refine=4):
     """Boolean mask of the water leaves that lie mostly inside ``polygons``.
 
-    ``healpix_analyse.water_fraction_from_polygons`` (area share of each leaf on the
+    ``healpix_analyse.open_fraction_from_polygons`` (area share of each leaf on the
     ellipsoid of the leaf set) at least ``min_fraction``.  Pass the river polygons
     (not the sea ones) as ``polygons``; the result is the ``region`` / ``where`` of the
     functions below.  A river narrower than a leaf has a small share: lower
     ``min_fraction`` accordingly.
     """
     leaves = _as_leaves(grid)
-    share = _ha().water_fraction_from_polygons(
-        zuniq=leaves.zuniq, polygons=polygons, refine=refine, ellipsoid=leaves.ellipsoid
+    share = _ha().open_fraction_from_polygons(
+        zuniq=leaves.zuniq,
+        open_polygons=polygons,
+        refine=refine,
+        ellipsoid=leaves.ellipsoid,
     )
     return ~leaves.blocked & (np.asarray(share) >= min_fraction)
 
@@ -1287,7 +1290,7 @@ def tide_constants_with_gauges(
 
     Variant B of the Scheldt study: the leaves of ``where`` (the river leaves,
     including a tidal estuary) take the gauge constants interpolated along the water
-    (``interpolate_along_water`` on the complex constants: amplitude and unwrapped phase),
+    (``interpolate_around_obstacles`` on the complex constants: amplitude and unwrapped phase),
     the other leaves keep ``constants`` (FES, from :func:`tide_constants_on_leaves`).
     There is a jump of the constants at the border of ``where``; it is not smoothed.
 
