@@ -35,8 +35,8 @@ Three defaults are decided and not to be changed silently:
   0.6371 km): the search does not try movements that the grid cannot resolve. Set
   `sigma_min_km` (km) to replace this rule.
 - `ellipsoid` is `WGS84`. `sphere` is accepted for regression tests only and gives a
-  `UserWarning` (WGS84 is the default and the one to use for studies); the Pacific
-  salmon and the turtle runs are always WGS84.
+  `UserWarning` (WGS84 is the default and the one to use for studies); studies with a
+  wide domain, for example one crossing the antimeridian, are always WGS84.
 
 For islands, headlands and narrow channels set `land_barrier: true` (the barrier
 needs `conv_method: HealpixAnalyseConv`, see the

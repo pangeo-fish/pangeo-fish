@@ -128,9 +128,9 @@ bbox:
 # Finer levels cost more cells and more computation.
 refinement_level: 11
 # Earth shape of the HEALPix grid and of every length. WGS84 is the default and the
-# one to use for studies (FES2022b tide requires it; the Pacific salmon and the turtle
-# runs are always WGS84). sphere is accepted for regression tests only and gives a
-# UserWarning.
+# one to use for studies (FES2022b tide requires it; studies with a wide domain, for
+# example one crossing the antimeridian, are always WGS84). sphere is accepted for
+# regression tests only and gives a UserWarning.
 # Allowed values for ellipsoid:
 #   WGS84: Earth shape of the HEALPix grid and of every length (default)
 #   sphere: regression tests only, with a warning: WGS84 is the default and the one to use for studies
