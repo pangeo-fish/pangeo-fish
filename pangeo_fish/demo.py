@@ -491,6 +491,29 @@ class DemoRun:
             time_label=s.time_label,
         )
 
+    #: text of the library error when the label convention of the model is unknown
+    #: (``pangeo_fish.time_steps._auto_label``); the other time step errors are not
+    #: about the label and are not rewritten
+    _UNKNOWN_LABEL = "label convention of the time axis cannot be determined"
+
+    def _explain_time_step_error(self, error):
+        """With ``auto``, the error of an unknown label that asks for ``time_label``.
+
+        None for every other time step error: it is raised as it is.
+        """
+        from pangeo_fish.time_steps import TimeStepError
+
+        s = self.config
+        if s.time_label != "auto" or self._UNKNOWN_LABEL not in str(error):
+            return None
+        source = s.ref_url or s.copernicus_model_name
+        return TimeStepError(
+            f"{error}. In the demo configuration set time_label to 'start', "
+            "'center' or 'end' (where the time label of the model sits in its "
+            f"step; see the docs page 'Time steps'): {source} has no time_bnds "
+            "and no verified label convention"
+        )
+
     def temperature_difference(self, model, tag_log):
         from pangeo_fish.helpers import compute_diff
         from pangeo_fish.time_steps import TimeStepError
@@ -505,15 +528,10 @@ class DemoRun:
                 time_label=s.time_label,
             )
         except TimeStepError as error:
-            if s.time_label != "auto":
+            explained = self._explain_time_step_error(error)
+            if explained is None:
                 raise
-            source = s.ref_url or s.copernicus_model_name
-            raise TimeStepError(
-                f"{error}. In the demo configuration set time_label to 'start', "
-                "'center' or 'end' (where the time label of the model sits in its "
-                f"step; see the docs page 'Time steps'): {source} has no time_bnds "
-                "and no verified label convention"
-            ) from error
+            raise explained from error
         return difference.compute()
 
     def regrid(self, difference):
@@ -596,15 +614,21 @@ class DemoRun:
 
     def bathymetry(self, histogram, model, tag_log):
         from pangeo_fish.bathy import batch_compute_pdf_bathy
-        from pangeo_fish.cf import bounds_to_bins
-        from pangeo_fish.tags import reshape_by_bins
-
-        bins = (
-            model.cf.add_bounds(["time"], output_dim="bounds")
-            .pipe(bounds_to_bins, bounds_dim="bounds")
-            .get("time_bins")
+        from pangeo_fish.time_steps import (
+            TimeStepError,
+            hmm_time_steps,
+            reshape_by_steps,
         )
-        observations = reshape_by_bins(tag_log, dim="time", bins=bins, other_dim="obs")
+
+        # the HMM steps of the temperature term (compute_diff makes the same call)
+        try:
+            steps = hmm_time_steps(model, time_label=self.config.time_label)
+        except TimeStepError as error:
+            explained = self._explain_time_step_error(error)
+            if explained is None:
+                raise
+            raise explained from error
+        observations = reshape_by_steps(tag_log, steps)
         weights = batch_compute_pdf_bathy(
             histogram,
             observations.chunk({"time": self.config.chunk_time}),
