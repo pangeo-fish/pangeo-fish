@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import nbformat
 import run_demo_notebook as runner
+from demo_configuration import CHECK_CELL
 from papermill.exceptions import PapermillExecutionError
 
 
@@ -29,24 +30,7 @@ def main():
         )
     ]
     cells.extend(source.cells[parameter_index : parameter_index + 3])
-    cells.append(
-        nbformat.v4.new_code_cell(
-            'assert tag_name == "A18828"\n'
-            "assert target_root == "
-            '"./overridden-results/pangeo-fish-demo.zarr/A18828/level10__temp_acoustic"\n'
-            'assert demo.receiver_buffer.to("m").magnitude == 1500\n'
-            'assert demo.maximum_speed.to("km/day").magnitude == 33\n'
-            "import math\n"
-            "import pandas as pd\n"
-            "import pint_xarray\n"
-            "import xarray as xr\n"
-            'hourly = xr.Dataset(coords={"time": pd.date_range("2020-01-01", periods=4, freq="h")})\n'
-            'daily = xr.Dataset(coords={"time": pd.date_range("2020-01-01", periods=4, freq="D")})\n'
-            "assert math.isclose(demo.sigma_min_km_from_grid(hourly, 33), 33 / 48)\n"
-            "assert demo.sigma_min_km_from_grid(daily, 33) == demo.grid_sigma_min_km\n"
-            'print("papermill-test-password")'
-        )
-    )
+    cells.append(nbformat.v4.new_code_cell(CHECK_CELL))
     read_settings = runner.demo_settings
 
     def overridden_settings(notebook, tag_name):
