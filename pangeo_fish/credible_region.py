@@ -688,8 +688,19 @@ def _markers(ax, release, recapture, size_scale=1.0, edge="black", width=0.8, zo
 
 
 def _layout(
-    grid, mask, lon, lat, times, start, end, every, max_labels, margin,
-    colour_from, colour_to, figsize_width,
+    grid,
+    mask,
+    lon,
+    lat,
+    times,
+    start,
+    end,
+    every,
+    max_labels,
+    margin,
+    colour_from,
+    colour_to,
+    figsize_width,
 ):
     """Period shown, colours and labelled days, as drawn by :py:func:`plot_credible_track`.
 
@@ -756,7 +767,9 @@ def _shapes_of(grid, mask, days):
             eps = 0.01 * float(edge[edge > 0].min()) if (edge > 0).any() else 0.0
             shape = unary_union([Polygon(p) for p in vertices])
             if eps:
-                shape = shape.buffer(eps, join_style="mitre").buffer(-eps, join_style="mitre")
+                shape = shape.buffer(eps, join_style="mitre").buffer(
+                    -eps, join_style="mitre"
+                )
             out[t] = shape
     return out
 
@@ -838,8 +851,19 @@ def credible_track_layers(
         every = _auto_every(ndays, max_labels)
     every = max(int(every), 1)
     first, last, cfrom, cto, colour, shown, _ = _layout(
-        grid, mask, lon, lat, times, start, end, every * per_day, None, None,
-        colour_from, colour_to, 15,
+        grid,
+        mask,
+        lon,
+        lat,
+        times,
+        start,
+        end,
+        every * per_day,
+        None,
+        None,
+        colour_from,
+        colour_to,
+        15,
     )
     colour = [to_hex(c) for c in colour]
     labels = {}
@@ -866,7 +890,10 @@ def credible_track_layers(
         features.append(
             {
                 "type": "Feature",
-                "geometry": {"type": "Point", "coordinates": [float(lon[t]), float(lat[t])]},
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [float(lon[t]), float(lat[t])],
+                },
                 "properties": props,
             }
         )
@@ -992,8 +1019,19 @@ def plot_credible_track(
     grid, mask, lon, lat, _ = _check_inputs(ds, region, track)
     times = _times(ds)
     first, last, cfrom, cto, colour, shown, every = _layout(
-        grid, mask, lon, lat, times, start, end, every, max_labels, margin,
-        colour_from, colour_to, figsize_width,
+        grid,
+        mask,
+        lon,
+        lat,
+        times,
+        start,
+        end,
+        every,
+        max_labels,
+        margin,
+        colour_from,
+        colour_to,
+        figsize_width,
     )
     shapes = _shapes_of(grid, mask, shown)
     if start is None:

@@ -72,8 +72,11 @@ def hide_on_click(plot, element):
 
 def _steps(layers):
     rows = [
-        {**f["properties"], "lon": f["geometry"]["coordinates"][0],
-         "lat": f["geometry"]["coordinates"][1]}
+        {
+            **f["properties"],
+            "lon": f["geometry"]["coordinates"][0],
+            "lat": f["geometry"]["coordinates"][1],
+        }
         for f in layers["features"]
         if f["properties"].get("kind") == "step"
     ]
@@ -97,12 +100,26 @@ def _polygons(layers):
         if props.get("kind") != "region":
             continue
         geom = f["geometry"]
-        parts = geom["coordinates"] if geom["type"] == "MultiPolygon" else [geom["coordinates"]]
+        parts = (
+            geom["coordinates"]
+            if geom["type"] == "MultiPolygon"
+            else [geom["coordinates"]]
+        )
         for rings in parts:
             x, y = _mercator(*np.asarray(rings[0], dtype="float64").T)
-            holes = [np.column_stack(_mercator(*np.asarray(r, dtype="float64").T)) for r in rings[1:]]
-            out.append({"x": x, "y": y, "holes": [holes], "date": props["label"],
-                        "colour": props["colour"]})
+            holes = [
+                np.column_stack(_mercator(*np.asarray(r, dtype="float64").T))
+                for r in rings[1:]
+            ]
+            out.append(
+                {
+                    "x": x,
+                    "y": y,
+                    "holes": [holes],
+                    "date": props["label"],
+                    "colour": props["colour"],
+                }
+            )
     return out
 
 
@@ -174,9 +191,16 @@ def plot_credible_tracks(
             for p in polys:
                 p["c"] = p["colour"] if colour_by == "date" else own
             elements.append(
-                hv.Polygons(polys, kdims=["x", "y"], vdims=["date", "c"], label=name).opts(
-                    color="c", line_color="c", fill_alpha=0.12, line_alpha=0.8,
-                    line_width=1, tools=["hover"], hover_tooltips=[("region", "@date")],
+                hv.Polygons(
+                    polys, kdims=["x", "y"], vdims=["date", "c"], label=name
+                ).opts(
+                    color="c",
+                    line_color="c",
+                    fill_alpha=0.12,
+                    line_alpha=0.8,
+                    line_width=1,
+                    tools=["hover"],
+                    hover_tooltips=[("region", "@date")],
                 )
             )
         elements.append(
@@ -194,7 +218,10 @@ def plot_credible_tracks(
         if not labelled.empty:
             elements.append(
                 hv.Points(labelled, kdims=["x", "y"], vdims=vdims, label=name).opts(
-                    color="c", size=9, line_color="white", tools=["hover"],
+                    color="c",
+                    size=9,
+                    line_color="white",
+                    tools=["hover"],
                     hover_tooltips=hover,
                 )
             )
@@ -202,8 +229,12 @@ def plot_credible_tracks(
             text = labelled.assign(text=labelled["label"])
             elements.append(
                 hv.Labels(text, kdims=["x", "y"], vdims=["text", "c"], label=name).opts(
-                    text_color="c", text_font_size="9pt", text_font_style="bold",
-                    text_align="left", text_baseline="bottom", xoffset=0.01 * span,
+                    text_color="c",
+                    text_font_size="9pt",
+                    text_font_style="bold",
+                    text_align="left",
+                    text_baseline="bottom",
+                    xoffset=0.01 * span,
                     yoffset=0.01 * span,
                 )
             )
