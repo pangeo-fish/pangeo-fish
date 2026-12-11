@@ -2738,6 +2738,87 @@ def _bilinear_weights(axis, x):
     return i0, np.clip(w, 0.0, 1.0), inside
 
 
+def _nearest_within_km(lon_src, lat_src, lon_tgt, lat_tgt, max_km, ellipsoid):
+    """Index of the nearest source point of each target within ``max_km``, else -1.
+
+    The distance is the geodesic distance on ``ellipsoid`` (``pyproj.Geod``). A
+    KD-tree of unit vectors (longitude/latitude taken as spherical angles) only
+    proposes candidates; the choice is exact because the two metrics are bound to
+    each other. For two points at unit-sphere angle ``theta`` the geodesic distance
+    ``s`` satisfies ``m * theta <= s <= c * theta``: the local scale of the
+    ellipsoid, per unit-sphere radian, is the meridional radius of curvature
+    ``M`` or the prime-vertical one ``N``, both between ``m = a (1 - f)**2`` (``M``
+    at the equator) and ``c = a / (1 - f)`` (``M`` and ``N`` at the poles); a sphere
+    has ``m = c``. If the chord-nearest source is at angle ``theta1``, the
+    geodesic-nearest one is at ``s* <= s1 <= c theta1`` and so at angle
+    ``theta* <= (c / m) theta1`` (about 1.01). Only the sources within that chord
+    of the nearest one are candidates: the number of neighbours queried grows
+    (4, 16, 64, ...) until the last one is beyond it, so memory stays
+    ``O(targets * k)`` with a small ``k``. Sources farther than ``max_km / m``
+    radians cannot be within ``max_km`` and are not queried.
+    """
+    from scipy.spatial import cKDTree
+
+    from pangeo_fish.utils import _geod
+
+    def unit(lon_deg, lat_deg):
+        lo, la = np.radians(lon_deg), np.radians(lat_deg)
+        return np.c_[np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)]
+
+    def chord_of(angle):
+        return 2 * np.sin(np.minimum(angle, np.pi) / 2)
+
+    geod = _geod(ellipsoid)
+    metres = float(max_km) * 1000.0
+    m_scale = geod.a * (1.0 - geod.f) ** 2  # metres per unit-sphere radian, at least
+    c_scale = geod.a / (1.0 - geod.f)  # ... and at most
+    ratio = c_scale / m_scale * (1.0 + 1e-6)
+    chord_max = float(chord_of(metres / m_scale * (1.0 + 1e-6)))
+
+    lon_src, lat_src = np.asarray(lon_src, float), np.asarray(lat_src, float)
+    lon_tgt, lat_tgt = np.asarray(lon_tgt, float), np.asarray(lat_tgt, float)
+    n_src = len(lon_src)
+    nearest = np.full(len(lon_tgt), -1, dtype=np.intp)
+    if n_src == 0:
+        return nearest
+    tree = cKDTree(unit(lon_src, lat_src))
+    tgt = unit(lon_tgt, lat_tgt)
+
+    step = 20000
+    for start in range(0, len(lon_tgt), step):
+        stop = min(start + step, len(lon_tgt))
+        active = np.arange(start, stop)
+        k = min(4, n_src)
+        while active.size:
+            d, idx = tree.query(tgt[active], k=k, distance_upper_bound=chord_max)
+            d, idx = d.reshape(active.size, k), idx.reshape(active.size, k)
+            has = np.isfinite(d[:, 0])
+            angle1 = 2 * np.arcsin(np.minimum(np.where(has, d[:, 0], 0.0) / 2, 1.0))
+            limit = chord_of(angle1 * ratio)
+            done = (d[:, -1] > limit) | (k >= n_src)
+            ready = done & has
+            if ready.any():
+                dd, ii = d[ready], idx[ready]
+                near = dd <= limit[ready, None]
+                row, col = np.nonzero(near)
+                rows_global = active[ready][row]
+                _, _, dist = geod.inv(
+                    lon_tgt[rows_global],
+                    lat_tgt[rows_global],
+                    lon_src[ii[row, col]],
+                    lat_src[ii[row, col]],
+                )
+                table = np.full(dd.shape, np.inf)
+                table[row, col] = dist
+                best = table.argmin(axis=1)
+                pick = np.arange(len(best))
+                inside = table[pick, best] <= metres
+                nearest[active[ready][inside]] = ii[pick, best][inside]
+            active = active[~done]
+            k = min(k * 4, n_src)
+    return nearest
+
+
 def constants_to_healpix(latlon, cell_ids, fill_distance_km=None, attrs=None):
     """Resample lat/lon harmonic constants to HEALPix cell centres (complex values).
 
@@ -2758,7 +2839,8 @@ def constants_to_healpix(latlon, cell_ids, fill_distance_km=None, attrs=None):
     fill_distance_km : float, optional
         Cells without any ocean source point among their 4 neighbours take the value
         of the nearest resampled cell within this distance (coastal gaps between the
-        source land mask and the HMM ocean mask). Default: left NaN.
+        source land mask and the HMM ocean mask). The distance is the geodesic
+        distance on the ellipsoid of ``cell_ids``. Default: left NaN.
     """
     lon_c, lat_c = cell_centers(cell_ids)
     lat = latlon["lat"].values
@@ -2783,18 +2865,18 @@ def constants_to_healpix(latlon, cell_ids, fill_distance_km=None, attrs=None):
     result[:, ok] = total[:, ok] / weight[ok][None]
 
     if fill_distance_km is not None and ok.any() and (~ok).any():
-        from scipy.spatial import cKDTree
-
-        def unit(lon_deg, lat_deg):
-            lo, la = np.radians(lon_deg), np.radians(lat_deg)
-            return np.c_[np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)]
-
-        tree = cKDTree(unit(lon_c[ok], lat_c[ok]))
-        chord = 2 * np.sin(fill_distance_km / 6371.0 / 2)
-        dist, idx = tree.query(unit(lon_c[~ok], lat_c[~ok]), distance_upper_bound=chord)
-        found = np.isfinite(dist)
-        targets = np.flatnonzero(~ok)[found]
-        result[:, targets] = result[:, np.flatnonzero(ok)[idx[found]]]
+        ok_idx = np.flatnonzero(ok)
+        targets = np.flatnonzero(~ok)
+        nearest = _nearest_within_km(
+            lon_c[ok],
+            lat_c[ok],
+            lon_c[targets],
+            lat_c[targets],
+            fill_distance_km,
+            _grid_info(cell_ids)["ellipsoid"],
+        )
+        found = nearest >= 0
+        result[:, targets[found]] = result[:, ok_idx[nearest[found]]]
 
     out_attrs = dict(latlon.attrs) | dict(attrs or {})
     out_attrs["resampling"] = "bilinear on complex values, land points excluded" + (
