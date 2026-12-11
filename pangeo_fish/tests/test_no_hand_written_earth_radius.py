@@ -1,6 +1,6 @@
 """Distances are geodesic on the ellipsoid of the grid: no hand-written Earth radius."""
 
-import re
+import ast
 import warnings
 from pathlib import Path
 
@@ -105,13 +105,65 @@ def test_geodesic_distance_matches_pyproj():
     assert isinstance(utils.geodesic_distance(0, 0, 1, 1, "WGS84"), float)
 
 
-def test_haversine_distance_is_a_deprecated_geodesic_wrapper():
-    with pytest.warns(DeprecationWarning, match="geodesic_distance"):
+def test_haversine_distance_is_a_deprecated_wrapper():
+    with pytest.warns(FutureWarning, match="geodesic_distance"):
         km = utils.haversine_distance(3.0, 3.5, 60.0, 60.5)
     expected = pyproj.Geod(ellps="WGS84").inv(3.0, 60.0, 3.5, 60.5)[2] / 1000
     assert km == pytest.approx(expected, rel=1e-12)
-    with pytest.warns(DeprecationWarning, match="radius is ignored"):
-        utils.haversine_distance(3.0, 3.5, 60.0, 60.5, radius=1.0)
+
+
+def test_haversine_distance_with_radius_is_a_great_circle_on_that_sphere():
+    """Callers that pass ``radius`` keep their numbers (closed-form haversine)."""
+    lon1, lon2, lat1, lat2 = 3.0, 3.5, 60.0, 60.5
+    for radius in (6371.0, 1000.0):
+        with pytest.warns(FutureWarning):
+            km = utils.haversine_distance(lon1, lon2, lat1, lat2, radius=radius)
+        p1, p2, l1, l2 = map(np.radians, (lon1, lon2, lat1, lat2))
+        a = (
+            np.sin((l2 - l1) / 2) ** 2
+            + np.cos(l1) * np.cos(l2) * np.sin((p2 - p1) / 2) ** 2
+        )
+        assert km == pytest.approx(radius * 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a)))
+
+
+@pytest.mark.parametrize("lat_centre", [0.0, 60.0])
+def test_fill_dense_cluster_matches_brute_force(lat_centre):
+    """Thousands of candidates within the limit of each target: same nearest source."""
+    rng = np.random.default_rng(3)
+    geod = pyproj.Geod(ellps="WGS84")
+    n_src, n_tgt, limit = 3000, 400, 2.0
+    lon_s = 3 + rng.uniform(0, 0.05, n_src)
+    lat_s = lat_centre + rng.uniform(0, 0.05, n_src)
+    # targets inside the cluster and around it, some beyond the limit
+    lon_t = 3 + rng.uniform(-0.05, 0.1, n_tgt)
+    lat_t = lat_centre + rng.uniform(-0.05, 0.1, n_tgt)
+    got = _nearest_within_km(lon_s, lat_s, lon_t, lat_t, limit, "WGS84")
+    _, _, d = geod.inv(
+        np.repeat(lon_t, n_src),
+        np.repeat(lat_t, n_src),
+        np.tile(lon_s, n_tgt),
+        np.tile(lat_s, n_tgt),
+    )
+    d = d.reshape(n_tgt, n_src)
+    best = d.min(axis=1)
+    np.testing.assert_array_equal(got >= 0, best <= limit * 1000)
+    assert (got >= 0).any() and (got < 0).any()
+    found = got >= 0
+    chosen = d[np.flatnonzero(found), got[found]]
+    np.testing.assert_allclose(chosen, best[found], rtol=1e-12)
+
+
+def test_fill_regular_grid_ties():
+    """Equidistant sources (a regular grid) and a source set smaller than k."""
+    lon, lat = np.meshgrid(np.arange(0, 0.1, 0.01), np.arange(60, 60.1, 0.01))
+    got = _nearest_within_km(
+        lon.ravel(), lat.ravel(), lon.ravel() + 0.005, lat.ravel() + 0.005, 5.0, "WGS84"
+    )
+    assert (got >= 0).all()
+    assert _nearest_within_km(
+        [3.0], [60.0], [3.0, 4.0], [60.0, 60.0], 5.0, "WGS84"
+    ).tolist() == [0, -1]
+    assert _nearest_within_km([], [], [3.0], [60.0], 5.0, "WGS84").tolist() == [-1]
 
 
 def test_find_time_intervals_uses_geodesic_distance():
@@ -133,62 +185,118 @@ def test_find_time_intervals_uses_geodesic_distance():
 
 # --- no hand-written Earth radius in the library --------------------------------
 
-PATTERN = re.compile(r"6371|6378|6356|63\.71\b|6\.371")
+PACKAGE = Path(pangeo_fish.__file__).parent
 
-#: Documented legacy constants (not distance computations): the sigma scale of the
-#: movement model is defined for the authalic radius of WGS84, 6371.007 km, so that
-#: 1e-4 rad = 0.6371 km (see pangeo_fish/hmm/legacy_radians.py). Keys are
-#: (file relative to the package, text of the line, stripped); each entry may only
-#: be removed, never grown, without a decision of the maintainer.
+
+def _is_earth_number(value):
+    """Radius of the Earth (km or m, with the 1e-2/1e-4 forms used as defaults) or a
+    kilometres-per-degree constant."""
+    value = abs(float(value))
+    if not np.isfinite(value) or value == 0:
+        return False
+    mantissa = value / 10 ** np.floor(np.log10(value))
+    if 6.35 <= mantissa < 6.40:  # 6350-6400 km: 6371, 0.6371, 63.71, 6.378e6, ...
+        return True
+    return 110.5 <= value <= 111.7 or 110_500 <= value <= 111_700  # km or m / degree
+
+
+def earth_numbers(source):
+    """``[(key, value, line)]`` for the numeric literals of ``source`` that look like an
+    Earth radius; ``key`` is the enclosing class/function names plus the name the
+    value is assigned to, e.g. ``"DemoConfig.initial_std_km"``."""
+    found = []
+
+    def visit(node, scope):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope = scope + [node.name]
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [
+                t.id if isinstance(t, ast.Name) else getattr(t, "attr", None)
+                for t in targets
+            ]
+            scope = scope + [n for n in names[:1] if n]
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (int, float))
+            and not isinstance(node.value, bool)
+            and _is_earth_number(node.value)
+        ):
+            found.append((".".join(scope) or "<module>", node.value, node.lineno))
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(ast.parse(source), [])
+    return found
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "R = 6_371_000",
+        "R = 6.378e6",
+        "R = 6370.0",
+        "def f(radius=6371.0): ...",
+        "k = 111.19",
+        "x = 111_000.0",
+        "sigma = 0.6371",
+        "sigma = 63.71",
+        "b = 6356752.3",
+    ],
+)
+def test_scanner_catches_earth_numbers(source):
+    assert earth_numbers(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "a = 263710",
+        "a = 163.71",
+        "a = 64",
+        "a = 6400",
+        "a = 6.4e6",
+        "a = 111.8",
+        "a = 0",
+    ],
+)
+def test_scanner_ignores_other_numbers(source):
+    assert not earth_numbers(source)
+
+
+def test_scanner_keys():
+    source = "class C:\n    x: float = 0.6371\n\ndef f(r=6371.0):\n    return 1\n\nK = 63.71\n"
+    assert [k for k, _, _ in earth_numbers(source)] == ["C.x", "f", "K"]
+
+
+#: Documented legacy constants, not distance computations: the movement scale sigma
+#: is defined for the authalic sphere of WGS84 (6371.007 km), so that 1e-4 rad is
+#: 0.6371 km (see pangeo_fish/hmm/legacy_radians.py). Keyed by (file relative to the
+#: package, enclosing class/function and name). Entries may only be removed, never
+#: added, without a decision of the maintainer; a stale entry fails the test.
 ALLOWED = {
-    (
-        "sigma.py",
-        "#: (1e-4 x 6371.007 km = 0.6371 km): below it no movement can be resolved on the",
-    ),
-    ("sigma.py", "DEFAULT_SIGMA_MIN_KM = 0.6371"),
-    (
-        "lengths.py",
-        "#: time step, below the lower bound of the search (0.6371 km) and below the size of a",
-    ),
-    (
-        "demo.py",
-        '"half a cell, at least 0.6371 km (DEFAULT_SIGMA_MIN_KM) and at most half "',
-    ),
-    ("demo.py", "initial_std_km: float = 0.6371"),
-    ("demo.py", "recapture_std_km: float = 0.6371"),
-    ("demo.py", "tolerance_km: float = 0.006371"),
-    ("helpers.py", "_FINAL_MAX_SIGMA_KM = 63.71"),
-    ("helpers.py", "sigma_min : float or pint.Quantity, default: 0.6371"),
-    (
-        "helpers.py",
-        "forward log-likelihood. The upper bound of sigma is then 63.71 km per",
-    ),
-    (
-        "helpers.py",
-        "used (the lower bound is the ``sigma_min`` of ``optimize_pdf``, 0.6371 km by",
-    ),
-    (
-        "hmm/legacy_radians.py",
-        "area as the ellipsoid of the grid (6371007.18 m for WGS84).  The conversion is exact",
-    ),
-    ("utils.py", "6371007.18 m."),
+    ("sigma.py", "DEFAULT_SIGMA_MIN_KM"),
+    ("helpers.py", "_FINAL_MAX_SIGMA_KM"),
+    ("demo.py", "DemoConfig.initial_std_km"),
+    ("demo.py", "DemoConfig.recapture_std_km"),
+    ("demo.py", "DemoConfig.tolerance_km"),
 }
 
 
 def test_no_hand_written_earth_radius_literal():
-    root = Path(pangeo_fish.__file__).parent
-    found = set()
-    for path in sorted(root.rglob("*.py")):
-        rel = path.relative_to(root)
+    hits = {}
+    for path in sorted(PACKAGE.rglob("*.py")):
+        rel = path.relative_to(PACKAGE)
         if "tests" in rel.parts:
             continue
-        for number, line in enumerate(path.read_text().splitlines(), 1):
-            if PATTERN.search(line):
-                found.add((rel.as_posix(), line.strip(), number))
-    unexpected = sorted((f, n, t) for f, t, n in found if (f, t) not in ALLOWED)
+        for key, value, line in earth_numbers(path.read_text()):
+            hits.setdefault((rel.as_posix(), key), []).append((value, line))
+    unexpected = {k: v for k, v in hits.items() if k not in ALLOWED}
     assert not unexpected, (
         "hand-written Earth radius in library code: take distances from the ellipsoid"
         " of the grid (healpix_geo.nested.geodesic_distances or"
         " pangeo_fish.utils.geodesic_distance), not from a literal: "
         f"{unexpected}"
     )
+    stale = ALLOWED - set(hits)
+    assert not stale, f"allow-list entries that no longer match a literal: {stale}"

@@ -2741,12 +2741,21 @@ def _bilinear_weights(axis, x):
 def _nearest_within_km(lon_src, lat_src, lon_tgt, lat_tgt, max_km, ellipsoid):
     """Index of the nearest source point of each target within ``max_km``, else -1.
 
-    The distance is the geodesic distance on ``ellipsoid`` (``pyproj.Geod``): the
-    unit-sphere KD-tree only proposes candidates. Its chord radius is enlarged so
-    that no point within ``max_km`` on the ellipsoid is missed: one unit-sphere
-    radian of longitude/latitude is never shorter than the smallest radius of
-    curvature of the ellipsoid, the meridional one at the equator
-    (``a (1 - f)**2``, the radius itself for a sphere).
+    The distance is the geodesic distance on ``ellipsoid`` (``pyproj.Geod``). A
+    KD-tree of unit vectors (longitude/latitude taken as spherical angles) only
+    proposes candidates; the choice is exact because the two metrics are bound to
+    each other. For two points at unit-sphere angle ``theta`` the geodesic distance
+    ``s`` satisfies ``m * theta <= s <= c * theta``: the local scale of the
+    ellipsoid, per unit-sphere radian, is the meridional radius of curvature
+    ``M`` or the prime-vertical one ``N``, both between ``m = a (1 - f)**2`` (``M``
+    at the equator) and ``c = a / (1 - f)`` (``M`` and ``N`` at the poles); a sphere
+    has ``m = c``. If the chord-nearest source is at angle ``theta1``, the
+    geodesic-nearest one is at ``s* <= s1 <= c theta1`` and so at angle
+    ``theta* <= (c / m) theta1`` (about 1.01). Only the sources within that chord
+    of the nearest one are candidates: the number of neighbours queried grows
+    (4, 16, 64, ...) until the last one is beyond it, so memory stays
+    ``O(targets * k)`` with a small ``k``. Sources farther than ``max_km / m``
+    radians cannot be within ``max_km`` and are not queried.
     """
     from scipy.spatial import cKDTree
 
@@ -2756,36 +2765,57 @@ def _nearest_within_km(lon_src, lat_src, lon_tgt, lat_tgt, max_km, ellipsoid):
         lo, la = np.radians(lon_deg), np.radians(lat_deg)
         return np.c_[np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)]
 
+    def chord_of(angle):
+        return 2 * np.sin(np.minimum(angle, np.pi) / 2)
+
     geod = _geod(ellipsoid)
     metres = float(max_km) * 1000.0
-    min_scale = geod.a * (1.0 - geod.f) ** 2  # metres per unit-sphere radian, at least
-    angle = min(np.pi, metres / min_scale * (1.0 + 1e-6))
-    chord = 2 * np.sin(angle / 2)
+    m_scale = geod.a * (1.0 - geod.f) ** 2  # metres per unit-sphere radian, at least
+    c_scale = geod.a / (1.0 - geod.f)  # ... and at most
+    ratio = c_scale / m_scale * (1.0 + 1e-6)
+    chord_max = float(chord_of(metres / m_scale * (1.0 + 1e-6)))
 
-    tree = cKDTree(unit(lon_src, lat_src))
-    tgt = unit(lon_tgt, lat_tgt)
     lon_src, lat_src = np.asarray(lon_src, float), np.asarray(lat_src, float)
     lon_tgt, lat_tgt = np.asarray(lon_tgt, float), np.asarray(lat_tgt, float)
+    n_src = len(lon_src)
     nearest = np.full(len(lon_tgt), -1, dtype=np.intp)
+    if n_src == 0:
+        return nearest
+    tree = cKDTree(unit(lon_src, lat_src))
+    tgt = unit(lon_tgt, lat_tgt)
+
     step = 20000
     for start in range(0, len(lon_tgt), step):
-        sl = slice(start, start + step)
-        candidates = tree.query_ball_point(tgt[sl], r=chord)
-        counts = np.array([len(c) for c in candidates], dtype=np.intp)
-        if not counts.sum():
-            continue
-        src = np.concatenate([np.asarray(c, dtype=np.intp) for c in candidates])
-        own = np.repeat(np.arange(start, start + len(candidates)), counts)
-        _, _, dist = geod.inv(lon_tgt[own], lat_tgt[own], lon_src[src], lat_src[src])
-        dist = np.asarray(dist)
-        keep = dist <= metres
-        src, own, dist = src[keep], own[keep], dist[keep]
-        if not own.size:
-            continue
-        order = np.lexsort((dist, own))  # by target, then by distance
-        own, src = own[order], src[order]
-        first = np.r_[True, own[1:] != own[:-1]]
-        nearest[own[first]] = src[first]
+        stop = min(start + step, len(lon_tgt))
+        active = np.arange(start, stop)
+        k = min(4, n_src)
+        while active.size:
+            d, idx = tree.query(tgt[active], k=k, distance_upper_bound=chord_max)
+            d, idx = d.reshape(active.size, k), idx.reshape(active.size, k)
+            has = np.isfinite(d[:, 0])
+            angle1 = 2 * np.arcsin(np.minimum(np.where(has, d[:, 0], 0.0) / 2, 1.0))
+            limit = chord_of(angle1 * ratio)
+            done = (d[:, -1] > limit) | (k >= n_src)
+            ready = done & has
+            if ready.any():
+                dd, ii = d[ready], idx[ready]
+                near = dd <= limit[ready, None]
+                row, col = np.nonzero(near)
+                rows_global = active[ready][row]
+                _, _, dist = geod.inv(
+                    lon_tgt[rows_global],
+                    lat_tgt[rows_global],
+                    lon_src[ii[row, col]],
+                    lat_src[ii[row, col]],
+                )
+                table = np.full(dd.shape, np.inf)
+                table[row, col] = dist
+                best = table.argmin(axis=1)
+                pick = np.arange(len(best))
+                inside = table[pick, best] <= metres
+                nearest[active[ready][inside]] = ii[pick, best][inside]
+            active = active[~done]
+            k = min(k * 4, n_src)
     return nearest
 
 

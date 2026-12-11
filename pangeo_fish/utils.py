@@ -287,35 +287,31 @@ def haversine_distance(
     """Distance in kilometers between two points (deprecated).
 
     Deprecated: use :py:func:`geodesic_distance` (meters, on the ellipsoid of the
-    grid). This wrapper returns the WGS84 geodesic distance in kilometers; the
-    argument order (``lon1, lon2, lat1, lat2``) is kept for compatibility. It no
-    longer measures a great circle on a sphere, so ``radius`` is ignored.
+    grid). The argument order (``lon1, lon2, lat1, lat2``) is kept for
+    compatibility. Without ``radius`` this is the WGS84 geodesic distance. With
+    ``radius`` it is the great-circle distance on a sphere of that radius, as
+    before.
 
     Parameters
     ----------
     lon1, lon2, lat1, lat2 : float
         Longitudes and latitudes in degrees.
     radius : float, optional
-        Ignored.
+        Radius of the sphere in kilometers. Default: the WGS84 ellipsoid.
 
     Returns
     -------
     float
-        The geodesic distance on WGS84 in kilometers.
+        The distance in kilometers.
     """
     warnings.warn(
         "haversine_distance is deprecated: use pangeo_fish.utils.geodesic_distance "
         "(meters, on the ellipsoid of the grid, argument order lon1, lat1, lon2, lat2)",
-        DeprecationWarning,
+        FutureWarning,
         stacklevel=2,
     )
-    if radius is not None:
-        warnings.warn(
-            "haversine_distance: radius is ignored, the distance is geodesic on WGS84",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-    return geodesic_distance(lon1, lat1, lon2, lat2, "WGS84") / 1000.0
+    ellipsoid = "WGS84" if radius is None else {"radius": float(radius) * 1000.0}
+    return geodesic_distance(lon1, lat1, lon2, lat2, ellipsoid) / 1000.0
 
 
 def reindex_ds(ds: xr.Dataset, key: str):
