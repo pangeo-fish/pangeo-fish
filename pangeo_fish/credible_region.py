@@ -738,7 +738,12 @@ def _layout(
 
 
 def _shapes_of(grid, mask, days):
-    """The region of each day as one shapely geometry (the union of its cells)."""
+    """The region of each day as one shapely geometry (the union of its cells).
+
+    The edges of a cell and of its smaller neighbours (other levels of a mixed grid)
+    do not meet exactly, and their union keeps thin slivers between them; they are
+    closed by a buffer of 1 % of the shortest cell edge, out and back in.
+    """
     from shapely.geometry import Polygon
     from shapely.ops import unary_union
 
@@ -746,7 +751,13 @@ def _shapes_of(grid, mask, days):
     for t in days:
         idx = np.where(mask[t])[0]
         if idx.size:
-            out[t] = unary_union([Polygon(p) for p in grid.vertices(idx)])
+            vertices = grid.vertices(idx)
+            edge = np.hypot(*np.diff(vertices, axis=1).reshape(-1, 2).T)
+            eps = 0.01 * float(edge[edge > 0].min()) if (edge > 0).any() else 0.0
+            shape = unary_union([Polygon(p) for p in vertices])
+            if eps:
+                shape = shape.buffer(eps, join_style="mitre").buffer(-eps, join_style="mitre")
+            out[t] = shape
     return out
 
 

@@ -6,6 +6,7 @@ import holoviews as hv
 import numpy as np
 import pandas as pd
 import pytest
+from shapely.geometry import Polygon
 
 from pangeo_fish import credible_region as cr
 from pangeo_fish import credible_view as cv
@@ -83,3 +84,29 @@ def test_interactive_map_renders_and_hides_by_collection(tmp_path):
     # polygons, line, step dots, labelled dots, date labels
     assert items["A"] == 5 and items["B"] == 5
     assert items["release"] == 1 and items["recapture"] == 1
+
+
+def test_region_of_mixed_levels_has_no_slivers():
+    # a level-9 cell split into three level-10 cells and four level-11 cells, with its
+    # level-9 neighbours: the edges of the levels do not meet exactly
+    import healpix_geo.nested as hn
+    import xarray as xr
+
+    p = int(hn.lonlat_to_healpix(np.array([3.5]), np.array([51.5]), 9, ellipsoid="WGS84")[0])
+    ring = hn.kth_neighbourhood(np.array([p], dtype="uint64"), 9, 1)
+    ring = [int(c) for c in np.unique(ring) if c != p]
+    ids = [4 * p, 4 * p + 1, 4 * p + 2] + [16 * p + 12 + k for k in range(4)] + ring
+    levels = [10] * 3 + [11] * 4 + [9] * len(ring)
+    zuniq = np.sort(hn.to_zuniq(np.array(ids, dtype="uint64"), np.array(levels)))
+    ds = xr.Dataset(
+        coords={
+            "time": TIMES[:1],
+            "zuniq": ("cells", zuniq, {"ellipsoid": "WGS84"}),
+        }
+    )
+    grid = cr._Grid(ds)
+    shape = cr._shapes_of(grid, np.ones((1, grid.size), dtype=bool), [0])[0]
+    assert shape.geom_type == "Polygon"
+    assert len(shape.interiors) == 0
+    cells = sum(Polygon(v).area for v in grid.vertices(np.arange(grid.size)))
+    assert shape.area == pytest.approx(cells, rel=1e-3)
