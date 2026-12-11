@@ -79,7 +79,8 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
 `compute_acoustic_pdf` calls `emission_probability` with `nondetections="mask"`.
 If the tag has no `acoustic` or no `stations`, `emission_probability` returns an empty dataset.
 
-1. Detections are counted per receiver (`deployment_id`) in each time bin of the emission grid (`count_detections`).
+1. Detections are counted per receiver (`deployment_id`) in each time step of the emission grid (`count_detections`), with the windows `[start, end)` of the HMM steps that every other term uses (`time_bnds` of the grid, else its `time_label`; see {doc}`time-steps`).
+   A detection at the start of a step is in that step; one before the first start or at / after the last end is not counted.
    A `deployment_id` that is missing from `stations` raises a `ValueError`.
    The detection times and the bins are first converted to `datetime64[ns]` (pandas 3 reads the CSV times as `datetime64[us]`).
 2. The centre of a receiver is `deploy_longitude`, `deploy_latitude`.
@@ -99,7 +100,7 @@ In a time bin without any detection, `nondetections` decides:
 | `"mask"`   | Cells inside the buffer of a receiver that was active during the whole bin get `NaN`, so they are removed when the terms are combined (section 4). Other cells share the weight equally. `compute_acoustic_pdf` uses this. |
 | `"ignore"` | All cells have the same weight.                                                                                                                                                                                            |
 
-A receiver is active in a bin when the whole bin lies between its `deploy_time` and `recover_time`.
+A receiver is active in a bin when the whole step window lies between its `deploy_time` and `recover_time`.
 A bin where the receiver was deployed or recovered only part of the time does not count, so its buffer is not removed there.
 A receiver that never covers a whole bin is left out of the mask (`create_masked_fill_map`), so its buffer is never removed.
 This includes a receiver whose `recover_time` is missing (`NaT`), for example one still in the water at the end of the study.

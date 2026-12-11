@@ -129,6 +129,7 @@ from pangeo_fish.time_steps import (
     product_time_label,
     reshape_by_steps,
     select_model_windows,
+    steps_from_dataset,
 )
 from pangeo_fish.utils import (
     cell_size_km,
@@ -3653,6 +3654,8 @@ def compute_acoustic_pdf(
     target_root=".",
     storage_options: dict = None,
     ellipsoid=None,
+    steps=None,
+    time_label="auto",
     **kwargs,
 ):
     """Compute a emission probability distribution from (acoustic) detection data.
@@ -3679,6 +3682,20 @@ def compute_acoustic_pdf(
     storage_options : mapping, optional
         Dictionary containing storage options for connecting to the S3 bucket.
         Only used if ``save=True``
+    steps : xarray.Dataset, optional
+        The HMM steps of ``emission_ds`` (:func:`pangeo_fish.time_steps.hmm_time_steps`).
+        Default: the windows recorded on ``emission_ds`` (``time_bnds``,
+        :func:`pangeo_fish.time_steps.steps_from_dataset`), else the label convention
+        ``time_label``. The detections are counted in these windows ``[start, end)``,
+        as for the temperature, the depth and the tide: see :doc:`time-steps`.
+    time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
+        Same precedence as :func:`pangeo_fish.acoustic.emission_probability`: the
+        ``time_bnds`` recorded on ``emission_ds`` take precedence over
+        ``"start"``, ``"center"``, ``"end"`` and ``"auto"`` (as for the other terms),
+        except ``time_label="legacy"``, which gives the windows of earlier versions
+        (halfway between the labels, right-closed) and ignores them. Without
+        ``time_bnds``, the label convention is ``time_label`` or, with ``"auto"``, the
+        one recorded on ``emission_ds``; else ``TimeStepError``.
 
     Returns
     -------
@@ -3694,6 +3711,14 @@ def compute_acoustic_pdf(
         except ValueError:
             ellipsoid = emission_ds["cell_ids"].attrs.get("ellipsoid")
         ellipsoid = resolve_ellipsoid(ellipsoid)
+
+    if (
+        steps is None
+        and time_label != "legacy"
+        and "time_bnds" in emission_ds.variables
+    ):
+        # the windows of the emission (selecting variables below drops them)
+        steps = steps_from_dataset(emission_ds)
 
     if dims == ["cells"]:
         lat = emission_ds["cell_ids"].attrs.get("lat", 0)
@@ -3717,6 +3742,8 @@ def compute_acoustic_pdf(
         chunk_time=chunk_time,
         dims=dims,
         ellipsoid=ellipsoid,
+        steps=steps,
+        time_label=time_label,
     )
     attrs = emission_ds.attrs.copy() | _get_package_versions()
     attrs.update(
