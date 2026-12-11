@@ -459,6 +459,7 @@ def build_leaf_set(
     force_polygons=None,
     force_level: int | None = None,
     coast_level: int | None = None,
+    fine_area=None,
     polygons=None,
     water_refine: int = 4,
     keep_component_at: tuple[float, float] | None = None,
@@ -551,6 +552,12 @@ def build_leaf_set(
     coast_level : int, optional
         Leaves that are partly water (``0 < wet_fraction < 1``) are split down to
         this level (at most ``max_level``).
+    fine_area : shapely Polygon / MultiPolygon, GeoJSON mapping or GeoJSON path, optional
+        Read like ``study_area``. The leaves that do not touch it stay at
+        ``min_level``: the depth cost and the ``coast_level`` rule only act on leaves
+        that touch it (a surrounding of the area of interest that needs no detail).
+        ``force_polygons`` / ``force`` and a ``split`` rule are not restricted. 2:1
+        balance may still make leaves finer next to the fine area.
     polygons : shapely geometry or iterable (a generator is read once), optional
         Water polygons in lon/lat degrees (``shapely`` is imported only here). Give
         the water share (``open_fraction_from_polygons``) and the contacts
@@ -668,6 +675,7 @@ def build_leaf_set(
             gebco_base_url,
             gebco_storage_options,
         )
+    fine = None if fine_area is None else _Area(fine_area, max_level, ellipsoid)
     forced = None
     if force_polygons is not None:
         forced = _Area(force_polygons, int(force_level), ellipsoid)
@@ -686,7 +694,10 @@ def build_leaf_set(
     if source is not None:
 
         def cost(levels, ids):
-            return source.cost(levels, ids)
+            values = np.asarray(source.cost(levels, ids), dtype="float64")
+            if fine is not None:  # no depth cost beyond the fine area: its leaves stay coarse
+                values = np.where(fine.touching(levels, ids), values, 0.0)
+            return values
 
     else:
 
@@ -718,7 +729,8 @@ def build_leaf_set(
 
         def coast(lv, ci):
             wet = wet_of(lv, ci)
-            return (wet > 0.0) & (wet < 1.0)
+            hit = (wet > 0.0) & (wet < 1.0)
+            return hit if fine is None else hit & fine.touching(lv, ci)
 
         levels, ids = ha.refine_leaves(
             levels, ids, split=coast, max_level=int(coast_level), balance=False
@@ -887,6 +899,7 @@ def build_leaf_set(
         ),
         "penalty": None if penalty is None else float(penalty),
         "split_rule": split is not None,
+        "fine_area": None if fine is None else {"wkt": fine.wkt, "cover_level": fine.cover_level},
         "force_polygons": (
             None
             if forced is None
