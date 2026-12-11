@@ -1175,6 +1175,108 @@ def _sample_per_column_sigma(sigma: xr.DataArray) -> np.ndarray:
     return values
 
 
+def _longitude_window(lon_min, lon_max):
+    """Longitude window ``[lo, hi]`` of a bbox, with ``lo`` in ``[-180, 180)``.
+
+    A bbox given with ``lon_min > lon_max`` crosses the antimeridian (``170`` to
+    ``-170`` is 20 degrees wide, like in ``copernicusmarine``). Whole turns are
+    added to both ends until ``lo`` is in ``[-180, 180)``: ``(355, 365)`` is
+    ``(-5, 5)``. A bbox of 360 degrees or more is the whole circle,
+    ``hi - lo == 360``. A bbox that is already inside ``[-180, 180]`` is
+    returned unchanged.
+    """
+    shift = -360.0 * np.floor((lon_min + 180.0) / 360.0)
+    lo = lon_min + shift
+    hi = lon_max + shift
+    if hi < lo:  # crosses the antimeridian or the seam of a 0-360 store
+        hi += 360.0 * np.ceil((lo - hi) / 360.0)
+    return float(lo), float(min(hi, lo + 360.0))
+
+
+def _select_area(ds: xr.Dataset, area: dict[str, slice]) -> xr.Dataset:
+    """Select the ``{"lat": slice, "lon": slice}`` area of a model, whatever the
+    longitude convention and the order of the axes.
+
+    Same as ``ds.sel(area)``, except that the 1-D ``lat`` and ``lon``
+    coordinates are handled by value:
+
+    - the longitudes of the store, in ``0..360`` or ``-180..180``, are moved by
+      whole turns into the window of the bbox (see :func:`_longitude_window`),
+      so that a bbox over the Greenwich meridian (``-5, 5``) or the antimeridian
+      (``170, -170``) is one continuous block of increasing longitudes, in the
+      convention of the bbox (``-180..180`` unless it crosses the antimeridian,
+      then up to ``lo + 360``). A seam stored twice (``0`` and ``360``) is kept
+      once;
+    - ``lat`` and ``lon`` are returned increasing, whether the store has them
+      increasing or decreasing;
+    - the data is not read: only the 1-D coordinates are, the variables are
+      indexed lazily;
+    - a ``ValueError`` names the range of the store if nothing is selected.
+
+    A bbox inside an increasing axis gives the same dataset as ``ds.sel(area)``.
+    Other keys of ``area``, and ``lat`` / ``lon`` that are not 1-D dimension
+    coordinates (curvilinear 2-D grids are not wrapped), are passed to
+    ``Dataset.sel`` unchanged.
+    """
+
+    def is_axis(name):
+        return name in area and name in ds.dims and ds[name].ndim == 1
+
+    def pick(name, values, keep, window):
+        index = np.flatnonzero(keep)
+        if not index.size:
+            raise ValueError(
+                f"The model has no {name} in {window}: the store has {name} from "
+                f"{np.nanmin(values):g} to {np.nanmax(values):g} "
+                f"({values.size} values)."
+            )
+        return index
+
+    rest = {k: v for k, v in area.items() if not (k in ("lat", "lon") and is_axis(k))}
+    if is_axis("lat"):
+        lat = ds["lat"].values
+        start, stop = area["lat"].start, area["lat"].stop
+        if start is None or stop is None:
+            ds = ds.sel(lat=area["lat"])
+        else:
+            lo, hi = min(start, stop), max(start, stop)
+            index = pick(
+                "lat", lat, (lat >= lo) & (lat <= hi), f"[{lo:g}, {hi:g}] degrees"
+            )
+            index = index[np.argsort(lat[index], kind="stable")]
+            ds = ds.isel(lat=_as_slice(index))
+    if is_axis("lon"):
+        lon = ds["lon"].values
+        start, stop = area["lon"].start, area["lon"].stop
+        if start is None or stop is None:
+            ds = ds.sel(lon=area["lon"])
+        else:
+            lo, hi = _longitude_window(start, stop)
+            turns = np.floor((lon - lo) / 360.0)
+            moved = np.where(turns == 0, lon, lon - 360.0 * turns)
+            index = pick(
+                "lon",
+                lon,
+                (moved >= lo) & (moved <= hi),
+                f"[{lo:g}, {hi:g}] degrees (the bbox {start:g} to {stop:g})",
+            )
+            index = index[np.argsort(moved[index], kind="stable")]
+            kept = moved[index]
+            if kept.size > 1:  # the same meridian stored twice (0 and 360)
+                index = index[np.r_[True, np.diff(kept) > 1e-6]]
+            ds = ds.isel(lon=_as_slice(index))
+            if (moved[index] != lon[index]).any():
+                ds = ds.assign_coords(lon=("lon", moved[index], ds["lon"].attrs))
+    return ds.sel(rest) if rest else ds
+
+
+def _as_slice(index):
+    """A slice for consecutive increasing positions (a view), else the positions."""
+    if index.size and (np.diff(index) == 1).all():
+        return slice(int(index[0]), int(index[-1]) + 1)
+    return index
+
+
 def _with_per_column_sigma(
     ds: xr.Dataset, sigma: str, area: dict[str, slice] | None = None
 ) -> xr.Dataset:
@@ -1184,7 +1286,7 @@ def _with_per_column_sigma(
             "ocean_s_coordinate with a per-column s is not supported."
         )
     if area is not None:
-        ds = ds.sel(area)
+        ds = _select_area(ds, area)
     vertical_dim = ds[sigma].dims[0]
     sigma_da = ds[sigma].transpose(vertical_dim, "lat", "lon")
     values = _sample_per_column_sigma(sigma_da)
@@ -2400,7 +2502,7 @@ def load_model(
         except TimeStepError:
             # the label convention is unknown: the earlier selection on the labels
             model = model.sel(time=adapt_model_time(time_slice))
-    reference_model = model.sel(area)
+    reference_model = _select_area(model, area)
     if (is_icechunk or is_zarr) and model["dynamic_depth"].attrs.get(
         "vertical_coordinate"
     ) == "sigma":
