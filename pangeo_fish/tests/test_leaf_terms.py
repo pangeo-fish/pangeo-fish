@@ -551,8 +551,8 @@ def test_mass_accepts_a_pint_sigma_and_wet_fraction(grid):
 # --------------------------------------------------------------------------
 
 
-def receiver_tag(lon, lat, hours=4, detect=True):
-    times_ = pd.date_range("2023-08-01", periods=hours, freq="1D")
+def receiver_tag(lon, lat, hours=4, detect=True, start="2023-08-01"):
+    times_ = pd.date_range(start, periods=hours, freq="1D")
     deployment = np.array([7] * 1 if detect else [], dtype=int)
     acoustic_ds = xr.Dataset(
         coords={"time": ("time", times_[: deployment.size])},
@@ -1165,15 +1165,23 @@ def test_terms_to_track_end_to_end(
     # tide of a tag on the seabed over the whole record
     record = _synthetic_record(consts, int(np.flatnonzero(water)[10]), days=n_steps)
     tide = lt.tide_term(record, consts, grid, sigma=0.3)
+    # one detection, at 13:00 on the first day, by a receiver at a leaf with tide
+    # likelihood: it is in the step [08-01 12:00, 08-02 12:00) and agrees with the other terms
+    seabed = int(np.flatnonzero(water)[24])  # where the tide term has its mass
     acoustic_term = acoustic.emission_probability(
-        receiver_tag(*centre, hours=n_steps),
+        receiver_tag(
+            leaves.lon[seabed], leaves.lat[seabed], hours=1, start="2023-08-01T13:00"
+        ),
         grid[["mask"]].assign_coords(time=("time", t)),
         ureg.Quantity(5.0, "km"),
-        nondetections="mask",
-        # the labels are noon: the detection at 00:00 of the first day is before the
-        # first step (as it was with the midpoint bins), so this term is uniform
+        nondetections="ignore",
         time_label="start",
     )["acoustic"]
+    # the detection is counted: the first step holds the disc of the receiver, the
+    # other steps are uniform
+    values = acoustic_term.values[:, water]
+    assert np.nanstd(values[0]) > 0
+    assert np.allclose(np.nanstd(values[1:], axis=1), 0)
     emission = lt.emission_on_leaves(
         grid,
         {

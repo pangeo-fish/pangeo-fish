@@ -567,10 +567,9 @@ def _detections(times, unit="ns"):
 
 def _counts(times, steps, unit="ns"):
     """Detections per step (one receiver) for the windows ``steps``."""
-    from pangeo_fish.acoustic import count_detections
-    from pangeo_fish.time_steps import step_bins
+    from pangeo_fish.acoustic import count_detections_in_steps
 
-    actual = count_detections(_detections(times, unit), by=step_bins(steps))
+    actual = count_detections_in_steps(_detections(times, unit), steps)
     return actual["count"].sel(deployment_id=1).values.tolist()
 
 
@@ -761,3 +760,94 @@ def test_acoustic_without_a_label_convention_raises(one_detection_tag, dummy_gri
             grid=grid,
             buffer_size=ureg.Quantity(1000, "m"),
         )
+
+
+def test_acoustic_windows_with_gaps_count_like_the_other_terms():
+    """Explicit windows need not touch: a detection in a gap is in no step (the bins
+    of flox put it in the previous step)."""
+    from pangeo_fish.time_steps import reshape_by_steps
+
+    starts = pd.to_datetime("2022-06-01") + pd.to_timedelta([0, 24, 48, 72], unit="h")
+    bnds = np.stack([starts, starts + pd.Timedelta("12h")], axis=1)
+    steps = _steps(starts, time_bnds=bnds)
+    hours = np.arange(0, 96, dtype=float) + 0.5
+    when = pd.Timestamp("2022-06-01") + pd.to_timedelta(hours, unit="h")
+    expected = [
+        int(((when >= a) & (when < b)).sum()) for a, b in zip(bnds[:, 0], bnds[:, 1])
+    ]
+    assert expected == [12, 12, 12, 12]
+    assert _counts(when, steps) == expected
+    log = xr.Dataset({"x": ("time", np.ones(when.size))}, coords={"time": when})
+    in_temperature = reshape_by_steps(log, steps)["x"].notnull().sum("obs")
+    assert in_temperature.values.tolist() == expected
+
+
+def test_acoustic_overlapping_windows_are_refused_like_the_other_terms():
+    from pangeo_fish.time_steps import TimeStepError
+
+    starts = pd.to_datetime(["2022-06-01", "2022-06-02"])
+    bnds = np.stack([starts, starts + pd.Timedelta("36h")], axis=1)
+    with pytest.raises(TimeStepError, match="overlap"):
+        _steps(starts, time_bnds=bnds)
+
+
+def test_acoustic_error_without_windows_says_how_to_proceed(
+    one_detection_tag, dummy_grid
+):
+    from pangeo_fish.time_steps import TimeStepError
+
+    grid = dummy_grid.assign_attrs(time_label="")
+    with pytest.raises(TimeStepError, match="time_label='legacy'"):
+        emission_probability(
+            tag=one_detection_tag("2022-06-13T20:00:00"),
+            grid=grid,
+            buffer_size=ureg.Quantity(1000, "m"),
+        )
+
+
+def test_acoustic_legacy_gives_the_old_bins(one_detection_tag, dummy_grid):
+    """``time_label="legacy"`` (argument or attribute of the grid) is accepted by the
+    three entry points and puts a detection at 20:00 in the next day, as before; it
+    ignores ``time_bnds``, as ``hmm_time_steps`` does."""
+    from pangeo_fish.acoustic import create_masked_fill_map
+
+    grid = _daily_grid(dummy_grid)
+    tag = one_detection_tag("2022-06-01T20:00:00")
+    kwargs = dict(
+        buffer_size=ureg.Quantity(1000, "m"), nondetections="ignore", dims=["cells"]
+    )
+    by_argument = emission_probability(
+        tag=tag, grid=grid.assign_attrs(time_label=""), time_label="legacy", **kwargs
+    )
+    by_attribute = emission_probability(
+        tag=tag, grid=grid.assign_attrs(time_label="legacy"), **kwargs
+    )
+    with_bounds = emission_probability(
+        tag=tag,
+        grid=grid.assign_coords(
+            time_bnds=(
+                ("time", "bounds"),
+                np.stack([grid["time"].values, grid["time"].values], 1)
+                + np.array([0, 1], dtype="timedelta64[D]"),
+            )
+        ),
+        time_label="legacy",
+        **kwargs,
+    )
+    for out in (by_argument, by_attribute, with_bounds):
+        assert out["has_pdf_acoustic"].values.tolist() == [0, 1, 0]
+
+    maps = xr.DataArray(
+        np.ones((2, 1, dummy_grid.sizes["cells"]), dtype=bool),
+        dims=("deployment_id", "time", "cells"),
+        coords={"deployment_id": [28689, 28690]},
+    ).isel(time=0, drop=True)
+    for extra in ({"time_label": "legacy"}, {"time_label": "start"}):
+        fill = create_masked_fill_map(
+            tag,
+            grid.assign_attrs(time_label=""),
+            maps,
+            dims=["cells"],
+            **extra,
+        )
+        assert fill["time"].size == 3

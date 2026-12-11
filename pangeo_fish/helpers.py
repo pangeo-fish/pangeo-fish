@@ -3689,8 +3689,13 @@ def compute_acoustic_pdf(
         ``time_label``. The detections are counted in these windows ``[start, end)``,
         as for the temperature, the depth and the tide: see :doc:`time-steps`.
     time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
-        Only for an ``emission_ds`` without ``time_bnds``; see
-        :func:`pangeo_fish.acoustic.emission_probability`.
+        Same precedence as :func:`pangeo_fish.acoustic.emission_probability`: the
+        ``time_bnds`` recorded on ``emission_ds`` take precedence over
+        ``"start"``, ``"center"``, ``"end"`` and ``"auto"`` (as for the other terms),
+        except ``time_label="legacy"``, which gives the windows of earlier versions
+        (halfway between the labels, right-closed) and ignores them. Without
+        ``time_bnds``, the label convention is ``time_label`` or, with ``"auto"``, the
+        one recorded on ``emission_ds``; else ``TimeStepError``.
 
     Returns
     -------
@@ -3707,7 +3712,11 @@ def compute_acoustic_pdf(
             ellipsoid = emission_ds["cell_ids"].attrs.get("ellipsoid")
         ellipsoid = resolve_ellipsoid(ellipsoid)
 
-    if steps is None and "time_bnds" in emission_ds.variables:
+    if (
+        steps is None
+        and time_label != "legacy"
+        and "time_bnds" in emission_ds.variables
+    ):
         # the windows of the emission (selecting variables below drops them)
         steps = steps_from_dataset(emission_ds)
 

@@ -11,7 +11,11 @@ import xarray as xr
 from pangeo_fish import utils
 from pangeo_fish.cf import bounds_to_bins
 from pangeo_fish.dggs import resolve_ellipsoid, zuniq_ellipsoid
-from pangeo_fish.time_steps import hmm_time_steps, step_bins
+from pangeo_fish.time_steps import (
+    TimeStepError,
+    hmm_time_steps,
+    reshape_by_steps,
+)
 
 
 def count_detections(detections, by):
@@ -98,13 +102,35 @@ def count_detections(detections, by):
 def _acoustic_steps(grid, steps=None, time_bnds=None, time_label="auto"):
     """The HMM steps ``[start, end)`` of the time axis of ``grid``.
 
-    The windows every other term uses (:mod:`pangeo_fish.time_steps`): ``steps``
-    as given (its ``time`` must be the ``time`` of ``grid``), else the ``time_bnds`` of
-    ``grid`` (or the ``time_bnds`` argument), else the label convention of its time
-    axis (``time_label``).
+    The same precedence as :func:`pangeo_fish.time_steps.hmm_time_steps` (which the
+    other terms use), for ``emission_probability``, ``create_masked_fill_map`` and
+    ``compute_acoustic_pdf``:
+
+    1. ``steps`` as given (its ``time`` must be the ``time`` of ``grid``);
+    2. else ``time_label="legacy"``: the windows of earlier versions (edges halfway
+       between the labels, right-closed), whatever ``time_bnds`` says;
+    3. else the ``time_bnds`` argument or those of ``grid``: they win over any other
+       ``time_label``;
+    4. else the label convention of the time axis: ``time_label`` if it is
+       ``"start"``, ``"center"`` or ``"end"``, a ``time_label`` recorded in the
+       attributes of ``grid`` (``"auto"``; ``"legacy"`` is accepted there too), else
+       ``TimeStepError``.
     """
     if steps is None:
-        return hmm_time_steps(grid, time_bnds, time_label=time_label)
+        if time_label == "auto" and grid.attrs.get("time_label") == "legacy":
+            time_label = "legacy"
+        try:
+            return hmm_time_steps(grid, time_bnds, time_label=time_label)
+        except TimeStepError as err:
+            if time_label != "auto" or time_bnds is not None:
+                raise
+            raise TimeStepError(
+                f"{err}. To proceed, give the windows of the HMM steps: steps= (as"
+                " made by hmm_time_steps), time_bnds= (or a time_bnds coordinate on the"
+                " grid), or time_label='start', 'center' or 'end'; pass"
+                " time_label='legacy' to reproduce the results of earlier versions"
+                " (bins halfway between the labels, right-closed)."
+            ) from err
     if time_bnds is not None:
         raise ValueError("give steps or time_bnds, not both")
     ns = "datetime64[ns]"
@@ -117,6 +143,48 @@ def _acoustic_steps(grid, steps=None, time_bnds=None, time_label="auto"):
             " steps the grid was made on)"
         )
     return steps
+
+
+def count_detections_in_steps(detections, steps):
+    """Count the detections per receiver in each HMM step.
+
+    The detections are put in the steps by
+    :func:`pangeo_fish.time_steps.reshape_by_steps`, as the tag records of the
+    temperature term, so the windows ``[start, end)`` need not be contiguous: a
+    detection in a gap between two steps is in none. Detection times of any
+    ``datetime64`` unit are accepted.
+
+    Parameters
+    ----------
+    detections : xarray.Dataset
+        The detections of a tag: variable ``deployment_id`` on ``time``.
+    steps : xarray.Dataset
+        The HMM steps (:func:`pangeo_fish.time_steps.hmm_time_steps`).
+
+    Returns
+    -------
+    count : xarray.Dataset
+        Variable ``count`` on ``deployment_id`` and ``time`` (the labels of ``steps``).
+    """
+    detections = detections[["deployment_id"]].reset_coords(drop=True)
+    ids = np.unique(detections["deployment_id"].values)
+    time = steps["time"].values
+    counts = np.zeros((ids.size, time.size), dtype=int)
+    if ids.size:
+        try:
+            member = reshape_by_steps(detections, steps)["deployment_id"].values
+        except ValueError as err:
+            # xarray refuses data that fall in none of the bins (all detections
+            # before, after or between the steps): nothing is counted
+            if "None of the data falls within bins" not in str(err):
+                raise
+        else:
+            for i, deployment in enumerate(ids):
+                counts[i] = (member == deployment).sum(axis=1)
+    return xr.Dataset(
+        {"count": (("deployment_id", "time"), counts)},
+        coords={"deployment_id": ids, "time": time},
+    )
 
 
 def _cells_key(grid):
@@ -340,7 +408,16 @@ def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid, *, radius_m, max_sub_leve
     return share
 
 
-def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"], steps=None):
+def create_masked_fill_map(
+    tag,
+    grid,
+    maps,
+    chunk_time=24,
+    dims=["cells"],
+    steps=None,
+    time_bnds=None,
+    time_label="auto",
+):
     """Create a masked fill map indicating the detection zones.
 
     The function creates a masked fill map based on the station and grid information provided. It calculates
@@ -361,6 +438,9 @@ def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"], steps
         receiver is active in a step when it was deployed at its start and recovered
         at its end. Default: the steps of ``grid`` (its ``time_bnds``, else its
         label convention).
+    time_bnds, time_label
+        As in :func:`emission_probability` (same precedence); used when ``steps`` is
+        not given.
 
     Returns
     -------
@@ -369,7 +449,7 @@ def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"], steps
     """
     # load stations informations
     ds = tag["stations"].to_dataset()[["recover_time", "deploy_time"]]
-    steps = _acoustic_steps(grid, steps)
+    steps = _acoustic_steps(grid, steps, time_bnds, time_label)
     grid_time = grid[["time"]].assign(
         time_bounds=(("time", "bounds"), steps["time_bnds"].values)
     )
@@ -465,12 +545,18 @@ def emission_probability(
         Explicit windows of the steps (default: the ``time_bnds`` of ``grid`` when it has
         them).
     time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
-        Without ``steps`` and ``time_bnds``, where the label of the time axis sits in its
-        step, as in :func:`pangeo_fish.time_steps.hmm_time_steps` (``"auto"``: a
-        ``time_label`` recorded in the attributes of ``grid``, else a
-        ``TimeStepError``). ``"legacy"`` gives the windows of earlier versions (edges
-        halfway between the labels, right-closed), which put a detection in the step of
-        the next label when the labels are the starts of the steps.
+        Where the label of the time axis sits in its step, as in
+        :func:`pangeo_fish.time_steps.hmm_time_steps`. Precedence of the windows
+        (the same for ``create_masked_fill_map`` and
+        :func:`pangeo_fish.helpers.compute_acoustic_pdf`): ``steps``; else
+        ``time_label="legacy"``; else ``time_bnds`` (the argument, or the ones of
+        ``grid``), which win over ``"start"``, ``"center"`` and ``"end"`` as for the other
+        terms; else the label convention: ``time_label``, or with ``"auto"`` the
+        ``time_label`` recorded in the attributes of ``grid``, else a ``TimeStepError``
+        that says how to proceed (nothing is guessed). ``"legacy"`` gives the windows
+        of earlier versions (edges halfway between the labels, right-closed), which put
+        a detection in the step of the next label when the labels are the starts of the
+        steps.
 
     dims : list of str, default: None
         Dimensions to use: either ["x", "y"] or ["cells"]
@@ -497,10 +583,7 @@ def emission_probability(
     steps = _acoustic_steps(grid, steps, time_bnds, time_label)
 
     weights = (
-        count_detections(
-            tag["acoustic"].to_dataset(),
-            by=step_bins(steps),
-        )
+        count_detections_in_steps(tag["acoustic"].to_dataset(), steps)
         .rename_vars({"count": "weights"})
         .chunk({"time": 1})
         .get("weights")
