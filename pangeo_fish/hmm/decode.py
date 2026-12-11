@@ -371,9 +371,16 @@ def _as_sequence(sigmas):
     return np.atleast_1d(sigmas)
 
 
-def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
+# Largest number of (cell, candidate) pairs handled at once when the transition
+# tables are built: about 130 MB per temporary array, about ten of them.
+_TRANSITION_BLOCK_PAIRS = 1 << 24
+
+
+def build_transitions_csr(
+    cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84", max_pairs=None
+):
     """
-    Neighbours and log-transition weights for each sigma (km per time step).
+    Neighbours and log-transition weights for each sigma, as CSR arrays.
 
     Distances between cell centres are geodesic distances on ``ellipsoid`` in metres
     (``healpix_geo.nested.geodesic_distances``), the unit of sigma: no Earth radius
@@ -391,14 +398,34 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
     over the cells found.  TODO: issue #342 (a table from the rows of
     ``healpix_analyse.gaussian_filter_operator``).
 
+    The cells are handled in blocks, so that the candidate disks (``(2 * rings +
+    1) ** 2`` cells per cell, most of them outside the radius or the domain) never
+    exist for the whole grid at once. The memory needed is that of the result, 8
+    bytes per kept pair, plus about 12 bytes per kept pair while it is assembled.
+
+    Parameters
+    ----------
+    cell_ids : array-like of int, shape (n,)
+        HEALPix cell ids of the domain.
+    level : int
+        Refinement level of the cells.
+    sigmas : sequence of float or pint.Quantity
+        Standard deviations in km per time step.
+    truncate : float, default 4.0
+        Truncation radius in units of sigma.
+    ellipsoid : ellipsoid-like, default "WGS84"
+        Reference ellipsoid of the cell ids.
+    max_pairs : int, optional
+        Largest number of (cell, candidate) pairs handled at once. By default
+        about 17 million; the result does not depend on it.
+
     Returns
     -------
-    neighbors : tuple of numpy.ndarray of int, each shape (n, K_sigma)
-        Local indices (0..n-1) of the predecessors j of each cell i.
-        Padding entries point to i itself.
-    logT : tuple of numpy.ndarray of float, each shape (n, K_sigma)
-        log P(i | j) for j = neighbors[s, i, k].
-        Padding entries are -inf.
+    tuple of (row_offsets, columns, log_weights), one per sigma
+        ``columns[row_offsets[i]:row_offsets[i + 1]]`` (int32) are the local indices
+        (0..n-1) of the predecessors j of cell i, in the order of its disk, and
+        ``log_weights`` (float32) the matching log P(i | j). ``row_offsets`` is
+        int64 of length n + 1.
 
     Notes
     -----
@@ -409,6 +436,10 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
     """
     if ellipsoid is None:
         ellipsoid = "WGS84"
+    if max_pairs is None:
+        max_pairs = _TRANSITION_BLOCK_PAIRS
+    if max_pairs < 1:
+        raise ValueError(f"max_pairs must be at least 1, got {max_pairs}")
 
     cell_ids = np.asarray(cell_ids, dtype=np.uint64)
     n = cell_ids.size
@@ -428,7 +459,7 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
     # ``healpix_analyse.gaussian_filter_operator`` instead (issue #342, separate PR).
     pix_size = _smallest_step_m(cell_ids, level, ellipsoid)
 
-    all_nbr, all_logT = [], []
+    tables = []
 
     # km: numbers or pint lengths; a bare number below 0.1 km (radians?) is refused
     sigmas_km = lengths_to_km(_as_sequence(sigmas))
@@ -437,55 +468,110 @@ def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
         radius = truncate * sigma
         # kth_neighbourhood(ring=k) returns the disk of k rings of cells
         rings = int(np.ceil(radius / pix_size)) + 1
+        candidates = (2 * rings + 1) ** 2
+        block = max(1, int(max_pairs) // candidates)
 
-        # full disk around each cell, shape (n, M), -1 is padding
-        disk = np.asarray(
-            hgn.kth_neighbourhood(cell_ids, level, rings, num_threads=0),
-            dtype=np.int64,
-        )
-        valid_hp = disk >= 0
+        counts = np.zeros(n, dtype=np.int64)
+        logZ = np.empty(n, dtype=np.float64)
+        column_parts, weight_parts = [], []
+        for start in range(0, n, block):
+            rows = slice(start, min(start + block, n))
 
-        # geodesic distances in metres, NaN on padding
-        d = _geodesic_distances(cell_ids, disk, level, ellipsoid=ellipsoid)
+            # full disk around each cell of the block, shape (m, M), -1 is padding
+            disk = np.asarray(
+                hgn.kth_neighbourhood(cell_ids[rows], level, rings, num_threads=0),
+                dtype=np.int64,
+            )
+            valid_hp = disk >= 0
 
-        # Gaussian log-weights, -inf outside the radius and on padding
-        inside = valid_hp & np.isfinite(d) & (d <= radius)
-        w = np.where(inside, -(np.nan_to_num(d) ** 2) / (2.0 * sigma**2), -np.inf)
+            # geodesic distances in metres, NaN on padding
+            d = _geodesic_distances(cell_ids[rows], disk, level, ellipsoid=ellipsoid)
 
-        # normalisation over the whole disk of each source (outside cells included)
-        logZ = logsumexp(w, axis=1)  # (n,)
+            # Gaussian log-weights, -inf outside the radius and on padding
+            inside = valid_hp & np.isfinite(d) & (d <= radius)
+            w = np.where(inside, -(np.nan_to_num(d) ** 2) / (2.0 * sigma**2), -np.inf)
+            del d
 
-        # padding replaced by 0 so that searchsorted never sees -1
-        ids = np.where(valid_hp, disk, 0).astype(np.uint64)
+            # normalisation over the whole disk of each source (outside cells included)
+            logZ[rows] = logsumexp(w, axis=1)
 
-        # keep only neighbours that belong to the domain, and map them to local indices
-        pos = np.searchsorted(sorted_ids, ids.ravel()).reshape(ids.shape)
-        pos = np.clip(pos, 0, n - 1)
-        in_dom = (sorted_ids[pos] == ids) & np.isfinite(w)
-        loc = order[pos]
+            # padding replaced by 0 so that searchsorted never sees -1
+            ids = np.where(valid_hp, disk, 0).astype(np.uint64)
+            del disk, valid_hp
 
-        # compact each row so the valid entries come first
-        perm = np.argsort(~in_dom, axis=1, kind="stable")
-        in_dom_s = np.take_along_axis(in_dom, perm, axis=1)
-        w_s = np.take_along_axis(w, perm, axis=1)
-        loc_s = np.take_along_axis(loc, perm, axis=1)
+            # keep only neighbours that belong to the domain, and map them to local
+            # indices; a boolean mask keeps the order of the disk within each row
+            pos = np.searchsorted(sorted_ids, ids.ravel()).reshape(ids.shape)
+            np.clip(pos, 0, n - 1, out=pos)
+            in_dom = (sorted_ids[pos] == ids) & inside
+            del ids, inside
 
-        # trim to the maximum number of valid neighbours
-        K = max(int(in_dom.sum(axis=1).max()), 1)
+            counts[rows] = in_dom.sum(axis=1)
+            column_parts.append(order[pos[in_dom]].astype(np.int32))
+            # float64 until the normalisation of the sources, known after the last
+            # block, is subtracted
+            weight_parts.append(w[in_dom])
+            del pos, in_dom, w
+
+        row_offsets = np.zeros(n + 1, dtype=np.int64)
+        np.cumsum(counts, out=row_offsets[1:])
+        total = int(row_offsets[-1])
         logger.debug(
-            "sigma=%.4g km | rings=%s | candidates=%s | valid=%s | table ~%.0f MB",
+            "sigma=%.4g km | rings=%s | candidates=%s | pairs=%s | table ~%.0f MB",
             sigma_km,
             rings,
-            disk.shape[1],
-            K,
-            n * K * (4 + 4) / 1e6,
+            candidates,
+            total,
+            total * (4 + 4) / 1e6,
         )
-        in_dom_s, w_s, loc_s = in_dom_s[:, :K], w_s[:, :K], loc_s[:, :K]
 
-        nbr = np.where(in_dom_s, loc_s, np.arange(n)[:, None])
-        logT = np.where(in_dom_s, w_s - logZ[nbr], -np.inf)
-        all_nbr.append(nbr.astype(np.int32))
-        all_logT.append(logT.astype(np.float32))
+        columns = np.empty(total, dtype=np.int32)
+        log_weights = np.empty(total, dtype=np.float32)
+        at = 0
+        for k in range(len(column_parts)):
+            # each part is released as soon as it is copied
+            cols, w = column_parts[k], weight_parts[k]
+            column_parts[k] = weight_parts[k] = None
+            columns[at : at + cols.size] = cols
+            log_weights[at : at + cols.size] = w - logZ[cols]
+            at += cols.size
+        tables.append((row_offsets, columns, log_weights))
+
+    return tuple(tables)
+
+
+def build_transitions(cell_ids, level, sigmas, truncate=4.0, ellipsoid="WGS84"):
+    """
+    Neighbours and log-transition weights for each sigma (km per time step).
+
+    The tables of :py:func:`build_transitions_csr` (see there for the distances, the
+    candidate cells and the normalisation), padded to rectangular arrays.
+    :py:func:`viterbi_healpix` uses the CSR tables, which need less memory.
+
+    Returns
+    -------
+    neighbors : tuple of numpy.ndarray of int, each shape (n, K_sigma)
+        Local indices (0..n-1) of the predecessors j of each cell i.
+        Padding entries point to i itself.
+    logT : tuple of numpy.ndarray of float, each shape (n, K_sigma)
+        log P(i | j) for j = neighbors[s, i, k].
+        Padding entries are -inf.
+    """
+    all_nbr, all_logT = [], []
+    for row_offsets, columns, log_weights in build_transitions_csr(
+        cell_ids, level, sigmas, truncate=truncate, ellipsoid=ellipsoid
+    ):
+        n = row_offsets.size - 1
+        counts = np.diff(row_offsets)
+        # the maximum number of valid neighbours
+        K = max(int(counts.max()) if n else 0, 1)
+        filled = np.arange(K)[None, :] < counts[:, None]
+        nbr = np.repeat(np.arange(n, dtype=np.int32)[:, None], K, axis=1)
+        logT = np.full((n, K), -np.inf, dtype=np.float32)
+        nbr[filled] = columns
+        logT[filled] = log_weights
+        all_nbr.append(nbr)
+        all_logT.append(logT)
 
     # Each sigma has a different support radius and hence a different row width.
     # Keep its sparse table intact: stacking requires equal widths and padding
@@ -647,34 +733,27 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid=None, level=None):
 
     # Only build tables for sigmas used by outgoing transitions.
     unique_vals, sig_idx_u = np.unique(sigmas_r[sig_idx], return_inverse=True)
-    neighbors, logT = build_transitions(
+    tables = build_transitions_csr(
         cell_ids,
         level,
         [KmLength(v) for v in unique_vals],  # checked above
         truncate=truncate,
         ellipsoid=ellipsoid,
     )
-    rows = np.arange(n)
-    # float64 like the work buffers: np.take(..., out=buf) refuses to cast
     # step 0 is the initial distribution as given, not masked (as in the filter)
     M = logE[0].copy()
+    best = np.empty(n, dtype=np.float64)
     back = np.zeros((T, n), dtype=np.int32)
-
-    bufs = [np.empty(nb.shape, dtype=np.float64) for nb in neighbors]
 
     for t in range(1, T):
         # same convention as hmm.filter: the transition t - 1 -> t uses the
         # index of the step it starts from
-        s = sig_idx_u[t - 1]
-        nbr, lt, buf = neighbors[s], logT[s], bufs[s]
-
-        np.take(M, nbr, out=buf, mode="clip")  # buf = M[nbr], sans allocation
-        buf += lt  # buf = M[nbr] + logT, en place
-
-        k = buf.argmax(axis=1)
-        back[t] = nbr[rows, k]
-        best = buf[rows, k]
-        M = np.where(ocean, best + logE[t], -np.inf)
+        row_offsets, columns, log_weights = tables[sig_idx_u[t - 1]]
+        # row by row: no work array of the size of the table
+        _viterbi_csr_step(
+            M, row_offsets, columns, log_weights, logE[t], ocean, best, back[t]
+        )
+        M, best = best, M
 
     if not np.isfinite(M).any():
         raise ValueError("no feasible path: all final scores are zero")
