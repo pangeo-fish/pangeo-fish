@@ -211,10 +211,10 @@ Configure Copernicus Marine authentication in your environment before running;
 never pass credentials as notebook parameters or commit them in parameter files.
 The demo workflow uses the `DEMO_COPERNICUS_CREDENTIALS` Actions secret. It runs
 the A19124 demos (about 5 minutes) on pushes and pull requests that touch
-`pangeo_fish/` or the demo files and target `main`, `DEV`, or `PRE_RELEASE`.
+`pangeo_fish/` or the demo files and target `main` or `PRE_RELEASE`.
 On a fork, the workflow also runs on branch pushes.
 A new push cancels the older run of the same pull request or branch, except on
-`main` and `DEV`, where the running check finishes (GitHub keeps only the newest
+`main`, where the running check finishes (GitHub keeps only the newest
 waiting run, so quick successive merges can skip an intermediate commit).
 GitHub does not pass secrets to pull requests from forks: there the demo is
 skipped with a warning and the job still succeeds, so a green check does not mean
