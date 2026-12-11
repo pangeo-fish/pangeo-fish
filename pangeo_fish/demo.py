@@ -39,6 +39,20 @@ CHOICES = {
         "cmems_mod_nws_phy-t_my_7km-3D_P1D-m": "North-West Shelf reanalysis, ~7 km, daily, 1993 ->",
         "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i": "North-West Shelf analysis/forecast, 1.5 km, hourly, last ~2 years only",
     },
+    "time_label": {
+        "auto": (
+            "the time_bnds of the model, else the convention verified for the "
+            "Copernicus dataset id, else an error that asks for one of the "
+            "following (default)"
+        ),
+        "start": "the time label of the model is the start of its step",
+        "center": "the time label of the model is the centre of its step",
+        "end": "the time label of the model is the end of its step",
+        "legacy": (
+            "the windows of earlier versions: edges halfway between the labels, "
+            "right-closed"
+        ),
+    },
     "conv_method": {
         "FFTConv": (
             "calls HealPixFFTConv of healpix-analyse (domain radius up to 10 degrees, "
@@ -164,6 +178,7 @@ class DemoConfig:
     copernicus_model_name: str = "cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m"
     ref_url: str | None = None
     virtual_chunks: dict | None = None
+    time_label: str = "auto"
     bbox: dict = field(
         default_factory=lambda: {"latitude": [46, 51.5], "longitude": [-7, 0]}
     )
@@ -270,7 +285,13 @@ class DemoConfig:
             _check_choice("copernicus_model_name", self.copernicus_model_name)
         if self.virtual_chunks is not None and self.ref_url is None:
             raise ValueError("virtual_chunks needs ref_url (an Icechunk repository)")
-        for name in ("conv_method", "score", "sigma_split", "sigma_search"):
+        for name in (
+            "time_label",
+            "conv_method",
+            "score",
+            "sigma_split",
+            "sigma_search",
+        ):
             _check_choice(name, getattr(self, name))
         for mode in self.track_modes:
             _check_choice("track_modes", mode)
@@ -467,18 +488,32 @@ class DemoRun:
             remote_options={},
             copernicus_model_name=s.copernicus_model_name,
             virtual_chunks=s.virtual_chunks,
+            time_label=s.time_label,
         )
 
     def temperature_difference(self, model, tag_log):
         from pangeo_fish.helpers import compute_diff
+        from pangeo_fish.time_steps import TimeStepError
 
         s = self.config
-        difference, _ = compute_diff(
-            reference_model=model,
-            tag_log=tag_log,
-            relative_depth_threshold=s.relative_depth_threshold,
-            chunk_time=s.chunk_time,
-        )
+        try:
+            difference, _ = compute_diff(
+                reference_model=model,
+                tag_log=tag_log,
+                relative_depth_threshold=s.relative_depth_threshold,
+                chunk_time=s.chunk_time,
+                time_label=s.time_label,
+            )
+        except TimeStepError as error:
+            if s.time_label != "auto":
+                raise
+            source = s.ref_url or s.copernicus_model_name
+            raise TimeStepError(
+                f"{error}. In the demo configuration set time_label to 'start', "
+                "'center' or 'end' (where the time label of the model sits in its "
+                f"step; see the docs page 'Time steps'): {source} has no time_bnds "
+                "and no verified label convention"
+            ) from error
         return difference.compute()
 
     def regrid(self, difference):

@@ -113,6 +113,17 @@ carry their unit in the name (`initial_std_km`, `recapture_std_km`, `tolerance_k
 unknown key or a value outside the allowed list is refused with the allowed values
 in the message. The notebooks keep the same names for the settings they expose.
 
+`time_label` (default `auto`, as in `load_model` and `compute_diff`) says where the
+time label of the model sits in its time step: `start`, `center`, `end`, or `legacy`
+for the windows of earlier versions. `auto` uses the `time_bnds` of the model, else
+the convention verified for the Copernicus dataset in the table of
+[Time steps](../docs/time-steps.md). The global daily analysis/forecast
+(`cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m`), the IBI hourly analysis/forecast
+(`cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m`) and a `ref_url` store without
+`time_bnds` are not in that table: the run stops with an error that asks you to set
+`time_label` (read the convention from the documentation of the model; nothing is
+guessed).
+
 The Complete preset needs `pyfes` from conda-forge, as the Complete notebook
 does. Copy a preset to change the tag, model, grid, input sources or run-store
 location. Paths relative to the repository root are resolved from the current

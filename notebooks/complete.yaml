@@ -99,6 +99,23 @@ ref_url: null
 # the files over HTTPS as recorded, {marc: /path/to/the/files/} reads a local copy.
 # null: nothing is authorized. Only with ref_url.
 virtual_chunks: null
+# Where the time label of the model sits in its time step. It defines the windows of
+# the HMM steps (the tag temperature, the bathymetry depths and the behaviour
+# segments use them) and is passed to load_model and compute_diff. "auto" uses the
+# time_bnds of the model, else the convention checked for the Copernicus dataset id
+# (the IBI and GLORYS reanalyses, the North-West Shelf products and the global
+# 6-hourly product are checked). For any other model, the global daily
+# analysis/forecast (P1D-m), the IBI hourly analysis/forecast (PT1H-m) and a
+# ref_url store without time_bnds, "auto" stops with an error that asks for one of
+# the values below: set it from the documentation of the model. Nothing is guessed.
+# See https://pangeo-fish.readthedocs.io/en/latest/time-steps.html
+# Allowed values for time_label:
+#   auto: the time_bnds of the model, else the convention verified for the Copernicus dataset id, else an error that asks for one of the following (default)
+#   start: the time label of the model is the start of its step
+#   center: the time label of the model is the centre of its step
+#   end: the time label of the model is the end of its step
+#   legacy: the windows of earlier versions: edges halfway between the labels, right-closed
+time_label: auto
 # Study area in degrees: model loading, regridding, bathymetry and tide constants.
 bbox:
   latitude: [47.8, 49.2]

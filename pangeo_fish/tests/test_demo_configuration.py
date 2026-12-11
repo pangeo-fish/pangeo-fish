@@ -140,6 +140,7 @@ def load_yaml(name):
         ("sigma_split", "three"),
         ("sigma_search", "greedy"),
         ("copernicus_model_name", "not-a-model"),
+        ("time_label", "middle"),
         ("track_modes", ["mode", "median"]),
         ("additional_track_quantities", ["speed", "heading"]),
     ],
@@ -184,6 +185,76 @@ def test_virtual_chunks_reach_load_model(monkeypatch):
     tag_log = xr.Dataset({"pressure": ("time", [1.0, 2.0])})
     assert run.load_model(tag_log, slice(None)) == "model"
     assert seen["virtual_chunks"] == {"marc": None}
+
+
+def test_time_label_default_is_the_one_of_the_library():
+    import inspect
+
+    from pangeo_fish import helpers
+
+    default = DemoConfig("base").time_label
+    assert default == "auto"
+    for function in (helpers.load_model, helpers.compute_diff):
+        assert inspect.signature(function).parameters["time_label"].default == default
+    # the same values as the library functions accept
+    assert set(CHOICES["time_label"]) == {"auto", "start", "center", "end", "legacy"}
+
+
+@pytest.mark.parametrize("label", ["auto", "start", "center", "end", "legacy"])
+def test_time_label_reaches_load_model_and_compute_diff(monkeypatch, label):
+    seen = {}
+
+    def fake_load_model(**kwargs):
+        seen["load_model"] = kwargs
+        return "model"
+
+    def fake_compute_diff(**kwargs):
+        seen["compute_diff"] = kwargs
+        return xr.Dataset(), None
+
+    monkeypatch.setattr("pangeo_fish.helpers.load_model", fake_load_model)
+    monkeypatch.setattr("pangeo_fish.helpers.compute_diff", fake_compute_diff)
+    run = DemoRun(DemoConfig("base", time_label=label))
+    tag_log = xr.Dataset({"pressure": ("time", [1.0, 2.0])})
+    run.load_model(tag_log, slice(None))
+    run.temperature_difference("model", tag_log)
+    assert seen["load_model"]["time_label"] == label
+    assert seen["compute_diff"]["time_label"] == label
+
+
+def test_time_label_must_be_one_of_the_library_values():
+    for label in ("start", "center", "end", "legacy", "auto"):
+        DemoConfig("base", time_label=label).validate()
+    for label in ("middle", "Start", None):
+        with pytest.raises(ValueError, match="time_label"):
+            DemoConfig("base", time_label=label).validate()
+    # also with a stored model, which has no copernicus_model_name choice
+    with pytest.raises(ValueError, match="time_label"):
+        DemoConfig("base", ref_url="s3://bucket/model", time_label="x").validate()
+
+
+def test_unverified_product_error_asks_for_time_label(monkeypatch):
+    from pangeo_fish.time_steps import TimeStepError
+
+    def fail(**kwargs):
+        # what compute_diff raises for an unverified product with time_label="auto"
+        raise TimeStepError("the label convention cannot be determined")
+
+    monkeypatch.setattr("pangeo_fish.helpers.compute_diff", fail)
+    tag_log = xr.Dataset({"pressure": ("time", [1.0, 2.0])})
+    run = DemoRun(
+        DemoConfig(
+            "base", copernicus_model_name="cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m"
+        )
+    )
+    with pytest.raises(TimeStepError, match="set time_label") as error:
+        run.temperature_difference("model", tag_log)
+    assert "cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m" in str(error.value)
+    # an explicit label that fails is not rewritten
+    run = DemoRun(DemoConfig("base", time_label="start"))
+    with pytest.raises(TimeStepError) as error:
+        run.temperature_difference("model", tag_log)
+    assert "set time_label" not in str(error.value)
 
 
 def test_final_position_with_tide_behaviour_is_refused(with_pyfes):
