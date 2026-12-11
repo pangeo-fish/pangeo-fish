@@ -131,12 +131,32 @@ class Gaussian2DCartesian(Predictor):
 import warnings
 
 
+def _as_float64(X):
+    """Floating values in float64: the matrix computes in the dtype of the values,
+    and the sums of a float32 input are done in float64 as before (the result is
+    cast back to the dtype of the input)."""
+    if np.issubdtype(X.dtype, np.floating):
+        return X.astype(np.float64, copy=False)
+    return X
+
+
+# Backend of the CSR matrix of ``GaussianHealpixAnalyse``. The torch matrix takes
+# 12 bytes per pair (int32 indices, float64 weights) where the SciPy one takes 20,
+# and it is applied on several threads.
+_ANALYSE_CSR_BACKEND = "torch"
+
+
 @dataclass
 class GaussianHealpixAnalyse(Predictor):
     """Gaussian movement kernel from ``healpix_analyse``, built once per sigma.
 
-    The weights are computed once (``gaussian_filter_operator``) and applied at
-    every time step with ``apply_filter_operator``.  ``sigma`` is in km per time
+    The weights are computed once (``gaussian_filter_operator``), kept as a CSR
+    matrix (``filter_operator_csr``) and applied at every time step with
+    ``apply_filter_operator``.  The matrix needs no work array of the size of
+    the operator when it is applied, where applying the tuple of arrays gathers
+    the values of every pair (about 24 bytes per pair at each call), and it is
+    the only copy kept (the tuple takes 16 bytes per pair).  ``operator`` gives
+    the arrays of the matrix.  ``sigma`` is in km per time
     step; ``healpix_analyse`` takes metres, so it is multiplied by 1000 (no
     radius is involved).
     ``normalization="full_disc"`` (default) is the zero padding (mass that leaves the domain is lost);
@@ -159,7 +179,7 @@ class GaussianHealpixAnalyse(Predictor):
 
     def __post_init__(self):
         self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
-        from healpix_analyse import gaussian_filter_operator
+        from healpix_analyse import filter_operator_csr, gaussian_filter_operator
 
         if self.normalization not in ("full_disc", "source"):
             raise ValueError(
@@ -178,7 +198,7 @@ class GaussianHealpixAnalyse(Predictor):
                 f"got {ellipsoid!r}."
             )
 
-        self.operator = gaussian_filter_operator(
+        operator = gaussian_filter_operator(
             np.asarray(self.cell_ids),
             self.grid_info.level,
             sigma_m=self.sigma * 1000.0,  # km to metres
@@ -190,6 +210,21 @@ class GaussianHealpixAnalyse(Predictor):
                 np.asarray(self.blocked_cells) if self.land_barrier else None
             ),
         )
+        # the tuple is not kept next to the matrix
+        self._csr = filter_operator_csr(operator, backend=_ANALYSE_CSR_BACKEND)
+        self._csr_transpose = None
+        self._operator = None
+
+    @property
+    def operator(self):
+        """The weights as ``(row_offsets, column_indices, weights, n_columns)``.
+
+        Views of the arrays of the matrix (no copy), with the columns of each
+        row sorted.
+        """
+        if self._operator is None:
+            self._operator = self._csr.to_filter_operator()
+        return self._operator
 
     def predict(self, X, *, mask=None):
         from healpix_analyse import apply_filter_operator
@@ -197,7 +232,7 @@ class GaussianHealpixAnalyse(Predictor):
         if hasattr(X, "compute"):
             X = X.compute()
         X = np.asarray(X)
-        filtered = apply_filter_operator(X, *self.operator)
+        filtered = apply_filter_operator(_as_float64(X), self._csr)
         if np.issubdtype(X.dtype, np.floating):
             filtered = filtered.astype(X.dtype, copy=False)
 
@@ -207,23 +242,18 @@ class GaussianHealpixAnalyse(Predictor):
         return np.where(mask, filtered, 0)
 
     def predict_backward(self, X, *, mask=None):
-        """Transpose of ``predict``, from the transposed sparse operator."""
-        from healpix_analyse import apply_filter_operator
-        from scipy.sparse import csr_matrix
+        """Transpose of ``predict``, from the transposed CSR matrix (built once)."""
+        from healpix_analyse import apply_filter_operator, filter_operator_csr
 
-        if not hasattr(self, "_adjoint"):
-            indptr, indices, weights, size = self.operator
-            self._adjoint = csr_matrix(
-                (weights, indices, indptr), shape=(len(indptr) - 1, size)
-            ).T.tocsr()
-        adjoint = self._adjoint
+        if self._csr_transpose is None:
+            self._csr_transpose = filter_operator_csr(
+                self.operator, backend=_ANALYSE_CSR_BACKEND, transpose=True
+            )
 
         if hasattr(X, "compute"):
             X = X.compute()
         X = np.asarray(X)
-        filtered = apply_filter_operator(
-            X, adjoint.indptr, adjoint.indices, adjoint.data, adjoint.shape[1]
-        )
+        filtered = apply_filter_operator(_as_float64(X), self._csr_transpose)
         if np.issubdtype(X.dtype, np.floating):
             filtered = filtered.astype(X.dtype, copy=False)
 
