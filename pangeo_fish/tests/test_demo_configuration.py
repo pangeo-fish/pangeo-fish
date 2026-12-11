@@ -14,6 +14,7 @@ import xarray as xr
 import yaml
 
 from ci.demo_configuration import (
+    CHECK_CELL,
     DEFAULT_TAG_SOURCE,
     TAG_SOURCES,
     demo_settings,
@@ -936,3 +937,37 @@ def test_run_demo_report_option_overrides_the_yaml(tmp_path, monkeypatch):
         with pytest.raises(Stop):
             run_demo.main()
         assert seen["report"] is expected
+
+
+def test_papermill_check_cell_follows_the_base_demo(monkeypatch, tmp_path):
+    """ci/check_papermill.py: the injected check cell holds for the current notebook.
+
+    Runs the parameters, DemoRun and prepare cells of the base demo with the
+    overrides of the check, then the text of the check cell, in this process.
+    """
+    notebook_cells = load_demo("base")["cells"]
+    start = next(
+        i
+        for i, cell in enumerate(notebook_cells)
+        if "parameters" in cell["metadata"].get("tags", [])
+    )
+    source = ["".join(cell["source"]) for cell in notebook_cells[start : start + 3]]
+    namespace = {"__name__": "check_cell"}
+    monkeypatch.chdir(tmp_path)
+    # the overrides of ci/check_papermill.py, applied after the defaults as Papermill does
+    overrides = (
+        'tag_name = "A18828"\n'
+        'scratch_root = "./overridden-results"\n'
+        "receiver_buffer_m = 1500\n"
+        "maximum_speed_km_per_day = 33\n"
+    )
+    exec(source[0] + "\n" + overrides, namespace)
+    exec(source[1], namespace)
+    exec(source[2], namespace)
+    expected = (
+        "./overridden-results/pangeo-fish-demo.zarr/A18828/"
+        f"level{namespace['refinement_level']}__temp_acoustic_"
+        f"{namespace['conv_method']}"
+    )
+    assert namespace["target_root"] == expected
+    exec(CHECK_CELL, namespace)
