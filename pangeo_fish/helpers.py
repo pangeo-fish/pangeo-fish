@@ -1266,8 +1266,37 @@ def _select_area(ds: xr.Dataset, area: dict[str, slice]) -> xr.Dataset:
                 index = index[np.r_[True, np.diff(kept) > 1e-6]]
             ds = ds.isel(lon=_as_slice(index))
             if (moved[index] != lon[index]).any():
-                ds = ds.assign_coords(lon=("lon", moved[index], ds["lon"].attrs))
+                ds = _shift_longitudes(ds, moved[index] - lon[index])
     return ds.sel(rest) if rest else ds
+
+
+def _shift_longitudes(ds: xr.Dataset, shift) -> xr.Dataset:
+    """Add ``shift`` (whole turns, one value per ``lon``) to ``lon`` and its bounds.
+
+    The attributes and the encoding of the coordinate are kept. The CF bounds
+    variable named by ``lon.attrs["bounds"]`` is shifted by the same turns, lazily;
+    if it cannot be (no ``lon`` dimension), it is dropped with the attribute.
+    """
+    old = ds["lon"]
+    values = old.values + shift
+    coord = xr.Variable(("lon",), values, old.attrs, old.encoding)
+    ds = ds.assign_coords(lon=coord)
+    name = old.attrs.get("bounds")
+    if name is None or name not in ds.variables:
+        return ds
+    bounds = ds[name]
+    if "lon" not in bounds.dims:
+        ds = ds.drop_vars(name)
+        ds["lon"].attrs.pop("bounds", None)
+        return ds
+    moved = bounds + xr.DataArray(shift, dims="lon")
+    moved = moved.assign_attrs(bounds.attrs)
+    moved.encoding = dict(bounds.encoding)
+    return (
+        ds.assign_coords({name: moved})
+        if name in ds.coords
+        else ds.assign({name: moved})
+    )
 
 
 def _as_slice(index):
@@ -3350,6 +3379,13 @@ def _mask_at_cells(ocean_mask: xr.DataArray, lon, lat):
         "lat": next(n for n in ("lat", "latitude") if n in ocean_mask.coords),
         "lon": next(n for n in ("lon", "longitude") if n in ocean_mask.coords),
     }
+    lon = np.asarray(lon, dtype="float64")
+    mask_lon = ocean_mask[names["lon"]].values
+    if ocean_mask[names["lon"]].ndim == 1 and mask_lon.size:
+        # the cell centres in the 360 degrees around the longitudes of the mask:
+        # a mask of 170..190 (bbox over the antimeridian) has no -175
+        start = 0.5 * (np.nanmin(mask_lon) + np.nanmax(mask_lon)) - 180.0
+        lon = lon - 360.0 * np.floor((lon - start) / 360.0)
     points = {
         names["lat"]: xr.DataArray(lat, dims="points"),
         names["lon"]: xr.DataArray(lon, dims="points"),

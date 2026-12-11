@@ -189,3 +189,57 @@ def test_longitude_window():
     assert helpers._longitude_window(170.0, -170.0) == (170.0, 190.0)
     assert helpers._longitude_window(0.0, 360.0) == (0.0, 360.0)
     assert helpers._longitude_window(-200.0, 200.0) == (160.0, 520.0)
+
+
+def _with_bounds(store):
+    lon = store["lon"].values
+    store = store.assign_coords(
+        lon_bnds=(("lon", "bnds"), np.stack([lon - 0.5, lon + 0.5], axis=1))
+    )
+    store["lon"].attrs["bounds"] = "lon_bnds"
+    store["lon"].encoding["dtype"] = "float32"
+    return store
+
+
+def test_wrapped_longitude_keeps_bounds_and_encoding():
+    store = _with_bounds(_model(np.arange(0.0, 360.0, 1.0)))
+    area = {"lat": slice(30.0, 32.0), "lon": slice(-5.0, 5.0)}
+    selected = helpers._select_area(store, area)
+
+    lon = selected["lon"].values
+    np.testing.assert_allclose(selected["lon_bnds"].values[:, 0], lon - 0.5)
+    np.testing.assert_allclose(selected["lon_bnds"].values[:, 1], lon + 0.5)
+    assert selected["lon"].attrs["bounds"] == "lon_bnds"
+    assert selected["lon"].encoding["dtype"] == "float32"
+    assert selected["lon"].attrs["units"] == "degrees_east"
+    # not wrapping: same encoding
+    inside = helpers._select_area(store, {"lon": slice(3.0, 6.0)})
+    assert inside["lon"].encoding["dtype"] == "float32"
+
+
+def test_wrapped_longitude_values_are_not_rounded():
+    store = _model(np.array([359.7, 0.1, 0.5]))
+    selected = helpers._select_area(store, {"lon": slice(-5.0, 5.0)})
+    np.testing.assert_allclose(selected["lon"].values, [-0.3, 0.1, 0.5], atol=1e-9)
+
+
+def test_mask_at_cells_antimeridian_window():
+    lon = np.arange(170.0, 191.0)
+    mask = xr.DataArray(
+        np.where(lon < 180.0, 1.0, 0.0)[None, :].repeat(3, axis=0),
+        dims=("lat", "lon"),
+        coords={"lat": [30.0, 31.0, 32.0], "lon": lon},
+    )
+    cells_lon = np.array([175.0, -175.0, -170.5, 185.0])
+    cells_lat = np.full(4, 31.0)
+    # -175 is 185 (no sea), 175 is sea
+    got = helpers._mask_at_cells(mask, cells_lon, cells_lat)
+    np.testing.assert_array_equal(got, [True, False, False, False])
+    # a plain -180..180 mask is unchanged
+    plain = xr.DataArray(
+        [[1.0, 0.0]], dims=("lat", "lon"), coords={"lat": [31.0], "lon": [-5.0, 5.0]}
+    )
+    np.testing.assert_array_equal(
+        helpers._mask_at_cells(plain, [-4.0, 355.0, 4.0], [31.0] * 3),
+        [True, True, False],
+    )

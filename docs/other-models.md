@@ -108,7 +108,10 @@ of increasing longitudes: `(-5, 5)` on a `0..360` store gives `-5..5`, not `0..5
 crosses the antimeridian: `(170, -170)` and `(137, 191)` give `170..190` and `137..191`.
 A meridian stored twice (`0` and `360`) is kept once. Latitude and longitude are
 selected by value, so a store with a decreasing latitude works too, and the result is
-always increasing. The data is not read for this: the variables stay lazy. If the bbox
+always increasing. The shifted longitudes are the stored ones plus whole turns of 360
+degrees and are not rounded (`359.7` becomes `-0.30000000000001137`); the CF bounds
+variable named by the `bounds` attribute of `lon` is shifted with them, and the encoding
+of `lon` is kept. The data is not read for this: the variables stay lazy. If the bbox
 does not meet the store, a `ValueError` gives the range of the store. Copernicus Marine
 products are cut by `copernicusmarine` itself, which handles `lon_min > lon_max` in the
 same way, and the same rule is then applied to what it returned. 2-D (curvilinear)
