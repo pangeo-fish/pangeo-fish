@@ -98,6 +98,25 @@ coordinates are ignored and the axes are sorted increasingly. The same conversio
 available as `pangeo_fish.helpers.regular_grid_from_2d_lat_lon(ds)`. A rotated or
 curvilinear grid raises an error: regrid the model first.
 
+## Longitudes of the study area
+
+`bbox["longitude"]` can be given in either convention, whatever the longitudes of the
+model are (`0..360` or `-180..180`). `load_model` moves the longitudes of the model by
+whole turns into the window of the bbox, so that the study area is one continuous block
+of increasing longitudes: `(-5, 5)` on a `0..360` store gives `-5..5`, not `0..5`, and
+`(355, 365)` is the same as `(-5, 5)`. A bbox with `lon_min > lon_max` (or beyond 180)
+crosses the antimeridian: `(170, -170)` and `(137, 191)` give `170..190` and `137..191`.
+A meridian stored twice (`0` and `360`) is kept once. Latitude and longitude are
+selected by value, so a store with a decreasing latitude works too, and the result is
+always increasing. The shifted longitudes are the stored ones plus whole turns of 360
+degrees and are not rounded (`359.7` becomes `-0.30000000000001137`); the CF bounds
+variable named by the `bounds` attribute of `lon` is shifted with them, and the encoding
+of `lon` is kept. The data is not read for this: the variables stay lazy. If the bbox
+does not meet the store, a `ValueError` gives the range of the store. Copernicus Marine
+products are cut by `copernicusmarine` itself, which handles `lon_min > lon_max` in the
+same way, and the same rule is then applied to what it returned. 2-D (curvilinear)
+longitudes are selected as before, without wrapping.
+
 ## Terrain-following levels, MARS3D
 
 `load_model(..., vertical_coordinate="sigma")` (or automatically, when a variable has the CF
