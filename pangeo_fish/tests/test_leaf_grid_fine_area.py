@@ -44,10 +44,15 @@ def test_far_leaves_stay_at_min_level_and_near_leaves_are_not_coarsened(
     # inside the fine area the leaf sizes are those of the unrestricted build
     near_r = touching(restricted, FINE)
     near_e = touching(everywhere, FINE)
-    assert restricted["level"].values[near_r].max() == everywhere["level"].values[near_e].max()
+    assert (
+        restricted["level"].values[near_r].max()
+        == everywhere["level"].values[near_e].max()
+    )
 
 
 def test_the_fine_area_is_recorded(restricted):
     import json
 
-    assert json.loads(restricted.attrs[LEAF_GRID_ATTR])["fine_area"]["wkt"].startswith("POLYGON")
+    assert json.loads(restricted.attrs[LEAF_GRID_ATTR])["fine_area"]["wkt"].startswith(
+        "POLYGON"
+    )
