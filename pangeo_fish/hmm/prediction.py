@@ -140,9 +140,10 @@ def _as_float64(X):
     return X
 
 
-# Backend of the CSR matrix of ``GaussianHealpixAnalyse``, the default of the
-# mixed-level kernels (``pangeo_fish.hmm.mixed.DEFAULT_CSR_BACKEND``).
-_ANALYSE_CSR_BACKEND = "scipy"
+# Backend of the CSR matrix of ``GaussianHealpixAnalyse``. The torch matrix takes
+# 12 bytes per pair (int32 indices, float64 weights) where the SciPy one takes 20,
+# and it is applied on several threads.
+_ANALYSE_CSR_BACKEND = "torch"
 
 
 @dataclass
