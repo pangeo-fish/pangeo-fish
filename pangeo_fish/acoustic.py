@@ -11,6 +11,7 @@ import xarray as xr
 from pangeo_fish import utils
 from pangeo_fish.cf import bounds_to_bins
 from pangeo_fish.dggs import resolve_ellipsoid, zuniq_ellipsoid
+from pangeo_fish.time_steps import hmm_time_steps, step_bins
 
 
 def count_detections(detections, by):
@@ -21,7 +22,11 @@ def count_detections(detections, by):
     detections : xarray.Dataset
         The detections for a specific tag
     by
-        The values to group by. Can be anything that ``flox`` accepts.
+        The values to group by. Can be anything that ``flox`` accepts. For the
+        acoustic term of the HMM, the windows of the steps,
+        ``pangeo_fish.time_steps.step_bins(steps)`` (half-open ``[start, end)``,
+        as every other term uses): :func:`emission_probability` does that. A dataset
+        with CF bounds is also accepted; its bins are right-closed.
 
     Returns
     -------
@@ -88,6 +93,30 @@ def count_detections(detections, by):
     )
 
     return result.drop_vars(["time"]).assign_coords({"time": by["time"].variable})
+
+
+def _acoustic_steps(grid, steps=None, time_bnds=None, time_label="auto"):
+    """The HMM steps ``[start, end)`` of the time axis of ``grid``.
+
+    The windows every other term uses (:mod:`pangeo_fish.time_steps`): ``steps``
+    as given (its ``time`` must be the ``time`` of ``grid``), else the ``time_bnds`` of
+    ``grid`` (or the ``time_bnds`` argument), else the label convention of its time
+    axis (``time_label``).
+    """
+    if steps is None:
+        return hmm_time_steps(grid, time_bnds, time_label=time_label)
+    if time_bnds is not None:
+        raise ValueError("give steps or time_bnds, not both")
+    ns = "datetime64[ns]"
+    if not np.array_equal(
+        np.asarray(steps["time"].values).astype(ns),
+        np.asarray(grid["time"].values).astype(ns),
+    ):
+        raise ValueError(
+            "steps is not aligned with the time labels of the grid (it must be the"
+            " steps the grid was made on)"
+        )
+    return steps
 
 
 def _cells_key(grid):
@@ -311,7 +340,7 @@ def _cone_leaves(zuniq, lonlat, radius_deg, ellipsoid, *, radius_m, max_sub_leve
     return share
 
 
-def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"]):
+def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"], steps=None):
     """Create a masked fill map indicating the detection zones.
 
     The function creates a masked fill map based on the station and grid information provided. It calculates
@@ -327,6 +356,11 @@ def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"]):
         A dataset containing grid information, with a variable ``time``.
     maps : xarray.Dataset
         A dataset containing map information, containing locations of acoustic stations.
+    steps : xarray.Dataset, optional
+        The HMM steps of ``grid`` (:func:`pangeo_fish.time_steps.hmm_time_steps`); a
+        receiver is active in a step when it was deployed at its start and recovered
+        at its end. Default: the steps of ``grid`` (its ``time_bnds``, else its
+        label convention).
 
     Returns
     -------
@@ -335,15 +369,18 @@ def create_masked_fill_map(tag, grid, maps, chunk_time=24, dims=["cells"]):
     """
     # load stations informations
     ds = tag["stations"].to_dataset()[["recover_time", "deploy_time"]]
-    grid_time = grid[["time"]].cf.add_bounds(keys="time")
+    steps = _acoustic_steps(grid, steps)
+    grid_time = grid[["time"]].assign(
+        time_bounds=(("time", "bounds"), steps["time_bnds"].values)
+    )
 
     # Expand dimensions of grid_time to match the number of deployment_ids
     stations = grid_time.expand_dims(deployment_id=ds.deployment_id, axis=0)
 
     # Create a boolean mask indicating if each time bin falls within
     # deploy_time and recover_time
-    time_mask = (stations.time_bounds[:, 0] >= ds.deploy_time) & (
-        stations.time_bounds[:, 1] <= ds.recover_time
+    time_mask = (stations.time_bounds.isel(bounds=0) >= ds.deploy_time) & (
+        stations.time_bounds.isel(bounds=1) <= ds.recover_time
     )
 
     # Add a new dimension 'time' to the dataset with the boolean mask
@@ -379,6 +416,9 @@ def emission_probability(
     dims=["cells"],
     ellipsoid=None,
     overlap_threshold=0.5,
+    steps=None,
+    time_bnds=None,
+    time_label="auto",
 ):
     """Construct emission probability maps from acoustic detections
 
@@ -415,6 +455,22 @@ def emission_probability(
         the cell ids given by the model are used. ``"recompute"`` (rebuilding the
         cell ids from rotated lat / lon coordinates) is not supported on HEALPix
         cells grids any more and raises a ``ValueError``.
+    steps : xarray.Dataset, optional
+        The HMM steps of ``grid`` (:func:`pangeo_fish.time_steps.hmm_time_steps`, or
+        :func:`pangeo_fish.time_steps.steps_from_dataset` of a run), the windows
+        ``[start, end)`` in which the detections are counted, as for every other term:
+        a detection at the start of a step is in that step, one at its end in the next.
+        Detections before the first start or at / after the last end are not counted.
+    time_bnds : array-like (n, 2), optional
+        Explicit windows of the steps (default: the ``time_bnds`` of ``grid`` when it has
+        them).
+    time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
+        Without ``steps`` and ``time_bnds``, where the label of the time axis sits in its
+        step, as in :func:`pangeo_fish.time_steps.hmm_time_steps` (``"auto"``: a
+        ``time_label`` recorded in the attributes of ``grid``, else a
+        ``TimeStepError``). ``"legacy"`` gives the windows of earlier versions (edges
+        halfway between the labels, right-closed), which put a detection in the step of
+        the next label when the labels are the starts of the steps.
 
     dims : list of str, default: None
         Dimensions to use: either ["x", "y"] or ["cells"]
@@ -438,10 +494,12 @@ def emission_probability(
     # own only
     grid = grid.drop_vars([c for c in grid.coords if str(c).startswith("has_")])
 
+    steps = _acoustic_steps(grid, steps, time_bnds, time_label)
+
     weights = (
         count_detections(
             tag["acoustic"].to_dataset(),
-            by=grid[["time"]].cf.add_bounds(keys="time"),
+            by=step_bins(steps),
         )
         .rename_vars({"count": "weights"})
         .chunk({"time": 1})
@@ -469,7 +527,7 @@ def emission_probability(
     elif nondetections == "mask":
         # fill_map = maps.any(dim="deployment_id").pipe(np.logical_not).astype(float)
         fill_map = create_masked_fill_map(
-            tag, grid, maps > overlap_threshold, chunk_time, dims
+            tag, grid, maps > overlap_threshold, chunk_time, dims, steps=steps
         )
     else:
         raise ValueError("invalid nondetections treatment argument")

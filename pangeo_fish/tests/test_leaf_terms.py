@@ -679,7 +679,7 @@ def test_a_small_disc_on_a_coarse_water_leaf_keeps_detections(grid, leaves):
     tag = receiver_tag(lon, lat, hours=3)
     g = grid.assign_coords(time=pd.date_range("2023-08-01", periods=3, freq="1D"))
     term = acoustic.emission_probability(
-        tag, g, ureg.Quantity(radius_km, "km")
+        tag, g, ureg.Quantity(radius_km, "km"), time_label="center"
     ).acoustic
     assert term.has_pdf_acoustic.values[0] == 1
     assert term.values[0, k] == pytest.approx(1.0)
@@ -717,7 +717,11 @@ def test_emission_probability_on_leaves(grid, leaves, nondetections):
     )
     # time bounds: one-day steps (as the grid of the pipeline)
     out = acoustic.emission_probability(
-        tag, g, ureg.Quantity(3.0, "km"), nondetections=nondetections
+        tag,
+        g,
+        ureg.Quantity(3.0, "km"),
+        nondetections=nondetections,
+        time_label="center",
     )["acoustic"]
     assert out.dims == ("time", "cells")
     share = (
@@ -1166,6 +1170,9 @@ def test_terms_to_track_end_to_end(
         grid[["mask"]].assign_coords(time=("time", t)),
         ureg.Quantity(5.0, "km"),
         nondetections="mask",
+        # the labels are noon: the detection at 00:00 of the first day is before the
+        # first step (as it was with the midpoint bins), so this term is uniform
+        time_label="start",
     )["acoustic"]
     emission = lt.emission_on_leaves(
         grid,
