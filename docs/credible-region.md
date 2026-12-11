@@ -48,4 +48,4 @@ table = helpers.credible_region_table(
 - Land: `coastline=` takes a shapely geometry (polygons are filled grey), a GeoDataFrame, or a list of `(lon, lat)` arrays. Without it the leaves of the grid that are land (`mask` False) are filled grey, and a grid without `mask` has no coast drawn. The functions use no coastline data of their own.
 
 - A track may miss days (a `(time, cells)` array with an empty row, or a table without that time): the point is NaN, not drawn, and `track_valid` is False in the table.
-- Grids that cross the antimeridian (longitude ±180°) are not supported.
+- Longitudes on the maps are continuous over the grid: −180° to 180° for a grid that does not cross the antimeridian, 0° to 360° for one that crosses it (and not Greenwich). The cells, the track, release, recapture and the coastline may come in either convention. The table keeps the longitudes of the track as given. A grid that goes all round the globe, or holds a pole, is not supported.
