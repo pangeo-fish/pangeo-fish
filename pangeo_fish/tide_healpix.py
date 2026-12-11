@@ -2738,6 +2738,57 @@ def _bilinear_weights(axis, x):
     return i0, np.clip(w, 0.0, 1.0), inside
 
 
+def _nearest_within_km(lon_src, lat_src, lon_tgt, lat_tgt, max_km, ellipsoid):
+    """Index of the nearest source point of each target within ``max_km``, else -1.
+
+    The distance is the geodesic distance on ``ellipsoid`` (``pyproj.Geod``): the
+    unit-sphere KD-tree only proposes candidates. Its chord radius is enlarged so
+    that no point within ``max_km`` on the ellipsoid is missed: one unit-sphere
+    radian of longitude/latitude is never shorter than the smallest radius of
+    curvature of the ellipsoid, the meridional one at the equator
+    (``a (1 - f)**2``, the radius itself for a sphere).
+    """
+    from scipy.spatial import cKDTree
+
+    from pangeo_fish.utils import _geod
+
+    def unit(lon_deg, lat_deg):
+        lo, la = np.radians(lon_deg), np.radians(lat_deg)
+        return np.c_[np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)]
+
+    geod = _geod(ellipsoid)
+    metres = float(max_km) * 1000.0
+    min_scale = geod.a * (1.0 - geod.f) ** 2  # metres per unit-sphere radian, at least
+    angle = min(np.pi, metres / min_scale * (1.0 + 1e-6))
+    chord = 2 * np.sin(angle / 2)
+
+    tree = cKDTree(unit(lon_src, lat_src))
+    tgt = unit(lon_tgt, lat_tgt)
+    lon_src, lat_src = np.asarray(lon_src, float), np.asarray(lat_src, float)
+    lon_tgt, lat_tgt = np.asarray(lon_tgt, float), np.asarray(lat_tgt, float)
+    nearest = np.full(len(lon_tgt), -1, dtype=np.intp)
+    step = 20000
+    for start in range(0, len(lon_tgt), step):
+        sl = slice(start, start + step)
+        candidates = tree.query_ball_point(tgt[sl], r=chord)
+        counts = np.array([len(c) for c in candidates], dtype=np.intp)
+        if not counts.sum():
+            continue
+        src = np.concatenate([np.asarray(c, dtype=np.intp) for c in candidates])
+        own = np.repeat(np.arange(start, start + len(candidates)), counts)
+        _, _, dist = geod.inv(lon_tgt[own], lat_tgt[own], lon_src[src], lat_src[src])
+        dist = np.asarray(dist)
+        keep = dist <= metres
+        src, own, dist = src[keep], own[keep], dist[keep]
+        if not own.size:
+            continue
+        order = np.lexsort((dist, own))  # by target, then by distance
+        own, src = own[order], src[order]
+        first = np.r_[True, own[1:] != own[:-1]]
+        nearest[own[first]] = src[first]
+    return nearest
+
+
 def constants_to_healpix(latlon, cell_ids, fill_distance_km=None, attrs=None):
     """Resample lat/lon harmonic constants to HEALPix cell centres (complex values).
 
@@ -2758,7 +2809,8 @@ def constants_to_healpix(latlon, cell_ids, fill_distance_km=None, attrs=None):
     fill_distance_km : float, optional
         Cells without any ocean source point among their 4 neighbours take the value
         of the nearest resampled cell within this distance (coastal gaps between the
-        source land mask and the HMM ocean mask). Default: left NaN.
+        source land mask and the HMM ocean mask). The distance is the geodesic
+        distance on the ellipsoid of ``cell_ids``. Default: left NaN.
     """
     lon_c, lat_c = cell_centers(cell_ids)
     lat = latlon["lat"].values
@@ -2783,18 +2835,18 @@ def constants_to_healpix(latlon, cell_ids, fill_distance_km=None, attrs=None):
     result[:, ok] = total[:, ok] / weight[ok][None]
 
     if fill_distance_km is not None and ok.any() and (~ok).any():
-        from scipy.spatial import cKDTree
-
-        def unit(lon_deg, lat_deg):
-            lo, la = np.radians(lon_deg), np.radians(lat_deg)
-            return np.c_[np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)]
-
-        tree = cKDTree(unit(lon_c[ok], lat_c[ok]))
-        chord = 2 * np.sin(fill_distance_km / 6371.0 / 2)
-        dist, idx = tree.query(unit(lon_c[~ok], lat_c[~ok]), distance_upper_bound=chord)
-        found = np.isfinite(dist)
-        targets = np.flatnonzero(~ok)[found]
-        result[:, targets] = result[:, np.flatnonzero(ok)[idx[found]]]
+        ok_idx = np.flatnonzero(ok)
+        targets = np.flatnonzero(~ok)
+        nearest = _nearest_within_km(
+            lon_c[ok],
+            lat_c[ok],
+            lon_c[targets],
+            lat_c[targets],
+            fill_distance_km,
+            _grid_info(cell_ids)["ellipsoid"],
+        )
+        found = nearest >= 0
+        result[:, targets[found]] = result[:, ok_idx[nearest[found]]]
 
     out_attrs = dict(latlon.attrs) | dict(attrs or {})
     out_attrs["resampling"] = "bilinear on complex values, land points excluded" + (

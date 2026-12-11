@@ -134,7 +134,7 @@ from pangeo_fish.utils import (
     cell_size_km,
     cell_size_rad,
     ellipsoid_radius,
-    haversine_distance,
+    geodesic_distance,
     temporal_resolution,
 )
 from pangeo_fish.visualization import (
@@ -6847,7 +6847,8 @@ def _find_time_intervals(df: pd.DataFrame, min_time: pd.Timedelta, min_dist: flo
     def _is_far_enough(
         lon1: float, lat1: float, lon2: float, lat2: float, min_dist: float
     ):
-        dist = haversine_distance(lon1, lon2, lat1, lat2)
+        # geodesic distance on WGS84 (km), the datum of the positions
+        dist = geodesic_distance(lon1, lat1, lon2, lat2, "WGS84") / 1000.0
         return dist > min_dist
 
     if not all([k in df.columns for k in ["id", "longitude", "latitude"]]):
