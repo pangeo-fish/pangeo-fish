@@ -33,6 +33,7 @@ __all__ = [
     "credible_region_table",
     "cell_areas_km2",
     "plot_credible_track",
+    "credible_track_layers",
     "plot_credible_sheet",
     "NAVY",
     "PINK",
@@ -686,6 +687,207 @@ def _markers(ax, release, recapture, size_scale=1.0, edge="black", width=0.8, zo
         )
 
 
+def _layout(
+    grid, mask, lon, lat, times, start, end, every, max_labels, margin,
+    colour_from, colour_to, figsize_width,
+):
+    """Period shown, colours and labelled days, as drawn by :py:func:`plot_credible_track`.
+
+    Returns ``(first, last, cfrom, cto, colour, shown, every)``: positions of the first
+    and last day shown and of the colour bounds (``None`` when not given), one colour per
+    time step, the labelled days and the step between them.
+    """
+    n = len(times)
+    first = _time_index(times, start, "left")
+    last = _time_index(times, end, "right")
+    if not 0 <= first <= last < n:
+        raise ValueError(
+            f"the period shown is empty (positions {first} to {last} of {n})"
+        )
+    cfrom = None if colour_from is None else _time_index(times, colour_from, "left")
+    cto = None if colour_to is None else _time_index(times, colour_to, "right")
+    colour = _colours(n, first, cfrom, last, cto)
+    ndays = last - first + 1
+    if every is None:
+        keep_all = np.where(mask[first : last + 1].any(axis=0))[0]
+        verts = grid.vertices(keep_all).reshape(-1, 2) if keep_all.size else None
+        vx = np.array([]) if verts is None else verts[:, 0]
+        vy = np.array([]) if verts is None else verts[:, 1]
+        ex = _extent(
+            np.concatenate([vx, lon[first : last + 1]]),
+            np.concatenate([vy, lat[first : last + 1]]),
+            margin,
+        )
+        every = _auto_every(
+            ndays, _auto_label_target(lon, lat, first, last, ex, figsize_width)
+        )
+        if max_labels is not None:
+            every = max(every, _auto_every(ndays, max_labels))
+        shown = _shown_days(first, last, every)
+        if every > 1:  # a regular day next to the last one would collide with it
+            shown = [
+                t for t in shown if t == first or t == last or last - t >= every / 2
+            ]
+    else:
+        every = max(int(every), 1)
+        if max_labels is not None:
+            every = max(every, _auto_every(ndays, max_labels))
+        shown = _shown_days(first, last, every)
+
+    return first, last, cfrom, cto, colour, shown, every
+
+
+def _shapes_of(grid, mask, days):
+    """The region of each day as one shapely geometry (the union of its cells)."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+
+    out = {}
+    for t in days:
+        idx = np.where(mask[t])[0]
+        if idx.size:
+            out[t] = unary_union([Polygon(p) for p in grid.vertices(idx)])
+    return out
+
+
+def _steps_per_day(times):
+    """Number of time steps in a day (1 for daily runs, 24 for hourly ones)."""
+    if len(times) < 2:
+        return 1
+    step = pd.Series(times).diff().dropna().median()
+    return max(int(round(pd.Timedelta("1D") / step)), 1)
+
+
+def credible_track_layers(
+    ds,
+    region,
+    track,
+    *,
+    every=None,
+    max_labels=20,
+    start=None,
+    end=None,
+    colour_from=None,
+    colour_to=None,
+    simplify=None,
+    name=None,
+):
+    """The content of :py:func:`plot_credible_track` as data: the track, the date labels
+    and the credible regions, in a GeoJSON ``FeatureCollection`` (a ``dict``).
+
+    The same rules as the map: the period shown, the navy-pink-orange colour of each
+    date, a label and a region every ``every`` days and on the last day, and consecutive
+    labelled days at the same point grouped (``"06/01-06/09"``). The collection holds
+    no grid, so it can be saved (``json.dump``) and drawn later or elsewhere, for
+    example by :py:func:`pangeo_fish.credible_view.plot_credible_tracks`.
+
+    Parameters
+    ----------
+    ds, region, track
+        As for :py:func:`plot_credible_track`.
+    every : int, optional
+        One label and one region every ``every`` days. Unlike :py:func:`plot_credible_track`
+        the step is in days also for sub-daily runs (hourly runs: the labelled steps are
+        ``every * 24`` steps apart). Default: a round step giving at most ``max_labels``.
+    max_labels : int, default: 20
+    start, end, colour_from, colour_to
+        As for :py:func:`plot_credible_track`.
+    simplify : float, optional
+        Tolerance (degrees) of ``shapely`` ``simplify`` on the region outlines, to make
+        the collection smaller. Default: the outline of the cells, unchanged.
+    name : str, optional
+        Stored in the collection properties (e.g. the ocean model of the run).
+
+    Returns
+    -------
+    dict
+        A GeoJSON ``FeatureCollection``. Its ``properties``: ``name``, ``every`` (days),
+        ``mass`` (if known), ``first`` and ``last`` (dates shown). Its features:
+
+        - one ``Point`` per time step shown with a position, ``kind`` ``"step"``, and the
+          properties ``time`` (ISO), ``colour``, ``label`` (the date label on the first
+          step of a labelled group, else ``""``), ``area_km2`` (if known) and
+          ``in_region`` (the point lies in the region of its step);
+        - one ``Polygon`` or ``MultiPolygon`` per labelled step with a region, ``kind``
+          ``"region"``, with ``time``, ``label`` and ``colour``.
+    """
+    import json
+
+    import shapely
+    from matplotlib.colors import to_hex
+
+    grid, mask, lon, lat, index = _check_inputs(ds, region, track)
+    times = _times(ds)
+    per_day = _steps_per_day(times)
+    first, last, *_ = _layout(
+        grid, mask, lon, lat, times, start, end, 1, None, None, None, None, 15
+    )
+    ndays = (last - first) // per_day + 1
+    if every is None:
+        every = _auto_every(ndays, max_labels)
+    every = max(int(every), 1)
+    first, last, cfrom, cto, colour, shown, _ = _layout(
+        grid, mask, lon, lat, times, start, end, every * per_day, None, None,
+        colour_from, colour_to, 15,
+    )
+    colour = [to_hex(c) for c in colour]
+    labels = {}
+    for group in _label_groups(lon, lat, shown):
+        labels[group[0]] = _day_label(times, group)
+    inside = np.zeros(len(lon), dtype=bool)
+    ok = index >= 0
+    inside[ok] = mask[np.arange(len(lon))[ok], index[ok]]
+    area = region["area_km2"].values if _has_var(region, "area_km2") else None
+
+    features = []
+    for t in range(first, last + 1):
+        if not (np.isfinite(lon[t]) and np.isfinite(lat[t])):
+            continue
+        props = {
+            "kind": "step",
+            "time": times[t].isoformat(),
+            "colour": colour[t],
+            "label": labels.get(t, ""),
+            "in_region": bool(inside[t]),
+        }
+        if area is not None:
+            props["area_km2"] = float(area[t])
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [float(lon[t]), float(lat[t])]},
+                "properties": props,
+            }
+        )
+    for t, shape in _shapes_of(grid, mask, shown).items():
+        if simplify:
+            shape = shape.simplify(simplify, preserve_topology=True)
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": json.loads(shapely.to_geojson(shape)),
+                "properties": {
+                    "kind": "region",
+                    "time": times[t].isoformat(),
+                    "label": labels.get(t, f"{times[t]:%m/%d}"),
+                    "colour": colour[t],
+                },
+            }
+        )
+    mass = region.attrs.get("requested_mass") if hasattr(region, "attrs") else None
+    return {
+        "type": "FeatureCollection",
+        "properties": {
+            "name": name,
+            "every": every,
+            "mass": None if mass is None else float(mass),
+            "first": times[first].isoformat(),
+            "last": times[last].isoformat(),
+        },
+        "features": features,
+    }
+
+
 def plot_credible_track(
     ds,
     region,
@@ -774,58 +976,15 @@ def plot_credible_track(
     from matplotlib.patches import PathPatch
     from matplotlib.path import Path
     from matplotlib.patheffects import withStroke
-    from shapely.geometry import Polygon
     from shapely.geometry.polygon import orient
-    from shapely.ops import unary_union
 
     grid, mask, lon, lat, _ = _check_inputs(ds, region, track)
     times = _times(ds)
-    n = len(times)
-    first = _time_index(times, start, "left")
-    last = _time_index(times, end, "right")
-    if not 0 <= first <= last < n:
-        raise ValueError(
-            f"the period shown is empty (positions {first} to {last} of {n})"
-        )
-    cfrom = None if colour_from is None else _time_index(times, colour_from, "left")
-    cto = None if colour_to is None else _time_index(times, colour_to, "right")
-    colour = _colours(n, first, cfrom, last, cto)
-    ndays = last - first + 1
-    if every is None:
-        keep_all = np.where(mask[first : last + 1].any(axis=0))[0]
-        verts = grid.vertices(keep_all).reshape(-1, 2) if keep_all.size else None
-        vx = np.array([]) if verts is None else verts[:, 0]
-        vy = np.array([]) if verts is None else verts[:, 1]
-        ex = _extent(
-            np.concatenate([vx, lon[first : last + 1]]),
-            np.concatenate([vy, lat[first : last + 1]]),
-            margin,
-        )
-        every = _auto_every(
-            ndays, _auto_label_target(lon, lat, first, last, ex, figsize_width)
-        )
-        if max_labels is not None:
-            every = max(every, _auto_every(ndays, max_labels))
-        shown = _shown_days(first, last, every)
-        if every > 1:  # a regular day next to the last one would collide with it
-            shown = [
-                t for t in shown if t == first or t == last or last - t >= every / 2
-            ]
-    else:
-        every = max(int(every), 1)
-        if max_labels is not None:
-            every = max(every, _auto_every(ndays, max_labels))
-        shown = _shown_days(first, last, every)
-
-    def shapes_of(days):
-        out = {}
-        for t in days:
-            idx = np.where(mask[t])[0]
-            if idx.size:
-                out[t] = unary_union([Polygon(p) for p in grid.vertices(idx)])
-        return out
-
-    shapes = shapes_of(shown)
+    first, last, cfrom, cto, colour, shown, every = _layout(
+        grid, mask, lon, lat, times, start, end, every, max_labels, margin,
+        colour_from, colour_to, figsize_width,
+    )
+    shapes = _shapes_of(grid, mask, shown)
     if start is None:
         keep = np.where(mask[first : last + 1].any(axis=0))[0]
         pts = grid.vertices(keep).reshape(-1, 2) if keep.size else np.empty((0, 2))
