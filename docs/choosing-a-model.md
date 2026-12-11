@@ -45,10 +45,10 @@ virtual_chunks:
 ```
 
 ```yaml
-# on Datarmor: repository and files from disk
-ref_url: /scale/project/taos-s/public/pangeo-fish/marc/ICECHUNK/f1_e2500.icechunk
+# repository and files from a local disk (a copy of the files)
+ref_url: /path/to/marc/ICECHUNK/f1_e2500.icechunk
 virtual_chunks:
-  marc: /scale/reference/ref3/public/modeles_marc/
+  marc: /path/to/modeles_marc/
 ```
 
 - `virtual_chunks` maps the name of each virtual chunk container recorded in the

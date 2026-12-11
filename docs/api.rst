@@ -42,7 +42,6 @@ High-level Functions
    combine_pdfs
    normalize_pdf
    optimize_pdf
-   predict_positions
    plot_trajectories
    open_distributions
    plot_distributions
@@ -288,7 +287,6 @@ Predictors
    :toctree: generated
 
    Gaussian2DCartesian
-   Gaussian1DHealpix
 
 
 Searches

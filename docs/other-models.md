@@ -56,8 +56,8 @@ only the containers named in `virtual_chunks` (Icechunk >= 2.4, chunk locations
   read it there instead, for this call only (nothing is written to the repository).
 
 The MARC F1-E2500 repository of the shad study, for example, records the container
-`marc` at `https://data-dataref.ifremer.fr/marc/`, which is
-`/scale/reference/ref3/public/modeles_marc/` on Datarmor:
+`marc` at `https://data-dataref.ifremer.fr/marc/`; with a copy of those files on a
+local or HPC disk, point it at that directory instead (here `/path/to/modeles_marc/`):
 
 ```python
 # anywhere: repository and NetCDF files over HTTPS
@@ -68,10 +68,10 @@ reference_model = load_model(
     time_slice=time_slice,
     bbox=bbox,
 )
-# on Datarmor: repository and NetCDF files from disk
+# repository and NetCDF files from a local disk (a copy of the files)
 reference_model = load_model(
-    uri="/scale/project/taos-s/public/pangeo-fish/marc/ICECHUNK/f1_e2500.icechunk",
-    virtual_chunks={"marc": "/scale/reference/ref3/public/modeles_marc/"},
+    uri="/path/to/marc/ICECHUNK/f1_e2500.icechunk",
+    virtual_chunks={"marc": "/path/to/modeles_marc/"},
     tag_log=tag_log,
     time_slice=time_slice,
     bbox=bbox,

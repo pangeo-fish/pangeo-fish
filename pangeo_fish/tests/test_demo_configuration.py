@@ -140,6 +140,7 @@ def load_yaml(name):
         ("sigma_split", "three"),
         ("sigma_search", "greedy"),
         ("copernicus_model_name", "not-a-model"),
+        ("time_label", "middle"),
         ("track_modes", ["mode", "median"]),
         ("additional_track_quantities", ["speed", "heading"]),
     ],
@@ -184,6 +185,168 @@ def test_virtual_chunks_reach_load_model(monkeypatch):
     tag_log = xr.Dataset({"pressure": ("time", [1.0, 2.0])})
     assert run.load_model(tag_log, slice(None)) == "model"
     assert seen["virtual_chunks"] == {"marc": None}
+
+
+def test_time_label_default_is_the_one_of_the_library():
+    import inspect
+
+    from pangeo_fish import helpers
+
+    default = DemoConfig("base").time_label
+    assert default == "auto"
+    for function in (helpers.load_model, helpers.compute_diff):
+        assert inspect.signature(function).parameters["time_label"].default == default
+    # the same values as the library functions accept
+    assert set(CHOICES["time_label"]) == {"auto", "start", "center", "end", "legacy"}
+
+
+@pytest.mark.parametrize("label", ["auto", "start", "center", "end", "legacy"])
+def test_time_label_reaches_load_model_and_compute_diff(monkeypatch, label):
+    seen = {}
+
+    def fake_load_model(**kwargs):
+        seen["load_model"] = kwargs
+        return "model"
+
+    def fake_compute_diff(**kwargs):
+        seen["compute_diff"] = kwargs
+        return xr.Dataset(), None
+
+    monkeypatch.setattr("pangeo_fish.helpers.load_model", fake_load_model)
+    monkeypatch.setattr("pangeo_fish.helpers.compute_diff", fake_compute_diff)
+    run = DemoRun(DemoConfig("base", time_label=label))
+    tag_log = xr.Dataset({"pressure": ("time", [1.0, 2.0])})
+    run.load_model(tag_log, slice(None))
+    run.temperature_difference("model", tag_log)
+    assert seen["load_model"]["time_label"] == label
+    assert seen["compute_diff"]["time_label"] == label
+
+
+def test_time_label_must_be_one_of_the_library_values():
+    for label in ("start", "center", "end", "legacy", "auto"):
+        DemoConfig("base", time_label=label).validate()
+    for label in ("middle", "Start", None):
+        with pytest.raises(ValueError, match="time_label"):
+            DemoConfig("base", time_label=label).validate()
+    # also with a stored model, which has no copernicus_model_name choice
+    with pytest.raises(ValueError, match="time_label"):
+        DemoConfig("base", ref_url="s3://bucket/model", time_label="x").validate()
+
+
+def _daily_model(start="2022-01-01", periods=4, **attrs):
+    time = pd.date_range(start, periods=periods, freq="D")
+    return xr.Dataset(coords={"time": time}, attrs=attrs)
+
+
+def _failing_compute_diff(model):
+    """The error the library raises for ``model`` (no verified label, no bounds)."""
+    from pangeo_fish.time_steps import hmm_time_steps
+
+    def fail(**kwargs):
+        hmm_time_steps(model, time_label=kwargs["time_label"])
+
+    return fail
+
+
+def test_unverified_product_error_asks_for_time_label(monkeypatch):
+    from pangeo_fish.time_steps import TimeStepError
+
+    name = "cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m"
+    model = _daily_model(copernicus_model_name=name)
+    monkeypatch.setattr(
+        "pangeo_fish.helpers.compute_diff", _failing_compute_diff(model)
+    )
+    tag_log = xr.Dataset({"pressure": ("time", [1.0, 2.0])})
+    run = DemoRun(DemoConfig("base", copernicus_model_name=name))
+    with pytest.raises(TimeStepError, match="set time_label") as error:
+        run.temperature_difference(model, tag_log)
+    assert name in str(error.value)
+    assert isinstance(error.value.__cause__, TimeStepError)
+    # an explicit label that fails is not rewritten
+    run = DemoRun(DemoConfig("base", time_label="start"))
+    monkeypatch.setattr(
+        "pangeo_fish.helpers.compute_diff",
+        lambda **kw: _daily_steps_error(),
+    )
+    with pytest.raises(TimeStepError) as error:
+        run.temperature_difference(model, tag_log)
+    assert "set time_label" not in str(error.value)
+
+
+def _daily_steps_error():
+    from pangeo_fish.time_steps import hmm_time_steps
+
+    # a single time: the step cannot be inferred (not a question of the label)
+    hmm_time_steps(np.array(["2022-01-01"], dtype="datetime64[ns]"), time_label="start")
+
+
+def test_other_time_step_errors_are_not_rewritten(monkeypatch):
+    from pangeo_fish.time_steps import TimeStepError
+
+    def fail(**kwargs):
+        raise TimeStepError("the time axis must be increasing: give time_bnds")
+
+    monkeypatch.setattr("pangeo_fish.helpers.compute_diff", fail)
+    run = DemoRun(DemoConfig("base"))
+    with pytest.raises(TimeStepError) as error:
+        run.temperature_difference("model", xr.Dataset())
+    assert str(error.value) == "the time axis must be increasing: give time_bnds"
+    assert error.value.__cause__ is None
+
+
+@pytest.fixture
+def bathymetry_observations(monkeypatch):
+    """The observations that the bathymetry term receives, per ``time_label``."""
+    seen = {}
+
+    def fake(histogram, observations, target_root, batch_size):
+        seen["observations"] = observations
+        return xr.DataArray(
+            np.ones((observations.sizes["time"], 2)),
+            dims=("time", "cells"),
+            coords={"time": observations["time"]},
+        )
+
+    monkeypatch.setattr("pangeo_fish.bathy.batch_compute_pdf_bathy", fake)
+    return seen
+
+
+@pytest.mark.parametrize("label", ["start", "center"])
+def test_bathymetry_uses_the_time_steps_of_the_temperature_term(
+    bathymetry_observations, label
+):
+    from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
+
+    model = _daily_model()
+    times = pd.to_datetime(["2022-01-01 20:00", "2022-01-03 05:00"])
+    tag_log = xr.Dataset({"pressure": ("time", [10.0, 20.0])}, coords={"time": times})
+    run = DemoRun(DemoConfig("base", time_label=label))
+    run.bathymetry(None, model, tag_log)
+    observations = bathymetry_observations["observations"]
+    # the windows of compute_diff: hmm_time_steps of the model with the label
+    expected = reshape_by_steps(tag_log, hmm_time_steps(model, time_label=label)).chunk(
+        {"time": 1}
+    )
+    xr.testing.assert_equal(observations, expected)
+    kept = observations["pressure"].max("obs").dropna("time")
+    by_label = {str(t)[:10]: float(p) for t, p in zip(kept["time"].values, kept.values)}
+    if label == "start":
+        # a label at 00:00 starts its day: 20:00 is in the step of that day
+        assert by_label == {"2022-01-01": 10.0, "2022-01-03": 20.0}
+    else:
+        # the label is the middle of [t - 12 h, t + 12 h): 20:00 belongs to the next one
+        assert by_label == {"2022-01-02": 10.0, "2022-01-03": 20.0}
+
+
+def test_bathymetry_asks_for_time_label_like_the_temperature_term(
+    bathymetry_observations,
+):
+    from pangeo_fish.time_steps import TimeStepError
+
+    run = DemoRun(DemoConfig("base"))
+    tag_log = xr.Dataset({"pressure": ("time", [1.0])}, coords={"time": [0]})
+    with pytest.raises(TimeStepError, match="set time_label"):
+        run.bathymetry(None, _daily_model(), tag_log)
 
 
 def test_final_position_with_tide_behaviour_is_refused(with_pyfes):
