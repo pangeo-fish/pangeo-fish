@@ -1,6 +1,6 @@
 [![DOI](https://zenodo.org/badge/653040548.svg)](https://doi.org/10.5281/zenodo.15110142)
 [![CI](https://github.com/pangeo-fish/pangeo-fish/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/pangeo-fish/pangeo-fish/actions/workflows/ci.yml)
-[![docs](https://readthedocs.org/projects/pangeo-fish/badge/?version=latest)](https://pangeo-fish.readthedocs.io/en/latest/)
+[![docs](https://github.com/pangeo-fish/pangeo-fish/actions/workflows/docs.yaml/badge.svg?branch=main)](https://pangeo-fish.github.io/pangeo-fish/)
 [![PyPI version](https://img.shields.io/pypi/v/pangeo-fish.svg)](https://pypi.org/project/pangeo-fish)
 [![Downloads](https://pepy.tech/badge/pangeo-fish)](https://pepy.tech/project/pangeo-fish)
 [![codestyle](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/python/black)
@@ -50,7 +50,7 @@ adds bathymetry, tide evidence and multiple movement parameters.
 
 ## 📖 Documentation
 
-Complete documentation, including guides, tutorials, and examples, is available on [Read the Docs](https://pangeo-fish.readthedocs.io/en/latest/).
+Complete documentation, including guides, tutorials, and examples, is available on [the documentation site](https://pangeo-fish.github.io/pangeo-fish/).
 
 Topics include:
 

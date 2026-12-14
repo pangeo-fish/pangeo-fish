@@ -1,12 +1,15 @@
+# The documentation is published on GitHub Pages by .github/workflows/docs.yaml:
+# https://pangeo-fish.github.io/pangeo-fish/
+# Read the Docs only builds one page that points there.
 version: 2
 build:
   os: ubuntu-24.04
   tools:
-    python: miniforge3-latest
+    python: "3.13"
 
 sphinx:
-  fail_on_warning: true
-  configuration: docs/conf.py
+  configuration: ci/readthedocs-moved/conf.py
 
-conda:
-  environment: docs/environment.yaml
+python:
+  install:
+    - requirements: ci/readthedocs-moved/requirements.txt
