@@ -6,7 +6,7 @@ its time axis (``time_label``: the label is the ``"start"``, the ``"center"`` or
 the ``"end"`` of the window).  The tag temperature (:func:`pangeo_fish.helpers.compute_diff`),
 the station values, the tag depth of the bathymetry term, the acoustic detections and
 the behaviour segments all use these windows, so an observation is in the same step everywhere.
-See :doc:`time-steps`.
+See :doc:`/time-steps`.
 """
 
 import numpy as np
