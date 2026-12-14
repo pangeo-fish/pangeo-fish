@@ -1,4 +1,5 @@
 import itertools
+import logging
 import warnings
 
 import more_itertools
@@ -6,12 +7,31 @@ import numpy as np
 import scipy.optimize
 import xarray as xr
 
+from pangeo_fish.lengths import KmLength
+
 try:
     from rich.progress import track
 except ImportError:
 
     def track(iterable, **kwargs):
         return iterable
+
+
+logger = logging.getLogger(__name__)
+
+
+def _trusted(values):
+    """Trial and fitted sigmas as checked km: the bounds were checked by the caller."""
+    return [KmLength(v) for v in np.atleast_1d(np.asarray(values, dtype=float))]
+
+
+class OptimizationNotConvergedWarning(UserWarning):
+    """The optimiser stopped before reaching its tolerance.
+
+    Raised as a :class:`UserWarning` (not a :class:`RuntimeWarning`), so that a
+    filter on numerical warnings does not hide it. The sigmas returned are the
+    best ones evaluated so far, not an optimum.
+    """
 
 
 def detect_segments(predictor_indices):
@@ -113,7 +133,9 @@ class GridSearch:
                 for params, result in zip(trials, results)
             ]
         )
-        optimized_params = combined.idxmin().to_array(dim="variable").compute().item()
+        optimized_params = (
+            combined.idxmin().to_dataarray(dim="variable").compute().item()
+        )
 
         return self.estimator.set_params(
             **{more_itertools.first(self.search_grid): optimized_params}
@@ -148,7 +170,12 @@ class EagerBoundsSearch:
     #         )
 
     def __init__(
-        self, estimator, param_bounds, optimizer_kwargs=None, sigma_bounds=None
+        self,
+        estimator,
+        param_bounds,
+        optimizer_kwargs=None,
+        sigma_bounds=None,
+        fixed_sigma=None,
     ):
         """Initialize the bounds searcher.
 
@@ -165,6 +192,10 @@ class EagerBoundsSearch:
             Dynamic-specific bounds as {predictor_index: (lower, upper)}.
             Example: {0: (3, 6), 1: (9, 20)} for two dynamics.
             If None, param_bounds is used for all dynamics.
+        fixed_sigma : dict, optional
+            Sigmas that are not searched, as {predictor_index: sigma} (km per time
+            step). A predictor value in ``fixed_sigma`` keeps its sigma in every fit
+            (joint and independent); the other values are searched in their bounds.
         """
         self.estimator = estimator
         self.param_bounds = tuple(
@@ -172,12 +203,20 @@ class EagerBoundsSearch:
         )
         self.optimizer_kwargs = optimizer_kwargs or {}
         self.sigma_bounds = sigma_bounds  # {group_value: (lower, upper)}
+        self.fixed_sigma = {
+            int(k): float(v) for k, v in (fixed_sigma or {}).items()
+        }  # {group_value: sigma}
 
     def _check_sigma_bounds_cover(self, predictor_values):
         """Raise if ``sigma_bounds`` lacks a bound for a predictor value present
         in the data. Extra entries (behaviours absent from the data) are allowed."""
         if self.sigma_bounds is None:
             return
+        predictor_values = [
+            v
+            for v in np.asarray(predictor_values).tolist()
+            if v not in self.fixed_sigma
+        ]
         missing = sorted(
             set(np.asarray(predictor_values).tolist()) - set(self.sigma_bounds)
         )
@@ -227,7 +266,7 @@ class EagerBoundsSearch:
 
         def f(sigma, X):
             # computing is important to avoid recomputing as many times as the result is used
-            result = self.estimator.set_params(sigma=[sigma]).score(X)
+            result = self.estimator.set_params(sigma=_trusted([sigma])).score(X)
             if not hasattr(result, "compute"):
                 return float(result)
 
@@ -246,7 +285,7 @@ class EagerBoundsSearch:
             f, lower, upper, args=(X,), **self.optimizer_kwargs
         )
 
-        return self.estimator.set_params(sigma=[result.item()])
+        return self.estimator.set_params(sigma=_trusted([result.item()]))
 
     def fit_multivariate_parameter(
         self,
@@ -254,8 +293,10 @@ class EagerBoundsSearch:
         group_name: str = "predictor_index",
         x0=None,
         method: str = "Powell",
-        maxfev: int = 20,
-        disp: int = 1,
+        maxfev: int | None = None,
+        xtol=None,
+        ftol=None,
+        disp: int = 0,
     ):
         """Optimize one sigma per predictor value jointly on the whole sequence.
 
@@ -275,13 +316,30 @@ class EagerBoundsSearch:
         group_name : str, default: "predictor_index"
             Name of the variable holding the predictor index per time step.
         x0 : sequence of float, optional
-            Starting sigmas, one per predictor value (sorted). Defaults to the
-            middle of each bound.
+            Starting sigmas, one per *searched* predictor value (sorted): a predictor
+            value in ``fixed_sigma`` takes no starting value (its sigma is fixed);
+            the list is empty when every sigma is fixed. By default every
+            sigma starts from the optimum of a single sigma fitted on the whole
+            sequence (one extra bounded search), clipped to the bounds of its
+            predictor value.
         method : str, default: "Powell"
             Optimization method passed to ``scipy.optimize.minimize``. Use a
             method that does not require gradients.
-        maxfev : int, default: 20
-            Maximum number of evaluations of the objective.
+        maxfev : int, optional
+            Maximum number of evaluations of the objective. Defaults to 200 per
+            sigma (``200 * K``): the joint search needs about 130 evaluations for
+            two sigmas, and 300 or more for three or more. When the optimiser
+            stops for another reason than its tolerance, an
+            :py:class:`OptimizationNotConvergedWarning` is emitted.
+        xtol : float, optional
+            Tolerance of the line searches on the sigmas (an absolute tolerance
+            on the sigmas, in km). It does not decide when the search stops.
+            Defaults to ``optimizer_kwargs["xtol"]``.
+        ftol : float, optional
+            Relative change of the objective between two iterations below which
+            the search stops: this is what decides convergence. ``scipy``
+            default (``1e-4``) if None. For the log-likelihood of a sequence of
+            a few hundred in absolute value this is a few hundredths.
         disp : int, default: 0
             Verbosity passed to ``scipy.optimize.minimize``.
 
@@ -300,48 +358,141 @@ class EagerBoundsSearch:
 
         unique_values = sorted(set(predictor_indices.tolist()))
         self._check_sigma_bounds_cover(unique_values)
-        bounds = [self._get_bounds_for_group(v) for v in unique_values]
-        if x0 is None:
-            x0 = [np.mean(b) for b in bounds]
+        free = [v for v in unique_values if v not in self.fixed_sigma]
+        bounds = [self._get_bounds_for_group(v) for v in free]
+        fixed = {
+            position: self.fixed_sigma[v]
+            for position, v in enumerate(unique_values)
+            if v in self.fixed_sigma
+        }
+        # the filter selects the sigma by position: number the values 0..K-1
+        positions = np.searchsorted(unique_values, predictor_indices)
+        X = X.assign({group_name: ("time", positions.astype(np.int32))})
+        if x0 is None and free:
+            # every sigma starts from the single-sigma optimum
+            single = self.fit_single_parameter(
+                X.assign(
+                    {
+                        group_name: (
+                            "time",
+                            np.zeros(X["time"].size, dtype=np.int32),
+                        )
+                    }
+                )
+            )
+            x0 = [float(np.clip(single.sigma[0], *b)) for b in bounds]
 
         estimator = self.estimator
+        if maxfev is None:
+            maxfev = 200 * len(free)
+        if xtol is None:
+            xtol = self.optimizer_kwargs["xtol"]
         if method == "Powell":
-            options = {
-                "xtol": self.optimizer_kwargs["xtol"],
-                "maxfev": maxfev,
-                "disp": bool(disp),
-            }
+            options = {"xtol": xtol, "maxfev": maxfev, "disp": bool(disp)}
+            if ftol is not None:
+                options["ftol"] = ftol
         if method == "Nelder-Mead":
-            options = {
-                "xatol": self.optimizer_kwargs["xtol"],
-                "maxfev": maxfev,
-                "disp": bool(disp),
-            }
+            options = {"xatol": xtol, "maxfev": maxfev, "disp": bool(disp)}
+            if ftol is not None:
+                options["fatol"] = ftol
 
         history = []
 
+        def full(free_sigmas):
+            """All the sigmas, by position: the searched ones and the fixed ones."""
+            values = iter(np.atleast_1d(free_sigmas).tolist())
+            return [
+                fixed[i] if i in fixed else next(values)
+                for i in range(len(unique_values))
+            ]
+
         def f(sigmas):
-            result = estimator.set_params(sigma=list(sigmas)).score(X)
+            sigmas = full(sigmas)
+            result = estimator.set_params(sigma=_trusted(sigmas)).score(X)
             value = float(result.compute() if hasattr(result, "compute") else result)
-            print(f"sigmas = {sigmas}    score = {result}")
+            logger.debug("sigmas = %s    score = %s", sigmas, value)
             history.append((np.asarray(sigmas, dtype=float), value))
 
             return value
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            result = scipy.optimize.minimize(
-                f,
-                x0=x0,
-                bounds=bounds,
-                method=method,
-                options=options,
+        if not free:
+            # every sigma is fixed: nothing to search
+            f([])
+            result = scipy.optimize.OptimizeResult(
+                success=True, nfev=0, message="all the sigmas are fixed"
             )
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                result = scipy.optimize.minimize(
+                    f,
+                    x0=x0,
+                    bounds=bounds,
+                    method=method,
+                    options=options,
+                )
         best_sigmas, best_score = min(history, key=lambda h: h[1])
+        if not result.success:
+            warnings.warn(
+                f"The joint optimisation of the sigmas stopped after {result.nfev} "
+                f"evaluations without converging: {result.message} The sigmas "
+                "returned are the best ones evaluated, not an optimum. If the "
+                "evaluation limit was reached, raise `multivariate_maxfev`; the "
+                "stopping criterion is `multivariate_ftol`.",
+                OptimizationNotConvergedWarning,
+                stacklevel=2,
+            )
 
         self.multivariate_result = result
+        self.multivariate_converged = bool(result.success)
         self.multivariate_history = history
-        return estimator.set_params(sigma=best_sigmas.tolist()), sigma_indices
+        return estimator.set_params(sigma=_trusted(best_sigmas)), sigma_indices
+
+    @staticmethod
+    def _segment_subset(X, start, end):
+        """The data that scores the segment ``[start, end)`` on its own.
+
+        The filter takes the state at the first step as ``initial``, and the
+        transition into step ``t`` uses the sigma of ``predictor_index[t - 1]``.
+        The transition from the last step of a segment into the first step ``s`` of
+        the next one therefore uses the sigma of the segment. So a segment (except
+        the last) is scored up to and including step ``s``, and the next segment
+        starts from the observed pdf at step ``s`` (inside the mask) as its state
+        at that step. The likelihood is exactly the sum of one term per segment
+        when that pdf is non-zero on one cell only, and that cell can be reached:
+        fitting the segments independently then gives the joint optimum. It is a
+        good approximation when the known position is much narrower than the
+        movement sigma of the neighbouring segments. Otherwise it is an
+        approximation (the track before ``s`` is forgotten) that can be worse
+        than one sigma. The first segment keeps the real ``initial``.
+
+        Raises
+        ------
+        ValueError
+            If the pdf at the first step of a later segment is zero everywhere
+            inside the mask.
+        """
+        n_time = X["time"].size
+        if start == 0:
+            initial = X["initial"]
+        else:
+            first = X["pdf"].isel(time=start)
+            if "mask" in X:
+                first = first.where(X["mask"], 0)
+            first = first.fillna(0)
+            total = float(first.sum())
+            if not total > 0:
+                raise ValueError(
+                    f"The pdf is zero everywhere inside the mask at time step "
+                    f"{start}, so a segment cannot start there."
+                )
+            initial = first / total
+        stop = end + 1 if end < n_time else end
+        subset = X.isel(time=slice(start, stop))
+        return subset.assign(
+            initial=initial,
+            predictor_index=("time", np.zeros(subset["time"].size).astype(np.int32)),
+        )
 
     def fit_multiple_single_parameters(
         self,
@@ -352,8 +503,9 @@ class EagerBoundsSearch:
         """Optimize parameters by continuous temporal segments.
 
         Each continuous segment with the same predictor index is optimized
-        independently using its group-specific bounds. State is chained
-        between segments to maintain temporal continuity.
+        independently using its group-specific bounds. Each segment starts
+        from the observed pdf at its first step and is scored up to the first
+        step of the next segment (see ``_segment_subset``).
 
         .. note::
             Unlike the previous approach, non-consecutive indices
@@ -391,31 +543,24 @@ class EagerBoundsSearch:
             # One sigma per continuous segment, each optimized independently
 
             estimators = []
-            previous_initial = X["initial"]
 
-            # Optimize each segment sequentially
+            # Optimize each segment independently
             for start, end in segments:
-                # Extract the segment
-                subset = X.isel(time=slice(start, end))
                 group_value = predictor_indices[start]
-
-                # Pass the initial state from the previous segment
-                subset = subset.assign(
-                    initial=previous_initial,
-                    predictor_index=(
-                        "time",
-                        np.zeros(subset["time"].size).astype(np.int32),
-                    ),
-                )
+                if int(group_value) in self.fixed_sigma:
+                    estimators.append(
+                        self.estimator.set_params(
+                            sigma=_trusted([self.fixed_sigma[int(group_value)]])
+                        )
+                    )
+                    continue
+                subset = self._segment_subset(X, start, end)
                 # Get bounds for this group
                 bounds = self._get_bounds_for_group(group_value)
 
                 # Optimize this segment's parameter
                 estimated = self.fit_single_parameter(subset, bounds=bounds)
                 estimators.append(estimated)
-
-                # Update initial state for next segment using final state of current segment
-                previous_initial = subset["pdf"].isel(time=-1).fillna(0)
 
             # Aggregate all optimized parameters
             estimated_params = [e.sigma for e in estimators]
@@ -426,9 +571,8 @@ class EagerBoundsSearch:
 
         # One sigma per predictor value, optimized on the summed log-likelihood
         # of all segments sharing that value. Each segment is initialized with
-        # the observed pdf at its first time step.
+        # the observed pdf at its first time step (see ``_segment_subset``).
         unique_values = sorted(set(predictor_indices[start] for start, _ in segments))
-        print(unique_values)
         sigmas = []
         group_indices = []
 
@@ -438,24 +582,21 @@ class EagerBoundsSearch:
                 for start, end in segments
                 if predictor_indices[start] == group_value
             ]
+            if int(group_value) in self.fixed_sigma:
+                sigmas.append(self.fixed_sigma[int(group_value)])
+                group_indices.append(
+                    [i for start, end in group_segments for i in range(start, end)]
+                )
+                continue
             bounds = self._get_bounds_for_group(group_value)
 
             def total_score(sigma, group_segments=group_segments):
                 total = 0.0
                 for start, end in group_segments:
-                    subset = X.isel(time=slice(start, end))
-                    subset = subset.assign(
-                        initial=(
-                            X["initial"]
-                            if start == 0
-                            else X["pdf"].isel(time=start - 1).fillna(0)
-                        ),
-                        predictor_index=(
-                            "time",
-                            np.zeros(subset["time"].size).astype(np.int32),
-                        ),
+                    subset = self._segment_subset(X, start, end)
+                    result = self.estimator.set_params(sigma=_trusted([sigma])).score(
+                        subset
                     )
-                    result = self.estimator.set_params(sigma=[sigma]).score(subset)
                     total += float(
                         result.compute() if hasattr(result, "compute") else result
                     )
@@ -473,7 +614,7 @@ class EagerBoundsSearch:
                 [i for start, end in group_segments for i in range(start, end)]
             )
         return (
-            self.estimator.set_params(sigma=sigmas),
+            self.estimator.set_params(sigma=_trusted(sigmas)),
             group_indices,
         )
 
@@ -481,7 +622,9 @@ class EagerBoundsSearch:
         """Optimize sigma so that predicted final state matches the observed final value."""
 
         def f(sigma, X):
-            result = self.estimator.set_params(sigma=[sigma]).score_final_pos(X)
+            result = self.estimator.set_params(sigma=_trusted([sigma])).score_final_pos(
+                X
+            )
 
             # on suppose que score() met à disposition un dict final_info
             final_info = getattr(self.estimator, "last_info", None)
@@ -489,9 +632,6 @@ class EagerBoundsSearch:
                 state_val = float(final_info["state_value"])
                 final_val = float(final_info["final_value"])
                 diff = abs(final_val - state_val)
-                print(
-                    f"sigma {sigma} | final_value={final_val:.6f} | state_value={state_val:.6f} | diff={diff:.3e}"
-                )
                 return diff
 
             if not hasattr(result, "compute"):
@@ -502,7 +642,7 @@ class EagerBoundsSearch:
         result = scipy.optimize.fminbound(
             f, lower, upper, args=(X,), **self.optimizer_kwargs
         )
-        return self.estimator.set_params(sigma=[result.item()])
+        return self.estimator.set_params(sigma=_trusted([result.item()]))
 
 
 class TargetBoundsSearch:
@@ -553,7 +693,7 @@ class TargetBoundsSearch:
 
         def f(sigma, X):
             # computing is important to avoid recomputing as many times as the result is used
-            result = self.estimator.set_params(sigma=sigma).score(X)
+            result = self.estimator.set_params(sigma=_trusted(sigma)).score(X)
             if not hasattr(result, "compute"):
                 return float(result)
 
@@ -583,4 +723,6 @@ class TargetBoundsSearch:
             )
             sigma = None
 
-        return self.estimator.set_params(sigma=sigma)
+        return self.estimator.set_params(
+            sigma=None if sigma is None else _trusted(sigma)
+        )

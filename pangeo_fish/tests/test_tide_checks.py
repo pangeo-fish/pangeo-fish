@@ -56,8 +56,9 @@ def test_merge_keeps_all_cells_and_days_with_neutral_fill(tmp_path):
     # days with tide: known cells keep values, unknown cell gets the day's mean
     np.testing.assert_allclose(p[:2, :2], [[0.25, 0.75]] * 2)
     np.testing.assert_allclose(p[:2, 2], 0.5)
-    # days without tide: uniform
-    np.testing.assert_allclose(p[2:], 1 / 3)
+    # days without tide: no evidence (left NaN for combine_emission_pdf to neutralise)
+    assert np.isnan(p[2:]).all()
+    assert merged["has_pdf_tide"].values.tolist() == [1, 1, 0, 0]
     np.testing.assert_array_equal(tide_mask.isel(cells=0).values, [1, 1, 0, 0])
     np.testing.assert_array_equal(behav_mask.isel(cells=0).values, [1, 1, 0, 0])
 
@@ -193,13 +194,14 @@ def test_merge_uncovered_cells_are_neutral_not_zero(tmp_path, recwarn):
     total.to_zarr(tmp_path / "total_pdf.zarr", zarr_format=2, consolidated=True)
     merged, _, _ = tide.merge_tide_with_total(tmp_path)
     p = merged["pdf_tide"].values
-    np.testing.assert_allclose(p[0], [0.5, 0.5])  # no tide: neutral everywhere
+    assert np.isnan(p[0]).all()  # no tide: no evidence, neutralised downstream
     np.testing.assert_allclose(p[1], [0.4, 0.4])  # tide: day's mean for the cell
 
 
 def test_merge_keeps_bathymetry_only_days(tmp_path):
     """Review of #344: days with tide_found == 0 but a bathymetry-only likelihood
-    (pedersen non_tidal="bathymetry") must not be replaced by the neutral factor."""
+    (pedersen non_tidal="bathymetry") keep it (has_pdf_tide 1); only the days with no
+    evidence are left for the neutral factor."""
     times = pd.date_range("2024-01-01", periods=3)
     cells = th.make_cell_ids([1, 2], 2, "WGS84")
     pdf = [[7.6e-24, 1.0], [0.2, 0.8], [0.5, 0.5]]
@@ -219,7 +221,9 @@ def test_merge_keeps_bathymetry_only_days(tmp_path):
     )
     total.to_zarr(tmp_path / "total_pdf.zarr", zarr_format=2, consolidated=True)
     merged, tide_mask, _ = tide.merge_tide_with_total(tmp_path)
-    np.testing.assert_allclose(merged["pdf_tide"].values, pdf)
+    np.testing.assert_allclose(merged["pdf_tide"].values[:2], pdf[:2])
+    assert np.isnan(merged["pdf_tide"].values[2]).all()  # no evidence on day 3
+    assert merged["has_pdf_tide"].values.tolist() == [1, 1, 0]
     # tide_mask still says where a tidal window was used
     np.testing.assert_array_equal(tide_mask.values[:, 0], [0, 1, 0])
     assert "has_likelihood" not in merged

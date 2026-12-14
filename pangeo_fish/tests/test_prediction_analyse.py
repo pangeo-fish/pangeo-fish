@@ -33,7 +33,7 @@ def _predictor(cells, sigma_cells, **kwargs):
     return GaussianHealpixAnalyse(
         cell_ids=cells,
         grid_info=SimpleNamespace(level=LEVEL),
-        sigma=sigma_cells * CELL_M / R,
+        sigma=sigma_cells * CELL_M / 1000,  # km per time step
         **kwargs,
     )
 
@@ -74,7 +74,7 @@ def test_non_wgs84_ellipsoid_is_rejected(cells):
         GaussianHealpixAnalyse(
             cell_ids=cells,
             grid_info=SimpleNamespace(level=LEVEL, ellipsoid="sphere"),
-            sigma=1e-4,
+            sigma=1e-4 * R / 1000,
         )
 
 

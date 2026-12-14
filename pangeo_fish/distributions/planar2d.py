@@ -68,7 +68,7 @@ def normal_at(grid, *, pos, cov, axes=["X", "Y"], normalize=False):
 
     variable_name = "normal_pdf"
     input_grid = (
-        coords.to_array(dim="axes")
+        coords.to_dataarray(dim="axes")
         .to_dataset(name=variable_name)
         .compute()
         .assign_coords(grid_coords.coords)

@@ -3,6 +3,7 @@ import pytest
 import xarray as xr
 
 from pangeo_fish import helpers
+from pangeo_fish.utils import cell_size_rad
 
 BBOX = {"latitude": (50.7, 53.0), "longitude": (1.5, 5.08), "max_depth": 50}
 
@@ -97,7 +98,7 @@ class TestEstimateRefinementCosts:
         )
 
         # WGS84 authalic radius 6371.007 km, sphere radius 6370.997 km
-        level = helpers._healpix_resolution_radians(10)
+        level = cell_size_rad(10)
         assert wgs84["cell_size_km"].item() == pytest.approx(6371.0072 * level)
         assert sphere["cell_size_km"].item() == pytest.approx(
             helpers.earth_radius_from_ellipsoid("sphere").magnitude * level

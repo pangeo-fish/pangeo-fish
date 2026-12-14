@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import nbformat
 import run_demo_notebook as runner
+from demo_configuration import CHECK_CELL
 from papermill.exceptions import PapermillExecutionError
 
 
@@ -29,15 +30,7 @@ def main():
         )
     ]
     cells.extend(source.cells[parameter_index : parameter_index + 3])
-    cells.append(
-        nbformat.v4.new_code_cell(
-            'assert tag_name == "A18828"\n'
-            'assert target_root == "./overridden-results/A18828"\n'
-            'assert receiver_buffer.to("m").magnitude == 1500\n'
-            'assert maximum_speed.to("km/day").magnitude == 33\n'
-            'print("papermill-test-password")'
-        )
-    )
+    cells.append(nbformat.v4.new_code_cell(CHECK_CELL))
     read_settings = runner.demo_settings
 
     def overridden_settings(notebook, tag_name):

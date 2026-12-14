@@ -11,7 +11,8 @@ is known to be in the air (before the release, after the recovery), and
 attributes. The in-air periods can be found with
 ``pangeo_fish.track_bounds.detect_start_of_track`` (``pre_release_period``, pass
 it as ``slice(*pre_release_period)``), from the tagging events, or by looking at the
-records.
+records. For linear drift with two verified zero-depth references, use
+:py:func:`correct_linear_depth_drift`.
 """
 
 import warnings
@@ -120,10 +121,12 @@ def estimate_pressure_offset(
         ``offset``: the offset (m) to subtract (``float``, or a DataArray along
         ``time`` for ``combine="linear"``, ``None`` if no valid period);
         ``segments``: one dict per period (``start``, ``stop``, ``n_records``,
-        ``median``, ``std``, ``used``); ``spread``: range (m) of the offsets of the
+        ``median``, ``std``, ``anchor`` (median time of the records giving the
+        median, used by ``combine="linear"``), ``used``); ``spread``: range (m) of the offsets of the
         used periods; ``fraction_negative_after_correction``: fraction of the
         in-water records (see ``in_water``) shallower than ``-negative_tolerance``
-        after the correction; ``warnings``: list of str; ``parameters``.
+        after the correction; ``in_water_checked``: ``start``, ``stop`` and
+        ``n_records`` of the records checked (``None`` if none); ``warnings``: list of str; ``parameters``.
 
     Raises
     ------
@@ -160,6 +163,7 @@ def estimate_pressure_offset(
         "segments": [],
         "spread": None,
         "fraction_negative_after_correction": None,
+        "in_water_checked": None,
         "warnings": [],
         "parameters": {
             "variable": variable,
@@ -177,6 +181,13 @@ def estimate_pressure_offset(
         in_air_mask[first:last] = True
         std = float(values.std()) if len(values) > 1 else float("nan")
         median = float(values.median()) if len(values) else float("nan")
+        # the offset belongs to the time of the samples that give the median,
+        # not to the middle of the requested slice (they differ with gaps)
+        anchor = (
+            pd.Timestamp(int(np.median(values.index.as_unit("ns").asi8)))
+            if len(values)
+            else None
+        )
         used = (
             len(values) >= min_records
             and std <= max_std
@@ -189,6 +200,7 @@ def estimate_pressure_offset(
                 "n_records": int(len(values)),
                 "median": median,
                 "std": std,
+                "anchor": anchor,
                 "used": bool(used),
             }
         )
@@ -213,12 +225,7 @@ def estimate_pressure_offset(
     elif combine == "last":
         offset = float(medians[-1])
     else:
-        centers = pd.DatetimeIndex(
-            [
-                segment["start"] + (segment["stop"] - segment["start"]) / 2
-                for segment in used
-            ]
-        )
+        centers = pd.DatetimeIndex([segment["anchor"] for segment in used])
         order = np.argsort(centers)
         values = np.interp(
             time.as_unit("ns").asi8,
@@ -252,6 +259,11 @@ def estimate_pressure_offset(
             corrected = in_water_records - offset
         negative = float((corrected < -negative_tolerance).mean())
         result["fraction_negative_after_correction"] = negative
+        result["in_water_checked"] = {
+            "start": in_water_records.index[0],
+            "stop": in_water_records.index[-1],
+            "n_records": int(len(in_water_records)),
+        }
         if negative > 0.01:
             result["warnings"].append(
                 f"{negative:.1%} of the in-water records would be shallower than "
@@ -337,4 +349,89 @@ def correct_pressure_offset(tag_log, offset, *, variable="pressure"):
         tree = tag_log.copy()
         tree["dst"] = corrected
         return tree
+    return corrected
+
+
+def correct_linear_depth_drift(
+    tag_log,
+    *,
+    before_release,
+    after_detachment,
+    variable="pressure",
+    max_std=0.25,
+    min_records=10,
+    plausible_range=(-10.0, 10.0),
+    in_water=None,
+):
+    """Correct a tag's depth using two independently identified zero-depth periods.
+
+    Pass the full tag log and two inclusive time slices in chronological order:
+    a stable period in air before release and a stable period after detachment
+    when the tag was at the surface or in air. The caller identifies these periods
+    from the field records and the tag trace. Pressure or depth must already be
+    expressed in metres (positive down).
+
+    The median of each period is the offset at the median time of the valid
+    records that give it (the midpoint only when the records are evenly spread). The correction
+    linearly interpolates those offsets and holds the nearest offset beyond the
+    two anchor times. Both periods must pass the same quality checks as
+    :func:`estimate_pressure_offset`; an invalid reference raises `ValueError`.
+    The return type matches the input Dataset or tag DataTree. The original log
+    is preserved and corrected depths are left signed for quality control.
+    """
+    if not (isinstance(before_release, slice) and isinstance(after_detachment, slice)):
+        raise TypeError("before_release and after_detachment must each be a time slice")
+
+    time = _as_dataset(tag_log)["time"].to_index()
+    ((first_start, first_end),) = _segments(before_release, time, name="before_release")
+    ((last_start, last_end),) = _segments(
+        after_detachment, time, name="after_detachment"
+    )
+    if not first_start <= first_end < last_start <= last_end:
+        raise ValueError(
+            "the zero-depth reference periods must be ordered and disjoint"
+        )
+
+    estimate = estimate_pressure_offset(
+        tag_log,
+        [before_release, after_detachment],
+        variable=variable,
+        combine="linear",
+        max_std=max_std,
+        min_records=min_records,
+        plausible_range=plausible_range,
+        in_water=in_water,
+    )
+    if not all(segment["used"] for segment in estimate["segments"]):
+        details = "; ".join(estimate["warnings"])
+        raise ValueError(
+            f"linear drift correction requires both reference periods: {details}"
+        )
+
+    negative = estimate["fraction_negative_after_correction"]
+    checked = estimate["in_water_checked"]
+    if negative is not None and negative > 0.01:
+        warnings.warn(
+            f"{negative:.1%} of the in-water records ({checked['start']} to "
+            f"{checked['stop']}) are shallower than "
+            f"{-estimate['parameters']['negative_tolerance']} m after the "
+            "linear drift correction: check the reference periods",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    corrected = correct_pressure_offset(tag_log, estimate, variable=variable)
+    attrs = _as_dataset(corrected)[variable].attrs
+    attrs["pressure_offset_method"] = "linear between two zero-depth reference periods"
+    for label, segment in zip(
+        ("before_release", "after_detachment"), estimate["segments"]
+    ):
+        attrs[f"pressure_offset_{label}_start"] = segment["start"].isoformat()
+        attrs[f"pressure_offset_{label}_stop"] = segment["stop"].isoformat()
+        attrs[f"pressure_offset_{label}_m"] = segment["median"]
+        attrs[f"pressure_offset_{label}_anchor"] = segment["anchor"].isoformat()
+    if negative is not None:
+        attrs["pressure_offset_negative_fraction"] = negative
+        attrs["pressure_offset_negative_checked_start"] = checked["start"].isoformat()
+        attrs["pressure_offset_negative_checked_stop"] = checked["stop"].isoformat()
     return corrected

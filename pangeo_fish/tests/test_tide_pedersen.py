@@ -150,8 +150,8 @@ def test_non_tidal_day_uses_bathymetry_only(setup):
     np.testing.assert_allclose(pdf.sum(), 1.0)
     # formula: normcdf(d; mu, s) / (eps + normcdf(0; mu, s)) in depth-negative-up form
     label = out.time.values[1]
-    lo = pd.Timestamp(label) - np.timedelta64(12, "h")
-    sel = series[(series.index > lo) & (series.index <= lo + np.timedelta64(1, "D"))]
+    lo = pd.Timestamp(label)  # the HMM step [T, T + 1 day)
+    sel = series[(series.index >= lo) & (series.index < lo + np.timedelta64(1, "D"))]
     t = sel.idxmax()
     eta = th.predict_tide(const, np.array([t.to_datetime64()])).values[0]
     mu = wc + eta
@@ -187,22 +187,21 @@ def test_no_underflow_for_long_windows(setup):
 def test_window_label_alignment():
     idx = pd.date_range("2023-08-01", "2023-08-06", freq="10min")
     found = pd.Series(False, idx)
-    # centre at T + 11 h belongs to label T, centre at T + 13 h to label T + 1 day
+    # the HMM step [T, T + 1 day), labelled by its start: 23:50 -> T, 00:00 -> T + 1 day
     found[pd.Timestamp("2023-08-02 11:00")] = True
     found[pd.Timestamp("2023-08-03 13:00")] = True
     win = th.tide_windows(idx, found, window_hours=25.0)
     assert list(win["label"]) == [
         pd.Timestamp("2023-08-02"),
-        pd.Timestamp("2023-08-04"),
+        pd.Timestamp("2023-08-03"),
     ]
-    # (T - 12 h, T + 12 h], as the temperature: 12:00 -> T, 12:10 -> T + 1 day
     found[:] = False
-    found[pd.Timestamp("2023-08-02 12:00")] = True
-    found[pd.Timestamp("2023-08-04 12:10")] = True
+    found[pd.Timestamp("2023-08-02 23:50")] = True
+    found[pd.Timestamp("2023-08-04 00:00")] = True
     win = th.tide_windows(idx, found, window_hours=25.0)
     assert list(win["label"]) == [
         pd.Timestamp("2023-08-02"),
-        pd.Timestamp("2023-08-05"),
+        pd.Timestamp("2023-08-04"),
     ]
 
 
@@ -222,15 +221,15 @@ def test_overlapping_windows_keep_best_fit():
 
 
 def test_windows_do_not_overlap_across_labels():
-    """Review of #344: 11:50 (label T) and 12:10 (label T + 1) shared 149 of 150 samples."""
+    """Review of #344: 23:50 (label T) and 00:10 (label T + 1) share 149 of 150 samples."""
     idx = pd.date_range("2023-08-01", "2023-08-06", freq="10min")
     found = pd.Series(False, idx)
     rmse = pd.Series(0.4, idx)
-    for t, r in (("2023-08-02 11:50", 0.2), ("2023-08-02 12:10", 0.1)):
+    for t, r in (("2023-08-02 23:50", 0.2), ("2023-08-03 00:10", 0.1)):
         found[pd.Timestamp(t)] = True
         rmse[pd.Timestamp(t)] = r
     win = th.tide_windows(idx, found, rmse=rmse, window_hours=25.0)
-    assert list(win["centre"]) == [pd.Timestamp("2023-08-02 12:10")]
+    assert list(win["centre"]) == [pd.Timestamp("2023-08-03 00:10")]
     assert list(win["label"]) == [pd.Timestamp("2023-08-03")]
 
     # every centre flagged: one window per label, centres at least 24 h apart
@@ -272,8 +271,9 @@ def test_sparse_window_does_not_displace_a_complete_one(setup):
     # centred at 10:00 (same label 2023-08-03) keeps 128
     gap = (series.index >= "2023-08-02 13:30") & (series.index <= "2023-08-03 01:00")
     series = series[~gap]
-    sparse, complete = pd.Timestamp("2023-08-03 02:00"), pd.Timestamp(
-        "2023-08-03 10:00"
+    sparse, complete = (
+        pd.Timestamp("2023-08-03 02:00"),
+        pd.Timestamp("2023-08-03 10:00"),
     )
     tide_found = pd.Series(False, series.index)
     tide_found[[sparse, complete]] = True

@@ -7,7 +7,7 @@ import zarr
 from pint_xarray import unit_registry as ureg
 
 from pangeo_fish import helpers
-from pangeo_fish.dggs import canonical_ellipsoid
+from pangeo_fish.dggs import MissingEllipsoidWarning, canonical_ellipsoid
 
 
 def _healpix_dataset(level=2, ellipsoid="sphere"):
@@ -31,7 +31,6 @@ def _healpix_dataset(level=2, ellipsoid="sphere"):
     (
         ("sphere", 6370.997),
         ("WGS84", 6378.137),
-        (None, 6370.997),
         ({"radius": 6371000.0}, 6371.0),
         ({"semimajor_axis": 6378137.0, "inverse_flattening": 298.257223563}, 6378.137),
     ),
@@ -86,27 +85,26 @@ def test_save_zarr_without_dggs_index(tmp_path):
     assert attrs["ellipsoid"] == "sphere"
 
 
-def test_get_max_sigma_derives_earth_radius():
+def test_get_max_sigma_is_the_distance_covered_in_a_time_step():
+    # one hour per time step: no Earth radius is involved, whatever the ellipsoid
+    speed = ureg.Quantity(60, "km / h")
+    for ellipsoid in ("sphere", "WGS84"):
+        ds = helpers.to_healpix(_healpix_dataset(ellipsoid=ellipsoid))
+        assert helpers._get_max_sigma(ds, 1.0, speed) == pytest.approx(60)
+        assert helpers._get_max_sigma(ds, 0.5, speed) == pytest.approx(30)
+        in_days = ureg.Quantity(24 * 60, "km / day")
+        assert helpers._get_max_sigma(ds, 1.0, in_days) == pytest.approx(60)
+
+
+def test_get_speed_is_the_inverse_of_get_max_sigma():
     ds = helpers.to_healpix(_healpix_dataset(ellipsoid="sphere"))
     speed = ureg.Quantity(60, "km / h")
 
-    derived = helpers._get_max_sigma(ds, None, 1.0, speed, as_radians=True)
-    explicit = helpers._get_max_sigma(
-        ds, ureg.Quantity(6371, "km"), 1.0, speed, as_radians=True
-    )
+    sigma = helpers._get_max_sigma(ds, 0.5, speed)
 
-    assert derived == pytest.approx(60 / 6370.997)
-    assert derived == pytest.approx(explicit, rel=1e-4)
-
-
-def test_get_max_sigma_without_resolution_coordinate():
-    ds = helpers.to_healpix(_healpix_dataset(ellipsoid="sphere"))
-    speed = ureg.Quantity(60, "km / h")
-
-    in_pixels = helpers._get_max_sigma(ds, None, 1.0, speed, as_radians=False)
-
-    cell_size = 6370.997 * np.sqrt(4 * np.pi / (12 * 4**2))
-    assert in_pixels == pytest.approx(60 / cell_size)
+    speed_back = helpers._get_speed(ds, sigma, 0.5)
+    assert speed_back.pint.magnitude.item() == pytest.approx(60)
+    assert str(speed_back.pint.units) == "kilometer / hour"
 
 
 def test_with_dggs_attrs_from_index_only():
@@ -139,3 +137,63 @@ def test_compute_acoustic_pdf_writes_dggs_attrs():
     assert attrs["level"] == 1
     assert attrs["indexing_scheme"] == "nested"
     assert attrs["ellipsoid"] == "WGS84"
+
+
+def test_compute_acoustic_pdf_without_ellipsoid_warns_once():
+    import warnings
+
+    from pangeo_fish.tests.test_acoustic import dummy_grid, dummy_tag
+
+    grid = dummy_grid.__wrapped__().drop_indexes("cell_ids")
+    grid["cell_ids"].attrs.update(
+        grid_name="healpix", level=1, indexing_scheme="nested"
+    )
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        acoustic_pdf, _ = helpers.compute_acoustic_pdf(
+            emission_ds=grid,
+            tag=dummy_tag.__wrapped__(),
+            receiver_buffer=ureg.Quantity(1000, "m"),
+            chunk_time=1,
+        )
+
+    assert [w.category for w in record].count(MissingEllipsoidWarning) == 1
+    assert acoustic_pdf["cell_ids"].attrs["ellipsoid"] == "WGS84"
+
+
+def test_earth_radius_from_a_missing_ellipsoid_is_the_default_one():
+    with pytest.warns(MissingEllipsoidWarning):
+        radius = helpers.earth_radius_from_ellipsoid(None)
+
+    assert radius.magnitude == pytest.approx(6378.137)
+
+
+@pytest.mark.parametrize(
+    "ellipsoid",
+    (
+        "wgs84",
+        {
+            "name": "WGS84",
+            "semi_major_axis": 6378137.0,
+            "inverse_flattening": 298.257223563,
+        },
+    ),
+)
+def test_earth_radius_accepts_every_spelling_of_an_ellipsoid(ellipsoid):
+    radius = helpers.earth_radius_from_ellipsoid(ellipsoid)
+
+    assert radius.magnitude == pytest.approx(6378.137)
+
+
+def test_to_healpix_without_an_ellipsoid_decodes_with_the_default_one():
+    ds = _healpix_dataset()
+    del ds["cell_ids"].attrs["ellipsoid"]
+
+    with pytest.warns(MissingEllipsoidWarning):
+        decoded = helpers.to_healpix(ds)
+
+    # xdggs would read a missing ellipsoid as a sphere
+    # a name with xdggs 0.6, the parameters of the ellipsoid with xdggs 0.7
+    assert canonical_ellipsoid(decoded.dggs.grid_info.ellipsoid) == "WGS84"
+    assert decoded["cell_ids"].attrs["ellipsoid"] == "WGS84"

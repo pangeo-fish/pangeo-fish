@@ -5,17 +5,16 @@ description = "Utilities for fish geolocation"
 readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 classifiers = [
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
   # core scientific stack
   # Modern BinGrouper and Zarr-Python 3 integration; exercised in container CI.
-  "xarray>=2025.7.1,<2027",
+  "xarray>=2025.8.0,<2027",
   "pandas",
   # row-group ``filters`` of the ETN parquet readers
   "pyarrow",
@@ -37,14 +36,11 @@ dependencies = [
   "intake",
   "intake-xarray>=2,<3",
   # geographic & HEALPix
-  "healpy",
   "cartopy==0.25.0",
   "geopandas",
   "shapely",
   "movingpandas==0.21.3",
-  "xhealpixify",
-  "xdggs==0.6.0",
-  "healpix-convolution",
+  "xdggs>=0.7",
   "cf_xarray>=0.10.4",
   "pint",
   "pint-xarray",
@@ -52,7 +48,8 @@ dependencies = [
   "cdshealpix",
   "dask-image",
   "dask-hpcconfig",
-  # distributed / parallel
+  # distributed / parallel and demo configuration
+  "pyyaml",
   "dask",
   "distributed",
   "flox",
@@ -66,16 +63,16 @@ dependencies = [
   "imageio[ffmpeg]",
   "ipywidgets",
   "pyproj>=3.7,<3.8",
-  # CLI / progress
+  # progress
   "rich",
-  "rich-click",
   "tqdm",
   # Copernicus Marine Service client (default model loader)
   "copernicusmarine>=2.4,<3",
   # deep learning (runs on the CPU by default; install the CPU-only build of torch
   # first to avoid the CUDA download, see docs/installation.md)
   "torch>=2.7,<3",
-  "healpix-analyse>=2026.11.1",
+  # 2026.12.1 is the first release with the mixed-level operators (GRID4EARTH/healpix-analyse#143)
+  "healpix-analyse>=2026.12.1",
   "healpix-geo>=0.5",
   "healpix-resample>=2026.11.2,<2027",
 ]
@@ -86,12 +83,11 @@ notebooks = ["papermill>=2.7,<3", "ipykernel>=6.29,<8"]
 # astronomical arguments and nodal corrections for pangeo_fish.tide_healpix (needed by the
 # Complete demo). PyPI has no wheels: prefer `conda install -c conda-forge pyfes`.
 tide = ["pyfes>=2026.10"]
+# read a model from an Icechunk repository: load_model(uri=...) (tested with 2.3.1)
+icechunk = ["icechunk>=1.0"]
 
 [project.urls]
 "Homepage" = "https://github.com/pangeo-fish/pangeo-fish"
-
-[project.scripts]
-pangeo-fish = "pangeo_fish.cli:main"
 
 [tool.setuptools.packages.find]
 where = [""]
@@ -108,6 +104,8 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools_scm]
 fallback_version = "999"
+# version tags are dated (2026.11.2); "archive/<branch>" tags must not be read as versions
+git_describe_command = "git describe --dirty --tags --long --match '[0-9]*.[0-9]*'"
 
 [tool.coverage.run]
 source = ["pangeo_fish"]

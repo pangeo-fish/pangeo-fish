@@ -147,6 +147,10 @@ time,deployment_id,longitude,latitude
 2022-08-10T23:25:31Z,176492,-3.68471,47.81740
 ```
 
+### `segments.csv`: behaviour segments (optional)
+
+The behaviours of the tag over time (alive, seabed, ...). `open_tag` reads the file into the group `segments`; without the file there is no such group. The columns are described in [](segments.md).
+
 ### `metadata.json`: arbitrary metadata
 
 This file lets you add optional metadata.

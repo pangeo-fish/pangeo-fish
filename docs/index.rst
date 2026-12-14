@@ -7,10 +7,22 @@ Welcome to pangeo-fish's documentation!
     installation
     pangeo-notebook
     format
+    segments
     how-likelihoods-are-built
+    time-steps
+    ellipsoid
+    output-layout
+    choosing-a-model
     copernicus-models
+    other-models
     choosing-conv-method
+    out-of-memory
+    leaf-grid
+    gauges
     depth-diagnostics
+    result-checks
+    tracks
+    credible-region
     notebook
     tide
     api

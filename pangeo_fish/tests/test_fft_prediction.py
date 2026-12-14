@@ -3,6 +3,7 @@ import pytest
 import xarray as xr
 from xdggs.healpix import HealpixInfo
 
+from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km as sigma_rad_to_km
 from pangeo_fish.hmm.prediction import FFTGaussian1DHealpix
 
 pytest.importorskip("healpix_analyse")
@@ -17,11 +18,14 @@ def _patch(level):
     return xr.DataArray(ids, dims="cells", attrs={"ellipsoid": "sphere"})
 
 
-def _predictor(level, sigma, **kwargs):
+def _predictor(level, sigma, max_sigma=None, **kwargs):
+    """``sigma`` and ``max_sigma`` are given in radians here, and converted to km."""
+    if max_sigma is not None:
+        kwargs["max_sigma"] = float(sigma_rad_to_km(max_sigma, "sphere"))
     return FFTGaussian1DHealpix(
         cell_ids=_patch(level),
         grid_info=HealpixInfo(level=level, indexing_scheme="nested"),
-        sigma=sigma,
+        sigma=float(sigma_rad_to_km(sigma, "sphere")),
         ellipsoid="sphere",
         **kwargs,
     )
@@ -118,9 +122,29 @@ def test_explicit_kernel_size_is_used():
 
 
 def test_numpy_cell_ids_without_ellipsoid():
-    predictor = FFTGaussian1DHealpix(
-        cell_ids=np.asarray(_patch(8).data),
-        grid_info=HealpixInfo(level=8, indexing_scheme="nested"),
-        sigma=0.02,
-    )
-    assert predictor.ellipsoid == "sphere"
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+
+    with pytest.warns(MissingEllipsoidWarning):
+        predictor = FFTGaussian1DHealpix(
+            cell_ids=np.asarray(_patch(8).data),
+            grid_info=HealpixInfo(level=8, indexing_scheme="nested"),
+            sigma=float(sigma_rad_to_km(0.02, "WGS84")),
+        )
+    assert predictor.ellipsoid == "WGS84"
+
+
+@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+def test_numpy_cell_ids_read_the_ellipsoid_of_the_grid_info(ellipsoid):
+    """No attributes on numpy cell ids: the grid_info records the ellipsoid."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no MissingEllipsoidWarning
+        predictor = FFTGaussian1DHealpix(
+            cell_ids=np.asarray(_patch(8).data),
+            grid_info=HealpixInfo(
+                level=8, indexing_scheme="nested", ellipsoid=ellipsoid
+            ),
+            sigma=float(sigma_rad_to_km(0.02, ellipsoid)),
+        )
+    assert predictor.ellipsoid == ellipsoid

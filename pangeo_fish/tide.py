@@ -5,12 +5,11 @@ import numpy as np
 import pandas as pd
 import sparse
 import xarray as xr
-import zarr
 from numpy.linalg import lstsq
 from tqdm import tqdm
 
+from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
 from pangeo_fish.helpers import _with_dggs_attrs, regrid_dataset_hpresample
-from pangeo_fish.storage import write_time_blocks
 from pangeo_fish.tide_healpix import _step_ns, _window_labels
 
 #####################################################################
@@ -82,7 +81,7 @@ def check_pressure_units(values, units=None, name="pressure"):
         )
 
 
-TIDE_METHODS = ("pedersen", "healpix", "legacy")
+TIDE_METHODS = ("pedersen", "healpix", "harmonic", "legacy")
 
 
 def check_tide_method(tide_method):
@@ -100,7 +99,7 @@ def check_tide_method(tide_method):
         warnings.warn(
             "tide_method='legacy' is incorrect and kept only to reproduce old runs: it"
             " does not compute a tidal likelihood. Use tide_method='pedersen'"
-            " (Pedersen et al. 2008) or 'healpix'.",
+            " (Pedersen et al. 2008), 'healpix' or 'harmonic'.",
             UserWarning,
             stacklevel=2,
         )
@@ -111,17 +110,19 @@ def check_tide_sigma(tide_method, tide_sigma_m, default=2.0):
 
     The legacy method (``tide_pdf``) estimates the observation error from the
     data and uses a fixed 2 m fallback; ``tide_method="pedersen"`` takes its
-    covariance from the Pedersen et al. parameters; only ``tide_method="healpix"``
-    reads ``tide_sigma_m``. A value equal to the demo default (2.0) is not reported.
+    covariance from the Pedersen et al. parameters; ``tide_method="harmonic"``
+    takes the error of the fitted constants from the tag depth (``errors``,
+    ``model_phase_sd``); only ``tide_method="healpix"`` reads ``tide_sigma_m``. A
+    value equal to the demo default (2.0) is not reported.
     """
-    if tide_method in ("legacy", "pedersen") and (
+    if tide_method in ("legacy", "pedersen", "harmonic") and (
         tide_sigma_m is not None and float(tide_sigma_m) != default
     ):
-        what = (
-            "it uses a fixed fallback of 2.0 m"
-            if tide_method == "legacy"
-            else "its covariance has its own parameters"
-        )
+        what = {
+            "legacy": "it uses a fixed fallback of 2.0 m",
+            "pedersen": "its covariance has its own parameters",
+            "harmonic": "its error comes from the fit of the tag depth",
+        }[tide_method]
         warnings.warn(
             f"tide_sigma_m={tide_sigma_m} is ignored by tide_method='{tide_method}' "
             f"({what}). Use tide_method='healpix' to set the model error.",
@@ -825,6 +826,7 @@ def tide_to_healpix(
     chunk_size=2000,
     step=200,
     dataset=None,
+    storage_options=None,
 ):
     """Regrid the tide likelihood to HEALPix, resample daily and save as zarr.
 
@@ -838,7 +840,9 @@ def tide_to_healpix(
     Parameters
     ----------
     target_root : str or Path
-        Folder containing ``tide_pdf.zarr`` and receiving ``tide_pdf_healpix.zarr``.
+        The run (see :py:mod:`pangeo_fish.runstore`): the hourly likelihood is read
+        from ``sources/tide_hourly`` (``tide_pdf.zarr`` for runs of earlier versions)
+        unless ``dataset`` is given; the daily store is written to ``sources/tide``.
     refinement_level : int
         HEALPix refinement level.
     ellipsoid : object
@@ -849,18 +853,30 @@ def tide_to_healpix(
         Daily time steps written at once to zarr. Default is 200.
     dataset : xarray dataset, optional
         avoid to use open_dataset by passing directly in argument the dataset
+    storage_options : dict, optional
+        Options of the store of ``target_root`` (e.g. S3 credentials).
+
     Returns
     -------
     tide_found_resampled : xarray.DataArray
-        Daily mean of ``tide_found``, also written to the zarr store.
+        Daily mean of ``tide_found``, also written to ``sources/tide``.
     behav_found_resampled : xarray.DataArray
-        Daily mean of ``behav_found``, also written to the zarr store.
+        Daily mean of ``behav_found``, also written to ``sources/tide``.
     ds : xarray.dataset dataset with the pdf from tide and healpix coordinate
     """
     if dataset is None:
-        lik_full = xr.open_dataset(
-            f"{target_root}/tide_pdf.zarr", engine="zarr", chunks={}
+        from pangeo_fish import runstore
+
+        lik_full = runstore.open_source(
+            target_root,
+            "sources/tide_hourly",
+            legacy="tide_pdf.zarr",
+            storage_options=storage_options,
         )
+        if lik_full is None:
+            raise FileNotFoundError(
+                f"{target_root} has no hourly tide likelihood (sources/tide_hourly)"
+            )
     else:
         lik_full = dataset.copy()
     lik_full = lik_full.rename({"mask": "ocean_mask"})
@@ -875,8 +891,9 @@ def tide_to_healpix(
     # Regrid by temporal chunks to limit memory
     times = lik_full.time.to_index()
     n_time = len(times)
-    # chunks are cut just after 12:00 so that no centred daily window
-    # (T - 12 h, T + 12 h] is split
+    # legacy method (``tide_pdf``): its daily window is the centred
+    # (T - 12 h, T + 12 h], so the chunks are cut just after 12:00 to not split it
+    # (the healpix / pedersen likelihoods use the HMM steps [T, T + 1 day))
     days = _window_labels(times + _HOURLY_BIN_CENTRE, "1D")
 
     day_starts = np.flatnonzero(np.r_[True, days[1:] != days[:-1]])
@@ -909,55 +926,83 @@ def tide_to_healpix(
     print("Concatenating chunks...")
     ds = xr.concat(chunks, dim="time")
     ds = _with_dggs_attrs(ds)
-    # Write format 2, with region boundaries aligned to the storage chunks.
-    store_path = f"{target_root}/tide_pdf_healpix.zarr"
-    write_time_blocks(ds.chunk({"cells": -1}), store_path, step=step)
-
     tide_found_resampled = _centered_daily_mean(tide_found, _HOURLY_BIN_CENTRE)
-    tide_found_resampled.sel(time=ds.time).to_zarr(
-        store_path, mode="a", zarr_format=2, consolidated=False
-    )
     behav_found_resampled = _centered_daily_mean(behav_found, _HOURLY_BIN_CENTRE)
-    behav_found_resampled.sel(time=ds.time).to_zarr(
-        store_path, mode="a", zarr_format=2, consolidated=False
+    stored = ds.assign(
+        tide_found=tide_found_resampled.sel(time=ds.time),
+        behav_found=behav_found_resampled.sel(time=ds.time),
     )
-    zarr.consolidate_metadata(store_path)
+    # the daily tide store keeps its own cells and days: a source of the run
+    from pangeo_fish import runstore
+
+    runstore.write_source(
+        stored, target_root, "sources/tide", step=step, storage_options=storage_options
+    )
     print("DONE")
     return ds, tide_found_resampled, behav_found_resampled
 
 
-def merge_tide_with_total(target_root, storage_options=None):
+def merge_tide_with_total(
+    target_root,
+    storage_options=None,
+    save=False,
+    *,
+    daily=None,
+    method=None,
+    tide_method=None,
+    tide_methods_stored=None,
+):
     """Merge the daily tide likelihood into the total emission, keeping all its cells and days.
 
-    The result has exactly the cells and days of ``total_pdf.zarr``; ``initial``,
-    ``final``, ``mask`` and the other variables of the total are kept untouched.
-    Cells or days for which the tide store has no value (outside its grid or
-    period, or NaN) receive a neutral tide factor and a warning gives the counts.
+    The result has exactly the cells and days of the emission terms of the run
+    (:py:func:`pangeo_fish.runstore.open_terms`); ``initial``, ``final``, ``mask``
+    and the other terms are kept untouched.
+    A day without tide evidence (``has_pdf_tide`` 0, or outside the period of the
+    tide store) is left NaN: like for every other term, the neutral factor is given
+    by :py:func:`pangeo_fish.pdf.combine_emission_pdf` (``missing="neutral"``, the
+    default), not here.
 
-    The neutral factor is the one that leaves the product ``pdf * pdf_tide``
-    unchanged in shape after normalisation, i.e. a constant over cells:
+    Cells missing on a day that has evidence (outside the tide grid, or NaN)
+    receive a neutral tide factor, the mean of the tide likelihood over that day's
+    available cells (``1 / n_cells`` if no cell is available), so that unknown
+    cells are neither favoured nor penalised against the known ones. A warning gives
+    the counts.
 
-    - for a day with no tide information at all: ``1 / n_cells`` everywhere
-      (same as the uniform pdf the tide methods give when no tide is detected);
-    - for a day where only some cells are missing: the mean of the tide
-      likelihood over that day's available cells, so that unknown cells are
-      neither favoured nor penalised against the known ones.
-
-    Older HEALPix stores without an ellipsoid attribute use the spherical grid.
+    The ellipsoid attributes of the two stores must agree. A store without the
+    attribute (an older store, computed on a sphere) is not the same as a store
+    that records one: record ``"sphere"`` in the ``cell_ids`` attributes of the
+    older store. When neither records it, the default ellipsoid (WGS84) is assumed
+    for both, with a :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
 
     Parameters
     ----------
     target_root : str or Path
-        Folder containing ``total_pdf.zarr`` and ``tide_pdf_healpix.zarr``.
+        The run: its emission terms and its daily tide store ``sources/tide``
+        (``total_pdf.zarr`` and ``tide_pdf_healpix.zarr`` for runs of earlier
+        versions).
     storage_options : dict, optional
         Options passed to ``xarray.open_dataset`` for remote storage.
+    save : bool, default: False
+        Write ``pdf_tide`` and the daily flags to the run (step ``"tide"``).
+    daily : xarray.Dataset, optional
+        The daily tide dataset to merge (:func:`pangeo_fish.tide_healpix.daily_tide_dataset`)
+        instead of the child group ``sources/tide``.
+    method : str, optional
+        With ``save``, store the result as ``pdf_tide_<method>`` that the HMM does
+        not use (step ``"tide_variants"``,
+        :py:func:`pangeo_fish.runstore.write_tide_variant`) instead of ``pdf_tide``.
+    tide_method, tide_methods_stored : optional
+        Recorded as attributes of the run and of ``pdf_tide`` by the step ``"tide"``
+        (the method the HMM uses, and every method stored in the run).
 
     Returns
     -------
     emission_with_bathy_tide : xarray.Dataset
         Merged dataset on the ``cell_ids`` and ``time`` of the total emission, with the
         tide likelihood stored as ``pdf_tide`` (``tide_found``, ``has_likelihood``
-        and ``ocean_mask`` removed).
+        and ``ocean_mask`` removed). The evidence of each day is the time coordinate
+        ``has_pdf_tide`` (1 = the day carries tide evidence); ``pdf_tide`` is NaN on
+        the days without evidence.
     tide_mask : xarray.DataArray
         Daily ``tide_found`` (0 on days without a tidal window, including days that
         carry only the bathymetry-only likelihood), broadcast over the cells.
@@ -969,15 +1014,40 @@ def merge_tide_with_total(target_root, storage_options=None):
     UserWarning
         If some cells or days of the total emission had to be filled.
     """
-    open_kw = dict(engine="zarr", chunks={}, storage_options=storage_options)
-    total = xr.open_dataset(f"{target_root}/total_pdf.zarr", **open_kw).load()
-    daily = xr.open_dataset(f"{target_root}/tide_pdf_healpix.zarr", **open_kw)
+    from pangeo_fish import runstore
+
+    total = runstore.open_terms(target_root, storage_options=storage_options)
+    if total is None:
+        raise FileNotFoundError(f"{target_root} has no emission terms")
+    total = total.drop_vars(["pdf_tide", "has_pdf_tide"], errors="ignore").load()
+    if daily is None:
+        daily = runstore.open_source(
+            target_root,
+            "sources/tide",
+            storage_options=storage_options,
+            legacy="tide_pdf_healpix.zarr",
+        )
+    if daily is None:
+        raise FileNotFoundError(f"{target_root} has no daily tide store (sources/tide)")
     for name in ("grid_name", "level", "indexing_scheme", "ellipsoid"):
         tide_value = daily.cell_ids.attrs.get(name)
         total_value = total.cell_ids.attrs.get(name)
         if name == "ellipsoid":
-            tide_value = "sphere" if tide_value is None else tide_value
-            total_value = "sphere" if total_value is None else total_value
+            if (tide_value is None) != (total_value is None):
+                # an unrecorded ellipsoid is not evidence that two grids agree (a
+                # store of an earlier version was computed on a sphere)
+                raise ValueError(
+                    f"HEALPix grid mismatch for {name}: {tide_value} vs {total_value}"
+                    " (None is not recorded: record the ellipsoid in the cell_ids"
+                    " attributes of that store, e.g. 'sphere' for a store of an"
+                    " earlier version)"
+                )
+            if tide_value is None:
+                # both unrecorded: the default is assumed for both (with the warning)
+                resolve_ellipsoid(None)
+            else:
+                tide_value = canonical_ellipsoid(tide_value)
+                total_value = canonical_ellipsoid(total_value)
         if (
             tide_value is not None
             and total_value is not None
@@ -1009,33 +1079,51 @@ def merge_tide_with_total(target_root, storage_options=None):
         covered = np.zeros(n_cells, dtype=bool)
         covered[has_cell] = ocean.values[cell_idx[has_cell]] >= 0.5
         values[:, ~covered] = np.nan
-    # Days without evidence: the same neutral factor in every cell. ``has_likelihood``
-    # (written by ``write_tide_pdf_healpix``) is separate from ``tide_found``: a day
-    # without a tidal window can still carry the bathymetry-only likelihood of
-    # ``pedersen_tide_likelihood(..., non_tidal="bathymetry")``. Stores without it
-    # (``tide_to_healpix``) have evidence only on tidal days.
-    evidence = "has_likelihood" if "has_likelihood" in daily else "tide_found"
-    if evidence in daily:
-        stored = np.full(n_time, np.nan)
-        stored[has_time] = daily[evidence].values[time_idx[has_time]]
-        values[stored == 0, :] = 1.0 / n_cells
+    # Evidence of each day, read from the daily store: ``has_pdf_tide`` (or the
+    # ``has_likelihood`` of the stores written before), separate from ``tide_found``:
+    # a day without a tidal window can still carry the bathymetry-only likelihood of
+    # ``pedersen_tide_likelihood(..., non_tidal="bathymetry")``. Stores without a
+    # flag (``tide_to_healpix``) have evidence only on tidal days. The days without
+    # evidence stay NaN: the common routine of ``combine_emission_pdf`` gives them
+    # the neutral factor, like for every other term.
+    evidence = next(
+        (n for n in ("has_pdf_tide", "has_likelihood", "tide_found") if n in daily),
+        None,
+    )
+    has_evidence = np.zeros(n_time)
+    if evidence is not None:
+        has_evidence[has_time] = np.nan_to_num(
+            daily[evidence].values[time_idx[has_time]]
+        )
+    has_evidence = (has_evidence > 0).astype(int)
+    if evidence is not None:
+        values[has_evidence == 0, :] = np.nan
+    else:  # no way to tell: the days of the store are taken as evidence
+        has_evidence = has_time.astype(int)
 
-    missing = ~np.isfinite(values)
+    # Cells missing on a day with evidence: the mean of that day's available cells
+    # (a constant over the day, so the unknown cells are neither favoured nor
+    # penalised against the known ones).
+    missing = ~np.isfinite(values) & (has_evidence[:, None] > 0)
+    empty_days = missing.all(axis=1)
+    partial_days = missing.any(axis=1) & ~empty_days
+    # days outside the period of the tide store: no information either
+    no_information = int((~has_time | empty_days | (has_evidence == 0)).sum())
     if missing.any():
-        empty_days = missing.all(axis=1)
-        partial_days = missing.any(axis=1) & ~empty_days
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows
             day_mean = np.nanmean(np.where(missing, np.nan, values), axis=1)
         day_mean[empty_days] = 1.0 / n_cells
         values = np.where(missing, day_mean[:, None], values)
+    if missing.any() or (~has_time).any():
         warnings.warn(
             "merge_tide_with_total: the tide likelihood does not cover the whole total "
-            f"emission. Filled with a neutral (constant) factor: {int((~has_cell).sum())}"
-            f" of {n_cells} cells absent from the tide grid, {int(empty_days.sum())} of "
-            f"{n_time} days without tide information, {int(partial_days.sum())} days "
-            f"with some cells missing ({int(missing.sum())} cell-days in total). "
-            "The tide term has no effect there.",
+            f"emission: {int((~has_cell).sum())} of {n_cells} cells absent from the "
+            f"tide grid, {no_information} of {n_time} days without tide information, "
+            f"{int(partial_days.sum())} days with some cells missing "
+            f"({int(missing.sum())} cell-days in total). Missing cells get the "
+            "constant of their day; the days without tide evidence stay NaN "
+            "(has_pdf_tide = 0) and are made neutral when the terms are combined.",
             UserWarning,
             stacklevel=2,
         )
@@ -1050,18 +1138,29 @@ def merge_tide_with_total(target_root, storage_options=None):
         pdf_tide=(("time", "cells"), values),
         tide_found=daily_flag("tide_found"),
         behav_found=daily_flag("behav_found"),
-    )
+    ).assign_coords(has_pdf_tide=("time", has_evidence))
     merged.attrs = total.attrs.copy()
-    if "ellipsoid" not in merged.cell_ids.attrs:
-        # older total stores without the attribute use the spherical grid (checked
-        # above): write the ellipsoid explicitly, as the tide store does
-        ellipsoid = daily.cell_ids.attrs.get("ellipsoid", "sphere")
-        merged = merged.assign_coords(
-            cell_ids=merged.cell_ids.assign_attrs(ellipsoid=ellipsoid)
-        )
+    # the ellipsoid of the total store is kept as it is: recorded, it equals the one of
+    # the tide store (checked above); unrecorded in both, it stays unrecorded (nothing
+    # invents one)
 
     tide_mask = merged["tide_found"].broadcast_like(merged["pdf_tide"])
     behav_mask = merged["behav_found"].broadcast_like(merged["pdf_tide"])
+    if save and method is not None:
+        runstore.write_tide_variant(
+            merged[["pdf_tide"]], target_root, method, storage_options=storage_options
+        )
+    elif save:
+        tide_step = merged[["pdf_tide", "tide_found", "behav_found"]].copy()
+        if tide_method is not None:
+            tide_step.attrs["tide_method"] = str(tide_method)
+        if tide_methods_stored is not None:
+            tide_step.attrs["tide_methods_stored"] = [
+                str(m) for m in tide_methods_stored
+            ]
+        runstore.write_step(
+            tide_step, target_root, "tide", storage_options=storage_options
+        )
     merged = merged.drop_vars(
         [
             v
@@ -1076,3 +1175,245 @@ def merge_tide_with_total(target_root, storage_options=None):
         var.encoding.pop("chunks", None)
     merged.attrs["sources"] = list(set(total.attrs.get("sources", [])) | {"pdf_tide"})
     return merged, tide_mask, behav_mask
+
+
+STORABLE_TIDE_METHODS = ("still", "pedersen", "harmonic")
+
+
+def compute_tide_likelihoods(
+    depth,
+    constants,
+    tide_methods,
+    *,
+    still_kwargs=None,
+    pedersen_kwargs=None,
+    harmonic_kwargs=None,
+):
+    """Compute the daily tide likelihood of each method in ``tide_methods``.
+
+    ``"still"`` is :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`
+    (``still_kwargs``, which must give ``sigma``) and ``"pedersen"`` is
+    :func:`pangeo_fish.tide_healpix.pedersen_tide_likelihood` (``pedersen_kwargs``);
+    ``"harmonic"`` is :func:`pangeo_fish.tide_healpix.harmonic_tide_likelihood`
+    (``harmonic_kwargs``), for a fish that swims: it needs neither a water column
+    nor the ``tide_found`` of the still-tag computation. The Pedersen likelihood
+    needs the ``tide_found`` of the still-tag computation, so the still-tag
+    likelihood is computed first, also when ``"still"`` is not
+    requested (it is then used for ``tide_found`` and not returned); a
+    ``tide_found`` in ``pedersen_kwargs`` is used instead.
+
+    With ``window`` (e.g. ``"25h"``) in ``still_kwargs`` (and ``steps``, the HMM
+    steps, for the labels of the HMM) the still-tag and Pedersen methods give one
+    likelihood per output step, from a window centred on the step, tempered by
+    ``step / window`` (see
+    :func:`pangeo_fish.tide_healpix.still_tag_tide_likelihood`): ``window``,
+    ``overlap`` and ``steps`` are passed on to the Pedersen likelihood. The harmonic
+    likelihood takes the ``time_step`` and ``steps`` of ``still_kwargs`` only when
+    they are set there (and not already in ``harmonic_kwargs``), so that the labels
+    agree; otherwise it keeps its own ``time_step`` (``"1h"``, the still-tag default
+    is ``"1D"``). Its ``window`` (default ``"5D"``, several days are needed to
+    separate the constituents) and ``overlap`` are its own, in ``harmonic_kwargs``.
+
+    Returns
+    -------
+    dict
+        ``{method: likelihood dataset}`` for the requested methods, in order.
+    """
+    from pangeo_fish import tide_healpix
+
+    methods = _check_tide_methods(tide_methods)
+    still_kwargs = dict(still_kwargs or {})
+    pedersen_kwargs = dict(pedersen_kwargs or {})
+    harmonic_kwargs = dict(harmonic_kwargs or {})
+    if "harmonic" in methods:
+        # the same time labels as the still-tag likelihood (not its window: a 25 h
+        # window cannot separate the constituents)
+        for key in ("time_step", "steps"):
+            if key in still_kwargs and key not in harmonic_kwargs:
+                harmonic_kwargs[key] = still_kwargs[key]
+    if "pedersen" in methods:
+        # the same time labels and water column as the still-tag likelihood, so that
+        # the two methods describe the same days (set them in pedersen_kwargs to
+        # use others)
+        # (with a ``window`` the Pedersen likelihood takes it too: one window per step)
+        for key in (
+            "time_step",
+            "freq",
+            "water_column",
+            "window",
+            "overlap",
+            "steps",
+        ):
+            if key in still_kwargs and key not in pedersen_kwargs:
+                pedersen_kwargs[key] = still_kwargs[key]
+        if pedersen_kwargs.get("water_column") is None:
+            raise ValueError(
+                "the Pedersen likelihood needs a water_column (in pedersen_kwargs,"
+                " or in still_kwargs)"
+            )
+    out = {}
+    still = None
+    needs_still = "still" in methods or (
+        "pedersen" in methods and "tide_found" not in pedersen_kwargs
+    )
+    if needs_still:
+        still = tide_healpix.still_tag_tide_likelihood(depth, constants, **still_kwargs)
+    if "pedersen" in methods and "tide_found" not in pedersen_kwargs:
+        pedersen_kwargs["tide_found"] = still["tide_found"]
+    for method in methods:
+        if method == "still":
+            out[method] = still
+        elif method == "harmonic":
+            out[method] = tide_healpix.harmonic_tide_likelihood(
+                depth, constants, **harmonic_kwargs
+            )
+        else:
+            out[method] = tide_healpix.pedersen_tide_likelihood(
+                depth, constants, **pedersen_kwargs
+            )
+    return out
+
+
+def _check_tide_methods(tide_methods):
+    methods = (tide_methods,) if isinstance(tide_methods, str) else tuple(tide_methods)
+    bad = [m for m in methods if m not in STORABLE_TIDE_METHODS]
+    if bad or not methods or len(set(methods)) != len(methods):
+        raise ValueError(
+            f"tide_methods must be distinct names among {STORABLE_TIDE_METHODS},"
+            f" got {tide_methods!r}"
+        )
+    return methods
+
+
+def write_tide_terms(
+    likelihoods,
+    target_root,
+    *,
+    tide_method,
+    tide_methods=None,
+    behav_found,
+    step=200,
+    storage_options=None,
+    reuse=True,
+):
+    """Write the tide term of the HMM and the other stored methods to the run.
+
+    ``tide_methods`` (default: only ``tide_method``) are the methods stored;
+    ``tide_method`` is the one the HMM uses and must be among them (else
+    :class:`ValueError`). All the payloads are checked before anything is written;
+    if a write fails, what this call wrote is deleted, so the call can be repeated.
+    ``tide_methods_stored`` lists the methods whose arrays are complete in the run
+    (it follows writes and deletions). To change the methods of a run, delete
+    ``tide_source`` first (``delete_from_step(run, "tide_source")`` also deletes
+    ``tide``, ``tide_variants`` and what depends on them). The used one is written as ``pdf_tide`` (step ``tide``,
+    with the attributes ``tide_method`` and ``tide_methods_stored`` on the run and
+    on the variable) and its daily store ``sources/tide``; each other method is
+    stored as ``pdf_tide_<method>`` (step ``tide_variants``): never multiplied by
+    :func:`pangeo_fish.pdf.combine_emission_pdf`, not in ``sources``.
+
+    Parameters
+    ----------
+    likelihoods : mapping
+        ``{method: likelihood}`` as returned by :func:`compute_tide_likelihoods`
+        (it must have every method of ``tide_methods``).
+    target_root : str
+        The run, with its emission terms (on the run's time and cells).
+    behav_found, step, storage_options
+        As in :func:`pangeo_fish.tide_healpix.write_tide_pdf_healpix`.
+    reuse : bool, default True
+        If the run already holds these tide terms (same methods, same daily store,
+        same ``pdf_tide`` and ``pdf_tide_<method>`` values), nothing is written and
+        the names are returned (running a notebook again with unchanged settings).
+        A run with other tide content is refused, the message naming what differs.
+        ``reuse=False`` refuses any run that has a tide.
+
+    Returns
+    -------
+    list of str
+        The names of the tide variables written, the used one first.
+    """
+    from pangeo_fish import tide_healpix
+
+    methods = _check_tide_methods(tide_methods if tide_methods else (tide_method,))
+    if tide_method not in methods:
+        raise ValueError(
+            f"tide_method {tide_method!r} (the one the HMM uses) must be one of"
+            f" tide_methods {methods}"
+        )
+    missing = [m for m in methods if m not in likelihoods]
+    if missing:
+        raise ValueError(f"no likelihood given for the tide methods {missing}")
+    from pangeo_fish import runstore
+
+    # 1. everything is checked before anything is written: the payloads of all the
+    # methods (variables, grid, days) and the state of the run
+    dailies = {
+        m: tide_healpix.daily_tide_dataset(likelihoods[m], behav_found) for m in methods
+    }
+    merged = {}
+    for m, daily in dailies.items():
+        try:
+            merged[m] = merge_tide_with_total(
+                target_root, storage_options=storage_options, daily=daily
+            )[0]
+        except FileNotFoundError:
+            raise
+        except Exception as err:
+            raise ValueError(f"the tide method {m!r} cannot be merged: {err}") from err
+    differs = []
+    if reuse:
+        differs = runstore.tide_differences(
+            target_root,
+            tide_method,
+            methods,
+            dailies[tide_method],
+            {m: merged[m]["pdf_tide"] for m in methods},
+            storage_options=storage_options,
+        )
+        if differs is not None and not differs:
+            return ["pdf_tide"] + [f"pdf_tide_{m}" for m in methods if m != tide_method]
+    runstore.check_tide_writable(
+        target_root, storage_options=storage_options, differs=differs or None
+    )
+    # 2. written; a failure takes back what this call wrote, so the call can be
+    # repeated. The daily store is written first and a run only takes it once (a
+    # second writer is refused), so it is the mark of this call: if that write is
+    # refused or fails, nothing of this call is there and nothing is deleted (a
+    # concurrent writer that finished in between keeps its results).
+    owns_run_tide = False
+    try:
+        tide_healpix.write_tide_pdf_healpix(
+            likelihoods[tide_method],
+            target_root,
+            behav_found,
+            step=step,
+            storage_options=storage_options,
+            reuse=False,  # the refusal of a second writer is the mark of this call
+        )
+        owns_run_tide = True
+        merge_tide_with_total(
+            target_root,
+            storage_options=storage_options,
+            save=True,
+            tide_method=tide_method,
+            tide_methods_stored=[tide_method],
+        )
+        written = ["pdf_tide"]
+        for method in methods:
+            if method == tide_method:
+                continue
+            merge_tide_with_total(
+                target_root,
+                storage_options=storage_options,
+                save=True,
+                daily=dailies[method],
+                method=method,
+            )
+            written.append(f"pdf_tide_{method}")
+    except BaseException:
+        if owns_run_tide:
+            runstore.delete_from_step(
+                target_root, "tide_source", storage_options=storage_options
+            )
+        raise
+    return written

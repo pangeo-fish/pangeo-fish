@@ -94,3 +94,55 @@ def test_diff_z_keeps_the_sign_of_negative_model_temperatures():
     tag_temp = np.array([-1.0], dtype=np.float64)
     result = diff_z_numba(model_temp, model_depth, tag_temp, tag_depth)
     np.testing.assert_allclose(result, 0.5)
+
+
+def _outlier_case():
+    import numpy as np
+
+    model_temp = np.array([10.0, 8.0, 6.0])
+    model_depth = np.array([0.0, 10.0, 20.0])
+    # four records on the surface level (+0.2 each) and one on the deepest level
+    # against a model that is 4 degrees colder there: an outlier of +4
+    tag_depth = np.array([0.0, 0.0, 0.0, 0.0, 20.0])
+    tag_temp = np.array([10.2, 10.2, 10.2, 10.2, 10.0])
+    return model_temp, model_depth, tag_temp, tag_depth
+
+
+def test_aggregate_mean_is_the_previous_result_and_median_resists_outliers():
+    import numpy as np
+    import pytest
+
+    args = _outlier_case()
+    mt, _, tt, _ = args
+    per_record = np.array([*(tt[:4] - mt[0]), tt[4] - mt[2]])
+    mean = diff_z_numba(*args, aggregate="mean")
+    assert mean == np.mean(per_record)  # bit-identical to np.mean of the records
+    assert diff_z_numba(*args) == mean  # the low-level default is unchanged
+    median = diff_z_numba(*args, aggregate="median")
+    assert median == pytest.approx(0.2)
+    assert mean == pytest.approx(0.96)
+    with pytest.raises(ValueError, match="aggregate"):
+        import pangeo_fish.diff as d
+
+        d.check_aggregate("max")
+
+
+def test_diff_z_records_the_aggregate_and_defaults_to_median():
+    import numpy as np
+    import xarray as xr
+
+    mt, md, tt, td = _outlier_case()
+    model = xr.Dataset(
+        {
+            "TEMP": ("depth", mt, {"units": "degC"}),
+            "dynamic_depth": ("depth", md),
+        },
+        coords={"depth": md},
+    )
+    tag = xr.Dataset({"temperature": ("obs", tt), "pressure": ("obs", td)})
+    default = diff_z(model, tag)
+    assert default["diff"].attrs["aggregate"] == "median"
+    np.testing.assert_allclose(default["diff"].values, 0.2)
+    mean = diff_z(model, tag, aggregate="mean")
+    assert mean["diff"].attrs["aggregate"] == "mean"
+    np.testing.assert_allclose(mean["diff"].values, 0.96)

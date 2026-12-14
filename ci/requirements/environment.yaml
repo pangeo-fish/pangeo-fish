@@ -3,10 +3,11 @@ channels:
   - conda-forge
   - nodefaults
 dependencies:
-  - python>=3.11
+  - python>=3.12
   - pip
   - pytest
   - pytest-cov
+  - pytest-xdist
   - ffmpeg
   # optional: astronomical arguments and nodal corrections for pangeo_fish.tide_healpix
   - pyfes

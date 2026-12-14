@@ -46,7 +46,10 @@ def _time_dependent_depth():
 class TestDiagnoseDepthVsBathymetry:
     def test_shares(self):
         diag = diagnose_depth_vs_bathymetry(
-            tag_log=_tag_log(), bathymetry=_model_depth(), time=MODEL_TIME
+            time_label="center",
+            tag_log=_tag_log(),
+            bathymetry=_model_depth(),
+            time=MODEL_TIME,
         )
 
         assert isinstance(diag, xr.Dataset)
@@ -62,6 +65,7 @@ class TestDiagnoseDepthVsBathymetry:
     def test_threshold_and_mask(self):
         mask = _model_depth() < 50
         diag = diagnose_depth_vs_bathymetry(
+            time_label="center",
             tag_log=_tag_log(),
             bathymetry=_model_depth(),
             time=MODEL_TIME,
@@ -80,16 +84,18 @@ class TestDiagnoseDepthVsBathymetry:
 
         with pytest.warns(UserWarning, match="2 of 3 time steps") as record:
             diag = diagnose_depth_vs_bathymetry(
+                time_label="center",
                 tag_log=_tag_log(),
                 bathymetry=shallow,
                 time=MODEL_TIME,
                 reference_bathymetry=reference,
             )
-        assert "reference bathymetry has deep enough cells at 2" in str(
-            record[0].message
-        )
+        # other libraries may warn first (e.g. NumPy deprecations with an old xarray)
+        (text,) = [
+            str(w.message) for w in record if "2 of 3 time steps" in str(w.message)
+        ]
+        assert "reference bathymetry has deep enough cells at 2" in text
 
-        text = str(record[0].message)
         assert "does not remove these cells" in text
         assert "would remove" not in text
         assert "relative_depth_threshold=0" not in text
@@ -107,6 +113,7 @@ class TestDiagnoseDepthVsBathymetry:
         reference = _model_depth().where(_model_depth() != 60)  # 20, 40 m
 
         diag = diagnose_depth_vs_bathymetry(
+            time_label="center",
             tag_log=_tag_log(),
             bathymetry=_model_depth() / 4,  # 5, 10, 15 m
             time=MODEL_TIME,
@@ -123,7 +130,9 @@ class TestDiagnoseDepthVsBathymetry:
     def test_time_dependent_and_healpix(self):
         with pytest.warns(UserWarning, match="1 of 3 time steps"):
             diag = diagnose_depth_vs_bathymetry(
-                tag_log=_tag_log(), bathymetry=_time_dependent_depth()
+                time_label="center",
+                tag_log=_tag_log(),
+                bathymetry=_time_dependent_depth(),
             )
 
         np.testing.assert_array_equal(diag["time"], MODEL_TIME)
@@ -134,6 +143,7 @@ class TestDiagnoseDepthVsBathymetry:
     def test_rejects_time_with_time_dependent_bathymetry(self):
         with pytest.raises(ValueError, match="do not pass `time`"):
             diagnose_depth_vs_bathymetry(
+                time_label="center",
                 tag_log=_tag_log(),
                 bathymetry=_time_dependent_depth(),
                 time=MODEL_TIME + pd.Timedelta("1D"),
@@ -141,7 +151,9 @@ class TestDiagnoseDepthVsBathymetry:
 
     def test_requires_time(self):
         with pytest.raises(ValueError, match="`time` is required"):
-            diagnose_depth_vs_bathymetry(tag_log=_tag_log(), bathymetry=_model_depth())
+            diagnose_depth_vs_bathymetry(
+                tag_log=_tag_log(), bathymetry=_model_depth(), time_label="center"
+            )
 
 
 def _gebco():

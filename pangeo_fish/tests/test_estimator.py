@@ -6,8 +6,12 @@ import xdggs  # noqa: F401
 from tlz.functoolz import curry
 
 from pangeo_fish.hmm.estimator import EagerEstimator
+from pangeo_fish.hmm.legacy_radians import legacy_radians_to_km as sigma_rad_to_km
 from pangeo_fish.hmm.optimize import EagerBoundsSearch
-from pangeo_fish.hmm.prediction import Gaussian1DHealpix
+from pangeo_fish.hmm.prediction import GaussianHealpixAnalyse
+
+# sigma is in km: the radians of the former tests, on the WGS84 radius
+KM = float(sigma_rad_to_km(1.0, "WGS84"))
 
 
 @pytest.fixture
@@ -53,20 +57,17 @@ def sample_dataset():
 @pytest.fixture
 def predictor_factory(sample_dataset):
     """
-    Return a configured Gaussian1DHealpix predictor factory using sample dataset parameters.
+    Return a configured GaussianHealpixAnalyse predictor factory using sample dataset parameters.
     """
     return curry(
-        Gaussian1DHealpix,
+        GaussianHealpixAnalyse,
         cell_ids=sample_dataset["cell_ids"].data,
         grid_info=sample_dataset.dggs.grid_info,
         truncate=4.0,
-        weights_threshold=1e-8,
-        pad_kwargs={"mode": "constant", "constant_value": 0},
-        optimize_convolution=True,
     )
 
 
-@pytest.mark.parametrize("sigma", [[0.0004], [0.0002]])
+@pytest.mark.parametrize("sigma", [[0.0004 * KM], [0.0002 * KM]])
 def test_eager_estimator_score(sample_dataset, predictor_factory, sigma):
     """
     Test that the score method returns a float and meets expected criteria for given sigma values.
@@ -79,7 +80,9 @@ def test_eager_estimator_score(sample_dataset, predictor_factory, sigma):
     ), "Score should be equal to or bigger than the number of timesteps."
 
 
-@pytest.mark.parametrize("sigma", [[0.0001], [0.01], [0.005], [0.02]])
+@pytest.mark.parametrize(
+    "sigma", [[0.0001 * KM], [0.01 * KM], [0.005 * KM], [0.02 * KM]]
+)
 def test_eager_estimator_predict_proba(sample_dataset, predictor_factory, sigma):
     """
     Test that `predict_proba` computes positive state probabilities summing to 1 for each time step.
@@ -108,7 +111,7 @@ def test_eager_bounds_search(sample_dataset, predictor_factory, bounds, toleranc
     assert isinstance(optimizer, EagerBoundsSearch)
 
 
-@pytest.mark.parametrize("tolerance", [1e-3, 1e-4])
+@pytest.mark.parametrize("tolerance", [1e-3 * KM, 1e-4 * KM])
 def test_fit_sigma(sample_dataset, predictor_factory, tolerance):
     """
     Test that the `fit` method of EagerBoundsSearch finds a valid sigma without NaN values.
@@ -116,7 +119,7 @@ def test_fit_sigma(sample_dataset, predictor_factory, tolerance):
     estimator = EagerEstimator(sigma=None, predictor_factory=predictor_factory)
     optimizer = EagerBoundsSearch(
         estimator,
-        (1e-4, 0.0004905038455501491),
+        (1e-4 * KM, 0.0004905038455501491 * KM),
         optimizer_kwargs={"disp": 3, "xtol": tolerance},
     )
     optimized = optimizer.fit_single_parameter(sample_dataset)
@@ -167,7 +170,7 @@ def test_old_updown_class_is_not_read_as_the_new_one(tmp_path):
     with pytest.raises(ValueError, match="comparison only"):
         _build_estimator(xr.Dataset(), str(tmp_path), None)
     with pytest.raises(ValueError, match="comparison only"):
-        create_parameters([0.0004], class_name="OldUpDownGaussian1DHealpix")
+        create_parameters([0.0004 * KM], class_name="OldUpDownGaussian1DHealpix")
 
 
 def test_removed_predictor_reported_before_converting_the_emission(
@@ -184,18 +187,100 @@ def test_removed_predictor_reported_before_converting_the_emission(
         _build_estimator(sample_dataset, str(tmp_path), None)
 
 
-def test_updown_predictor_without_ellipsoid_uses_a_sphere(sample_dataset):
-    """Numpy cell ids and a grid without an ellipsoid: treated as a sphere."""
+def test_updown_predictor_without_ellipsoid_uses_the_default_one(sample_dataset):
+    """Numpy cell ids and a grid without an ellipsoid: the default ellipsoid."""
+    from pangeo_fish.dggs import MissingEllipsoidWarning
+    from pangeo_fish.hmm.prediction import UpDownGaussian1DHealpix
+
+    with pytest.warns(MissingEllipsoidWarning):
+        predictor = UpDownGaussian1DHealpix(
+            cell_ids=sample_dataset["cell_ids"].data,
+            grid_info=sample_dataset.dggs.grid_info,
+            sigma=0.05 * KM,
+        )
+    assert predictor.ellipsoid == "WGS84"
+
+    # the default is the explicit WGS84 predictor, not something else
+    explicit = UpDownGaussian1DHealpix(
+        cell_ids=sample_dataset["cell_ids"].data,
+        grid_info=sample_dataset.dggs.grid_info,
+        sigma=0.05 * KM,
+        ellipsoid="WGS84",
+    )
+    state = sample_dataset["initial"].values
+    np.testing.assert_array_equal(predictor.predict(state), explicit.predict(state))
+
+
+@pytest.mark.parametrize("ellipsoid", ["sphere", "WGS84"])
+@pytest.mark.parametrize(
+    "class_name", ["UpDownGaussian1DHealpix", "OldUpDownGaussian1DHealpix"]
+)
+def test_updown_predictor_reads_the_ellipsoid_of_the_grid_info(
+    sample_dataset, class_name, ellipsoid
+):
+    """Numpy cell ids have no attributes: the ellipsoid is the one of the grid_info."""
+    import warnings
+    from dataclasses import replace
+
+    from pangeo_fish.hmm import prediction
+
+    cls = getattr(prediction, class_name)
+    grid_info = replace(sample_dataset.dggs.grid_info, ellipsoid=ellipsoid)
+    sigma = float(sigma_rad_to_km(0.05, ellipsoid))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no MissingEllipsoidWarning
+        predictor = cls(
+            cell_ids=sample_dataset["cell_ids"].data, grid_info=grid_info, sigma=sigma
+        )
+    assert predictor.ellipsoid == ellipsoid
+
+    explicit = cls(
+        cell_ids=sample_dataset["cell_ids"].data,
+        grid_info=grid_info,
+        sigma=sigma,
+        ellipsoid=ellipsoid,
+    )
+    state = sample_dataset["initial"].values
+    np.testing.assert_array_equal(predictor.predict(state), explicit.predict(state))
+
+
+# Mass of one prediction of the ``initial`` impulse, measured on 2026-11-30 (the same
+# with xdggs 0.6.0 and 0.7.0). An UpDownGaussian1DHealpix prediction does not
+# conserve the mass: the gather of healpix_analyse is row-normalised, which keeps a
+# constant field and not the mass. The mass is kept for a small sigma and grows with
+# sigma. This records the present behaviour, it is not a requirement: if
+# healpix_analyse changes, update the values (and see the note on the likelihood in
+# the review of 2026-11-30) rather than loosening them.
+# The WGS84 values were computed on 2026-12-02 with healpix-analyse b577a88 (branch
+# FISH). With the release 2026.11.1 they were 1.006250, 1.031347 and 1.164211: its
+# WGS84 stencil was off its cell centre (+0.6 % already at sigma = 0.05). Since
+# b43360b ("centre the stencil on its cell on an ellipsoid") WGS84 is close to the
+# sphere (the same to 1e-4 at sigma = 0.05 and 0.1, 6e-4 apart at 0.2: 1.148458
+# against 1.147760), and since 6c753a5 (stencil geometry in float64) the value at
+# sigma = 0.2 is lower on every ellipsoid (sphere, macOS: 1.149735 before).
+# The sphere at sigma = 0.2 is left out: its mass depends on the platform (1.149735
+# on macOS, 1.157765 on the Linux runners of the CI, same package versions).
+@pytest.mark.parametrize(
+    ("ellipsoid", "sigma", "mass"),
+    [
+        ("sphere", 0.05, 1.000001),
+        ("sphere", 0.1, 1.026657),
+        ("WGS84", 0.05, 1.000002),
+        ("WGS84", 0.1, 1.026738),
+        ("WGS84", 0.2, 1.148458),
+    ],
+)
+def test_updown_predictor_mass(sample_dataset, ellipsoid, sigma, mass):
     from pangeo_fish.hmm.prediction import UpDownGaussian1DHealpix
 
     predictor = UpDownGaussian1DHealpix(
         cell_ids=sample_dataset["cell_ids"].data,
         grid_info=sample_dataset.dggs.grid_info,
-        sigma=0.001,
+        sigma=float(sigma_rad_to_km(sigma, ellipsoid)),  # the table is in radians
+        ellipsoid=ellipsoid,
     )
-    assert predictor.ellipsoid == "sphere"
     state = sample_dataset["initial"].values
-    np.testing.assert_allclose(predictor.predict(state).sum(), 1.0, rtol=1e-3)
+    np.testing.assert_allclose(predictor.predict(state).sum(), mass, rtol=1e-5)
 
 
 @pytest.mark.parametrize("factory", [None, "missing"])

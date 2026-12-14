@@ -1,16 +1,40 @@
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import dask.array as da
 import numpy as np
 import scipy.ndimage
-import torch
-from tlz.functoolz import curry
 from xarray.namedarray._typing import _arrayfunction_or_api as _ArrayLike
 from xdggs.grid import DGGSInfo
 
-from pangeo_fish.dggs import canonical_ellipsoid
+from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
+from pangeo_fish.hmm.legacy_radians import legacy_km_to_radians
+from pangeo_fish.lengths import length_to_km
+from pangeo_fish.utils import cell_size_rad
+
+if TYPE_CHECKING:
+    import torch
+
+
+def _predictor_ellipsoid(ellipsoid, cell_ids, grid_info):
+    """The ellipsoid a predictor works on.
+
+    In order: the explicit argument, the ellipsoid recorded in ``grid_info``
+    (the usual call passes numpy ``cell_ids``, which have no attributes), and
+    the attribute of ``cell_ids``. A grid that records none gets the default
+    ellipsoid, with a :class:`~pangeo_fish.dggs.MissingEllipsoidWarning`.
+    """
+    if ellipsoid is None:
+        ellipsoid = getattr(grid_info, "ellipsoid", None)
+    if ellipsoid is None:
+        attrs = getattr(cell_ids, "attrs", {})
+        ellipsoid = attrs.get("ellipsoid") or None
+    if ellipsoid is None:
+        return resolve_ellipsoid(None, stacklevel=3)
+    return canonical_ellipsoid(ellipsoid)
 
 
 def _is_wgs84(ellipsoid):
@@ -37,14 +61,58 @@ def gaussian_filter(X, sigma, **kwargs):
         return scipy.ndimage.gaussian_filter(X, sigma=sigma, **kwargs)
 
 
+def _float32():
+    import torch
+
+    return torch.float32
+
+
+def _float64():
+    import torch
+
+    return torch.float64
+
+
+def _layer_adjoint(layer, values):
+    """Apply the transpose of a linear torch layer to ``values``.
+
+    ``values`` has the shape the layer expects (``[B, C, N]``). The transpose is the
+    vector-Jacobian product of the layer, so it is exact for every linear layer
+    (the layers used here have no bias and no normalisation).
+    """
+    import torch
+
+    values = np.asarray(values)
+    with torch.inference_mode(False), torch.enable_grad():
+        x = torch.zeros(
+            values.shape, dtype=layer.dtype, device=layer.device, requires_grad=True
+        )
+        y = layer(x)
+        cotangent = torch.as_tensor(values, dtype=y.dtype, device=y.device)
+        (adjoint,) = torch.autograd.grad(y, x, grad_outputs=cotangent.reshape(y.shape))
+    return adjoint.detach().cpu().numpy()
+
+
 @dataclass
 class Predictor:
+    """Movement model: ``predict`` moves probability mass one time step forward.
+
+    ``predict(X)`` computes ``A @ X`` where ``A[i, j]`` is the weight of moving from
+    cell ``j`` to cell ``i``. The backward pass of the smoother needs the transpose,
+    ``A.T @ X``. A predictor whose operator is not symmetric defines it as
+    ``predict_backward``. A predictor without a ``predict_backward`` method is
+    treated as symmetric (``A.T == A``): :func:`pangeo_fish.hmm.filter.backward`
+    then applies ``predict`` in the backward pass.
+    """
+
     def predict(self, X, *, mask=None):
         pass
 
 
 @dataclass
 class Gaussian2DCartesian(Predictor):
+    """Gaussian filter on a regular x/y grid. ``sigma`` is in pixels, not km."""
+
     sigma: float
     truncate: float = 4.0
     filter_kwargs: dict[str, Any] = field(
@@ -60,63 +128,7 @@ class Gaussian2DCartesian(Predictor):
         return np.where(mask, filtered, 0)
 
 
-@dataclass
-class Gaussian1DHealpix(Predictor):
-    cell_ids: _ArrayLike
-    grid_info: DGGSInfo
-
-    sigma: float
-    truncate: float = 4.0
-    kernel_size: int | None = None
-    weights_threshold: float | None = None
-
-    pad_kwargs: dict[str, Any] = field(
-        default_factory=lambda: {"mode": "constant", "constant_value": 0}
-    )
-    optimize_convolution: bool = True
-
-    def __post_init__(self):
-        import healpix_convolution as hc
-        import healpix_convolution.padding
-        import opt_einsum
-
-        ring = hc.kernels.gaussian.compute_ring(
-            self.grid_info.level, self.sigma, self.truncate, self.kernel_size
-        )
-        self.padder = hc.padding.pad(
-            self.cell_ids, grid_info=self.grid_info, ring=ring, **self.pad_kwargs
-        )
-        self.new_cell_ids, self.kernel = hc.kernels.gaussian_kernel(
-            self.cell_ids,
-            grid_info=self.grid_info,
-            sigma=self.sigma,
-            truncate=self.truncate,
-            kernel_size=self.kernel_size,
-            weights_threshold=self.weights_threshold,
-        )
-
-        if self.optimize_convolution:
-            self.convolve = opt_einsum.contract_expression(
-                "...a,ba->...b", self.padder.cell_ids.shape, self.kernel, constants=[1]
-            )
-        else:
-            from healpix_convolution.convolution import convolve
-
-            self.convolve = curry(convolve, kernel=self.kernel)
-
-    def predict(self, X, *, mask=None):
-        padded = self.padder.apply(X)
-        filtered = self.convolve(padded)
-
-        if mask is None:
-            return filtered
-
-        return np.where(mask, filtered, 0)
-
-
 import warnings
-
-_AUTHALIC_RADIUS_M = 6371007.1809
 
 
 @dataclass
@@ -124,10 +136,10 @@ class GaussianHealpixAnalyse(Predictor):
     """Gaussian movement kernel from ``healpix_analyse``, built once per sigma.
 
     The weights are computed once (``gaussian_filter_operator``) and applied at
-    every time step with ``apply_filter_operator``.  ``sigma`` is in radians as
-    for ``Gaussian1DHealpix`` and is converted to metres on the authalic sphere.
-    ``normalization="full_disc"`` (default) reproduces the zero padding of
-    ``Gaussian1DHealpix`` (mass that leaves the domain is lost);
+    every time step with ``apply_filter_operator``.  ``sigma`` is in km per time
+    step; ``healpix_analyse`` takes metres, so it is multiplied by 1000 (no
+    radius is involved).
+    ``normalization="full_disc"`` (default) is the zero padding (mass that leaves the domain is lost);
     ``"source"`` conserves the total mass of the input.
 
     With ``land_barrier=True`` the non-ocean cells (``blocked_cells``, a
@@ -138,7 +150,7 @@ class GaussianHealpixAnalyse(Predictor):
     cell_ids: _ArrayLike
     grid_info: DGGSInfo
 
-    sigma: float  # in radians
+    sigma: float  # in km per time step
     truncate: float = 4.0
     normalization: str = "full_disc"
     width_rule: str = "matched"
@@ -146,6 +158,7 @@ class GaussianHealpixAnalyse(Predictor):
     blocked_cells: Any = None
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         from healpix_analyse import gaussian_filter_operator
 
         if self.normalization not in ("full_disc", "source"):
@@ -168,7 +181,8 @@ class GaussianHealpixAnalyse(Predictor):
         self.operator = gaussian_filter_operator(
             np.asarray(self.cell_ids),
             self.grid_info.level,
-            sigma_m=self.sigma * _AUTHALIC_RADIUS_M,
+            sigma_m=self.sigma * 1000.0,  # km to metres
+            ellipsoid="WGS84",
             truncate=self.truncate,
             normalization=self.normalization,
             width_rule=self.width_rule,
@@ -192,39 +206,143 @@ class GaussianHealpixAnalyse(Predictor):
 
         return np.where(mask, filtered, 0)
 
+    def predict_backward(self, X, *, mask=None):
+        """Transpose of ``predict``, from the transposed sparse operator."""
+        from healpix_analyse import apply_filter_operator
+        from scipy.sparse import csr_matrix
+
+        if not hasattr(self, "_adjoint"):
+            indptr, indices, weights, size = self.operator
+            self._adjoint = csr_matrix(
+                (weights, indices, indptr), shape=(len(indptr) - 1, size)
+            ).T.tocsr()
+        adjoint = self._adjoint
+
+        if hasattr(X, "compute"):
+            X = X.compute()
+        X = np.asarray(X)
+        filtered = apply_filter_operator(
+            X, adjoint.indptr, adjoint.indices, adjoint.data, adjoint.shape[1]
+        )
+        if np.issubdtype(X.dtype, np.floating):
+            filtered = filtered.astype(X.dtype, copy=False)
+
+        if mask is None:
+            return filtered
+
+        return np.where(mask, filtered, 0)
+
 
 @dataclass
+class GaussianMixedHealpixAnalyse(Predictor):
+    """Gaussian movement kernel on a mixed-level grid, from ``healpix_analyse``.
+
+    The operators come from a :py:class:`pangeo_fish.hmm.mixed.MixedWaterKernels`,
+    which builds one per sigma and keeps a bounded number of them. The predictor
+    holds no operator itself, so the memory stays bounded by that cache.
+
+    The state is a probability MASS per leaf, not a density. The operator moves
+    mass in proportion to leaf area times wet fraction, and the weights that leave
+    one leaf sum to one: the total mass is conserved. Mass on a blocked leaf and NaN
+    are dropped, as in the uniform predictor, so an initial distribution must be
+    built as mass per leaf and must not sit on blocked leaves.
+
+    ``sigma`` is in km per time step. ``predict`` computes ``A @ X`` and
+    ``predict_backward`` ``A.T @ X``, with the transpose from the library. This
+    predictor runs on the CPU only. The operators are applied as CSR matrices
+    built once per operator (``kernels.csr_backend``), or by gather
+    (``"gather"``).
+
+    Every term is on the leaves of ``kernels.leaf_set`` in the same order. An
+    ``xarray`` argument with a ``zuniq`` coordinate is checked against it before
+    any computation and never reordered; a plain array is taken as given.
+    """
+
+    kernels: Any
+    sigma: float  # in km per time step
+
+    def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
+
+    def _check_terms(self, X, mask):
+        from pangeo_fish.mixed import check_same_leaves
+
+        for term, name in ((X, "X"), (mask, "mask")):
+            coords = getattr(term, "coords", None)
+            if coords is not None and "zuniq" in coords:
+                check_same_leaves(
+                    self.kernels.leaf_set, term, names=("the kernel leaf set", name)
+                )
+
+    def _apply(self, operator, X, mask):
+        from healpix_analyse import apply_filter_operator
+
+        if hasattr(X, "compute"):
+            X = X.compute()
+        X = np.asarray(X)
+        if isinstance(operator, tuple):  # "gather"
+            filtered = apply_filter_operator(X, *operator)
+        else:
+            # a FilterOperatorCSR, built once per operator, float64 weights: a
+            # float32 input would add a float32 copy of the matrix to its cache,
+            # so it is computed in float64 and cast back (as the gather does)
+            filtered = np.asarray(operator.apply(np.asarray(X, dtype=np.float64)))
+        if np.issubdtype(X.dtype, np.floating):
+            filtered = filtered.astype(X.dtype, copy=False)
+        if mask is None:
+            return filtered
+        return np.where(np.asarray(mask), filtered, 0)
+
+    def predict(self, X, *, mask=None):
+        self._check_terms(X, mask)  # before any operator is built
+        return self._apply(self.kernels.matrix(self.sigma), X, mask)
+
+    def predict_backward(self, X, *, mask=None):
+        """Transpose of ``predict``."""
+        self._check_terms(X, mask)
+        return self._apply(self.kernels.matrix(self.sigma, transpose=True), X, mask)
+
+
 @dataclass
 class OldUpDownGaussian1DHealpix(Predictor):
+    """Previous Down/Up predictor, kept for comparison.
+
+    Legacy path (issues #258, #259 and #270): the backend only knows radians on a
+    sphere, so ``sigma`` (km) is converted with
+    :py:mod:`pangeo_fish.hmm.legacy_radians`, exact on a sphere and an
+    approximation on WGS84.
+    Replacement in ``healpix_analyse``: ``LargeConv.from_gaussian(sigma_m=)``.
+    """
+
     cell_ids: _ArrayLike
     grid_info: DGGSInfo
 
-    sigma: float  # in radians
+    sigma: float  # in km per time step
     kernel_sz: int | None = None  # nominal kernel size (fine resolution)
     max_compact_kernel_sz: int = (
         7  # upper bound on the compact kernel (coarse resolution)
     )
     ellipsoid: str = None
     device: str = "cpu"
-    dtype: any = torch.float32
+    dtype: any = field(default_factory=_float32)
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         import healpix_geo.nested as hpg_n
         from healpix_analyse import LargeConv
 
         nside = 2**self.grid_info.level
 
+        self.ellipsoid = _predictor_ellipsoid(
+            self.ellipsoid, self.cell_ids, self.grid_info
+        )
+        self.sigma_rad = float(legacy_km_to_radians(self.sigma, self.ellipsoid))
+
         # --- sigma_opt: sigma (radians) -> fine grid pixels ---
-        sigma_opt = (self.sigma / np.sqrt(np.pi)) * nside  # 3*
+        sigma_opt = (self.sigma_rad / np.sqrt(np.pi)) * nside  # 3*
         radius = int(np.ceil(3 * sigma_opt))
         if self.kernel_sz is None:
             self.kernel_sz = 2 * radius + 1
-        if self.ellipsoid is None:
-            # as in FFTGaussian1DHealpix: numpy cell ids have no attrs, and a
-            # grid without an ellipsoid is a sphere
-            attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or None
-        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
         # --- 1. Build the multi-resolution operator ---
         self.layer = LargeConv(
             level=self.grid_info.level,
@@ -267,11 +385,12 @@ class OldUpDownGaussian1DHealpix(Predictor):
         sigma_downup_rad = np.radians(sigma_downup_deg)
 
         # --- 3. Residual in quadrature (everything in radians) ---
-        residual2 = self.sigma**2 - sigma_downup_rad**2
+        residual2 = self.sigma_rad**2 - sigma_downup_rad**2
         if residual2 <= 0:
             # Down/Up already blurs more than requested: near-pointwise compact kernel
             warnings.warn(
-                f"Requested sigma ({self.sigma:.2e} rad) is less than or equal to the "
+                f"Requested sigma ({self.sigma_rad:.2e} rad) is less than or equal to "
+                "the "
                 f"intrinsic blur of Down/Up ({sigma_downup_rad:.2e} rad) for this geometry. "
                 f"The compact kernel will be nearly pointwise; the effective blur will be "
                 f"dominated by Down/Up and cannot be reduced further.",
@@ -352,11 +471,19 @@ class OldUpDownGaussian1DHealpix(Predictor):
             filtered = np.where(mask, filtered, 0)
         return filtered
 
+    def predict_backward(self, X, mask=None):
+        """Transpose of ``predict`` (vector-Jacobian product of the linear layer)."""
+        bcp, original_info = self._ensure_bcp(X)
+        filtered = self._restore_shape(_layer_adjoint(self.layer, bcp), original_info)
+        if mask is not None:
+            filtered = np.where(mask, filtered, 0)
+        return filtered
+
     def check_impulse_response(self, centre_index=None):
         """Diagnostic: apply the filter to a Dirac and measure the effective sigma.
 
-        Returns a dict with the measured sigma (radians), the ratio to the
-        requested sigma, and the total mass of the response.
+        Returns a dict with the requested and measured sigma (radians), their
+        ratio, and the total mass of the response.
         """
         import healpix_geo.nested as hpg_n
 
@@ -379,9 +506,9 @@ class OldUpDownGaussian1DHealpix(Predictor):
 
         s_measured = self._effective_sigma(resp_clean, lon, lat, c)
         return {
-            "sigma_requested": self.sigma,
+            "sigma_requested": self.sigma_rad,
             "sigma_measured": s_measured,
-            "ratio": s_measured / self.sigma,
+            "ratio": s_measured / self.sigma_rad,
             "mass": float(resp.sum()),
             "sigma_downup": self.sigma_downup_rad,
             "n_levels": self.layer.n_levels,
@@ -389,36 +516,46 @@ class OldUpDownGaussian1DHealpix(Predictor):
         }
 
 
-from healpix_analyse import LargeConv
-
-
 @dataclass
 class UpDownGaussian1DHealpix(Predictor):
     """Gaussian filter on a HEALPix patch, built on a multi-resolution LargeConv.
 
-    The target blur ``sigma`` is split in quadrature between the intrinsic blur
-    of the Down/Up operators and a compact Gaussian kernel applied at the
+    Legacy path (issues #258, #259 and #270): the backend only knows radians on a
+    sphere, so ``sigma`` (km) is converted with
+    :py:mod:`pangeo_fish.hmm.legacy_radians`, exact on a sphere and an
+    approximation on WGS84.
+    Replacement in ``healpix_analyse``: ``LargeGaussianHealpixAnalyse``
+    (``LargeConv.from_gaussian(sigma_m=)``, the hand-made calibration here is what
+    ``gaussian_plan`` does).
+
+    The target blur ``sigma`` (km per time step,
+    converted to radians with
+    the radius of the ellipsoid) is split in quadrature
+    between the intrinsic blur
+    of the Down/Up operators and a compact Gaussian
+    kernel applied at the
     coarse resolution.
     """
 
     cell_ids: _ArrayLike
     grid_info: DGGSInfo
 
-    sigma: float  # target standard deviation, in radians
+    sigma: float  # target standard deviation, in km per time step
     kernel_sz: int | None = None  # nominal kernel size (fine resolution)
     max_compact_kernel_sz: int = 7  # starting cap on the compact kernel size
     max_compact_kernel_sz_cap: int = 15  # upper bound for the cap search
     ellipsoid: str | None = None
     device: str = "cpu"
-    dtype: torch.dtype = torch.float32
+    dtype: torch.dtype = field(default_factory=_float32)
 
     # Single place for the radians -> pixels conversion.
     # To be validated against the step actually used by HealPixConv.
     @staticmethod
     def _rad_to_px(x_rad, nside):
-        return x_rad * nside / np.sqrt(np.pi / 3)
+        return x_rad / cell_size_rad(int(round(np.log2(nside))))
 
     def _build_layer(self, max_k):
+        from healpix_analyse import LargeConv
 
         return LargeConv(
             level=self.grid_info.level,
@@ -475,18 +612,17 @@ class UpDownGaussian1DHealpix(Predictor):
         return np.sqrt(np.sum(w * d2) / 2.0)  # per-axis sigma
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         nside = 2**self.grid_info.level
 
-        if self.ellipsoid is None:
-            # as in FFTGaussian1DHealpix: numpy cell ids have no attrs, and a
-            # grid without an ellipsoid is a sphere
-            attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or None
-        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
+        self.ellipsoid = _predictor_ellipsoid(
+            self.ellipsoid, self.cell_ids, self.grid_info
+        )
+        self.sigma_rad = float(legacy_km_to_radians(self.sigma, self.ellipsoid))
 
         # Nominal fine-resolution kernel size: radius = 3 * sigma (in pixels)
         if self.kernel_sz is None:
-            sigma_px = self._rad_to_px(self.sigma, nside)
+            sigma_px = self._rad_to_px(self.sigma_rad, nside)
             self.kernel_sz = 2 * int(np.ceil(3 * sigma_px)) + 1
 
         # Increasing caps: keep the first one whose Down/Up blur is below sigma.
@@ -504,11 +640,11 @@ class UpDownGaussian1DHealpix(Predictor):
         for cap in caps:
             layer = self._build_layer(cap)
             s_du = self._measure_downup(layer)
-            if s_du < self.sigma:
+            if s_du < self.sigma_rad:
                 break
         else:
             warnings.warn(
-                f"Requested sigma ({self.sigma:.2e} rad) is lower than or equal to "
+                f"Requested sigma ({self.sigma_rad:.2e} rad) is lower than or equal to "
                 f"the minimal Down/Up blur ({s_du:.2e} rad), even with "
                 f"max_compact_kernel_sz={caps[-1]}. This is a genuine limit of "
                 f"the geometry: the compact kernel will be nearly pointwise and "
@@ -518,7 +654,7 @@ class UpDownGaussian1DHealpix(Predictor):
         self.layer = layer
 
         # --- Compact Gaussian kernel (residual blur, in quadrature) ---
-        residual = np.sqrt(max(self.sigma**2 - s_du**2, 0.0))
+        residual = np.sqrt(max(self.sigma_rad**2 - s_du**2, 0.0))
         sigma_c = max(
             self._rad_to_px(residual, layer.coarse_nside), 1e-6
         )  # avoid division by zero
@@ -576,11 +712,21 @@ class UpDownGaussian1DHealpix(Predictor):
             filtered = np.where(mask, filtered, 0)
         return filtered
 
+    def predict_backward(self, X, mask=None):
+        """Transpose of ``predict`` (vector-Jacobian product of the linear layer)."""
+        bcp, original_info = self._ensure_bcp(X)
+        out_np = _layer_adjoint(self.layer, bcp)
+
+        filtered = self._restore_shape(out_np, original_info)
+        if mask is not None:
+            filtered = np.where(mask, filtered, 0)
+        return filtered
+
     def check_impulse_response(self, centre_index=None):
         """Diagnostic: apply the filter to a Dirac and measure the effective sigma.
 
-        Returns a dict with the measured sigma (radians), the ratio to the
-        requested sigma, and the total mass of the response.
+        Returns a dict with the requested and measured sigma (radians), their
+        ratio, and the total mass of the response.
         """
         import healpix_geo.nested as hpg_n
 
@@ -603,9 +749,9 @@ class UpDownGaussian1DHealpix(Predictor):
 
         s_measured = self._effective_sigma(resp_clean, lon, lat, c)
         return {
-            "sigma_requested": self.sigma,
+            "sigma_requested": self.sigma_rad,
             "sigma_measured": s_measured,
-            "ratio": s_measured / self.sigma,
+            "ratio": s_measured / self.sigma_rad,
             "mass": float(resp.sum()),
             "sigma_downup": self.sigma_downup_rad,
             "n_levels": self.layer.n_levels,
@@ -615,20 +761,29 @@ class UpDownGaussian1DHealpix(Predictor):
 
 # Fallback for FFTGaussian1DHealpix when `max_sigma` is unknown: the limit of the
 # former fixed cap (129 pixels, 3 sigma) at level 10, about 136 km per step.
-_DEFAULT_MAX_SIGMA_RAD = 64 / 3 * np.sqrt(np.pi / 3) / 2**10
+_DEFAULT_MAX_SIGMA_RAD = 64 / 3 * cell_size_rad(10)
 
 
 @dataclass
 class FFTGaussian1DHealpix(Predictor):
-    """Gaussian filter on a HEALPix patch, using a tangent-plane FFT convolution."""
+    """Gaussian filter on a HEALPix patch, using a tangent-plane FFT convolution.
+
+    Legacy path (issues #258, #259 and #270): the backend only knows radians on a
+    sphere, so ``sigma`` (km) is converted with
+    :py:mod:`pangeo_fish.hmm.legacy_radians`, exact on a sphere and an
+    approximation on WGS84.
+    Replacement in ``healpix_analyse``: none for ``HealPixFFTConv`` (its
+    ``set_gaussian`` takes pixels or radians); ``HealPixGeoFFT(units="m")`` takes
+    metres but works on one base face, on the sphere.
+    """
 
     cell_ids: _ArrayLike
     grid_info: DGGSInfo
 
-    sigma: float  # standard deviation, in radians
+    sigma: float  # standard deviation, in km per time step
     truncate: float = 5.0  # kernel radius, in multiples of sigma
     kernel_size: int | None = None
-    # Largest sigma the fish can reach in one step (radians), from the maximum
+    # Largest sigma the fish can reach in one step (km), from the maximum
     # speed; optimize_pdf passes it. With max_kernel_size=None, the kernel cap is
     # truncate * max_sigma expressed in pixels of the current level, so no sigma
     # within the optimiser's bounds is ever capped.
@@ -639,12 +794,15 @@ class FFTGaussian1DHealpix(Predictor):
     ellipsoid: str | None = None
     max_patch_radius_deg: float = 10.0
     device: str = "cpu"
-    dtype: torch.dtype = torch.float64
+    dtype: torch.dtype = field(default_factory=_float64)
     # "conservative" (default: a normalised kernel keeps the sum over the
     # cells) or "average"; passed to HealPixFFTConv.
     projection: str = "conservative"
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
+        if self.max_sigma is not None:
+            self.max_sigma = length_to_km(self.max_sigma, "max_sigma", min_bare_km=0)
         from healpix_analyse import HealPixFFTConv
 
         if self.projection not in ("average", "conservative"):
@@ -654,24 +812,27 @@ class FFTGaussian1DHealpix(Predictor):
             )
 
         level = self.grid_info.level
-        nside = 2**level
+        import torch
+
         np_dtype = np.float64 if self.dtype == torch.float64 else np.float32
-        if self.ellipsoid is None:
-            attrs = getattr(self.cell_ids, "attrs", {})
-            self.ellipsoid = attrs.get("ellipsoid") or None
-        self.ellipsoid = canonical_ellipsoid(self.ellipsoid)
+        self.ellipsoid = _predictor_ellipsoid(
+            self.ellipsoid, self.cell_ids, self.grid_info
+        )
+        self.sigma_rad = float(legacy_km_to_radians(self.sigma, self.ellipsoid))
 
         # Projected pixel size, passed explicitly to LocalFFT so that the
         # radians -> pixels conversion is exact in the projected plane.
         if self.pixel_size_rad is None:
-            self.pixel_size_rad = np.sqrt(np.pi / 3) / nside  # nominal pixel side
+            self.pixel_size_rad = cell_size_rad(level)  # nominal pixel side
 
         # sigma in projected pixels (no sqrt(pi) factor: pixel size is explicit)
-        sigma_px = self.sigma / self.pixel_size_rad
+        sigma_px = self.sigma_rad / self.pixel_size_rad
         if sigma_px < 0.5:
             warnings.warn(
-                f"sigma ({self.sigma:.2e} rad) is below half a pixel "
-                f"({0.5 * self.pixel_size_rad:.2e} rad): the filter is nearly a Dirac.",
+                f"sigma ({self.sigma:.2e} km) is below half a pixel "
+                f"({0.5 * self.pixel_size_rad:.2e} rad, "
+                f"{0.5 * self.pixel_size_rad * self.sigma / self.sigma_rad:.2e} km): "
+                "the filter is nearly a Dirac.",
                 RuntimeWarning,
             )
 
@@ -685,7 +846,11 @@ class FFTGaussian1DHealpix(Predictor):
             radius = int(np.ceil(self.truncate * sigma_px))
             kernel_size = 2 * radius + 1
         if self.max_kernel_size is None:
-            max_sigma = self.max_sigma or _DEFAULT_MAX_SIGMA_RAD
+            max_sigma = (
+                float(legacy_km_to_radians(self.max_sigma, self.ellipsoid))
+                if self.max_sigma
+                else _DEFAULT_MAX_SIGMA_RAD
+            )
             max_radius = int(np.ceil(self.truncate * max_sigma / self.pixel_size_rad))
             self.max_kernel_size = 2 * max_radius + 1
         if kernel_size > self.max_kernel_size:
@@ -773,6 +938,8 @@ class FFTGaussian1DHealpix(Predictor):
     #     return filtered
     def predict(self, X, mask=None):
         bcp, original_info = self._ensure_bcp(X)
+        import torch
+
         with torch.no_grad():
             out = self.layer(bcp)  # pas de cast float32
         out_np = out if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
@@ -784,12 +951,28 @@ class FFTGaussian1DHealpix(Predictor):
             filtered = np.where(mask, filtered, 0)
         return filtered
 
+    def predict_backward(self, X, mask=None):
+        """Transpose of ``predict`` (vector-Jacobian product of the linear layer).
+
+        The kernel is symmetric but the conservative projection onto the tangent
+        plane is not, so the operator is not symmetric. Negative round-off of the FFT
+        is clipped to zero, as in ``predict``.
+        """
+        bcp, original_info = self._ensure_bcp(X)
+        out_np = _layer_adjoint(self.layer, bcp)
+        filtered = self._restore_shape(out_np, original_info)
+
+        filtered = np.maximum(filtered, 0.0)  # negative round-off of the FFT
+        if mask is not None:
+            filtered = np.where(mask, filtered, 0)
+        return filtered
+
 
 @dataclass
 class LargeGaussianHealpixAnalyse(Predictor):
     """Large-sigma Gaussian built with ``LargeConv.from_gaussian`` (healpix-analyse).
 
-    The width ``sigma`` (radians, one-axis RMS) is calibrated by
+    The width ``sigma`` (km per time step, one-axis RMS) is calibrated by
     ``gaussian_plan``: it chooses the number of Down/Up levels and the compact
     kernel so that the measured response has width ``sigma``.  The layer is
     not mass conserving (total roughly 0.92 to 1.05) and pads with zeros at
@@ -805,13 +988,14 @@ class LargeGaussianHealpixAnalyse(Predictor):
     cell_ids: _ArrayLike
     grid_info: DGGSInfo
 
-    sigma: float  # in radians
+    sigma: float  # in km per time step
     max_levels: int | None = None
     patch_depth: int = 8
     device: str = "cpu"
-    dtype: torch.dtype = torch.float32
+    dtype: torch.dtype = field(default_factory=_float32)
 
     def __post_init__(self):
+        self.sigma = length_to_km(self.sigma, "sigma")  # km: numbers or pint
         from healpix_analyse import LargeConv
 
         ellipsoid = getattr(self.grid_info, "ellipsoid", None)
@@ -824,7 +1008,7 @@ class LargeGaussianHealpixAnalyse(Predictor):
         try:
             self.layer = LargeConv.from_gaussian(
                 level,
-                self.sigma,
+                sigma_m=self.sigma * 1000.0,  # km to metres
                 cell_ids=np.asarray(self.cell_ids),
                 max_levels=self.max_levels,
                 patch_depth=self.patch_depth,
@@ -833,7 +1017,6 @@ class LargeGaussianHealpixAnalyse(Predictor):
                 dtype=self.dtype,
             )
         except ValueError as err:
-            sigma_cells = self.sigma * 2**level / np.sqrt(np.pi / 3)
             if "too wide" in str(err):
                 advice = (
                     'conv_method="FFTConv" is an alternative if the domain fits '
@@ -847,17 +1030,32 @@ class LargeGaussianHealpixAnalyse(Predictor):
             else:
                 advice = 'Use conv_method="HealpixAnalyseConv" for small sigma.'
             raise ValueError(
-                f"HealpixAnalyseLargeConv cannot build sigma={self.sigma:.3g} rad "
-                f"(about {sigma_cells:.2f} cells at level {level}): {err}. {advice}"
+                f"HealpixAnalyseLargeConv cannot build sigma={self.sigma:.3g} km "
+                f"at level {level}: {err}. {advice}"
             ) from err
 
     def predict(self, X, *, mask=None):
         if hasattr(X, "compute"):
             X = X.compute()
         X = np.asarray(X)
+        import torch
+
         with torch.no_grad():
             out = self.layer(X.reshape(1, 1, -1))
         out = out if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
+        filtered = out.reshape(X.shape)
+        if np.issubdtype(X.dtype, np.floating):
+            filtered = filtered.astype(X.dtype, copy=False)
+        if mask is None:
+            return filtered
+        return np.where(mask, filtered, 0)
+
+    def predict_backward(self, X, *, mask=None):
+        """Transpose of ``predict`` (vector-Jacobian product of the linear layer)."""
+        if hasattr(X, "compute"):
+            X = X.compute()
+        X = np.asarray(X)
+        out = _layer_adjoint(self.layer, X.reshape(1, 1, -1))
         filtered = out.reshape(X.shape)
         if np.issubdtype(X.dtype, np.floating):
             filtered = filtered.astype(X.dtype, copy=False)

@@ -17,6 +17,9 @@ IBI_HOURLY_STATIC = "cmems_mod_ibi_phy_anfc_0.027deg-3D_static"
 NWS_HOURLY = "cmems_mod_nws_phy-tem_anfc_1.5km-3D_PT1H-i"
 NWS_HOURLY_SSH = "cmems_mod_nws_phy-ssh_anfc_1.5km-2D_PT1H-i"
 NWS_HOURLY_STATIC = "cmems_mod_nws_phy_anfc_1.5km_static"
+NWS_MY = "cmems_mod_nws_phy-t_my_7km-3D_P1D-m"
+NWS_MY_SSH = "cmems_mod_nws_phy-ssh_my_7km-2D_P1D-m"
+NWS_MY_STATIC = "cmems_mod_nws_phy_my_7km-3D_static"
 GLO_6H = "cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i"
 GLO_6H_SSH = "cmems_mod_glo_phy_anfc_0.083deg_PT1H-m"
 GLO_DAILY = "cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m"
@@ -77,6 +80,7 @@ def client(monkeypatch, fields):
         (GLOBAL, (GLOBAL, GLOBAL, "cmems_mod_glo_phy_my_0.083deg_static", None)),
         (IBI_HOURLY, (IBI_HOURLY, IBI_HOURLY_SSH, IBI_HOURLY_STATIC, "bathy")),
         (NWS_HOURLY, (NWS_HOURLY, NWS_HOURLY_SSH, NWS_HOURLY_STATIC, "bathy")),
+        (NWS_MY, (NWS_MY, NWS_MY_SSH, NWS_MY_STATIC, "bathy")),
         (GLO_6H, (GLO_6H, GLO_6H_SSH, GLO_STATIC, "bathy")),
         (GLO_DAILY, (GLO_DAILY, GLO_DAILY_SSH, GLO_STATIC, "bathy")),
         # Do not invent companions for other temperature products.
@@ -122,6 +126,45 @@ def test_ibi_requests_and_preparation(client, fields):
     assert "start_datetime" not in calls[2]
     assert "end_datetime" not in calls[2]
     assert actual["mask"].dims == ("depth", "lat", "lon")
+
+
+def test_nws_reanalysis_requests(client, fields):
+    """Daily NWS reanalysis: separate SSH and static datasets, daily bounds."""
+    mock, datasets = client
+    datasets[NWS_MY] = fields[["thetao"]]
+    datasets[NWS_MY_SSH] = fields[["zos"]]
+    datasets[NWS_MY_STATIC] = fields[["deptho", "mask"]]
+    actual = open_model(NWS_MY)
+    expected = helpers._set_dynamic_depth(
+        prepare_dataset(fields.rename(latitude="lat", longitude="lon")), "nws"
+    )
+    xr.testing.assert_identical(actual, expected)
+    calls = [c.kwargs for c in mock.call_args_list]
+    assert [(c["dataset_id"], c["variables"]) for c in calls] == [
+        (NWS_MY, ["thetao"]),
+        (NWS_MY_SSH, ["zos"]),
+        (NWS_MY_STATIC, ["deptho", "mask"]),
+    ]
+    assert calls[2]["dataset_part"] == "bathy"
+    for call in calls[:2]:
+        assert call["start_datetime"] == "2021-06-01"
+        assert call["end_datetime"] == "2021-06-03"
+
+
+def test_nws_reanalysis_keeps_the_day_of_an_afternoon_release(client, fields):
+    _, datasets = client
+    datasets[NWS_MY] = fields[["thetao"]]
+    datasets[NWS_MY_SSH] = fields[["zos"]]
+    datasets[NWS_MY_STATIC] = fields[["deptho", "mask"]]
+
+    model = helpers.load_model(
+        copernicus_model_name=NWS_MY,
+        time_slice=slice("2021-06-01T13:07", "2021-06-03T10:00"),
+        tag_log=None,
+        bbox=BBOX,
+    )
+
+    np.testing.assert_array_equal(model.time.values, fields.time.values)
 
 
 def test_legacy_combined_product(client, fields):
@@ -529,6 +572,7 @@ def _vertical_model():
         (IBI, "zstar"),
         (IBI_HOURLY, "zstar"),
         (NWS_HOURLY, "nws"),
+        (NWS_MY, "nws"),
         (GLOBAL, "geopotential"),
         ("cmems_mod_glo_phy-thetao_anfc_0.083deg_PT6H-i", "geopotential"),
     ],
@@ -565,3 +609,149 @@ def test_set_dynamic_depth_zstar_without_water_column():
     np.testing.assert_array_equal(dynamic.sel(lat=0.0).squeeze(), [0.0, 0.0])
     assert dynamic.sel(lat=1.0).isnull().all()
     assert np.isfinite(dynamic.sel(lat=0.0)).all()
+
+
+def _with_currents(fields):
+    rng = np.random.default_rng(1)
+    shape = fields["thetao"].shape
+    return fields.assign(
+        uo=(fields["thetao"].dims, rng.normal(0, 0.3, shape)),
+        vo=(fields["thetao"].dims, rng.normal(0, 0.3, shape)),
+    )
+
+
+def test_load_model_variables_default_unchanged(client, fields):
+    kwargs = dict(
+        uri=None,
+        tag_log=None,
+        time_slice=PERIOD,
+        bbox=BBOX,
+        chunk_time=1,
+        copernicus_model_name=IBI,
+    )
+    default = helpers.load_model(**kwargs)
+    none = helpers.load_model(**kwargs, variables=None)
+    empty = helpers.load_model(**kwargs, variables=[])
+    xr.testing.assert_identical(default, none)
+    xr.testing.assert_identical(default, empty)
+    assert "uo" not in default
+
+
+def test_load_model_variables_currents(client, fields):
+    mock, datasets = client
+    hours = np.arange("2021-06-01T00", "2021-06-04T00", dtype="datetime64[h]").astype(
+        "datetime64[ns]"
+    )
+    hourly = _with_currents(fields.isel(time=[0] * hours.size)).assign_coords(
+        time=hours
+    )
+    datasets[IBI_HOURLY] = hourly[["thetao", "uo", "vo"]]
+    datasets[IBI_HOURLY_SSH] = hourly[["zos"]]
+    datasets[IBI_HOURLY_STATIC] = hourly[["deptho", "mask"]]
+    kwargs = dict(
+        uri=None,
+        tag_log=None,
+        time_slice=slice("2021-06-01", "2021-06-03"),
+        bbox=BBOX,
+        chunk_time=24,
+        copernicus_model_name=IBI_HOURLY,
+    )
+    model = helpers.load_model(**kwargs, variables=["uo", "vo", "uo"])
+    assert mock.call_args_list[0].kwargs["variables"] == ["thetao", "uo", "vo"]
+    assert mock.call_args_list[0].kwargs["end_datetime"] == "2021-06-03T23:59:59"
+    assert mock.call_args_list[1].kwargs["variables"] == ["zos"]
+    assert model["uo"].dims == ("time", "depth", "lat", "lon")
+    assert model["uo"].chunks is not None  # lazy
+    assert model["uo"].chunks[0] == (24, 24, 24)
+    np.testing.assert_array_equal(
+        model["uo"].values,
+        hourly["uo"]
+        .rename(latitude="lat", longitude="lon")
+        .isel(depth=slice(0, 2))
+        .values,
+    )
+    # the default variables are unchanged by the request
+    base = helpers.load_model(**kwargs, variables=None)
+    assert "uo" not in base
+    xr.testing.assert_identical(model[list(base.data_vars)], base)
+
+
+def test_load_model_variables_combined_product(client, fields):
+    mock, datasets = client
+    datasets[GLOBAL] = _with_currents(fields)[["thetao", "zos", "uo", "vo"]]
+    model = open_model(GLOBAL, variables=["uo", "vo"])
+    assert mock.call_args_list[0].kwargs["variables"] == [
+        "thetao",
+        "zos",
+        "uo",
+        "vo",
+    ]
+    assert {"uo", "vo"} <= set(model.data_vars)
+
+
+def test_load_model_variables_missing_in_product(client):
+    with pytest.raises(ValueError, match=f"{IBI!r}.*missing.*uo"):
+        open_model(variables=["uo"])
+
+
+def test_load_model_variables_unknown_variable_is_explained(client):
+    mock, _ = client
+    mock.side_effect = helpers.copernicusmarine.VariableDoesNotExistInTheDataset("uo")
+    with pytest.raises(ValueError, match="requested variables.*uo"):
+        open_model(variables=["uo"])
+
+
+def test_load_model_variables_other_errors_unchanged(client):
+    mock, _ = client
+    mock.side_effect = ConnectionError("network down")
+    with pytest.raises(ConnectionError, match="network down"):
+        open_model(variables=["uo"])
+
+
+@pytest.mark.parametrize("name", ["thetao", "TEMP", "H0", "mask", "dynamic_depth"])
+def test_load_model_variables_reserved(client, name):
+    with pytest.raises(ValueError, match="always loaded"):
+        open_model(variables=[name])
+
+
+def test_load_model_variables_bad_type(client):
+    with pytest.raises(TypeError, match="strings"):
+        open_model(variables=[1])
+    with pytest.raises(TypeError, match="sequence"):
+        open_model(variables=1)
+
+
+def test_load_model_variables_not_for_intake_catalog():
+    with pytest.raises(ValueError, match="intake"):
+        helpers.load_model(
+            uri="catalog.yaml",
+            tag_log=None,
+            time_slice=PERIOD,
+            bbox=BBOX,
+            variables=["uo"],
+        )
+
+
+def test_explicit_label_against_the_verified_one(client, fields):
+    """An explicit time_label replaces the verified one of the dataset id, with a
+    warning when they differ; the same label, or "auto", gives no warning."""
+    import warnings
+
+    tag = xr.Dataset(
+        {"temperature": ("time", [13.0, 13.0, 13.0])}, coords={"time": fields.time}
+    )
+    kwargs = dict(
+        uri=None,
+        tag_log=tag,
+        time_slice=PERIOD,
+        bbox=BBOX,
+        copernicus_model_name=IBI,
+        remote_options={},
+    )
+    with pytest.warns(UserWarning, match="replaces the label convention verified"):
+        model = helpers.load_model(time_label="center", **kwargs)
+    assert model.attrs["time_label"] == "center"
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*replaces the label convention.*")
+        helpers.load_model(time_label="start", **kwargs)
+        helpers.load_model(**kwargs)

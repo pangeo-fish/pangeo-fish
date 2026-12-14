@@ -68,7 +68,7 @@ def run_compute_diff(model, **kwargs):
         tag_log=make_tag(),
         relative_depth_threshold=0,
         chunk_time=1,
-        **kwargs,
+        **({"time_label": "center"} | kwargs),
     )
     return diff.compute()
 
@@ -249,6 +249,7 @@ def test_compute_diff_default_stays_lazy():
             tag_log=make_tag(),
             relative_depth_threshold=0,
             chunk_time=1,
+            time_label="center",
         )
     assert diff["diff"].chunks is not None
     # only the dry-cell count (H0 and XE) is computed, not the diff
