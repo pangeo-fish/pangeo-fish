@@ -164,4 +164,7 @@ filterwarnings = [
   "error:::pangeo_fish.*",
   "ignore:Missing optional dependencies. To use the trajectory smoother classes please install Stone Soup:UserWarning:movingpandas",
   "ignore:Specifying VariableLengthTuple:DeprecationWarning:traitlets",
+  # pandas 2.3 with numpy >= 2.5: every pd.Timedelta("1D") or pd.Timedelta(days=1)
+  # raises this warning from inside pandas, in the name of the calling module.
+  "ignore:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning",
 ]

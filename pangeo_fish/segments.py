@@ -317,7 +317,7 @@ def step_intervals(time, time_bnds=None, step_label="start"):
     """The intervals ``[a, b)`` covered by the time steps.
 
     The windows are those of :func:`pangeo_fish.time_steps.hmm_time_steps`, which
-    the likelihood terms use too (see :doc:`time-steps`).
+    the likelihood terms use too (see :doc:`/time-steps`).
 
     Parameters
     ----------
