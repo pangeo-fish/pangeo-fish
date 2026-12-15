@@ -1172,9 +1172,7 @@ def test_run_writes_the_tag_record(tmp_path, monkeypatch):
     with pytest.raises(Stop):
         run.run()
     stored = runstore.open_run(run.target_root)
-    np.testing.assert_allclose(
-        stored["tag_temperature"], dst["temperature"], rtol=1e-6
-    )
+    np.testing.assert_allclose(stored["tag_temperature"], dst["temperature"], rtol=1e-6)
     np.testing.assert_allclose(stored["tag_depth"], dst["pressure"], rtol=1e-6)
     assert stored["tag_time"].size == 20
     # a run resumed after the record keeps it instead of failing
