@@ -85,6 +85,8 @@ notebooks = ["papermill>=2.7,<3", "ipykernel>=6.29,<8"]
 tide = ["pyfes>=2026.10"]
 # read a model from an Icechunk repository: load_model(uri=...) (tested with 2.3.1)
 icechunk = ["icechunk>=1.0"]
+# Lagrangian backtrack of a floating tag: pangeo_fish.drift (Parcels v4 API)
+drift = ["parcels>=4"]
 
 [project.urls]
 "Homepage" = "https://github.com/pangeo-fish/pangeo-fish"
