@@ -30,6 +30,36 @@ def _run_groups(work):
             yield meta.parent
 
 
+# State 0 of the filter is the initial pdf as given (a normal around the release
+# position, not multiplied by the emission and not masked); only the states after a
+# prediction step are masked. At fine levels its tail can reach coastal land cells,
+# so the first time step only has to carry little land mass.
+MAX_INITIAL_LAND_MASS = 1e-3
+
+
+def check_land(probabilities, mask):
+    """Check the probability on land cells and return the land mass at time 0.
+
+    Every time step after the first must be zero on land (``atol=1e-12``). The
+    first one is the initial pdf as given, so its land mass only has to be small.
+    """
+    import numpy as np
+
+    land = probabilities.where(~mask.astype(bool)).fillna(0)
+    initial = float(land.isel(time=0).sum().compute())
+    assert initial < MAX_INITIAL_LAND_MASS, (
+        f"land mass {initial:.3g} at the first time step (state 0, the initial pdf "
+        f"as given) is not below {MAX_INITIAL_LAND_MASS:g}"
+    )
+    np.testing.assert_allclose(
+        land.isel(time=slice(1, None)).compute(),
+        0,
+        atol=1e-12,
+        err_msg="probability on land after the first time step",
+    )
+    return initial
+
+
 def check_saved_states(work):
     import numpy as np
     import xarray as xr
@@ -46,14 +76,18 @@ def check_saved_states(work):
                 (probabilities < -1e-12).any().compute()
             ), "negative probability"
             assert "pdf_combined" in run, "states without the combined emission"
+            initial_land_mass = None
             if "mask" in run:
-                land = probabilities.where(~run["mask"].astype(bool)).fillna(0)
-                np.testing.assert_allclose(land.compute(), 0, atol=1e-12)
+                initial_land_mass = check_land(probabilities, run["mask"])
             assert zarr.open_group(path).metadata.zarr_format == 3
             attrs = zarr.open_group(path).attrs
             assert "dggs" in attrs and "parameters" in attrs
             results.append(
-                {"store": str(path.relative_to(work)), "timesteps": len(totals)}
+                {
+                    "store": str(path.relative_to(work)),
+                    "timesteps": len(totals),
+                    "initial_land_mass": initial_land_mass,
+                }
             )
     if not results:
         raise AssertionError("No saved state probabilities were produced")

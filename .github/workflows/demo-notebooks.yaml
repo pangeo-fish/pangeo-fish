@@ -20,7 +20,7 @@ on:
       - "notebooks/base.yaml"
       - "notebooks/complete.yaml"
   pull_request:
-    branches: [main, DEV, PRE_RELEASE]
+    branches: [main, PRE_RELEASE]
     paths:
       - "pangeo_fish/**"
       - ".github/workflows/demo-notebooks.yaml"
@@ -56,23 +56,22 @@ permissions:
 
 # One run per event type and pull request or branch (manual runs also per
 # dataset case), so a push never cancels a manual run. Elsewhere a newer run
-# cancels the older one; on main and DEV the running one finishes, but GitHub
+# cancels the older one; on main the running one finishes, but GitHub
 # keeps only the newest pending run, so quick successive merges can skip an
 # intermediate commit.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.dataset_case || 'default' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/DEV' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   demo:
-    # Run after merges to main, DEV and PRE_RELEASE. Other upstream
+    # Run after merges to main and PRE_RELEASE. Other upstream
     # branches are covered by pull requests or manual runs.
     # Forks keep the push runs: their pull requests get no secrets upstream.
     if: >-
       github.event_name != 'push'
       || github.repository != 'pangeo-fish/pangeo-fish'
       || github.ref == 'refs/heads/main'
-      || github.ref == 'refs/heads/DEV'
       || github.ref == 'refs/heads/PRE_RELEASE'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.dataset_case == 'A18828-base' && 55 || 180 }}

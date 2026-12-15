@@ -35,8 +35,8 @@ Three defaults are decided and not to be changed silently:
   0.6371 km): the search does not try movements that the grid cannot resolve. Set
   `sigma_min_km` (km) to replace this rule.
 - `ellipsoid` is `WGS84`. `sphere` is accepted for regression tests only and gives a
-  `UserWarning` (WGS84 is the default and the one to use for studies); the Pacific
-  salmon and the turtle runs are always WGS84.
+  `UserWarning` (WGS84 is the default and the one to use for studies); studies with a
+  wide domain, for example one crossing the antimeridian, are always WGS84.
 
 For islands, headlands and narrow channels set `land_barrier: true` (the barrier
 needs `conv_method: HealpixAnalyseConv`, see the
@@ -112,6 +112,17 @@ carry their unit in the name (`initial_std_km`, `recapture_std_km`, `tolerance_k
 `sigma_min_km`, `receiver_buffer_m`). A key that is left out takes its default; an
 unknown key or a value outside the allowed list is refused with the allowed values
 in the message. The notebooks keep the same names for the settings they expose.
+
+`time_label` (default `auto`, as in `load_model` and `compute_diff`) says where the
+time label of the model sits in its time step: `start`, `center`, `end`, or `legacy`
+for the windows of earlier versions. `auto` uses the `time_bnds` of the model, else
+the convention verified for the Copernicus dataset in the table of
+[Time steps](../docs/time-steps.md). The global daily analysis/forecast
+(`cmems_mod_glo_phy-thetao_anfc_0.083deg_P1D-m`), the IBI hourly analysis/forecast
+(`cmems_mod_ibi_phy_anfc_0.027deg-3D_PT1H-m`) and a `ref_url` store without
+`time_bnds` are not in that table: the run stops with an error that asks you to set
+`time_label` (read the convention from the documentation of the model; nothing is
+guessed).
 
 The Complete preset needs `pyfes` from conda-forge, as the Complete notebook
 does. Copy a preset to change the tag, model, grid, input sources or run-store
@@ -200,10 +211,10 @@ Configure Copernicus Marine authentication in your environment before running;
 never pass credentials as notebook parameters or commit them in parameter files.
 The demo workflow uses the `DEMO_COPERNICUS_CREDENTIALS` Actions secret. It runs
 the A19124 demos (about 5 minutes) on pushes and pull requests that touch
-`pangeo_fish/` or the demo files and target `main`, `DEV`, or `PRE_RELEASE`.
+`pangeo_fish/` or the demo files and target `main` or `PRE_RELEASE`.
 On a fork, the workflow also runs on branch pushes.
 A new push cancels the older run of the same pull request or branch, except on
-`main` and `DEV`, where the running check finishes (GitHub keeps only the newest
+`main`, where the running check finishes (GitHub keeps only the newest
 waiting run, so quick successive merges can skip an intermediate commit).
 GitHub does not pass secrets to pull requests from forks: there the demo is
 skipped with a warning and the job still succeeds, so a green check does not mean

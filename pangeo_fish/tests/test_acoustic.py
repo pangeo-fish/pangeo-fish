@@ -86,7 +86,8 @@ def dummy_grid():
     )
     # Decode the grid using DGGS and assign lat/lon coordinates
     grid = ds.dggs.decode().dggs.assign_latlon_coords()
-    return grid
+    # the label convention of the time axis, which the HMM steps are made from
+    return grid.assign_attrs(time_label="center")
 
 
 @pytest.fixture
@@ -551,3 +552,302 @@ def test_buffer_points_cells_ellipsoid_name_is_case_insensitive(ellipsoid):
     assert _buffer_selection(ellipsoid, 500_000.0) == _buffer_selection(
         "WGS84", 500_000.0
     )
+
+
+# --- the detections are counted in the HMM steps [start, end) ---------------------
+
+
+def _detections(times, unit="ns"):
+    times = pd.DatetimeIndex(pd.to_datetime(times)).as_unit(unit)
+    return xr.Dataset(
+        {"deployment_id": ("time", np.ones(len(times), dtype=int))},
+        coords={"time": times},
+    )
+
+
+def _counts(times, steps, unit="ns"):
+    """Detections per step (one receiver) for the windows ``steps``."""
+    from pangeo_fish.acoustic import count_detections_in_steps
+
+    actual = count_detections_in_steps(_detections(times, unit), steps)
+    return actual["count"].sel(deployment_id=1).values.tolist()
+
+
+def _steps(labels, **kwargs):
+    from pangeo_fish.time_steps import hmm_time_steps
+
+    return hmm_time_steps(pd.DatetimeIndex(labels), **kwargs)
+
+
+@pytest.fixture
+def one_detection_tag(tag_in_grid):
+    """A tag with one detection (of receiver 28689), time set by ``when``."""
+
+    def make(when):
+        acoustic = xr.Dataset(
+            {"deployment_id": ("time", [28689])},
+            coords={"time": pd.DatetimeIndex([when])},
+        )
+        tag_in_grid["acoustic"] = xr.DataTree(acoustic)
+        return tag_in_grid
+
+    return make
+
+
+def _daily_grid(dummy_grid, start="2022-06-01", periods=3, **attrs):
+    time = pd.date_range(start, periods=periods, freq="D")
+    grid = dummy_grid.isel(time=slice(0, 0)).reindex(time=time)
+    return grid.assign_attrs(attrs or {"time_label": "start"})
+
+
+def test_acoustic_detection_is_in_the_day_it_falls_in(one_detection_tag, dummy_grid):
+    """Daily steps labelled at the start of the day: a detection at 20:00 on 1 June
+    is in the step of 1 June (the midpoint bins put it in the step of 2 June, half a
+    day off the temperature, the depth and the tide)."""
+    grid = _daily_grid(dummy_grid)
+    actual = emission_probability(
+        tag=one_detection_tag("2022-06-01T20:00:00"),
+        grid=grid,
+        buffer_size=ureg.Quantity(1000, "m"),
+        nondetections="ignore",
+        dims=["cells"],
+    )
+    assert actual["has_pdf_acoustic"].values.tolist() == [1, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "when, expected",
+    [
+        ("2022-06-01T00:00:00", [1, 0, 0]),  # the start of a step is in that step
+        ("2022-06-01T23:59:59", [1, 0, 0]),
+        ("2022-06-02T00:00:00", [0, 1, 0]),  # the end of a step is in the next
+        ("2022-06-03T23:00:00", [0, 0, 1]),
+        ("2022-05-31T23:59:59", [0, 0, 0]),  # before the first start: not counted
+        ("2022-06-04T00:00:00", [0, 0, 0]),  # at the last end: not counted
+    ],
+)
+def test_acoustic_daily_boundaries(when, expected):
+    steps = _steps(pd.date_range("2022-06-01", periods=3, freq="D"), time_label="start")
+    assert _counts([when], steps) == expected
+
+
+def test_acoustic_hourly_steps():
+    """Hourly steps (``hmm_time_step="1h"``): 30 minutes off with the midpoint bins."""
+    steps = _steps(
+        pd.date_range("2022-06-01", periods=3, freq="D"),
+        time_label="start",
+        hmm_time_step="1h",
+    )
+    when = ["2022-06-01T10:40:00", "2022-06-01T11:00:00", "2022-06-01T11:10:00"]
+    counts = np.asarray(_counts(when, steps))
+    assert counts.sum() == 3
+    assert counts[10] == 1 and counts[11] == 2
+
+
+def test_acoustic_explicit_time_bnds_are_not_midpoints(one_detection_tag, dummy_grid):
+    """Explicit windows win over the label convention, in the grid or as argument."""
+    labels = pd.to_datetime(
+        ["2022-06-01T00:00", "2022-06-01T06:00", "2022-06-02T00:00"]
+    )
+    bnds = np.stack([labels, labels[1:].append(labels[-1:] + pd.Timedelta("24h"))], 1)
+    # windows [0h, 6h), [6h, 24h), [24h, 48h): not the midpoints of the labels
+    steps = _steps(labels, time_bnds=bnds)
+    assert _counts(["2022-06-01T05:00:00"], steps) == [1, 0, 0]
+    assert _counts(["2022-06-01T23:00:00"], steps) == [0, 1, 0]
+
+    grid = dummy_grid.isel(time=slice(0, 0)).reindex(time=labels)
+    kwargs = dict(
+        buffer_size=ureg.Quantity(1000, "m"), nondetections="ignore", dims=["cells"]
+    )
+    tag = one_detection_tag("2022-06-01T23:00:00")
+    as_arg = emission_probability(
+        tag=tag, grid=grid.assign_attrs(time_label="start"), time_bnds=bnds, **kwargs
+    )
+    in_grid = emission_probability(
+        tag=tag,
+        grid=grid.assign_coords(time_bnds=(("time", "bounds"), bnds)),
+        **kwargs,
+    )
+    assert as_arg["has_pdf_acoustic"].values.tolist() == [0, 1, 0]
+    assert in_grid["has_pdf_acoustic"].values.tolist() == [0, 1, 0]
+
+
+@pytest.mark.parametrize("detection_unit", ["s", "us", "ns"])
+@pytest.mark.parametrize("label_unit", ["us", "ns"])
+def test_acoustic_steps_with_mixed_time_units(detection_unit, label_unit):
+    labels = pd.date_range("2022-06-01", periods=3, freq="D").as_unit(label_unit)
+    steps = _steps(labels, time_label="start")
+    when = ["2022-06-01T20:00:00", "2022-06-02T00:00:00", "2022-06-02T00:00:01"]
+    assert _counts(when, steps, detection_unit) == [1, 2, 0]
+
+
+def test_acoustic_windows_are_those_of_the_temperature_term():
+    """The acoustic term counts the records of a step like ``compute_diff`` places the
+    tag records (``reshape_by_steps``) in it, for the same model dataset."""
+    from pangeo_fish.acoustic import _acoustic_steps
+    from pangeo_fish.time_steps import hmm_time_steps, reshape_by_steps
+
+    rng = np.random.default_rng(0)
+    model = xr.Dataset(
+        coords={"time": pd.date_range("2022-06-01", periods=4, freq="D")},
+        attrs={"time_label": "start"},
+    )
+    seconds = np.sort(rng.integers(0, 4 * 24 * 3600, 200))
+    times = pd.Timestamp("2022-06-01") + pd.to_timedelta(seconds, unit="s")
+    log = xr.Dataset({"x": ("time", np.ones(times.size))}, coords={"time": times})
+
+    def temperature(steps):
+        return reshape_by_steps(log, steps)["x"].notnull().sum("obs").values.tolist()
+
+    # the model windows (daily), and the 6 h steps cut in them
+    for hmm_time_step in (None, "6h"):
+        steps = hmm_time_steps(model, hmm_time_step=hmm_time_step)
+        assert _counts(times, steps) == temperature(steps)
+    # the windows the acoustic term takes from the dataset are the same ones
+    ours = _acoustic_steps(model)
+    theirs = hmm_time_steps(model)
+    np.testing.assert_array_equal(ours["time_bnds"].values, theirs["time_bnds"].values)
+
+
+def test_compute_acoustic_pdf_uses_the_windows_of_the_emission(
+    one_detection_tag, dummy_grid
+):
+    """The windows recorded on the emission dataset (``time_bnds``) are the ones used,
+    although ``compute_acoustic_pdf`` selects variables of the emission."""
+    from pangeo_fish.helpers import compute_acoustic_pdf
+
+    labels = pd.to_datetime(
+        ["2022-06-01T00:00", "2022-06-01T06:00", "2022-06-02T00:00"]
+    )
+    bnds = np.stack([labels, labels[1:].append(labels[-1:] + pd.Timedelta("24h"))], 1)
+    grid = dummy_grid.isel(time=slice(0, 0)).reindex(time=labels)
+    # no label convention here: only the windows tell where the detection is
+    emission = grid.assign_attrs(time_label="").assign_coords(
+        time_bnds=(("time", "bounds"), bnds)
+    )
+    emission["cell_ids"].attrs.update(
+        level=1, indexing_scheme="nested", ellipsoid="sphere"
+    )
+    kwargs = dict(
+        emission_ds=emission,
+        receiver_buffer=ureg.Quantity(1000, "m"),
+        ellipsoid="sphere",
+    )
+    early, _ = compute_acoustic_pdf(
+        tag=one_detection_tag("2022-06-01T05:00:00"), **kwargs
+    )
+    late, _ = compute_acoustic_pdf(
+        tag=one_detection_tag("2022-06-01T23:00:00"), **kwargs
+    )
+
+    # a detection puts all the mass on the cell of the receiver; the midpoints of the
+    # labels (3 h, 15 h) would move these two detections to the next step
+    def detected(pdf):
+        return (pdf["acoustic"].max("cells") == 1).values.tolist()
+
+    assert detected(early) == [True, False, False]
+    assert detected(late) == [False, True, False]
+
+
+def test_acoustic_without_a_label_convention_raises(one_detection_tag, dummy_grid):
+    """As for the other terms, nothing is guessed: no ``time_bnds`` and no label."""
+    from pangeo_fish.time_steps import TimeStepError
+
+    grid = dummy_grid.assign_attrs(time_label="")
+    with pytest.raises(TimeStepError):
+        emission_probability(
+            tag=one_detection_tag("2022-06-13T20:00:00"),
+            grid=grid,
+            buffer_size=ureg.Quantity(1000, "m"),
+        )
+
+
+def test_acoustic_windows_with_gaps_count_like_the_other_terms():
+    """Explicit windows need not touch: a detection in a gap is in no step (the bins
+    of flox put it in the previous step)."""
+    from pangeo_fish.time_steps import reshape_by_steps
+
+    starts = pd.to_datetime("2022-06-01") + pd.to_timedelta([0, 24, 48, 72], unit="h")
+    bnds = np.stack([starts, starts + pd.Timedelta("12h")], axis=1)
+    steps = _steps(starts, time_bnds=bnds)
+    hours = np.arange(0, 96, dtype=float) + 0.5
+    when = pd.Timestamp("2022-06-01") + pd.to_timedelta(hours, unit="h")
+    expected = [
+        int(((when >= a) & (when < b)).sum()) for a, b in zip(bnds[:, 0], bnds[:, 1])
+    ]
+    assert expected == [12, 12, 12, 12]
+    assert _counts(when, steps) == expected
+    log = xr.Dataset({"x": ("time", np.ones(when.size))}, coords={"time": when})
+    in_temperature = reshape_by_steps(log, steps)["x"].notnull().sum("obs")
+    assert in_temperature.values.tolist() == expected
+
+
+def test_acoustic_overlapping_windows_are_refused_like_the_other_terms():
+    from pangeo_fish.time_steps import TimeStepError
+
+    starts = pd.to_datetime(["2022-06-01", "2022-06-02"])
+    bnds = np.stack([starts, starts + pd.Timedelta("36h")], axis=1)
+    with pytest.raises(TimeStepError, match="overlap"):
+        _steps(starts, time_bnds=bnds)
+
+
+def test_acoustic_error_without_windows_says_how_to_proceed(
+    one_detection_tag, dummy_grid
+):
+    from pangeo_fish.time_steps import TimeStepError
+
+    grid = dummy_grid.assign_attrs(time_label="")
+    with pytest.raises(TimeStepError, match="time_label='legacy'"):
+        emission_probability(
+            tag=one_detection_tag("2022-06-13T20:00:00"),
+            grid=grid,
+            buffer_size=ureg.Quantity(1000, "m"),
+        )
+
+
+def test_acoustic_legacy_gives_the_old_bins(one_detection_tag, dummy_grid):
+    """``time_label="legacy"`` (argument or attribute of the grid) is accepted by the
+    three entry points and puts a detection at 20:00 in the next day, as before; it
+    ignores ``time_bnds``, as ``hmm_time_steps`` does."""
+    from pangeo_fish.acoustic import create_masked_fill_map
+
+    grid = _daily_grid(dummy_grid)
+    tag = one_detection_tag("2022-06-01T20:00:00")
+    kwargs = dict(
+        buffer_size=ureg.Quantity(1000, "m"), nondetections="ignore", dims=["cells"]
+    )
+    by_argument = emission_probability(
+        tag=tag, grid=grid.assign_attrs(time_label=""), time_label="legacy", **kwargs
+    )
+    by_attribute = emission_probability(
+        tag=tag, grid=grid.assign_attrs(time_label="legacy"), **kwargs
+    )
+    with_bounds = emission_probability(
+        tag=tag,
+        grid=grid.assign_coords(
+            time_bnds=(
+                ("time", "bounds"),
+                np.stack([grid["time"].values, grid["time"].values], 1)
+                + np.array([0, 1], dtype="timedelta64[D]"),
+            )
+        ),
+        time_label="legacy",
+        **kwargs,
+    )
+    for out in (by_argument, by_attribute, with_bounds):
+        assert out["has_pdf_acoustic"].values.tolist() == [0, 1, 0]
+
+    maps = xr.DataArray(
+        np.ones((2, 1, dummy_grid.sizes["cells"]), dtype=bool),
+        dims=("deployment_id", "time", "cells"),
+        coords={"deployment_id": [28689, 28690]},
+    ).isel(time=0, drop=True)
+    for extra in ({"time_label": "legacy"}, {"time_label": "start"}):
+        fill = create_masked_fill_map(
+            tag,
+            grid.assign_attrs(time_label=""),
+            maps,
+            dims=["cells"],
+            **extra,
+        )
+        assert fill["time"].size == 3

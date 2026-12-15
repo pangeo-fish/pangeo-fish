@@ -2,7 +2,7 @@
 
 The HMM has one step per time label of the reference model.
 A step is a **window `[start, end)` in UTC**: the start is included, the end is not.
-One function defines the windows, {py:func}`pangeo_fish.time_steps.hmm_time_steps`, and every part of the likelihood uses its result, so an observation is in the same step for the temperature, the depth, the station values and the behaviour segments.
+One function defines the windows, {py:func}`pangeo_fish.time_steps.hmm_time_steps`, and every part of the likelihood uses its result, so an observation is in the same step for the temperature, the depth, the station values, the acoustic detections and the behaviour segments.
 
 ## The rule
 
@@ -83,6 +83,12 @@ The windows are the coordinate `time_bnds` (with `model_time_bnds`, `model_time`
 - Depth: the **maximum** pressure of the step. `leaf_terms.bathy_term` takes either the maximum per step (a `DataArray` on `time`) or the tag cut into the steps (a `Dataset` with `pressure`, or a `DataArray` on `time` and `obs`, as `reshape_by_steps` returns) and takes the maximum itself, as the uniform path (`bathy.batch_compute_pdf_bathy`) does.
 - A step without record is NaN (no information).
 - Behaviour segments (`segments.step_intervals`) use the same windows, from the `time_bnds` of the dataset; a segment that starts exactly at the end of a window is not in it.
+
+## The acoustic term on the HMM steps
+
+`acoustic.emission_probability` (and `compute_acoustic_pdf`, which passes the windows recorded on the emission dataset) counts the detections of a receiver in the HMM steps `[start, end)`, from `time_bnds` when the grid has them, else from the label convention (`time_label`, as `hmm_time_steps`; `steps=` and `time_bnds=` can also be given). A detection exactly at the start of a step is in that step; one before the first start or at / after the last end is not counted. A receiver is active in a step when the whole window `[start, end)` lies between its `deploy_time` and `recover_time`. A grid without `time_bnds` and without a recorded `time_label` raises `TimeStepError`, like the other terms.
+
+**Results of earlier runs with acoustic detections change.** Earlier versions counted the detections in bins whose edges were halfway between the time labels, right-closed (`cf_xarray` bounds), whatever the convention of the labels. With daily steps labelled at 00:00 a detection at 20:00 on 1 June went to the step of 2 June, half a day off the temperature, the depth and the tide; with `hmm_time_step="1h"` it was 30 minutes off. A detection moves by up to half a step. Recompute the runs that use acoustic detections.
 
 ## The tide term on the HMM steps
 
