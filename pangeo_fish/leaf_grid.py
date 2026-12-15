@@ -695,7 +695,9 @@ def build_leaf_set(
 
         def cost(levels, ids):
             values = np.asarray(source.cost(levels, ids), dtype="float64")
-            if fine is not None:  # no depth cost beyond the fine area: its leaves stay coarse
+            if (
+                fine is not None
+            ):  # no depth cost beyond the fine area: its leaves stay coarse
                 values = np.where(fine.touching(levels, ids), values, 0.0)
             return values
 
@@ -899,7 +901,9 @@ def build_leaf_set(
         ),
         "penalty": None if penalty is None else float(penalty),
         "split_rule": split is not None,
-        "fine_area": None if fine is None else {"wkt": fine.wkt, "cover_level": fine.cover_level},
+        "fine_area": (
+            None if fine is None else {"wkt": fine.wkt, "cover_level": fine.cover_level}
+        ),
         "force_polygons": (
             None
             if forced is None
