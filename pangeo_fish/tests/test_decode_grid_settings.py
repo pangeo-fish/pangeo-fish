@@ -129,13 +129,13 @@ def test_viterbi_ellipsoid_from_predictor_factory(factory, expected):
 def test_decode_uses_four_sigma_with_an_fft_predictor(monkeypatch):
     emission, cell_path = create_emission("WGS84")
     received = {}
-    build_transitions = decode.build_transitions
+    build_transitions = decode.build_transitions_csr
 
     def record_transitions(cell_ids, level, sigmas, **kwargs):
         received.update(kwargs)
         return build_transitions(cell_ids, level, sigmas, **kwargs)
 
-    monkeypatch.setattr(decode, "build_transitions", record_transitions)
+    monkeypatch.setattr(decode, "build_transitions_csr", record_transitions)
     estimator = EagerEstimator(
         predictor_factory=curry(FFTGaussian1DHealpix, truncate=5, ellipsoid="WGS84"),
         sigma=[sigma],

@@ -137,12 +137,13 @@ def test_viterbi_skips_sigma_used_only_at_final_step(
         coords={"cell_ids": ("cells", cells), "time": np.arange(len(indices))},
     )
     built_sigmas = []
+    build_transitions_csr = decode.build_transitions_csr
 
     def record_transitions(cell_ids, level, sigmas, **kwargs):
         built_sigmas.extend(sigmas)
-        return build_transitions(cell_ids, level, sigmas, **kwargs)
+        return build_transitions_csr(cell_ids, level, sigmas, **kwargs)
 
-    monkeypatch.setattr(decode, "build_transitions", record_transitions)
+    monkeypatch.setattr(decode, "build_transitions_csr", record_transitions)
     actual = viterbi_healpix(
         emission, [0.02 * KM, 0.15 * KM], level=level, ellipsoid="WGS84"
     )
