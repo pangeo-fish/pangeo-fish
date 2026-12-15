@@ -169,3 +169,113 @@ def test_create_single_frame_mixed_density(frame_figure):
     with pytest.warns(UserWarning, match="ignored"):
         visualization.create_single_frame(ds, frame_figure, vmax={"states": 0.5})
     assert visualization.DENSITY_LABEL in _colorbar_labels(frame_figure)
+
+
+def _dateline_dataset(convention, n_time=None):
+    """A grid from 137 to 191 degrees east, as ``open_distributions`` gives it
+    (``"180"``: longitudes in -180..180, not monotonic) or in 0..360."""
+    import xarray as xr
+
+    lon = np.linspace(137.0, 191.0, 28)
+    lon = (lon + 180.0) % 360.0 - 180.0 if convention == "180" else lon
+    lat = np.linspace(40.0, 64.0, 13)
+    shape = (13, 28) if n_time is None else (n_time, 13, 28)
+    dims = ("y", "x") if n_time is None else ("time", "y", "x")
+    data = np.random.default_rng(0).random(shape)
+    ds = xr.Dataset(
+        {"states": (dims, data), "emission": (dims, data)},
+        coords={
+            "longitude": (("y", "x"), np.tile(lon, (13, 1))),
+            "latitude": (("y", "x"), np.tile(lat[:, None], (1, 28))),
+        },
+    )
+    if n_time is not None:
+        ds = ds.assign_coords(
+            time=pd.date_range("2002-07-01", periods=n_time),
+            time_index=("time", np.arange(n_time)),
+        )
+    return ds
+
+
+@pytest.mark.parametrize("convention", ["180", "360"])
+@pytest.mark.parametrize("xlim", [(137.0, 191.0), (137.0, -169.0), None])
+def test_create_single_frame_across_antimeridian(frame_figure, convention, xlim):
+    # issue 452: the map was centred on 0 degrees, so the frame was the whole
+    # globe with the grid cut in two (and cartopy failed on the cells at the cut)
+    import cartopy.crs as ccrs
+
+    kwargs = {"ylim": (40.0, 64.0)} | ({} if xlim is None else {"xlim": xlim})
+    visualization.create_single_frame(
+        _dateline_dataset(convention), frame_figure, **kwargs
+    )
+    frame_figure.canvas.draw()
+
+    for ax in frame_figure.axes[:2]:
+        assert ax.projection.proj4_params["lon_0"] == 180.0
+        west, east, south, north = ax.get_extent(ccrs.PlateCarree(180.0))
+        np.testing.assert_allclose([west + 180.0, east + 180.0], [137, 191], atol=0.1)
+        np.testing.assert_allclose([south, north], [40, 64], atol=0.1)
+        # every cell is drawn, in one mesh: none is left to cartopy's wrapping
+        (mesh,) = ax.collections
+        assert not np.ma.getmaskarray(mesh.get_array()).any()
+    left, right = (ax.get_position() for ax in frame_figure.axes[:2])
+    assert left.x1 <= right.x0  # the right map does not cover the left one
+
+
+def test_create_single_frame_away_from_antimeridian_unchanged(frame_figure):
+    import cartopy.crs as ccrs
+
+    visualization.create_single_frame(_frame_dataset("states"), frame_figure)
+
+    for ax in frame_figure.axes[:2]:
+        assert ax.projection.proj4_params["lon_0"] == 0.0
+        np.testing.assert_allclose(
+            ax.get_extent(ccrs.PlateCarree()), [0, 2, 40, 42], atol=0.01
+        )
+
+
+@pytest.mark.parametrize(
+    ["xlim", "expected"],
+    [
+        ((137.0, 191.0), (180.0, 137.0, 191.0)),
+        ((137.0, -169.0), (180.0, 137.0, 191.0)),
+        ((137.0, 179.0), (0.0, 137.0, 179.0)),
+        ((-5.0, 5.0), (0.0, -5.0, 5.0)),
+        ((355.0, 365.0), (0.0, -5.0, 5.0)),
+        ((-170.0, 170.0), (0.0, -170.0, 170.0)),
+    ],
+)
+def test_frame_longitudes(xlim, expected):
+    assert visualization._frame_longitudes(*xlim) == pytest.approx(expected)
+
+
+def test_render_frame_writes_frame_across_antimeridian(frame_figure, tmp_path):
+    ds = _dateline_dataset("180", n_time=1)
+    visualization.render_frame(
+        ds, frames_dir=str(tmp_path), xlim=(137.0, 191.0), ylim=(40.0, 64.0)
+    )
+    assert [path.name for path in tmp_path.iterdir()] == ["frame_00000.png"]
+
+
+def test_render_frame_failure_is_raised(monkeypatch, tmp_path):
+    # issue 452: the exception was printed and the frame left out of the video
+    def fail(*args, **kwargs):
+        raise ValueError("no map")
+
+    monkeypatch.setattr(visualization, "create_single_frame", fail)
+    ds = _dateline_dataset("180", n_time=4).isel(time=[3])
+    with pytest.raises(RuntimeError, match="frame 3 .*2002-07-04.*no map"):
+        visualization.render_frame(ds, frames_dir=str(tmp_path))
+    assert not list(tmp_path.iterdir())
+
+
+def test_render_frames_failure_is_raised(monkeypatch, tmp_path):
+    from pangeo_fish import helpers
+
+    def fail(*args, **kwargs):
+        raise ValueError("no map")
+
+    monkeypatch.setattr(visualization, "create_single_frame", fail)
+    ds = _dateline_dataset("180", n_time=3).chunk({"time": 1})
+    with pytest.raises(RuntimeError, match="could not be rendered"):
+        helpers.render_frames(ds=ds, frames_dir=str(tmp_path))
