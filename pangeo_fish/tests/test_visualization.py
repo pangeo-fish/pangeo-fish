@@ -137,6 +137,15 @@ def _frame_dataset(name):
     return ds
 
 
+_load_map_features = visualization._load_map_features
+
+
+@pytest.fixture(autouse=True)
+def no_map_download(monkeypatch):
+    """The tests draw no coastline: do not download the Natural Earth files."""
+    monkeypatch.setattr(visualization, "_load_map_features", lambda: None)
+
+
 @pytest.fixture
 def frame_figure(monkeypatch):
     import cartopy.mpl.geoaxes as geoaxes
@@ -279,3 +288,61 @@ def test_render_frames_failure_is_raised(monkeypatch, tmp_path):
     ds = _dateline_dataset("180", n_time=3).chunk({"time": 1})
     with pytest.raises(RuntimeError, match="could not be rendered"):
         helpers.render_frames(ds=ds, frames_dir=str(tmp_path))
+
+
+class _Feature:
+    """Stand-in for a cartopy feature whose file is read slowly."""
+
+    def __init__(self):
+        self.readers = 0
+        self.most_readers = 0
+        self.reads = 0
+
+    def geometries(self):
+        import time
+
+        self.readers += 1
+        self.most_readers = max(self.most_readers, self.readers)
+        time.sleep(0.02)
+        self.reads += 1
+        self.readers -= 1
+        return iter(())
+
+
+def test_load_map_features_reads_one_thread_at_a_time(monkeypatch):
+    # parallel frames read the coastline file while another thread was still
+    # downloading it ("unpack requires a buffer of ... bytes")
+    from concurrent.futures import ThreadPoolExecutor
+
+    features = (_Feature(), _Feature())
+    monkeypatch.setattr(visualization, "_MAP_FEATURES", features)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: _load_map_features(), range(8)))
+    assert [feature.most_readers for feature in features] == [1, 1]
+    assert [feature.reads for feature in features] == [8, 8]
+
+
+def test_render_frame_loads_the_map_features_first(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(
+        visualization, "_load_map_features", lambda: calls.append("load")
+    )
+    monkeypatch.setattr(
+        visualization, "create_single_frame", lambda *a, **k: calls.append("draw")
+    )
+    ds = _dateline_dataset("180", n_time=1)
+    visualization.render_frame(ds, frames_dir=str(tmp_path))
+    assert calls == ["load", "draw"]
+
+
+def test_render_frames_loads_the_map_features_before_the_workers(monkeypatch, tmp_path):
+    from pangeo_fish import helpers
+
+    calls = []
+    monkeypatch.setattr(helpers, "_load_map_features", lambda: calls.append("client"))
+    monkeypatch.setattr(
+        visualization, "create_single_frame", lambda *a, **k: calls.append("draw")
+    )
+    ds = _dateline_dataset("180", n_time=3).chunk({"time": 1})
+    helpers.render_frames(ds=ds, frames_dir=str(tmp_path))
+    assert calls[0] == "client" and calls.count("draw") == 3

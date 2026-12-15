@@ -141,6 +141,7 @@ from pangeo_fish.utils import (
 from pangeo_fish.visualization import (
     DENSITY_LABEL,
     MIXED_GRID_ATTR,
+    _load_map_features,
     filter_by_states,
     plot_map,
     render_frame,
@@ -6728,6 +6729,8 @@ def render_frames(*, ds: xr.Dataset, time_slice: slice = None, **kwargs):
     if time_slice is not None:
         ds = ds.isel(time=time_slice)
 
+    # download the map layers before the workers need them all at once
+    _load_map_features()
     ds.map_blocks(
         render_frame, kwargs=kwargs, template=ds
     ).compute()  # to trigger the computation
