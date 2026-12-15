@@ -58,7 +58,9 @@ def _forcing(**kwargs):
 def _leaves(lon0=4.0, lat0=52.0, level=11, n=2):
     """A square patch of level-11 leaves around a point, all water, two of them land."""
     centre = int(
-        hgn.lonlat_to_healpix(np.array([lon0]), np.array([lat0]), level, ellipsoid=ELLIPSOID)[0]
+        hgn.lonlat_to_healpix(
+            np.array([lon0]), np.array([lat0]), level, ellipsoid=ELLIPSOID
+        )[0]
     )
     parent = centre >> 8  # level 7
     ids = (np.uint64(parent) << np.uint64(8)) + np.arange(4**4, dtype="uint64")
@@ -101,7 +103,9 @@ def test_prepare_forcing_without_wind_and_stokes():
 def test_prepare_forcing_refuses_a_forcing_that_is_too_short():
     currents, wind, _ = _forcing_inputs()
     with pytest.raises(ValueError, match="cover"):
-        drift.prepare_drift_forcing(currents, wind, start="2022-01-01", end="2022-02-01")
+        drift.prepare_drift_forcing(
+            currents, wind, start="2022-01-01", end="2022-02-01"
+        )
     with pytest.raises(ValueError, match="before"):
         drift.prepare_drift_forcing(currents, start="2022-01-05", end="2022-01-01")
 
@@ -159,7 +163,9 @@ def test_start_cells_are_water_and_weights_sum_to_one():
     f = _forcing(land=True)
     lon, lat, w = drift.start_cells(f, 6.5, 53.0, radius_km=60.0, sigma_km=20.0)
     assert np.isclose(w.sum(), 1.0)
-    assert (lon <= 6.0 + 1e-9).all()  # the beach (6.5 E) is land: start in the water west of it
+    assert (
+        lon <= 6.0 + 1e-9
+    ).all()  # the beach (6.5 E) is land: start in the water west of it
     # the nearest cells weigh most
     assert lon[np.argmax(w)] == pytest.approx(6.0, abs=0.11)
 
@@ -183,14 +189,21 @@ needs_parcels = pytest.mark.skipif(
 )
 
 _GEOD = pyproj.Geod(ellps="WGS84")
-_DEG_M = 111_200.0  # about one degree of latitude in the North Sea (only for loose checks)
+_DEG_M = (
+    111_200.0  # about one degree of latitude in the North Sea (only for loose checks)
+)
 
 
 def _expected_shift_deg(speed, hours, lat):
     """Longitude shift along a parallel on WGS84: u T / (N cos(lat) pi / 180)."""
     sin2 = math.sin(math.radians(lat)) ** 2
     n_radius = _GEOD.a / math.sqrt(1.0 - _GEOD.es * sin2)
-    return speed * hours * 3600.0 / (n_radius * math.cos(math.radians(lat)) * math.pi / 180.0)
+    return (
+        speed
+        * hours
+        * 3600.0
+        / (n_radius * math.cos(math.radians(lat)) * math.pi / 180.0)
+    )
 
 
 @needs_parcels
@@ -226,19 +239,33 @@ def test_backtrack_distances_are_wgs84_not_a_sphere(lat, u, v, azimuth):
     f = _forcing(u=u, v=v, wind_u=0.0)
     hours = 48
     out = drift.backtrack_drift(
-        f, 5.0, lat, ["2022-01-09"], "2022-01-07", windage=0.0, diffusivity=0.0,
-        n_particles=40, start_radius_km=3.0, start_sigma_km=2.0,
+        f,
+        5.0,
+        lat,
+        ["2022-01-09"],
+        "2022-01-07",
+        windage=0.0,
+        diffusivity=0.0,
+        n_particles=40,
+        start_radius_km=3.0,
+        start_sigma_km=2.0,
     )
     assert out.sizes["particle"] == 40
     _, _, dist = _GEOD.inv(
-        out["start_lon"].values, out["start_lat"].values, out["lon"].values, out["lat"].values
+        out["start_lon"].values,
+        out["start_lat"].values,
+        out["lon"].values,
+        out["lat"].values,
     )
     expected = math.hypot(u, v) * hours * 3600.0
     # a spherical mesh is off by 0.2 % (meridian) to 0.4 % (parallel) at these latitudes
     np.testing.assert_allclose(dist, expected, rtol=3e-4)
     # the direction is the one of the flow, reversed: u < 0 backward is east
     az, _, _ = _GEOD.inv(
-        out["start_lon"].values, out["start_lat"].values, out["lon"].values, out["lat"].values
+        out["start_lon"].values,
+        out["start_lat"].values,
+        out["lon"].values,
+        out["lat"].values,
     )
     np.testing.assert_allclose(az, azimuth, atol=0.7)
 
@@ -247,12 +274,26 @@ def test_backtrack_distances_are_wgs84_not_a_sphere(lat, u, v, azimuth):
 def test_backtrack_windage_range_spreads_the_particles():
     f = _forcing(u=0.0, wind_u=10.0)
     narrow = drift.backtrack_drift(
-        f, 5.0, 53.0, ["2022-01-09"], "2022-01-07", windage=0.02, diffusivity=0.0,
-        n_particles=200, start_radius_km=1.0,
+        f,
+        5.0,
+        53.0,
+        ["2022-01-09"],
+        "2022-01-07",
+        windage=0.02,
+        diffusivity=0.0,
+        n_particles=200,
+        start_radius_km=1.0,
     )
     wide = drift.backtrack_drift(
-        f, 5.0, 53.0, ["2022-01-09"], "2022-01-07", windage=(0.0, 0.04), diffusivity=0.0,
-        n_particles=200, start_radius_km=1.0,
+        f,
+        5.0,
+        53.0,
+        ["2022-01-09"],
+        "2022-01-07",
+        windage=(0.0, 0.04),
+        diffusivity=0.0,
+        n_particles=200,
+        start_radius_km=1.0,
     )
     assert float(wide["lon"].std()) > 5 * float(narrow["lon"].std())
     assert wide["windage"].min() >= 0.0 and wide["windage"].max() <= 0.04
@@ -261,7 +302,12 @@ def test_backtrack_windage_range_spreads_the_particles():
 @needs_parcels
 def test_backtrack_is_reproducible_with_the_seed():
     f = _forcing()
-    kw = dict(release_times=["2022-01-09"], end_time="2022-01-08", n_particles=30, diffusivity=20.0)
+    kw = dict(
+        release_times=["2022-01-09"],
+        end_time="2022-01-08",
+        n_particles=30,
+        diffusivity=20.0,
+    )
     a = drift.backtrack_drift(f, 5.0, 53.0, seed=3, **kw)
     b = drift.backtrack_drift(f, 5.0, 53.0, seed=3, **kw)
     c = drift.backtrack_drift(f, 5.0, 53.0, seed=4, **kw)
@@ -273,8 +319,17 @@ def test_backtrack_is_reproducible_with_the_seed():
 def test_backtrack_diffusion_spreads_by_the_random_walk():
     f = _forcing(u=0.0, wind_u=0.0)
     out = drift.backtrack_drift(
-        f, 5.0, 53.0, ["2022-01-10"], "2022-01-03", windage=0.0, diffusivity=100.0,
-        n_particles=400, start_radius_km=1.0, start_sigma_km=1.0, seed=1,
+        f,
+        5.0,
+        53.0,
+        ["2022-01-10"],
+        "2022-01-03",
+        windage=0.0,
+        diffusivity=100.0,
+        n_particles=400,
+        start_radius_km=1.0,
+        start_sigma_km=1.0,
+        seed=1,
     )
     sigma_m = math.sqrt(2 * 100.0 * 7 * 86400.0)
     sd_deg = float(out["lat"].std())
@@ -285,8 +340,15 @@ def test_backtrack_diffusion_spreads_by_the_random_walk():
 def test_backtrack_deletes_particles_that_leave_the_domain_and_reports_lost():
     f = _forcing(u=0.5, wind_u=0.0)  # backward: 43 km/h-ish westward, leaves in a day
     out = drift.backtrack_drift(
-        f, 1.0, 53.0, ["2022-01-09"], "2022-01-05", windage=0.0, diffusivity=0.0,
-        n_particles=10, start_radius_km=1.0,
+        f,
+        1.0,
+        53.0,
+        ["2022-01-09"],
+        "2022-01-05",
+        windage=0.0,
+        diffusivity=0.0,
+        n_particles=10,
+        start_radius_km=1.0,
     )
     assert out.sizes["particle"] == 0
     assert out.attrs["lost"] == pytest.approx(1.0)
@@ -296,8 +358,15 @@ def test_backtrack_deletes_particles_that_leave_the_domain_and_reports_lost():
 def test_backtrack_release_weights_and_dates():
     f = _forcing(u=0.1, wind_u=0.0)
     out = drift.backtrack_drift(
-        f, 5.0, 53.0, ["2022-01-06", "2022-01-09"], "2022-01-04",
-        release_weights=[1, 3], windage=0.0, diffusivity=0.0, n_particles=10,
+        f,
+        5.0,
+        53.0,
+        ["2022-01-06", "2022-01-09"],
+        "2022-01-04",
+        release_weights=[1, 3],
+        windage=0.0,
+        diffusivity=0.0,
+        n_particles=10,
         start_radius_km=1.0,
     )
     assert out["weight"].sum() == pytest.approx(1.0)
@@ -309,10 +378,19 @@ def test_backtrack_release_weights_and_dates():
 
 @needs_parcels
 def test_backtrack_particles_slide_along_the_coast_and_never_enter_land():
-    f = _forcing(u=-0.1, wind_u=0.0, land=True)  # backward flow pushes east into the land strip
+    f = _forcing(
+        u=-0.1, wind_u=0.0, land=True
+    )  # backward flow pushes east into the land strip
     out = drift.backtrack_drift(
-        f, 5.5, 53.0, ["2022-01-09"], "2022-01-03", windage=0.0, diffusivity=20.0,
-        n_particles=50, start_radius_km=1.0,
+        f,
+        5.5,
+        53.0,
+        ["2022-01-09"],
+        "2022-01-03",
+        windage=0.0,
+        diffusivity=20.0,
+        n_particles=50,
+        start_radius_km=1.0,
     )
     assert out.sizes["particle"] == 50
     assert not out["on_land"].any()
@@ -329,8 +407,16 @@ def test_backtrack_slides_along_the_coast_with_the_along_shore_component():
         currents, wind, stokes, start="2022-01-01", end="2022-01-10", step="3h"
     )
     out = drift.backtrack_drift(
-        f, 5.5, 52.0, ["2022-01-06"], "2022-01-03", windage=0.0, diffusivity=0.0,
-        n_particles=30, start_radius_km=1.0, start_sigma_km=1.0,
+        f,
+        5.5,
+        52.0,
+        ["2022-01-06"],
+        "2022-01-03",
+        windage=0.0,
+        diffusivity=0.0,
+        n_particles=30,
+        start_radius_km=1.0,
+        start_sigma_km=1.0,
     )
     assert out.attrs["lost"] == 0.0
     assert not out["on_land"].any()
@@ -348,7 +434,9 @@ def test_backtrack_arguments_are_checked():
     with pytest.raises(ValueError, match="forcing covers"):
         drift.backtrack_drift(f, 5.0, 53.0, ["2022-02-02"], "2022-01-03")
     with pytest.raises(ValueError, match="windage"):
-        drift.backtrack_drift(f, 5.0, 53.0, ["2022-01-09"], "2022-01-03", windage=(0.05, 0.01))
+        drift.backtrack_drift(
+            f, 5.0, 53.0, ["2022-01-09"], "2022-01-03", windage=(0.05, 0.01)
+        )
     with pytest.raises(ValueError, match="release_weights"):
         drift.backtrack_drift(
             f, 5.0, 53.0, ["2022-01-09"], "2022-01-03", release_weights=[-1.0]
@@ -361,7 +449,9 @@ def test_backtrack_arguments_are_checked():
 def test_particles_on_leaves_mass_and_outside():
     grid = _leaves()
     leaves = read_leaf_set(grid)
-    pts = np.array([leaves.lon[100], leaves.lon[101]]), np.array([leaves.lat[100], leaves.lat[101]])
+    pts = np.array([leaves.lon[100], leaves.lon[101]]), np.array(
+        [leaves.lat[100], leaves.lat[101]]
+    )
     out = drift.particles_on_leaves(grid, pts[0], pts[1], level=9)
     assert out["mass"].sum() <= 1.0 + 1e-12
     assert out.attrs["outside_mass"] == pytest.approx(1.0 - float(out["mass"].sum()))
@@ -410,7 +500,9 @@ def test_particles_on_leaves_weights_and_wet_fraction():
 
 def test_particles_on_leaves_refuses_a_level_finer_than_the_leaves():
     with pytest.raises(ValueError, match="finer than the coarsest leaf"):
-        drift.particles_on_leaves(_leaves(), np.array([4.0]), np.array([52.0]), level=12)
+        drift.particles_on_leaves(
+            _leaves(), np.array([4.0]), np.array([52.0]), level=12
+        )
 
 
 def test_particles_on_leaves_checks_the_particles():
@@ -418,7 +510,9 @@ def test_particles_on_leaves_checks_the_particles():
     with pytest.raises(ValueError, match="same length"):
         drift.particles_on_leaves(grid, np.array([4.0, 4.1]), np.array([52.0]))
     with pytest.raises(ValueError, match="weight"):
-        drift.particles_on_leaves(grid, np.array([4.0]), np.array([52.0]), weight=[-1.0])
+        drift.particles_on_leaves(
+            grid, np.array([4.0]), np.array([52.0]), weight=[-1.0]
+        )
 
 
 def test_the_likelihood_is_accepted_as_final_by_emission_on_leaves():
