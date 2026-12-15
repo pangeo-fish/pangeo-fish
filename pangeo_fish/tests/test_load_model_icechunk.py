@@ -362,7 +362,8 @@ def virtual_repo(tmp_path):
 
 
 def test_load_model_icechunk_virtual_chunks(virtual_repo, repo_path):
-    icechunk = pytest.importorskip("icechunk")
+    # replacing the containers at opening needs Icechunk >= 2.4 (see load_model)
+    icechunk = pytest.importorskip("icechunk", minversion="2.4")
     path, files = virtual_repo
     time = _mars_like().time
     kwargs = dict(tag_log=_tag(time), time_slice=PERIOD, bbox=BBOX)
