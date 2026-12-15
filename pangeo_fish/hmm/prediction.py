@@ -13,6 +13,7 @@ from xdggs.grid import DGGSInfo
 from pangeo_fish.dggs import canonical_ellipsoid, resolve_ellipsoid
 from pangeo_fish.hmm.legacy_radians import legacy_km_to_radians
 from pangeo_fish.lengths import length_to_km
+from pangeo_fish.utils import cell_size_rad
 
 if TYPE_CHECKING:
     import torch
@@ -551,7 +552,7 @@ class UpDownGaussian1DHealpix(Predictor):
     # To be validated against the step actually used by HealPixConv.
     @staticmethod
     def _rad_to_px(x_rad, nside):
-        return x_rad * nside / np.sqrt(np.pi / 3)
+        return x_rad / cell_size_rad(int(round(np.log2(nside))))
 
     def _build_layer(self, max_k):
         from healpix_analyse import LargeConv
@@ -760,7 +761,7 @@ class UpDownGaussian1DHealpix(Predictor):
 
 # Fallback for FFTGaussian1DHealpix when `max_sigma` is unknown: the limit of the
 # former fixed cap (129 pixels, 3 sigma) at level 10, about 136 km per step.
-_DEFAULT_MAX_SIGMA_RAD = 64 / 3 * np.sqrt(np.pi / 3) / 2**10
+_DEFAULT_MAX_SIGMA_RAD = 64 / 3 * cell_size_rad(10)
 
 
 @dataclass
@@ -811,7 +812,6 @@ class FFTGaussian1DHealpix(Predictor):
             )
 
         level = self.grid_info.level
-        nside = 2**level
         import torch
 
         np_dtype = np.float64 if self.dtype == torch.float64 else np.float32
@@ -823,7 +823,7 @@ class FFTGaussian1DHealpix(Predictor):
         # Projected pixel size, passed explicitly to LocalFFT so that the
         # radians -> pixels conversion is exact in the projected plane.
         if self.pixel_size_rad is None:
-            self.pixel_size_rad = np.sqrt(np.pi / 3) / nside  # nominal pixel side
+            self.pixel_size_rad = cell_size_rad(level)  # nominal pixel side
 
         # sigma in projected pixels (no sqrt(pi) factor: pixel size is explicit)
         sigma_px = self.sigma_rad / self.pixel_size_rad

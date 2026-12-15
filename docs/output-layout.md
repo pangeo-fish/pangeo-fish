@@ -141,7 +141,28 @@ run go to its attributes, not to the id.
 
 A run is **only added to**: a step, child group, track or attribute the run
 already has is refused with {py:class}`~pangeo_fish.runstore.RunExistsError`
-(nothing is written then), so stored results are never replaced in place. A
+(nothing is written then), so stored results are never replaced in place.
+
+**The same content is not a conflict.** Running a notebook again from the top
+(Run All) with unchanged settings reuses the stored results: a step
+({py:func}`~pangeo_fish.runstore.write_step`), a source
+({py:func}`~pangeo_fish.runstore.write_source`) or the resampling info that comes
+again with the same values and attributes (also the attributes of the run the
+step owns, the dtype, and for a source the attributes of the group) is accepted,
+nothing is written or recorded, and the stored data are returned. The earlier
+cells still compute the values that are compared with the stored ones, and the
+decode cells still refuse tracks that are already stored (reuse of the tracks is
+not part of this). `optimize_pdf` records the settings of the fit and a hash of
+its input data in `params["settings"]` and, with `save_parameters=True`, returns
+the stored parameters without fitting when settings and data are the same (other
+data are refused before the fit). `compute_states` returns the stored `states`
+(it records the `density` asked for); with an explicit `ds` or `ellipsoid` it
+reuses them only if they were computed from the same emission (hash recorded on
+the stored `states`). Content that differs (other values, attributes or
+settings) is refused, and the message names the variables or settings that
+differ. `reuse=False` (a keyword of these functions) restores the strict
+refusal. So `overwrite` and `redo_from` are only needed when a setting changes.
+A
 recomputation goes to a new run (another id, or a variant, below), or the old run
 is deleted first with {py:func}`~pangeo_fish.runstore.delete_run`, or only a part
 of it with {py:func}`~pangeo_fish.runstore.delete_from_step` (see "Redoing a part

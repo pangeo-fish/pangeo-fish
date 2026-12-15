@@ -133,3 +133,19 @@ def test_detect_temporal_dims_error():
     ds = xr.Dataset(coords={"t": np.arange(3)})
     with pytest.raises(ValueError, match="could not determine temporal dimensions"):
         utils._detect_temporal_dims(ds)
+
+
+@pytest.mark.parametrize("ellipsoid", ["WGS84", "sphere"])
+@pytest.mark.parametrize("level", [0, 5, 10, 13])
+def test_cell_size_km_is_the_authalic_radius_times_the_cell_size_in_radians(
+    level, ellipsoid
+):
+    expected = utils.authalic_radius(ellipsoid) / 1000 * utils.cell_size_rad(level)
+    assert utils.cell_size_km(level, ellipsoid) == pytest.approx(expected, rel=1e-12)
+
+
+def test_cell_size_values():
+    # the equal cell area is 4 pi R^2 / (12 nside^2): the size halves at each level
+    assert utils.cell_size_rad(0) == pytest.approx(np.sqrt(np.pi / 3))
+    assert utils.cell_size_rad(10) == pytest.approx(utils.cell_size_rad(9) / 2)
+    assert utils.cell_size_km(10) == pytest.approx(6.3668, abs=1e-3)  # WGS84 default

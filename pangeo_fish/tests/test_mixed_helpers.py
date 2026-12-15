@@ -125,8 +125,8 @@ def test_workflow_end_to_end(workflow):
         normalization="source",
         correction="none",
         blocked=leaves.blocked,
-        wet_fraction=leaves.wet_fraction,
-        water_contacts=leaves.contacts,
+        open_fraction=leaves.wet_fraction,
+        passages=leaves.contacts,
         ellipsoid="WGS84",
     )
     matrix = dense(operator)

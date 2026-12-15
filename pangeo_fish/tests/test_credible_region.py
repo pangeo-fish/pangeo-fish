@@ -502,3 +502,141 @@ def test_automatic_every_is_bounded_and_explicit_values_are_kept():
     fig = cr.plot_credible_track(ds, region, track, colourbar=False)
     assert len(fig.axes) == 1
     plt.close(fig)
+
+
+def crossing_ds(lon0, level=4):
+    """A small one-level grid around the meridian ``lon0`` (20 by 10 degrees)."""
+    lon, lat = np.meshgrid(
+        np.arange(lon0 - 10.0, lon0 + 10.5, 1.0), np.arange(45.0, 55.5, 1.0)
+    )
+    ids = np.unique(
+        np.asarray(
+            healpix_geo.nested.lonlat_to_healpix(
+                lon.ravel(), lat.ravel(), level, ellipsoid="WGS84"
+            ),
+            dtype="uint64",
+        )
+    )
+    rng = np.random.default_rng(2)
+    states = rng.random((len(TIMES), ids.size))
+    states /= states.sum(axis=1, keepdims=True)
+    return xr.Dataset(
+        {"states": (("time", "cells"), states)},
+        coords={
+            "time": TIMES,
+            "cell_ids": (
+                "cells",
+                ids,
+                {"level": level, "indexing_scheme": "nested", "ellipsoid": "WGS84"},
+            ),
+        },
+    )
+
+
+def test_longitude_range_of_the_map():
+    assert cr._lon_centre([3.0, 4.0, 5.0]) == 0.0  # -180..180
+    assert cr._lon_centre([200.0, 250.0]) == 0.0
+    assert cr._lon_centre([-160.0, -110.0]) == 0.0
+    assert cr._lon_centre([137.0, 170.0, 191.0]) == 180.0  # 0..360
+    assert cr._lon_centre([170.0, -169.0]) == 180.0
+    assert cr._lon_centre([355.0, 5.0]) == 0.0
+    assert cr._lon_centre([42.0]) == 0.0
+    assert cr._lon_centre([]) == 0.0
+    # both meridians crossed: cut in the widest stretch without a cell (200 to 330)
+    centre = cr._lon_centre([-30.0, 0.0, 100.0, 200.0])
+    assert centre == pytest.approx(85.0)
+    wrapped = cr._wrap([-30.0, 0.0, 100.0, 200.0, 330.0], centre)
+    assert np.allclose(wrapped, [-30.0, 0.0, 100.0, 200.0, -30.0])
+    assert np.allclose(cr._wrap([-179.0, 181.0, 170.0], 180.0), [181.0, 181.0, 170.0])
+
+
+@pytest.mark.parametrize("lon0", [180.0, 0.0])
+def test_cells_across_a_meridian_are_drawn_in_one_piece(lon0):
+    ds = crossing_ds(lon0)
+    grid = cr._Grid(ds)
+    assert grid.lon_centre == lon0
+    vertices = grid.vertices(np.arange(grid.size))
+    # no cell is torn: its corners stay within a few degrees of each other
+    assert np.ptp(vertices[..., 0], axis=1).max() < 15.0
+    assert vertices[..., 0].min() > lon0 - 25.0
+    assert vertices[..., 0].max() < lon0 + 25.0
+    assert (grid.locate(*grid.centres()) == np.arange(grid.size)).all()
+
+
+def test_table_across_the_antimeridian():
+    ds = crossing_ds(180.0)
+    region = cr.credible_region(ds["states"], mass=0.6)
+    mask = region["region"].values
+    clon, clat = cr._Grid(ds).centres()
+    east = np.mod(clon, 360.0) > 180.0
+    cells, expected = [], []
+    for t in range(len(TIMES)):  # both sides of the line, inside and outside
+        side = east if t % 2 == 0 else ~east
+        inside = t % 3 != 0
+        cells.append(np.where((mask[t] == inside) & side)[0][0])
+        expected.append(inside)
+    cells = np.asarray(cells)
+    on_cells = cr.credible_region_table(ds, region, track_cells(ds, cells))
+    assert on_cells["track_in_region"].tolist() == expected
+    lon360 = np.mod(clon[cells], 360.0)
+    lon180 = np.mod(clon[cells] + 180.0, 360.0) - 180.0
+    assert (lon180 < 0).any() and (lon180 > 0).any()
+    for lon in (lon360, lon180):
+        table = cr.credible_region_table(ds, region, (lon, clat[cells]))
+        assert table["track_in_region"].tolist() == expected
+        assert np.allclose(table["longitude"], lon)  # as given
+        frame = pd.DataFrame({"longitude": lon, "latitude": clat[cells]}, index=TIMES)
+        by_frame = cr.credible_region_table(ds, region, frame)
+        assert by_frame["track_in_region"].tolist() == expected
+
+
+@pytest.mark.parametrize("lon0", [180.0, 0.0])
+@pytest.mark.parametrize("convention", ["180", "360"])
+def test_maps_across_a_meridian_stay_narrow(lon0, convention):
+    import matplotlib.pyplot as plt
+
+    ds = crossing_ds(lon0)
+    region = cr.credible_region(ds["states"], mass=0.9)
+    clon, clat = cr._Grid(ds).centres()
+    order = np.argsort(cr._wrap(clon, lon0))
+    # a track from the west end of the grid to its east end, over the meridian
+    cells = order[np.linspace(0, order.size - 1, len(TIMES)).astype(int)]
+    lon = np.mod(clon[cells], 360.0)
+    if convention == "180":
+        lon = np.mod(lon + 180.0, 360.0) - 180.0
+    if (lon0, convention) in ((180.0, "180"), (0.0, "360")):
+        assert np.ptp(lon) > 300.0  # the track jumps in this convention
+    track = pd.DataFrame({"longitude": lon, "latitude": clat[cells]}, index=TIMES)
+    kw = dict(
+        release=(lon[0], clat[cells[0]]),
+        recapture=(lon[-1], clat[cells[-1]]),
+        coastline=[np.array([[lon0 - 5.0, 46.0], [lon0 + 5.0, 54.0]])],
+    )
+    figs = [
+        cr.plot_credible_track(ds, region, track, every=1, **kw),
+        cr.plot_credible_track(ds, region, track, **kw),
+        cr.plot_credible_track(ds, region, track, every=2, start=1, end=4, **kw),
+        cr.plot_credible_sheet(ds, region, track, **kw),
+    ]
+    for fig in figs:
+        for ax in fig.axes:
+            if not ax.has_data() or ax.get_label() == "<colorbar>":
+                continue
+            x0, x1 = ax.get_xlim()
+            assert x1 - x0 < 45.0
+            assert lon0 - 30.0 < x0 < x1 < lon0 + 30.0
+            for line in ax.lines:  # track point, release and recapture are in view
+                xs = np.asarray(line.get_xdata(), dtype="float64")
+                assert ((xs > x0) & (xs < x1)).all()
+    # the line of the track has no step across the map
+    main = figs[0].axes[0]
+    segments = [
+        seg
+        for coll in main.collections
+        if hasattr(coll, "get_segments")
+        for seg in coll.get_segments()
+    ]
+    assert segments
+    assert max(np.ptp(np.asarray(seg)[:, 0]) for seg in segments) < 15.0
+    for fig in figs:
+        plt.close(fig)

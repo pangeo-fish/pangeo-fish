@@ -321,17 +321,17 @@ def spying_search(monkeypatch):
 def nearest_water_distance_m(leaves, land_handling="lattice"):
     """The shortest distance a water leaf moves through water, from the library.
 
-    Same distances as the kernel (``multiorder_water_distances``, lattice
+    Same distances as the kernel (``multiorder_obstacle_distances``, lattice
     corrected), not the centre-to-centre spacing: the nearest leaf may be land.
     """
-    distances = healpix_analyse.multiorder_water_distances(
+    distances = healpix_analyse.multiorder_obstacle_distances(
         leaves.levels,
         leaves.ids,
         max_distance_m=1.0e6,
         correction="lattice" if land_handling == "lattice" else "none",
         blocked=leaves.blocked,
-        wet_fraction=leaves.wet_fraction,
-        water_contacts=leaves.contacts,
+        open_fraction=leaves.wet_fraction,
+        passages=leaves.contacts,
         ellipsoid="WGS84",
         shortest_path="scipy",
     )

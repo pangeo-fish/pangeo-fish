@@ -177,6 +177,35 @@ def test_tide_terms_store_both_use_one(tmp_path, used):
     assert "pdf_tide" in runstore.open_run(run)
 
 
+@pytest.mark.parametrize("used", ["harmonic", "pedersen"])
+def test_harmonic_tide_terms_are_stored_like_the_others(tmp_path, used):
+    """The harmonic likelihood has no ``has_likelihood`` (it is its ``tide_found``)."""
+    likelihoods = {
+        "pedersen": _likelihood(0),
+        "harmonic": _likelihood(1).drop_vars("has_likelihood"),
+    }
+    run = str(tmp_path / "p.zarr" / "T1" / "both")
+    _emission(run)
+    other = "pedersen" if used == "harmonic" else "harmonic"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        written = tide.write_tide_terms(
+            likelihoods,
+            run,
+            tide_method=used,
+            tide_methods=("pedersen", "harmonic"),
+            behav_found=[1] * 4,
+        )
+    assert written == ["pdf_tide", f"pdf_tide_{other}"]
+    back = runstore.open_run(run)
+    assert back["pdf_tide"].attrs["tide_method"] == used
+    assert list(back["pdf_tide"].attrs["tide_methods_stored"]) == [used, other]
+    assert f"has_pdf_tide_{other}" in back.variables
+    assert f"pdf_tide_{other}" not in runstore.open_terms(run)
+    flag = "has_pdf_tide" if used == "harmonic" else "has_pdf_tide_harmonic"
+    np.testing.assert_array_equal(back[flag].values, [1.0, 0.0, 1.0, 0.0])
+
+
 def test_tide_method_must_be_stored(tmp_path):
     run = str(tmp_path / "p.zarr" / "T1" / "e")
     _emission(run)

@@ -17,9 +17,14 @@ The cells are drawn with the vertices of ``healpix_geo`` on the ellipsoid of the
 A grid that records no ellipsoid is read as WGS84, with the usual
 :py:class:`pangeo_fish.dggs.MissingEllipsoidWarning`.
 
-Grids that cross the antimeridian (longitude +-180 degrees) are not supported: the
-polygons are drawn with the longitudes of ``healpix_geo`` as they are, and a cell that
-spans the line is drawn across the map.
+Longitudes on the maps are continuous over the grid. A grid that does not cross the
+antimeridian (longitude +-180 degrees) is drawn from -180 to 180 degrees; one that
+crosses it, and not the Greenwich meridian, from 0 to 360 degrees; one that crosses
+both, in the 360 degrees that start in the widest stretch of longitude without a cell.
+The cells, the track, release, recapture and the coastline are all brought to that
+range, whatever the convention they come in (-180..180 or 0..360). The table of
+:py:func:`credible_region_table` keeps the longitudes of the track as they are given.
+A grid that goes all round the globe, or holds a pole, is not supported.
 """
 
 from __future__ import annotations
@@ -50,11 +55,41 @@ _PANEL_BLUE = "#9ecae9"
 # ---------------------------------------------------------------------------
 
 
+def _lon_centre(lon):
+    """Centre of the 360 degrees of longitude that hold ``lon`` in one piece.
+
+    The range is cut in the widest stretch without a value: at +-180 degrees (centre
+    0) if that stretch holds the antimeridian, else at 0 degrees (centre 180) if it
+    holds the Greenwich meridian, else in its middle.
+    """
+    lon = np.asarray(lon, dtype="float64")
+    lon = np.unique(np.mod(lon[np.isfinite(lon)], 360.0))
+    if lon.size == 0:
+        return 0.0
+    gaps = np.diff(np.append(lon, lon[0] + 360.0))
+    k = int(np.argmax(gaps))
+    lo, hi = lon[k], lon[k] + gaps[k]  # the widest empty stretch; hi may pass 360
+    if lo <= 180.0 <= hi or lo <= 540.0 <= hi:
+        return 0.0
+    if hi >= 360.0:
+        return 180.0
+    return float(np.mod((lo + hi) / 2.0, 360.0) - 180.0)
+
+
+def _wrap(lon, centre):
+    """``lon`` moved by whole turns into ``[centre - 180, centre + 180)``."""
+    lon = np.asarray(lon, dtype="float64")
+    return centre + np.mod(lon - centre + 180.0, 360.0) - 180.0
+
+
 class _Grid:
     """The cells of a dataset: their areas, vertices, centres and positions."""
 
     def __init__(self, ds):
         from pangeo_fish import dggs
+
+        self._centres = None
+        self._lon_centre = None
 
         if "zuniq" in ds.coords:
             self.kind = "zuniq"
@@ -111,9 +146,30 @@ class _Grid:
             lon, lat = self._module().vertices(
                 self.ids[index], self.level, ellipsoid=self.ellipsoid
             )
-        return np.stack([np.asarray(lon), np.asarray(lat)], axis=-1)
+        # each cell in one piece: its corners within 180 degrees of its centre, the
+        # centre in the longitude range of the map
+        centre = self.wrap(self.centres()[0][index])[:, None]
+        lon = _wrap(lon, centre)
+        return np.stack([lon, np.asarray(lat, dtype="float64")], axis=-1)
+
+    @property
+    def lon_centre(self):
+        """Centre of the longitude range of the maps (see :py:func:`_lon_centre`)."""
+        if self._lon_centre is None:
+            self._lon_centre = _lon_centre(self.centres()[0])
+        return self._lon_centre
+
+    def wrap(self, lon):
+        """Longitudes in the range of the maps, continuous over the grid."""
+        return _wrap(lon, self.lon_centre)
 
     def centres(self):
+        """``(lon, lat)`` of the cell centres, the longitudes as ``healpix_geo`` gives them."""
+        if self._centres is None:
+            self._centres = self._compute_centres()
+        return self._centres
+
+    def _compute_centres(self):
         if self.kind == "zuniq":
             import healpix_geo.zuniq
 
@@ -451,6 +507,9 @@ def credible_region_table(ds, region, track, *, area=None):
         Indexed by ``time``, columns ``n_cells``, ``area_km2`` (if known), ``mass``,
         ``longitude``, ``latitude``, ``track_valid`` (bool: the track has a point that day;
         a missing day is NaN and not in the region) and ``track_in_region`` (bool).
+        The longitudes are those of the track as given (-180..180 or 0..360; the cell
+        centres of ``healpix_geo`` for a track on cells); ``track_in_region`` does not
+        depend on the convention.
     """
     grid = _Grid(ds)
     mask = _region_mask(ds, region, grid)
@@ -618,6 +677,9 @@ def _draw_coast(ax, coastline, grid, ds):
     """
     from matplotlib.collections import LineCollection, PolyCollection
 
+    # a coastline in -180..180 or 0..360 is also drawn one turn east and west, so that
+    # it is there on a map whose longitudes run across the antimeridian or Greenwich
+    turns = (0.0,) if grid.lon_centre == 0.0 else (-360.0, 0.0, 360.0)
     if coastline is None:
         if "mask" in ds.variables:
             land = np.where(~np.asarray(ds["mask"].values, dtype=bool))[0]
@@ -639,15 +701,18 @@ def _draw_coast(ax, coastline, grid, ds):
     lines = []
     for item in coastline:
         if not hasattr(item, "geom_type"):
-            lines.append(np.asarray(item, dtype="float64"))
+            line = np.asarray(item, dtype="float64")
+            lines.extend(line + [turn, 0.0] for turn in turns)
             continue
         for part in getattr(item, "geoms", [item]):
             if part.geom_type == "Polygon":
-                xs, ys = part.exterior.xy
-                ax.fill(xs, ys, facecolor="0.85", edgecolor="none", zorder=1)
-                lines.append(np.column_stack([xs, ys]))
+                xs, ys = (np.asarray(v, dtype="float64") for v in part.exterior.xy)
+                for turn in turns:
+                    ax.fill(xs + turn, ys, facecolor="0.85", edgecolor="none", zorder=1)
+                    lines.append(np.column_stack([xs + turn, ys]))
             elif part.geom_type in ("LineString", "LinearRing"):
-                lines.append(np.column_stack(part.xy))
+                line = np.column_stack(part.xy)
+                lines.extend(line + [turn, 0.0] for turn in turns)
     if lines:
         ax.add_collection(LineCollection(lines, colors="0.4", linewidths=0.5, zorder=1))
 
@@ -656,7 +721,14 @@ def _check_inputs(ds, region, track):
     grid = _Grid(ds)
     mask = _region_mask(ds, region, grid)
     lon, lat, index = _track_positions(ds, grid, track)
-    return grid, mask, lon, lat, index
+    return grid, mask, grid.wrap(lon), lat, index
+
+
+def _point(grid, point):
+    """A ``(lon, lat)`` point with its longitude in the range of the map."""
+    if point is None:
+        return None
+    return float(grid.wrap(point[0])), point[1]
 
 
 def _markers(ax, release, recapture, size_scale=1.0, edge="black", width=0.8, zorder=6):
@@ -889,7 +961,7 @@ def plot_credible_track(
         linewidths=0.4,
         zorder=5,
     )
-    _markers(ax, release, recapture)
+    _markers(ax, _point(grid, release), _point(grid, recapture))
     if colourbar:
         _date_colourbar(
             fig,
@@ -1056,7 +1128,13 @@ def plot_credible_sheet(
         )
         ax.plot(lon[t], lat[t], "o", ms=3.5, color=NAVY, mec="white", mew=0.4, zorder=5)
         _markers(
-            ax, release, recapture, size_scale=0.4, edge="white", width=0.3, zorder=4
+            ax,
+            _point(grid, release),
+            _point(grid, recapture),
+            size_scale=0.4,
+            edge="white",
+            width=0.3,
+            zorder=4,
         )
         ax.set_xlim(x0, x1)
         ax.set_ylim(y0, y1)

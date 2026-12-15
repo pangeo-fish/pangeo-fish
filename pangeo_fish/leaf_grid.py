@@ -553,13 +553,13 @@ def build_leaf_set(
         this level (at most ``max_level``).
     polygons : shapely geometry or iterable (a generator is read once), optional
         Water polygons in lon/lat degrees (``shapely`` is imported only here). Give
-        the water share (``water_fraction_from_polygons``) and the contacts
-        (``water_contacts_from_polygons``): a river narrower than a leaf joins the
+        the water share (``open_fraction_from_polygons``) and the contacts
+        (``passages_from_polygons``): a river narrower than a leaf joins the
         leaves it crosses, and only those. Needs ``shapely``.
     water_refine : int
         Sub-cell depth of the polygon water share (``4**water_refine`` tests per leaf).
     keep_component_at : (lon, lat), optional
-        Keep only the connected water that holds this point (``water_component``);
+        Keep only the connected water that holds this point (``reachable_leaves``);
         other water leaves become land. Raises if the point is not in water.
     gebco_base_url : str, optional
         With ``depth="gebco"``: root URI of the tiled HEALPix GEBCO (``https://``,
@@ -705,8 +705,8 @@ def build_leaf_set(
 
     def wet_of(lv, ci):
         if polygons is not None:
-            return ha.water_fraction_from_polygons(
-                lv, ci, polygons=polygons, refine=water_refine, ellipsoid=ellipsoid
+            return ha.open_fraction_from_polygons(
+                lv, ci, open_polygons=polygons, refine=water_refine, ellipsoid=ellipsoid
             )
         return source.wet(lv, ci)
 
@@ -758,8 +758,8 @@ def build_leaf_set(
     water = wet > 0.0
     contacts = None
     if polygons is not None:
-        contacts = ha.water_contacts_from_polygons(
-            levels, ids, polygons=polygons, ellipsoid=ellipsoid
+        contacts = ha.passages_from_polygons(
+            levels, ids, open_polygons=polygons, ellipsoid=ellipsoid
         )
     if keep_component_at is not None:
         if contacts is not None:
@@ -769,11 +769,11 @@ def build_leaf_set(
             both = edge & water[first] & water[second]
             links = (first[both], second[both])
         lon0, lat0 = (float(v) for v in keep_component_at)
-        keep = ha.water_component(
+        keep = ha.reachable_leaves(
             levels,
             ids,
-            wet_fraction=wet,
-            water_contacts=links,
+            open_fraction=wet,
+            passages=links,
             containing=(lon0, lat0),
             ellipsoid=ellipsoid,
         )

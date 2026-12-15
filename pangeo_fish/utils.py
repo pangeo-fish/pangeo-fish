@@ -1,4 +1,4 @@
-from math import atan2, cos, radians, sin, sqrt
+import warnings
 
 import cf_xarray  # noqa: F401
 import more_itertools
@@ -18,10 +18,13 @@ __all__ = [
     "normalize",
     "temporal_resolution",
     "progress_status",
+    "geodesic_distance",
     "haversine_distance",
     "ellipsoid_params",
     "ellipsoid_radius",
     "authalic_radius",
+    "cell_size_rad",
+    "cell_size_km",
     "reindex_ds",
 ]
 
@@ -203,41 +206,112 @@ def authalic_radius(ellipsoid=None) -> float:
     return float(a * np.sqrt(q_p / 2))
 
 
-def haversine_distance(
-    lon1: float, lon2: float, lat1: float, lat2: float, radius: float = 6371.0
-):
+def cell_size_rad(level: int) -> float:
+    """Mean HEALPix cell size at ``level``, in radians of the unit sphere.
+
+    The square root of the cell area, ``sqrt(pi / 3) / 2**level``. Multiply by a
+    radius for a length; for the cell size of an ellipsoid in km use
+    :py:func:`cell_size_km`.
     """
-    Compute the Haversine distance between two points assuming the Earth is a perfect sphere.
-    Implementation from https://stackoverflow.com/a/71412448.
+    return float(np.sqrt(np.pi / 3) / 2 ** int(level))
+
+
+def cell_size_km(level: int, ellipsoid: str = "WGS84") -> float:
+    """Mean HEALPix cell size at ``level``, in km, on ``ellipsoid``.
+
+    The square root of the equal cell area given by
+    :py:func:`healpix_analyse.healpix_cell_area` (the surface of the ellipsoid
+    divided by ``12 * 4**level``): about 6.37 km at level 10 on WGS84.
+
     Parameters
     ----------
-    - lon1 : float
-        Longitude of the first point in degrees.
-    - lat1 : float
-        Latitude of the first point in degrees.
-    - lon2 : float
-        Longitude of the second point in degrees.
-    - lat2 : float
-        Latitude of the second point in degrees.
-    - radius : float, default: 6731.0
-        Radius of the Earth in kilometers.
+    level : int
+        HEALPix refinement level.
+    ellipsoid : str, default: "WGS84"
+        Name of the ellipsoid of the grid, as for ``healpix-geo``.
+    """
+    from healpix_analyse import healpix_cell_area
+
+    return float(np.sqrt(healpix_cell_area(int(level), ellipsoid=ellipsoid)) / 1000)
+
+
+def _geod(ellipsoid=None):
+    """``pyproj.Geod`` of a HEALPix ``ellipsoid`` (the grid's ellipsoid, not a sphere).
+
+    ``None`` is the default ellipsoid (WGS84), see :py:func:`ellipsoid_params`.
+    """
+    import pyproj
+
+    params = ellipsoid_params(ellipsoid)
+    if "radius" in params:
+        return pyproj.Geod(a=float(params["radius"]), f=0.0)
+    a = float(params["semimajor_axis"])
+    if params.get("inverse_flattening") is not None:
+        return pyproj.Geod(a=a, rf=float(params["inverse_flattening"]))
+    if params.get("semiminor_axis") is not None:
+        return pyproj.Geod(a=a, b=float(params["semiminor_axis"]))
+    raise ValueError(f"cannot determine the flattening of {ellipsoid!r}")
+
+
+def geodesic_distance(lon1, lat1, lon2, lat2, ellipsoid=None):
+    """Geodesic distance (in meters) between points, on an ellipsoid.
+
+    The distance is measured along the geodesic of the ellipsoid (``pyproj.Geod``),
+    like the distances between cell centres of ``healpix_geo.nested.geodesic_distances``
+    used by the movement model, and not along a great circle of a sphere.
+
+    Parameters
+    ----------
+    lon1, lat1, lon2, lat2 : float or array-like
+        Longitudes and latitudes in degrees (broadcast against each other).
+    ellipsoid : str, dict, xdggs.ellipsoid.Sphere or xdggs.ellipsoid.Ellipsoid, optional
+        The ellipsoid of the grid, as for :py:func:`ellipsoid_radius`. ``None`` is
+        taken as ``"WGS84"``, with a :py:class:`pangeo_fish.dggs.MissingEllipsoidWarning`.
+
+    Returns
+    -------
+    float or numpy.ndarray
+        The distance in meters.
+    """
+    geod = _geod(ellipsoid)
+    lon1, lat1, lon2, lat2 = np.broadcast_arrays(
+        *(np.asarray(v, dtype=float) for v in (lon1, lat1, lon2, lat2))
+    )
+    _, _, distance = geod.inv(lon1, lat1, lon2, lat2)
+    return float(distance) if np.ndim(distance) == 0 else np.asarray(distance)
+
+
+def haversine_distance(
+    lon1: float, lon2: float, lat1: float, lat2: float, radius: float | None = None
+):
+    """Distance in kilometers between two points (deprecated).
+
+    Deprecated: use :py:func:`geodesic_distance` (meters, on the ellipsoid of the
+    grid). The argument order (``lon1, lon2, lat1, lat2``) is kept for
+    compatibility. Without ``radius`` this is the WGS84 geodesic distance. With
+    ``radius`` it is the great-circle distance on a sphere of that radius, as
+    before.
+
+    Parameters
+    ----------
+    lon1, lon2, lat1, lat2 : float
+        Longitudes and latitudes in degrees.
+    radius : float, optional
+        Radius of the sphere in kilometers. Default: the WGS84 ellipsoid.
+
     Returns
     -------
     float
-        The Haversine distance in kilometers.
+        The distance in kilometers.
     """
-    # source from: https://stackoverflow.com/a/71412448
-    lat1 = radians(lat1)
-    lon1 = radians(lon1)
-
-    lat2 = radians(lat2)
-    lon2 = radians(lon2)
-
-    dlon = lon2 - lon1
-    dlat = lat2 - lat1
-    a = sin(dlat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(dlon / 2) ** 2
-    c = 2 * atan2(sqrt(a), sqrt(1 - a))
-    return radius * c
+    warnings.warn(
+        "haversine_distance is deprecated: use pangeo_fish.utils.geodesic_distance "
+        "(meters, on the ellipsoid of the grid, argument order lon1, lat1, lon2, lat2)",
+        FutureWarning,
+        stacklevel=2,
+    )
+    ellipsoid = "WGS84" if radius is None else {"radius": float(radius) * 1000.0}
+    return geodesic_distance(lon1, lat1, lon2, lat2, ellipsoid) / 1000.0
 
 
 def reindex_ds(ds: xr.Dataset, key: str):

@@ -492,6 +492,8 @@ def test_rws_temperature_sensors_204_and_month_requests(monkeypatch, sleeps):
         and empty.stations.empty
         and empty.values.attrs["no_data"] == ["rws:rin"]
     )
+    # the empty table has the columns of a filled one
+    assert list(empty.stations.columns) == list(got.stations.columns)
 
 
 def test_rws_unsuccessful_response_is_not_empty_data(monkeypatch, sleeps):
@@ -732,3 +734,100 @@ def test_helper_without_confirm_never_asks(monkeypatch, sleeps):
     assert set(out) == {"temperature", "water_level"}
     assert out["water_level"].values.empty
     assert out["temperature"].values.shape == (3, 1)
+
+
+# ------------------------------------------------------------------- sensor heights, cut answers
+def test_rws_sensor_height_for_every_series(monkeypatch, sleeps):
+    one = [("2023-06-01T05:00:00.000+01:00", 11.0, "-330", "NAP")]
+    blocks = {("rin", "T"): [rws_block("meting", "oC", "NVT", one)]}
+    serve(monkeypatch, Server(catalogue=CATALOGUE, rws_blocks=blocks))
+    table = gauges.list_gauges(BOX, "temperature", sources="rws")
+    got = gauges.fetch_gauges(table, "2023-05-31", "2023-06-02")
+    # a single sensor: no suffix in the name, but its height and reference are in the table
+    assert list(got.values.columns) == ["rws:rin"]
+    row = got.stations.set_index("name").loc["rws:rin"]
+    assert (row["sensor_height"], row["sensor_reference"]) == ("-330", "NAP")
+
+
+def test_hic_has_no_sensor_height(monkeypatch, sleeps):
+    rows = [hic_row("In/River", "h-in", 51.25, 3.4, "5")]
+    values = hourly("2023-05-01 00:00", 3, lambda i: 10.0 + i, tz="+00:00")
+    serve(monkeypatch, Server(rows, hic_values={"5": values}))
+    table = gauges.list_gauges(BOX, "temperature", sources="hic")
+    got = gauges.fetch_gauges(table, "2023-05-01", "2023-05-02")
+    assert got.stations["sensor_height"].isna().all()
+    assert got.stations["sensor_reference"].isna().all()
+
+
+class CuttingServer(Server):
+    """An RWS service that cuts every answer longer than ``longest``."""
+
+    def __init__(self, longest, **kwargs):
+        super().__init__(**kwargs)
+        self.longest = pd.Timedelta(longest)
+        self.cut = 0
+
+    def __call__(self, request, timeout):
+        if request.full_url.endswith("OphalenWaarnemingen"):
+            period = json.loads(request.data)["Periode"]
+            asked = pd.Timestamp(period["Einddatumtijd"]) - pd.Timestamp(
+                period["Begindatumtijd"]
+            )
+            if asked > self.longest:
+                self.cut += 1
+                raise http.client.IncompleteRead(b'{"Succesvol": true, "Waarn')
+        return super().__call__(request, timeout)
+
+
+def test_rws_cut_answers_are_asked_again_in_halves(monkeypatch, sleeps):
+    times = pd.date_range("2023-05-01", "2023-05-31 23:00", freq="6h")
+    points = [
+        (t.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"), float(i), "-200", "WATSGL")
+        for i, t in enumerate(times)
+    ]
+    blocks = {("rin", "T"): [rws_block("meting", "oC", "NVT", points)]}
+    server = serve(
+        monkeypatch, CuttingServer("8D", catalogue=CATALOGUE, rws_blocks=blocks)
+    )
+    table = gauges.list_gauges(BOX, "temperature", sources="rws")
+    got = gauges.fetch_gauges(table, "2023-05-01", "2023-06-01", retries=1)
+    # every value of the month is there, once, in order
+    assert got.values["rws:rin"].tolist() == [p[1] for p in points]
+    assert server.cut > 0
+    spans = [
+        pd.Timestamp(r["Periode"]["Einddatumtijd"])
+        - pd.Timestamp(r["Periode"]["Begindatumtijd"])
+        for r in server.rws_requests
+    ]
+    assert max(spans) <= pd.Timedelta("8D")
+    assert sum(spans, pd.Timedelta(0)) == pd.Timedelta("31D")
+
+
+def test_rws_cut_answer_of_one_day_is_an_error(monkeypatch, sleeps):
+    blocks = {("rin", "T"): [rws_block("meting", "oC", "NVT", [])]}
+    serve(monkeypatch, CuttingServer("1h", catalogue=CATALOGUE, rws_blocks=blocks))
+    table = gauges.list_gauges(BOX, "temperature", sources="rws")
+    with pytest.raises(gauges.GaugeError, match="IncompleteRead"):
+        gauges.fetch_gauges(table, "2023-05-01", "2023-05-03", retries=0)
+
+
+def test_rws_http_errors_are_not_split(monkeypatch, sleeps):
+    calls = flaky(monkeypatch, [(503, b"")])
+    table = pd.DataFrame(
+        [
+            {
+                "source": "rws",
+                "station_id": "rin",
+                "station_name": "Rin",
+                "name": "rws:rin",
+                "lon": 4.0,
+                "lat": 51.0,
+                "variable": "temperature",
+                "series_id": "T",
+                "unit": "",
+            }
+        ]
+    )
+    with pytest.raises(gauges.GaugeError, match="HTTP 503"):
+        gauges.fetch_gauges(table, "2023-05-01", "2023-06-01", retries=1)
+    assert len(calls) == 2  # one month, two attempts, no halves

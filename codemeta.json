@@ -158,7 +158,7 @@
 
   "identifier": "https://doi.org/10.5281/zenodo.15110143",
   "relatedLink": [
-    "https://pangeo-fish.readthedocs.io",
+    "https://pangeo-fish.github.io/pangeo-fish/",
     "https://pypi.org/project/pangeo-fish/"
   ],
   "issueTracker": "https://github.com/pangeo-fish/pangeo-fish/issues",

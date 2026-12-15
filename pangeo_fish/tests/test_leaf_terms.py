@@ -495,6 +495,57 @@ def test_tide_window_on_the_hourly_hmm_steps(
     np.testing.assert_allclose(term.sum("cells").values, 1.0)
 
 
+def test_tide_harmonic_equals_the_cell_likelihood(
+    grid,
+    leaves,
+    synthetic_astronomy,  # noqa: F811
+    monkeypatch,
+):
+    from pangeo_fish.tests.test_tide_healpix import OMEGA_DEG_PER_HOUR
+
+    monkeypatch.setattr(
+        th,
+        "_frequencies_rad_per_hour",
+        lambda names: np.radians([OMEGA_DEG_PER_HOUR[n] for n in names]),
+    )
+    water = np.flatnonzero(~leaves.blocked)
+    source, missing = water[:2]
+    values = random_constants(leaves)
+    values[:, missing] = np.nan + 1j * np.nan
+    const = th.harmonic_constants_dataset(
+        values, ["M2", "S2", "K1", "O1"], th.make_leaf_ids(leaves.zuniq, "WGS84")
+    )
+    record = _synthetic_record(const, source, days=10, noise=0.3)
+    options = dict(window="5D", time_step="1D", constituents=("M2", "K1"))
+    term = lt.tide_term(
+        record, const, grid, method="harmonic", cell_chunk=17, **options
+    ).compute()
+    ref = th.harmonic_tide_likelihood(
+        record, const, ocean_mask=~leaves.blocked, missing_cells="nan", **options
+    )
+    used = term.has_pdf_tide.values.astype(bool)
+    assert used.any()
+    np.testing.assert_array_equal(used, ref["tide_found"].values.astype(bool))
+    evaluated = np.isfinite(values).all(axis=0) & ~leaves.blocked
+    # the leaves with constants keep the cell likelihood up to the fill normalisation
+    scale = term.values[used][:, evaluated].sum(1) / ref["pdf"].values[used][
+        :, evaluated
+    ].sum(1)
+    np.testing.assert_allclose(
+        term.values[used][:, evaluated],
+        ref["pdf"].values[used][:, evaluated] * scale[:, None],
+        rtol=1e-10,
+    )
+    assert (term.values[used, missing] > 0).all()
+    np.testing.assert_allclose(term.sum("cells"), 1.0)
+    with pytest.raises(ValueError, match="harmonic"):
+        lt.tide_term(record, const, grid, method="other")
+    with pytest.raises(ValueError, match="water_column"):
+        lt.tide_term(
+            record, const, grid, method="harmonic", water_column=1.0, **options
+        )
+
+
 def test_tide_refuses_constants_on_other_leaves(grid, leaves):
     ids = th.make_leaf_ids(leaves.zuniq[::-1].copy(), "WGS84")
     const = th.harmonic_constants_dataset(
@@ -593,8 +644,8 @@ def test_mass_accepts_a_pint_sigma_and_wet_fraction(grid):
 # --------------------------------------------------------------------------
 
 
-def receiver_tag(lon, lat, hours=4, detect=True):
-    times_ = pd.date_range("2023-08-01", periods=hours, freq="1D")
+def receiver_tag(lon, lat, hours=4, detect=True, start="2023-08-01"):
+    times_ = pd.date_range(start, periods=hours, freq="1D")
     deployment = np.array([7] * 1 if detect else [], dtype=int)
     acoustic_ds = xr.Dataset(
         coords={"time": ("time", times_[: deployment.size])},
@@ -721,7 +772,7 @@ def test_a_small_disc_on_a_coarse_water_leaf_keeps_detections(grid, leaves):
     tag = receiver_tag(lon, lat, hours=3)
     g = grid.assign_coords(time=pd.date_range("2023-08-01", periods=3, freq="1D"))
     term = acoustic.emission_probability(
-        tag, g, ureg.Quantity(radius_km, "km")
+        tag, g, ureg.Quantity(radius_km, "km"), time_label="center"
     ).acoustic
     assert term.has_pdf_acoustic.values[0] == 1
     assert term.values[0, k] == pytest.approx(1.0)
@@ -759,7 +810,11 @@ def test_emission_probability_on_leaves(grid, leaves, nondetections):
     )
     # time bounds: one-day steps (as the grid of the pipeline)
     out = acoustic.emission_probability(
-        tag, g, ureg.Quantity(3.0, "km"), nondetections=nondetections
+        tag,
+        g,
+        ureg.Quantity(3.0, "km"),
+        nondetections=nondetections,
+        time_label="center",
     )["acoustic"]
     assert out.dims == ("time", "cells")
     share = (
@@ -1203,12 +1258,23 @@ def test_terms_to_track_end_to_end(
     # tide of a tag on the seabed over the whole record
     record = _synthetic_record(consts, int(np.flatnonzero(water)[10]), days=n_steps)
     tide = lt.tide_term(record, consts, grid, sigma=0.3)
+    # one detection, at 13:00 on the first day, by a receiver at a leaf with tide
+    # likelihood: it is in the step [08-01 12:00, 08-02 12:00) and agrees with the other terms
+    seabed = int(np.flatnonzero(water)[24])  # where the tide term has its mass
     acoustic_term = acoustic.emission_probability(
-        receiver_tag(*centre, hours=n_steps),
+        receiver_tag(
+            leaves.lon[seabed], leaves.lat[seabed], hours=1, start="2023-08-01T13:00"
+        ),
         grid[["mask"]].assign_coords(time=("time", t)),
         ureg.Quantity(5.0, "km"),
-        nondetections="mask",
+        nondetections="ignore",
+        time_label="start",
     )["acoustic"]
+    # the detection is counted: the first step holds the disc of the receiver, the
+    # other steps are uniform
+    values = acoustic_term.values[:, water]
+    assert np.nanstd(values[0]) > 0
+    assert np.allclose(np.nanstd(values[1:], axis=1), 0)
     emission = lt.emission_on_leaves(
         grid,
         {

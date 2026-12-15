@@ -189,7 +189,7 @@ class Spy:
 
     NAMES = (
         "multiorder_filter_operator",
-        "multiorder_water_distances",
+        "multiorder_obstacle_distances",
         "multiorder_filter_operator_from_distances",
         "transpose_filter_operator",
     )
@@ -337,7 +337,7 @@ def test_operator_from_stored_distances_equals_the_direct_build(land_handling):
             normalization="source",
             correction=land_handling if land_handling == "lattice" else "none",
             blocked=leaves.blocked,
-            wet_fraction=leaves.wet_fraction,
+            open_fraction=leaves.wet_fraction,
             shortest_path="scipy",
             ellipsoid="WGS84",
         )
@@ -359,14 +359,14 @@ def test_each_sigma_is_built_once_and_the_distances_once(monkeypatch, leaves):
     for _ in range(2):
         direct.transpose(30.0)
     assert spy.calls["transpose_filter_operator"] == 1
-    assert spy.calls["multiorder_water_distances"] == 0
+    assert spy.calls["multiorder_obstacle_distances"] == 0
 
     spy.calls.clear()
     shared = MixedWaterKernels(leaves, max_step_km=300.0)
-    assert spy.calls["multiorder_water_distances"] == 1
+    assert spy.calls["multiorder_obstacle_distances"] == 1
     for sigma_km in (30.0, 40.0, 30.0, 40.0, 50.0):
         shared.operator(sigma_km)
-    assert spy.calls["multiorder_water_distances"] == 1
+    assert spy.calls["multiorder_obstacle_distances"] == 1
     assert spy.calls["multiorder_filter_operator_from_distances"] == 3
     assert spy.calls["multiorder_filter_operator"] == 0
 

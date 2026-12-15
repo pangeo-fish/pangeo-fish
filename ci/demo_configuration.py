@@ -29,7 +29,8 @@ def demo_settings(notebook, tag_name="A19124"):
 # Where the demo tag files are read from. "eosc-minio" is the public read-only
 # mirror of the data-taos demo tags on the Pangeo@EOSC MinIO. It is the default
 # because data-taos.ifremer.fr is often unreachable. Only the tag files are
-# mirrored: the complete demo still reads bathymetry and tides from data-taos.
+# mirrored. A repo can override Complete inputs with DEMO_BATHY_URL and
+# DEMO_TIDE_MODEL_SOURCE.
 #
 # To switch the default back, swap the two lines below. The manual run
 # (workflow_dispatch) has its own default in
@@ -56,3 +57,32 @@ def tag_source_parameters(source=None):
     if source not in TAG_SOURCES:
         raise ValueError(f"Unknown tag source {source!r}")
     return dict(TAG_SOURCES[source])
+
+
+# Source of the check cell that ci/check_papermill.py injects after the parameters,
+# DemoRun and prepare cells of the base demo. It is here, without heavy imports, so
+# that a test can run it without a kernel.
+# The expected target_root is built with the library's own naming functions from the
+# effective parameters, so it follows the notebook (refinement level, convolution
+# method) and still shows that the overridden tag and results root arrived.
+CHECK_CELL = (
+    'assert tag_name == "A18828"\n'
+    "from pangeo_fish import runstore\n"
+    "expected_root = runstore.run_path(\n"
+    '    "./overridden-results/pangeo-fish-demo.zarr",\n'
+    '    "A18828",\n'
+    '    runstore.experiment_id(f"level{refinement_level}", f"temp_acoustic_{conv_method}"),\n'
+    ")\n"
+    "assert target_root == expected_root, (target_root, expected_root)\n"
+    'assert demo.receiver_buffer.to("m").magnitude == 1500\n'
+    'assert demo.maximum_speed.to("km/day").magnitude == 33\n'
+    "import math\n"
+    "import pandas as pd\n"
+    "import pint_xarray\n"
+    "import xarray as xr\n"
+    'hourly = xr.Dataset(coords={"time": pd.date_range("2020-01-01", periods=4, freq="h")})\n'
+    'daily = xr.Dataset(coords={"time": pd.date_range("2020-01-01", periods=4, freq="D")})\n'
+    "assert math.isclose(demo.sigma_min_km_from_grid(hourly, 33), 33 / 48)\n"
+    "assert demo.sigma_min_km_from_grid(daily, 33) == demo.grid_sigma_min_km\n"
+    'print("papermill-test-password")'
+)

@@ -356,7 +356,7 @@ def test_the_run_is_written_again_from_the_step_and_read_back(tmp_path, step):
     assert {"tracks", "model_grid", "sources"} <= set(tree["T/e"].children)
     # and the same step again is refused: a run is only added to
     with pytest.raises(runstore.RunExistsError):
-        runstore.write_step(_healpix(["states"]), run, "states")
+        runstore.write_step(_healpix(["states"]), run, "states", reuse=False)
 
 
 def test_shared_variables_stay_while_a_remaining_step_owns_them(tmp_path):
@@ -677,7 +677,7 @@ def test_exists_message_names_the_new_option(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     runstore.write_step(_healpix(["states"]), run, "states")
     with pytest.raises(runstore.RunExistsError, match="redo_from") as info:
-        runstore.write_step(_healpix(["states"]), run, "states")
+        runstore.write_step(_healpix(["states"]), run, "states", reuse=False)
     assert "delete_from_step" in str(info.value)
     assert "overwrite=True" in str(info.value)
 
@@ -850,7 +850,12 @@ def test_a_step_the_run_does_not_have_still_deletes_the_steps_after_it(tmp_path)
 # --- messages ---------------------------------------------------------------------------
 
 
-def test_a_refusal_names_the_step_and_the_call(tmp_path):
+def test_a_refusal_names_the_step_and_the_call(tmp_path, monkeypatch):
+    # the same content again is accepted (reuse); this is about the refusals
+    for function in (runstore.write_step, runstore.write_source):
+        monkeypatch.setattr(
+            function, "__kwdefaults__", function.__kwdefaults__ | {"reuse": False}
+        )
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     for node in ("diff", "emission", "combined", "parameters"):
         _write(run, node)

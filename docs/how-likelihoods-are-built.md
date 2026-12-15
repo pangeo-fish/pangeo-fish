@@ -79,7 +79,8 @@ Sea cells are chosen with `mask_threshold` (default `0.5`), and land cells get `
 `compute_acoustic_pdf` calls `emission_probability` with `nondetections="mask"`.
 If the tag has no `acoustic` or no `stations`, `emission_probability` returns an empty dataset.
 
-1. Detections are counted per receiver (`deployment_id`) in each time bin of the emission grid (`count_detections`).
+1. Detections are counted per receiver (`deployment_id`) in each time step of the emission grid (`count_detections`), with the windows `[start, end)` of the HMM steps that every other term uses (`time_bnds` of the grid, else its `time_label`; see {doc}`time-steps`).
+   A detection at the start of a step is in that step; one before the first start or at / after the last end is not counted.
    A `deployment_id` that is missing from `stations` raises a `ValueError`.
    The detection times and the bins are first converted to `datetime64[ns]` (pandas 3 reads the CSV times as `datetime64[us]`).
 2. The centre of a receiver is `deploy_longitude`, `deploy_latitude`.
@@ -99,7 +100,7 @@ In a time bin without any detection, `nondetections` decides:
 | `"mask"`   | Cells inside the buffer of a receiver that was active during the whole bin get `NaN`, so they are removed when the terms are combined (section 4). Other cells share the weight equally. `compute_acoustic_pdf` uses this. |
 | `"ignore"` | All cells have the same weight.                                                                                                                                                                                            |
 
-A receiver is active in a bin when the whole bin lies between its `deploy_time` and `recover_time`.
+A receiver is active in a bin when the whole step window lies between its `deploy_time` and `recover_time`.
 A bin where the receiver was deployed or recovered only part of the time does not count, so its buffer is not removed there.
 A receiver that never covers a whole bin is left out of the mask (`create_masked_fill_map`), so its buffer is never removed.
 This includes a receiver whose `recover_time` is missing (`NaT`), for example one still in the water at the end of the study.
@@ -264,6 +265,7 @@ Each evaluation of the joint search runs the filter over the whole sequence: wit
 A fitted sigma at or near the lower bound (`sigma_min`, 0.6371 km) means that no movement could be resolved at this grid level; it must not be reported as a fitted speed.
 Measured on shad A19845 at HEALPix level 11 with `LargeHealpixConv`: the kernel is the identity for sigma up to 0.64 km, and it delivers only 0.32 and 0.77 of the requested width at 0.96 km and 1.27 km.
 Below about one cell the value of sigma therefore follows the lower bound, not the data.
+FFTConv: the demos pass half a cell as `sigma_min`, lowered when the hourly step's upper bound is smaller.
 
 Multi-sigma mode starts when the dataset has a `predictor_index` variable, one integer per time step.
 The values must be exactly `0, 1, ..., K-1`, because the filter, `compute_states` and the Viterbi decoder pick the sigma by the value: any other numbering raises a `ValueError`.
@@ -280,6 +282,7 @@ Sigma is searched in km per time step, from `sigma_min` (default 0.6371 km) to `
 No Earth radius is involved: the upper bound is the distance covered in one time step, exactly speed times time step.
 Earlier versions divided it by the semi-major axis of the ellipsoid and converted the result with the authalic radius, so on WGS84 the upper bound is now 0.11 % larger.
 `sigma_min` and `tolerance` are lengths in km, as numbers or as `pint` lengths.
+If `sigma_min` is above the upper bound (single sigma, or several sigmas without `sigma_bounds`), `optimize_pdf` raises a `ValueError` that names `sigma_min`, `maximum_speed` and the time step; with `sigma_bounds`, the same holds for each behaviour.
 The default `sigma_min` is the `1e-4` rad lower bound of the versions that searched sigma in radians (1e-4 x 6371 km), so that the lower bound, and the fits that end on it, do not change; the former `tolerance` of `1e-6` rad is about 0.006371 km.
 The `earth_radius` argument is ignored (a `FutureWarning` says so).
 In multi-sigma mode with `sigma_bounds`, each behaviour has its own upper bound, and the lower bound stays `sigma_min`.
@@ -292,7 +295,7 @@ A sigma that is small compared to the coarse water leaves leaves those leaves st
 It is the same number in `create_parameters(sigma=[...])`, `hand_test_parameter(sigma_tested=[...])`, the result of `optimize_pdf`, the parameters of a run and the `sigma` variable of the states.
 A `pint` length (`ureg.Quantity(5, "km")`, `"m"`, ...) is accepted wherever a number is; a `pint` angle (radians, degrees) is refused with the way to convert it.
 A bare number below 0.1 km (100 m per time step) raises a `ValueError`: earlier versions took radians (0.004 rad is about 25 km), and this is the usual mistake.
-The check is made wherever sigma enters: the helpers, `EagerEstimator` and `CachedEstimator`, every predictor and the Viterbi decoder.
+The check is made wherever sigma enters: the helpers, `EagerEstimator`, every predictor and the Viterbi decoder.
 A `pint` length passes whatever its size (`ureg.Quantity(50, "m")`), and so do values stored in parameters with `sigma_units: "km"`.
 Negative values, zero and NaN are refused.
 To reproduce a radians value of an earlier version, use `pangeo_fish.hmm.legacy_radians.legacy_radians_to_km(sigma_rad, ellipsoid)` (exact for a sphere, an approximation on an ellipsoid).

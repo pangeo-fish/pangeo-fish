@@ -42,7 +42,6 @@ High-level Functions
    combine_pdfs
    normalize_pdf
    optimize_pdf
-   predict_positions
    plot_trajectories
    open_distributions
    plot_distributions
@@ -205,6 +204,7 @@ See :ref:`tide-methods` for the Complete demo selector, the comparison of the
    pedersen_covariance
    cell_bathymetry
    still_tag_tide_likelihood
+   harmonic_tide_likelihood
    write_tide_pdf_healpix
    harmonic_analysis
    constants_misfit
@@ -276,7 +276,7 @@ Estimators
    :toctree: generated
 
    EagerEstimator
-   CachedEstimator
+   ChunkedEstimator
 
 
 Predictors
@@ -287,7 +287,6 @@ Predictors
    :toctree: generated
 
    Gaussian2DCartesian
-   Gaussian1DHealpix
 
 
 Searches
@@ -369,6 +368,9 @@ HMM Filtering
    forward
    backward
    forward_backward
+   forward_backward_chunked
+   time_blocks
+   time_chunk_bytes
 
 
 Dry Cells

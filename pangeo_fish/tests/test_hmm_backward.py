@@ -8,7 +8,7 @@ import pytest
 import torch
 import xarray as xr
 
-from pangeo_fish.hmm.estimator import CachedEstimator, EagerEstimator
+from pangeo_fish.hmm.estimator import EagerEstimator
 from pangeo_fish.hmm.filter import backward, forward, forward_backward
 
 LEVEL = 10
@@ -346,24 +346,15 @@ def _enumerated_marginals(ds, matrix):
     return joint / total
 
 
-@pytest.mark.parametrize("estimator_kind", ["eager", "cached"])
-def test_asymmetric_matrix_predictor_through_the_estimators(
-    tmp_path, small_emission, estimator_kind
-):
+def test_asymmetric_matrix_predictor_through_the_estimator(small_emission):
     options = dict(spatial_dims=["cells"], temporal_dims=["time"])
-    if estimator_kind == "eager":
-        estimator = EagerEstimator(MatrixPredictor, sigma=[1.0])
-        small_emission = small_emission.assign(
-            predictor_index=("time", np.zeros(4, dtype="int32"))
-        )
-    else:
-        estimator = CachedEstimator(
-            MatrixPredictor, sigma=1.0, cache=tmp_path / "cache"
-        )
+    estimator = EagerEstimator(MatrixPredictor, sigma=[1.0])
+    small_emission = small_emission.assign(
+        predictor_index=("time", np.zeros(4, dtype="int32"))
+    )
     result = estimator.predict_proba(small_emission, **options).compute()
-    states = result.states if estimator_kind == "cached" else result
     # the eager estimator leaves NaN where the probability is exactly zero
-    states = np.nan_to_num(states.values)
+    states = np.nan_to_num(result.values)
     expected = _enumerated_marginals(small_emission, T1)
     np.testing.assert_allclose(states[:, :3], expected[:, :3], atol=1e-12)
 

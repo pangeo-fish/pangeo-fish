@@ -142,6 +142,20 @@ def test_runstore_write_step_and_tracks(tmp_path):
     assert len(back.trajectories[0].df) == 20
 
 
+def test_runstore_copies_chunked_time_bounds_to_variant(tmp_path):
+    run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
+    variant = runstore.variant_path(run, "copy")
+    ds = _dataset()
+    runstore.write_step(ds, run, "combined")
+
+    reopened = runstore.open_step(run, "combined", chunks={"time": 5})
+    assert reopened.time_bnds.chunks is not None
+    runstore.write_step(reopened, variant, "combined")
+
+    copied = runstore.open_step(variant, "combined")
+    xr.testing.assert_equal(copied.time_bnds.variable, ds.time_bnds.variable)
+
+
 def test_runstore_model_grid_source(tmp_path):
     run = runstore.run_path(tmp_path / "p.zarr", "T", "e")
     runstore.write_step(_dataset().drop_vars("time_bnds"), run, "states")
