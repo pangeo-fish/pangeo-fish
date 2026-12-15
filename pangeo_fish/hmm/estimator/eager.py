@@ -264,7 +264,8 @@ class EagerEstimator:
             temporal_dims=temporal_dims,
         )
         state = state.where(state > 0)
-        return state.rename("states")
+        # the attributes of the emission (its long_name) are not those of the states
+        return state.rename("states").drop_attrs(deep=False)
 
     def score(self, X, *, spatial_dims=None, temporal_dims=None):
         """Score the fit of the selected model to the data
