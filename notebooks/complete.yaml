@@ -78,7 +78,7 @@ chunk_memory_limit: 2GiB
 # ---------------------------------------------------------------- ocean model
 # Copernicus Marine model that gives the reference temperature. The login is checked
 # before the run (copernicusmarine login). Coverage and caveats:
-# https://pangeo-fish.readthedocs.io/en/latest/copernicus-models.html
+# https://pangeo-fish.github.io/pangeo-fish/copernicus-models.html
 # Allowed values for copernicus_model_name:
 #   cmems_mod_ibi_phy-temp_my_0.027deg_P1D-m: IBI reanalysis, ~3 km, daily, 1993 -> (default)
 #   cmems_mod_glo_phy_my_0.083deg_P1D-m: GLORYS12 reanalysis, global, ~9 km, daily, 1993 ->
@@ -108,7 +108,7 @@ virtual_chunks: null
 # analysis/forecast (P1D-m), the IBI hourly analysis/forecast (PT1H-m) and a
 # ref_url store without time_bnds, "auto" stops with an error that asks for one of
 # the values below: set it from the documentation of the model. Nothing is guessed.
-# See https://pangeo-fish.readthedocs.io/en/latest/time-steps.html
+# See https://pangeo-fish.github.io/pangeo-fish/time-steps.html
 # Allowed values for time_label:
 #   auto: the time_bnds of the model, else the convention verified for the Copernicus dataset id, else an error that asks for one of the following (default)
 #   start: the time label of the model is the start of its step

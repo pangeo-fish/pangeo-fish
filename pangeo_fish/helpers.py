@@ -2408,7 +2408,7 @@ def load_model(
 
     time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
         Where the labels of the model time axis sit in their window (see
-        :doc:`time-steps`). The model keeps every window that meets the period,
+        :doc:`/time-steps`). The model keeps every window that meets the period,
         so the window that contains the start of the tag (a daily mean labelled 00:00
         for a tag released at 11:07) is not dropped. When the convention cannot be
         determined (``"auto"`` without bounds or verified dataset id) the labels are
@@ -2419,7 +2419,7 @@ def load_model(
         ``time_bnds``, when it has them, still win). An explicit label replaces the
         verified convention of a Copernicus Marine dataset id; a different one is
         reported with a ``UserWarning``. ``"legacy"`` selects the windows of earlier
-        versions and is not recorded (see :doc:`time-steps`).
+        versions and is not recorded (see :doc:`/time-steps`).
 
     Returns
     -------
@@ -2986,7 +2986,7 @@ def compute_diff(
         hourly product) and a :class:`~pangeo_fish.drycells.DryCellWarning`
         reports them; without dry cells the dataset is returned unchanged.
         If None, the values are unchanged and a warning reports the dry pairs, if any.
-        See :doc:`dry-cells`.
+        See :doc:`/dry-cells`.
     time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
         The HMM steps are the windows ``[start, end)`` of
         :func:`pangeo_fish.time_steps.hmm_time_steps`: the ``time_bnds`` of the model
@@ -2994,20 +2994,20 @@ def compute_diff(
         ``"auto"`` uses the convention documented for the product and raises when it
         cannot be determined; ``"legacy"`` gives the windows of earlier versions
         (edges halfway between the labels, right-closed), which put the tag records of
-        a daily mean labelled 00:00 half a day off. See :doc:`time-steps`.
+        a daily mean labelled 00:00 half a day off. See :doc:`/time-steps`.
     hmm_time_step : str or pandas.Timedelta, optional
         Width of the HMM steps, independent of the model (for example ``"1h"`` with a
         daily model). Default None: the steps are the model windows. Each step takes
         the model value of the window that contains it and the tag records of its own
         window ``[t, t + hmm_time_step)``; it must divide the model window. The steps are
         cut to the period of the tag (the window of its first record to that of its
-        last), so there are no empty steps around it. See :doc:`time-steps`.
+        last), so there are no empty steps around it. See :doc:`/time-steps`.
     aggregate : {"median", "mean"}, default: "median"
         How the differences ``tag - model`` of the records of a step are combined.
         The median is robust to the few records that meet the wrong model level (a
         fish crossing the thermocline, a jump of the depth); ``"mean"`` weights every
         record equally and gives the results of earlier versions. Recorded in the
-        attributes. See :doc:`time-steps`.
+        attributes. See :doc:`/time-steps`.
     plot : bool, default: False
         Whether to return a plot of the dataset
     save : bool, default: False
@@ -3825,7 +3825,7 @@ def compute_acoustic_pdf(
         Default: the windows recorded on ``emission_ds`` (``time_bnds``,
         :func:`pangeo_fish.time_steps.steps_from_dataset`), else the label convention
         ``time_label``. The detections are counted in these windows ``[start, end)``,
-        as for the temperature, the depth and the tide: see :doc:`time-steps`.
+        as for the temperature, the depth and the tide: see :doc:`/time-steps`.
     time_label : {"auto", "start", "center", "end", "legacy"}, default: "auto"
         Same precedence as :func:`pangeo_fish.acoustic.emission_probability`: the
         ``time_bnds`` recorded on ``emission_ds`` take precedence over
@@ -4836,76 +4836,76 @@ def optimize_pdf(
 ) -> dict:
     """Optimize a temporal probability distribution.
 
-     Parameters
-     ----------
-     ds : xarray.Dataset
-         Dataset of emission probabilities
-     adjustment_factor : float
-         Factor value for the maximum fish's displacement
-     truncate : float
-         Truncating factor for convolution process
-     maximum_speed : pint.Quantity
-         Maximum fish's velocity
-     tolerance : float or pint.Quantity
-         Tolerance of the search for sigma, in km (a ``pint`` length is accepted).
-         The tolerance of the versions that searched sigma in radians
-         (``1e-6`` rad) is about 0.0064 km.
-     earth_radius : pint.Quantity, optional
-         Ignored (a ``FutureWarning`` is emitted): sigma is a distance in km and
-         the search needs no radius.
-     sigma_min : float or pint.Quantity, default: 0.6371
-         Lower bound of the search for sigma, in km (a ``pint`` length is
-         accepted). The default is ``1e-4`` rad, the lower bound of the versions
-         that searched sigma in radians, on the authalic sphere of WGS84. Below it
-         no movement can be resolved at the grid levels used for tags.
-     dims : list of str, default: ["cells"]
-         The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Dataset of emission probabilities
+    adjustment_factor : float
+        Factor value for the maximum fish's displacement
+    truncate : float
+        Truncating factor for convolution process
+    maximum_speed : pint.Quantity
+        Maximum fish's velocity
+    tolerance : float or pint.Quantity
+        Tolerance of the search for sigma, in km (a ``pint`` length is accepted).
+        The tolerance of the versions that searched sigma in radians
+        (``1e-6`` rad) is about 0.0064 km.
+    earth_radius : pint.Quantity, optional
+        Ignored (a ``FutureWarning`` is emitted): sigma is a distance in km and
+        the search needs no radius.
+    sigma_min : float or pint.Quantity, default: 0.6371
+        Lower bound of the search for sigma, in km (a ``pint`` length is
+        accepted). The default is ``1e-4`` rad, the lower bound of the versions
+        that searched sigma in radians, on the authalic sphere of WGS84. Below it
+        no movement can be resolved at the grid levels used for tags.
+    dims : list of str, default: ["cells"]
+        The list of the dimensions. Either ``["x", "y"]`` or ``["cells"]``
     conv_method : str, default "FFTConv"
         Define the convolution used by the predictor. It can be:
-         -"LargeHealpixConv"=>"UpDownGaussian1DHealpix": convolution method based on working on upper cell size (Up) before going back to lower (Down); legacy conversion of sigma to radians,
-         -"FFTConv"=>"FFTGaussian1DHealpix": Default, very fast, multiplies in fft space then comes back to real space; legacy conversion of sigma to radians,
-         -"HealpixAnalyseConv"=>"GaussianHealpixAnalyse": sparse operator from healpix-analyse (WGS84 only); sigma goes to the library in metres,
-         -"HealpixAnalyseLargeConv"=>"LargeGaussianHealpixAnalyse": large sigma, LargeConv.from_gaussian (WGS84 only); sigma goes to the library in metres,
-         -"HealpixAnalyseMixedConv"=>"GaussianMixedHealpixAnalyse": mixed-level grid (a ``zuniq`` coordinate on ``cells``), CPU only, mass conserving; the only method for such a grid; sigma goes to the library in metres,
+        -"LargeHealpixConv"=>"UpDownGaussian1DHealpix": convolution method based on working on upper cell size (Up) before going back to lower (Down); legacy conversion of sigma to radians,
+        -"FFTConv"=>"FFTGaussian1DHealpix": Default, very fast, multiplies in fft space then comes back to real space; legacy conversion of sigma to radians,
+        -"HealpixAnalyseConv"=>"GaussianHealpixAnalyse": sparse operator from healpix-analyse (WGS84 only); sigma goes to the library in metres,
+        -"HealpixAnalyseLargeConv"=>"LargeGaussianHealpixAnalyse": large sigma, LargeConv.from_gaussian (WGS84 only); sigma goes to the library in metres,
+        -"HealpixAnalyseMixedConv"=>"GaussianMixedHealpixAnalyse": mixed-level grid (a ``zuniq`` coordinate on ``cells``), CPU only, mass conserving; the only method for such a grid; sigma goes to the library in metres,
 
-     normalization : {"full_disc", "source"}, default "full_disc"
-         Only for conv_method="HealpixAnalyseConv".
-     land_barrier : bool, default False
-         Only for conv_method="HealpixAnalyseConv": the non-ocean cells of ``mask``
-         are passed as blocked cells.
-     projection : {"conservative", "average"}, default "conservative"
-         Only for conv_method="FFTConv".
-     land_handling : {"lattice", "none"}, default "lattice"
-         Only for conv_method="HealpixAnalyseMixedConv" (a dataset with a ``zuniq``
-         coordinate): see :py:class:`pangeo_fish.hmm.mixed.MixedWaterKernels`.
-     shortest_path : {"scipy", "builtin"}, default "scipy"
-         Only for conv_method="HealpixAnalyseMixedConv".
-     max_step_km : float or pint.Quantity, optional
-         Only for conv_method="HealpixAnalyseMixedConv": hard cap on the kernel
-         radius per time step. The upper bound of every sigma is lowered to it.
-         It does not keep a small sigma from leaving the coarse water leaves
-         stuck (see the diagnostic ``params["stuck_leaves"]`` below).
-     kernel_cache_size : int, optional
-         Only for conv_method="HealpixAnalyseMixedConv": number of sigmas whose
-         operators are kept. Default: the number of distinct sigmas, at least 3.
+    normalization : {"full_disc", "source"}, default "full_disc"
+        Only for conv_method="HealpixAnalyseConv".
+    land_barrier : bool, default False
+        Only for conv_method="HealpixAnalyseConv": the non-ocean cells of ``mask``
+        are passed as blocked cells.
+    projection : {"conservative", "average"}, default "conservative"
+        Only for conv_method="FFTConv".
+    land_handling : {"lattice", "none"}, default "lattice"
+        Only for conv_method="HealpixAnalyseMixedConv" (a dataset with a ``zuniq``
+        coordinate): see :py:class:`pangeo_fish.hmm.mixed.MixedWaterKernels`.
+    shortest_path : {"scipy", "builtin"}, default "scipy"
+        Only for conv_method="HealpixAnalyseMixedConv".
+    max_step_km : float or pint.Quantity, optional
+        Only for conv_method="HealpixAnalyseMixedConv": hard cap on the kernel
+        radius per time step. The upper bound of every sigma is lowered to it.
+        It does not keep a small sigma from leaving the coarse water leaves
+        stuck (see the diagnostic ``params["stuck_leaves"]`` below).
+    kernel_cache_size : int, optional
+        Only for conv_method="HealpixAnalyseMixedConv": number of sigmas whose
+        operators are kept. Default: the number of distinct sigmas, at least 3.
     csr_backend : {None, "torch", "scipy", "gather"}, optional
         Only for conv_method="HealpixAnalyseMixedConv": how the movement operators
         are applied (CSR matrix built once per operator, or the old gather).
         Default: scipy (one thread, safe everywhere); torch is faster but see
         docs/choosing-conv-method.md for the OpenMP caveat.
-     device : str or torch.device, default "cpu"
-         Device that runs the convolution, e.g. ``"cuda"`` for a GPU (this needs
-         the CUDA build of PyTorch). Only the PyTorch methods can use a GPU:
-         ``"FFTConv"``, ``"LargeHealpixConv"`` and ``"HealpixAnalyseLargeConv"``.
-         ``"HealpixAnalyseConv"`` runs on the CPU only and
-         raises a ValueError for another device. The predictions are returned as
-         numpy arrays on the CPU whatever the device.
-     final : bool, default: False
-         If True, optimize sigma by matching the predicted final state to the
-         observed final position (``score_final_pos``) instead of the standard
-         forward log-likelihood. The upper bound of sigma is then 63.71 km per
-         time step (0.01 rad). Not currently supported together with
-         multi-sigma optimization (``predictor_index`` in ``ds``).
+    device : str or torch.device, default "cpu"
+        Device that runs the convolution, e.g. ``"cuda"`` for a GPU (this needs
+        the CUDA build of PyTorch). Only the PyTorch methods can use a GPU:
+        ``"FFTConv"``, ``"LargeHealpixConv"`` and ``"HealpixAnalyseLargeConv"``.
+        ``"HealpixAnalyseConv"`` runs on the CPU only and
+        raises a ValueError for another device. The predictions are returned as
+        numpy arrays on the CPU whatever the device.
+    final : bool, default: False
+        If True, optimize sigma by matching the predicted final state to the
+        observed final position (``score_final_pos``) instead of the standard
+        forward log-likelihood. The upper bound of sigma is then 63.71 km per
+        time step (0.01 rad). Not currently supported together with
+        multi-sigma optimization (``predictor_index`` in ``ds``).
     single_behav : bool, optional
         Only used by the independent fit (see ``multivariate``). If True (the
         value when None), one sigma per predictor value, optimized on the summed
@@ -4998,57 +4998,57 @@ def optimize_pdf(
         allowed (bytes, or a string like ``"500MiB"``). A larger chunk raises a
         ``ValueError`` that says how many time steps fit, before the search
         starts.
-     save_parameters : bool, default: False
-         Whether to store the results as the ``parameters`` attribute of the run
-     reuse : bool, default: True
-         With ``save_parameters=True``: if the run already has ``parameters``
-         recorded with the same call settings and the same input data
-         (``params["settings"]``: the bounds, tolerance, speed, convolution and fit
-         options, and ``input_data``, a hash of the variables of ``ds`` the fit
-         reads: likelihoods, initial and final positions, mask, predictor index,
-         time axis and grid; floats must be bitwise equal, another map is not
-         hashed),
-         the fit is skipped and the stored parameters are returned (running a
-         notebook again with unchanged settings and data). Stored with other
-         settings or other data, the call raises
-         :py:class:`pangeo_fish.runstore.RunExistsError` before fitting (use
-         ``runstore.prepare_run(target_root, redo_from="parameters")`` to fit
-         again). Parameters stored without settings (an earlier version) are
-         neither reused nor refused here: the fit runs, the same result is accepted
-         (nothing is written) and another one refused with
-         :py:class:`~pangeo_fish.runstore.RunExistsError`.
-         ``reuse=False`` always fits.
-         With ``in_memory=False`` the hash is made one chunk along time at a time:
-         the emission is never loaded whole.
-     target_root : str, default: "."
-         The run (see :py:mod:`pangeo_fish.runstore`)
-         Only used if ``save_parameters=True``
-     storage_options : dict, optional
-         Dictionary containing storage options for connecting to the S3 bucket.
-         Only used if ``save_parameters=True`` and that the saving is done on a S3 bucket.
+    save_parameters : bool, default: False
+        Whether to store the results as the ``parameters`` attribute of the run
+    reuse : bool, default: True
+        With ``save_parameters=True``: if the run already has ``parameters``
+        recorded with the same call settings and the same input data
+        (``params["settings"]``: the bounds, tolerance, speed, convolution and fit
+        options, and ``input_data``, a hash of the variables of ``ds`` the fit
+        reads: likelihoods, initial and final positions, mask, predictor index,
+        time axis and grid; floats must be bitwise equal, another map is not
+        hashed),
+        the fit is skipped and the stored parameters are returned (running a
+        notebook again with unchanged settings and data). Stored with other
+        settings or other data, the call raises
+        :py:class:`pangeo_fish.runstore.RunExistsError` before fitting (use
+        ``runstore.prepare_run(target_root, redo_from="parameters")`` to fit
+        again). Parameters stored without settings (an earlier version) are
+        neither reused nor refused here: the fit runs, the same result is accepted
+        (nothing is written) and another one refused with
+        :py:class:`~pangeo_fish.runstore.RunExistsError`.
+        ``reuse=False`` always fits.
+        With ``in_memory=False`` the hash is made one chunk along time at a time:
+        the emission is never loaded whole.
+    target_root : str, default: "."
+        The run (see :py:mod:`pangeo_fish.runstore`)
+        Only used if ``save_parameters=True``
+    storage_options : dict, optional
+        Dictionary containing storage options for connecting to the S3 bucket.
+        Only used if ``save_parameters=True`` and that the saving is done on a S3 bucket.
 
-     Returns
-     -------
-     params : dict
-         A dictionary containing the optimization results (mainly, the sigma value of the Brownian movement model).
-         ``sigma`` is a list of distances in km per time step, with
-         ``sigma_units`` (``"km"``), ``time_step_seconds`` (the interval of the
-         ``time`` coordinate of ``ds``) and ``sigma_km_per_day`` (``sigma *
-         sqrt(1 day / time step)``, a speed that does not depend on the time step).
-         With ``multivariate=True``, the entry ``"optimizer"`` holds ``success``
-         (whether the optimiser reached its tolerance), ``nfev`` and ``message``.
-         On a mixed-level grid, ``"stuck_leaves"`` has one entry per sigma
-         (predictor value as a string; fitted and fixed sigmas): the water leaves
-         that the operator of that sigma leaves in place, i.e. from which less
-         than ``pangeo_fish.mixed.STUCK_LEAVING_MASS`` (1 %) of the mass leaves in
-         one step: ``n_stuck`` and ``n_water``, ``stuck_by_level``,
-         ``stuck_area_share`` (of the water area), ``max_stuck_level``, ``fixed``.
-         A warning lists them. A sigma that is small compared to the coarse water
-         leaves leaves them stuck; the search range is not changed. The remedy is
-         a finer leaf set where the fish moves, or a larger sigma bound;
-         ``max_step_km`` does not help (see
-         :py:func:`pangeo_fish.mixed.stuck_leaves`, which checks a sigma before
-         the fit).
+    Returns
+    -------
+    params : dict
+        A dictionary containing the optimization results (mainly, the sigma value of the Brownian movement model).
+        ``sigma`` is a list of distances in km per time step, with
+        ``sigma_units`` (``"km"``), ``time_step_seconds`` (the interval of the
+        ``time`` coordinate of ``ds``) and ``sigma_km_per_day`` (``sigma *
+        sqrt(1 day / time step)``, a speed that does not depend on the time step).
+        With ``multivariate=True``, the entry ``"optimizer"`` holds ``success``
+        (whether the optimiser reached its tolerance), ``nfev`` and ``message``.
+        On a mixed-level grid, ``"stuck_leaves"`` has one entry per sigma
+        (predictor value as a string; fitted and fixed sigmas): the water leaves
+        that the operator of that sigma leaves in place, i.e. from which less
+        than ``pangeo_fish.mixed.STUCK_LEAVING_MASS`` (1 %) of the mass leaves in
+        one step: ``n_stuck`` and ``n_water``, ``stuck_by_level``,
+        ``stuck_area_share`` (of the water area), ``max_stuck_level``, ``fixed``.
+        A warning lists them. A sigma that is small compared to the coarse water
+        leaves leaves them stuck; the search range is not changed. The remedy is
+        a finer leaf set where the fish moves, or a larger sigma bound;
+        ``max_step_km`` does not help (see
+        :py:func:`pangeo_fish.mixed.stuck_leaves`, which checks a sigma before
+        the fit).
     """
     predictor_index = "predictor_index"
 
@@ -6238,7 +6238,7 @@ def decode_trajectories(
     ``"viterbi"`` and ``"viterbi_posterior"`` (see below). The helper opens the
     states for the modes that use them and loads the emission for the Viterbi modes
     and for the leaf metadata on mixed grids. It builds the estimator only for
-    Viterbi modes. See :doc:`tracks` ("which track to use").
+    Viterbi modes. See :doc:`/tracks` ("which track to use").
 
     If ``states`` is not provided and a mode needs it, it is loaded from the run.
     The longitudes are wrapped from [0, 360] to [-180, 180], and the
