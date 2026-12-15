@@ -13,7 +13,9 @@ from pangeo_fish.tests.test_helpers_device import emission  # noqa: F401 (fixtur
 
 
 @pytest.mark.filterwarnings("ignore")
-def test_run_store_long_names_are_the_entries_of_the_table(emission, tmp_path):  # noqa: F811
+def test_run_store_long_names_are_the_entries_of_the_table(
+    emission, tmp_path
+):  # noqa: F811
     chunks = {"time": -1, "cells": -1}
     water = emission["mask"].assign_attrs(long_name="ocean mask")
     # the flags as the temperature term computes them: from the ocean mask
