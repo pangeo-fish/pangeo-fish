@@ -122,7 +122,9 @@ def fill_missing_water_cells(
         partial = gap & has & mean.notnull()
         pdf = xr.where(partial, mean, pdf).transpose(*pdf.dims)
         filled = partial.sum(dims)
-    return pdf, has, filled.astype(int)
+    # the flags describe the steps, not the cells: they must not carry the
+    # attributes of ``water`` (or of ``pdf``) that the operations above merged in
+    return pdf, has.drop_attrs(deep=False), filled.astype(int).drop_attrs(deep=False)
 
 
 def count_never_valid(pdf, water, *, dry=None, dims, time="time"):
@@ -550,7 +552,13 @@ def combine_emission_pdf(
         _check_contradictions(
             pdf, raw, to_combine, spatial_dims, "mask", on_contradiction
         )
-    normalized = pdf.pipe(normalize, spatial_dims).rename("pdf_normalized")
+    # the product is not any one of its terms: it does not keep the attributes of
+    # the (single) term it was taken from
+    normalized = (
+        pdf.pipe(normalize, spatial_dims)
+        .rename("pdf_normalized")
+        .drop_attrs(deep=False)
+    )
     # The product describes all its terms at once: the evidence flags of the terms
     # (``has_<term>``, whatever their names) do not describe it. Carried along, they
     # would be read as the flags of the product, e.g. a ``has_pdf_temperature`` of the
