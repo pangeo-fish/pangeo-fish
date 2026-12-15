@@ -1,5 +1,6 @@
 """Rendering functions."""
 
+import threading
 import warnings
 
 import cartopy.crs as ccrs
@@ -84,6 +85,26 @@ def _frame_longitudes(x0, x1):
     centre = _lon_centre(np.linspace(x0, x1, 361))
     lo = float(_wrap(x0, centre))
     return centre, lo, min(lo + (x1 - x0), centre + 180.0)
+
+
+#: Natural Earth layers drawn on every frame
+_MAP_FEATURES = (cf.COASTLINE.with_scale("10m"), cf.BORDERS.with_scale("10m"))
+_MAP_FEATURES_LOCK = threading.Lock()
+
+
+def _load_map_features():
+    """Read the coastline and the borders, one thread at a time.
+
+    cartopy downloads the Natural Earth files the first time a layer is drawn.
+    When the frames are rendered in parallel, a second thread finds the file
+    while the first one is still writing it, and fails on the truncated file
+    (``unpack requires a buffer of ... bytes``). Once read, the geometries are
+    kept in memory by cartopy, so later calls return at once.
+    """
+    with _MAP_FEATURES_LOCK:
+        for feature in _MAP_FEATURES:
+            for _ in feature.geometries():
+                pass
 
 
 def create_single_frame(ds: xr.Dataset, figure, **kwargs):
@@ -224,8 +245,8 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
         )
     )
     ax1.set_title("")
-    ax1.add_feature(cf.COASTLINE.with_scale("10m"), lw=0.5)
-    ax1.add_feature(cf.BORDERS.with_scale("10m"), lw=0.3)
+    ax1.add_feature(_MAP_FEATURES[0], lw=0.5)
+    ax1.add_feature(_MAP_FEATURES[1], lw=0.3)
     ax1.set_extent([x0, x1, y0, y1], crs=crs)
     gl1 = ax1.gridlines(**gridlines_kwargs)
     gl1.right_labels = False
@@ -242,8 +263,8 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
         )
     )
     ax2.set_title("")
-    ax2.add_feature(cf.COASTLINE.with_scale("10m"), lw=0.5)
-    ax2.add_feature(cf.BORDERS.with_scale("10m"), lw=0.3)
+    ax2.add_feature(_MAP_FEATURES[0], lw=0.5)
+    ax2.add_feature(_MAP_FEATURES[1], lw=0.3)
     ax2.set_extent([x0, x1, y0, y1], crs=crs)
 
     # the panels are drawn close to each other (negative wspace): a wide map would
@@ -300,6 +321,7 @@ def render_frame(ds: xr.Dataset, *args, figsize=(14, 8), frames_dir=".", **kwarg
                 UserWarning,
             )
 
+        _load_map_features()
         create_single_frame(ds.isel(time=0), figure, **kwargs)  # xr.Dataset.squeeze()?
         time = ds["time"].values[0]
         title = f"Time = {np.datetime_as_string(time, unit='s')}"
