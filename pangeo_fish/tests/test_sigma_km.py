@@ -455,6 +455,10 @@ def test_new_parameters_are_not_converted_and_unknown_units_are_refused():
     new = _old_parameters([25.0]) | {"sigma_units": "km"}
     with warnings.catch_warnings():
         warnings.simplefilter("error")
+        # pandas 2.3 with numpy >= 2.5 warns on every pd.Timedelta("1D")
+        warnings.filterwarnings(
+            "ignore", message="The 'generic' unit for NumPy timedelta"
+        )
         params = parameters_in_km(new, "WGS84", time_step="1D")
     assert params["sigma"] == [25.0]
     assert params["sigma_km_per_day"] == pytest.approx([25.0])
