@@ -14,6 +14,7 @@ import xarray as xr
 from shapely.errors import ShapelyDeprecationWarning
 
 from pangeo_fish import track_bounds
+from pangeo_fish.credible_region import _lon_centre, _wrap
 
 
 def filter_by_states(ds):
@@ -69,6 +70,22 @@ def states_to_plot(ds):
     return "states_density", density
 
 
+def _frame_longitudes(x0, x1):
+    """Central longitude and window ``(centre, lo, hi)`` of a frame ``x0`` to ``x1``.
+
+    A window that crosses the antimeridian (``137`` to ``191``, or ``170`` to
+    ``-170``) is centred on 180 degrees and one that does not on 0 degrees (see
+    :py:func:`pangeo_fish.credible_region._lon_centre`), so that the map is in one
+    piece. ``lo`` and ``hi`` are in ``[centre - 180, centre + 180]``.
+    """
+    x0, x1 = float(x0), float(x1)
+    if x1 < x0:
+        x1 += 360.0 * np.ceil((x0 - x1) / 360.0)
+    centre = _lon_centre(np.linspace(x0, x1, 361))
+    lo = float(_wrap(x0, centre))
+    return centre, lo, min(lo + (x1 - x0), centre + 180.0)
+
+
 def create_single_frame(ds: xr.Dataset, figure, **kwargs):
     """Default function for plotting a snapshot (i.e, **timeless** data) of the ``emission`` and ``states`` distributions.
 
@@ -79,7 +96,8 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
     figure : A matplotlib Figure
         The figure to which add the axes and plots
     xlim : tuple of float, optional
-        The longitude interval to plot
+        The longitude interval to plot. It may cross the antimeridian: ``(137, 191)``
+        or ``(137, -169)``.
     ylim : tuple of float, optional
         The latitude interval to plot
     vmax : mapping of str to float, optional
@@ -90,6 +108,9 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
     -----
     On a mixed-level grid the density ``states_density`` is drawn instead of the
     mass ``states`` (see :py:func:`states_to_plot`).
+
+    The map is centred on 180 degrees of longitude if the interval to plot crosses
+    the antimeridian, else on 0 degrees.
 
     Returns
     -------
@@ -114,10 +135,6 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
 
     ds_ = ds.drop_vars(["resolution"], errors="ignore")
 
-    projection = ccrs.Mercator()
-    crs = ccrs.PlateCarree()
-
-    default_xlim = [ds_["longitude"].min(), ds_["longitude"].max()]
     default_ylim = [ds_["latitude"].min(), ds_["latitude"].max()]
     states_name, states_da = states_to_plot(ds_)
     states_label = "State Probability" if states_name == "states" else DENSITY_LABEL
@@ -126,8 +143,22 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
         "emission": ds_["emission"].max().to_numpy().item(),
     }
 
-    x0, x1 = kwargs.get("xlim", default_xlim)
     y0, y1 = kwargs.get("ylim", default_ylim)
+    # one map over the antimeridian: the projection is centred on the window and
+    # the longitudes (data and window) are counted from its central longitude
+    longitude = ds_["longitude"]
+    if "xlim" in kwargs:
+        centre, x0, x1 = _frame_longitudes(*kwargs["xlim"])
+        wrapped = _wrap(longitude.values, centre)
+    else:
+        centre = _lon_centre(longitude.values)
+        wrapped = _wrap(longitude.values, centre)
+        x0, x1 = float(np.nanmin(wrapped)), float(np.nanmax(wrapped))
+    projection = ccrs.Mercator(central_longitude=centre)
+    crs = ccrs.PlateCarree(central_longitude=centre)
+    x0, x1 = x0 - centre, x1 - centre
+    ds_ = ds_.assign_coords(longitude=(longitude.dims, wrapped - centre))
+    states_da = states_da.assign_coords(longitude=ds_["longitude"])
     user_vmax = dict(kwargs.get("vmax", {}))
     if states_name == "states_density":
         if "states" in user_vmax and "states_density" not in user_vmax:
@@ -153,17 +184,23 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
         "extend": "max",
     }
     gridlines_kwargs = {
-        "crs": crs,
+        "crs": ccrs.PlateCarree(),
         "draw_labels": True,
         "linewidth": 0.6,
         "color": "gray",
         "alpha": 0.5,
         "linestyle": "-.",
     }
+    if centre != 0.0:
+        # cartopy looks for meridians in -180..180 only: give those of the window
+        meridians = mticker.MaxNLocator(nbins=6, steps=[1, 2, 5, 10]).tick_values(
+            x0 + centre, x1 + centre
+        )
+        gridlines_kwargs["xlocs"] = _wrap(meridians, 0.0)
     plot_kwargs = {
         "x": "longitude",
         "y": "latitude",
-        "transform": ccrs.PlateCarree(),
+        "transform": crs,
         "cmap": "cool",
         "xlim": [x0, x1],
         "ylim": [y0, y1],
@@ -209,6 +246,13 @@ def create_single_frame(ds: xr.Dataset, figure, **kwargs):
     ax2.add_feature(cf.BORDERS.with_scale("10m"), lw=0.3)
     ax2.set_extent([x0, x1, y0, y1], crs=crs)
 
+    # the panels are drawn close to each other (negative wspace): a wide map would
+    # hide the east of the left one
+    ax1.apply_aspect()
+    ax2.apply_aspect()
+    if ax1.get_position().x1 > ax2.get_position().x0:
+        gs.update(wspace=0.05)
+
     gl2 = ax2.gridlines(**gridlines_kwargs)
     gl2.left_labels = False
     gl2.top_labels = False
@@ -239,9 +283,15 @@ def render_frame(ds: xr.Dataset, *args, figsize=(14, 8), frames_dir=".", **kwarg
     -------
     ds : xarray.Dataset
         The input dataset (see ``dask.map_blocks()``)
+
+    Raises
+    ------
+    RuntimeError
+        If the frame cannot be drawn or saved. The message names the frame.
     """
 
     figure = plt.figure(figsize=figsize)  # figsize=(12, 6)
+    time_index = ds["time_index"].values[0]
 
     try:
         if ds.sizes["time"] > 1:
@@ -255,16 +305,16 @@ def render_frame(ds: xr.Dataset, *args, figsize=(14, 8), frames_dir=".", **kwarg
         title = f"Time = {np.datetime_as_string(time, unit='s')}"
         figure.suptitle(title)
 
-        time_index = ds["time_index"].values[0]
         figure.savefig(
             f"{frames_dir}/frame_{time_index:05d}.png"
         )  # , bbox_inches="tight", pad_inches=0.2)
-    except Exception as e:
-        print(
-            f"============ Exception at time {ds['time_index'].values[0]} =============="
-        )
-        print(e)
-        print("=========================================================")
+    except Exception as error:
+        # a frame that is not written must not go unnoticed: the video would be
+        # built from the other frames and reported as complete
+        raise RuntimeError(
+            f"frame {time_index} (time {ds['time'].values[0]}) could not be"
+            f" rendered: {error}"
+        ) from error
     finally:
         plt.close(figure)
 
