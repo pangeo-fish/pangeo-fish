@@ -27,3 +27,4 @@ Welcome to pangeo-fish's documentation!
     tide
     api
     dry-cells
+    acknowledgements
