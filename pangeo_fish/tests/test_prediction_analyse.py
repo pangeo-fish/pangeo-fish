@@ -93,3 +93,62 @@ def test_operator_is_built_once(cells):
     predictor.predict(np.ones(cells.size))
     assert predictor.operator is first
     assert predictor.operator.n_columns == cells.size
+
+
+def test_operator_is_applied_as_a_csr_matrix(cells, monkeypatch):
+    """Fails if the tuple of arrays is applied (a gather of every pair at each
+    call) or kept next to the matrix."""
+    import healpix_analyse
+
+    predictor = _predictor(cells, 2.0)
+    assert isinstance(predictor._csr, healpix_analyse.FilterOperatorCSR)
+    assert not any(
+        isinstance(value, healpix_analyse.FilterOperator)
+        for value in vars(predictor).values()
+    )
+
+    applied = []
+    apply_filter_operator = healpix_analyse.apply_filter_operator
+
+    def recording(values, *operator, **kwargs):
+        applied.append(operator)
+        return apply_filter_operator(values, *operator, **kwargs)
+
+    monkeypatch.setattr(healpix_analyse, "apply_filter_operator", recording)
+    x = np.random.default_rng(3).random(cells.size)
+    predictor.predict(x)
+    predictor.predict_backward(x)
+    predictor.predict_backward(x)
+    assert [len(operator) for operator in applied] == [1, 1, 1]
+    assert applied[0][0] is predictor._csr
+    assert applied[1][0] is applied[2][0] is predictor._csr_transpose
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_matrix_gives_the_values_of_the_gather(cells, dtype):
+    """Fails if applying the matrix changes the prediction, NaN included, or does
+    the sums of a float32 input in float32."""
+    from healpix_analyse import apply_filter_operator, transpose_filter_operator
+
+    predictor = _predictor(cells, 2.0)
+    rng = np.random.default_rng(4)
+    x = rng.random((2, cells.size)).astype(dtype)
+    x[0, rng.random(cells.size) < 0.2] = np.nan
+    operator = predictor.operator
+    wide = x.astype("float64")
+
+    forward = predictor.predict(x)
+    expected = apply_filter_operator(wide, *operator).astype(dtype)
+    assert forward.dtype == np.dtype(dtype)
+    np.testing.assert_allclose(
+        forward, expected, rtol=1e-12 if dtype == "float64" else 0
+    )
+
+    backward = predictor.predict_backward(x)
+    expected = apply_filter_operator(wide, *transpose_filter_operator(operator)).astype(
+        dtype
+    )
+    assert backward.dtype == np.dtype(dtype)
+    np.testing.assert_allclose(
+        backward, expected, rtol=1e-12 if dtype == "float64" else 0
+    )
