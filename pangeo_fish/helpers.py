@@ -139,9 +139,9 @@ from pangeo_fish.utils import (
     temporal_resolution,
 )
 from pangeo_fish.visualization import (
-    _load_map_features,
     DENSITY_LABEL,
     MIXED_GRID_ATTR,
+    _load_map_features,
     filter_by_states,
     plot_map,
     render_frame,

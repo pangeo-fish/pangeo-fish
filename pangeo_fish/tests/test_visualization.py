@@ -335,9 +335,7 @@ def test_render_frame_loads_the_map_features_first(monkeypatch, tmp_path):
     assert calls == ["load", "draw"]
 
 
-def test_render_frames_loads_the_map_features_before_the_workers(
-    monkeypatch, tmp_path
-):
+def test_render_frames_loads_the_map_features_before_the_workers(monkeypatch, tmp_path):
     from pangeo_fish import helpers
 
     calls = []
