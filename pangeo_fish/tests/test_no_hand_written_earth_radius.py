@@ -177,6 +177,10 @@ def test_find_time_intervals_uses_geodesic_distance():
     # the old sphere gave 10.056 km here, hence "far enough" for a 10.03 km limit
     with warnings.catch_warnings():
         warnings.simplefilter("error")
+        # pandas 2.3 with numpy >= 2.5 warns on every pd.Timedelta("1D")
+        warnings.filterwarnings(
+            "ignore", message="The 'generic' unit for NumPy timedelta"
+        )
         far = helpers._find_time_intervals(df, pd.Timedelta("1D"), 9.99)
         near = helpers._find_time_intervals(df, pd.Timedelta("1D"), 10.01)
     assert len(far) > len(near)
