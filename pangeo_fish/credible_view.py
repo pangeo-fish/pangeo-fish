@@ -18,21 +18,22 @@ import json
 
 import numpy as np
 import pandas as pd
+import pyproj
 
 __all__ = ["plot_credible_tracks", "read_layers", "hide_on_click"]
 
 #: Colours of the collections, in order (no green).
 COLLECTION_COLOURS = ["#1f2d6b", "#e0457b", "#f28e2b", "#6fb1e0"]
 
-_R = 6378137.0  # Web Mercator (EPSG:3857) sphere, for the background tiles only
+_TO_WEB_MERCATOR = pyproj.Transformer.from_crs(4326, 3857, always_xy=True)
 
 
 def _mercator(lon, lat):
+    """Longitude and latitude (degrees) to Web Mercator (EPSG:3857), for the tiles."""
     lon = np.asarray(lon, dtype="float64")
     lat = np.clip(np.asarray(lat, dtype="float64"), -85.06, 85.06)
-    x = np.deg2rad(lon) * _R
-    y = np.log(np.tan(np.pi / 4 + np.deg2rad(lat) / 2)) * _R
-    return x, y
+    x, y = _TO_WEB_MERCATOR.transform(lon, lat)
+    return np.asarray(x), np.asarray(y)
 
 
 def read_layers(source):
