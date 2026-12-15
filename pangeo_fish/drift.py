@@ -23,11 +23,15 @@ The steps are three independent functions:
    so that the result does not depend on the leaf sizes. The mass that falls outside the
    leaf set (land, outside the zone) is reported, not renormalised away.
 
-Everything is geodesic on a stated ellipsoid (``"WGS84"`` by default). Parcels moves
-the particles in degrees with its own spherical mesh (its default radius is the
-authalic radius of WGS84, 6366707 m); this is the only place where a sphere is used,
-and the cell lookup of the result is done with ``healpix_geo`` on the ellipsoid of the
-leaf set.
+Everything is on a stated ellipsoid (``"WGS84"`` by default). Parcels only knows a
+spherical mesh (one radius, 6366707 m by default) to turn metres into degrees, so the
+displacement of each step is rescaled to the ellipsoid by the factors ``R/N(lat)``
+(longitude) and ``R/M(lat)`` (latitude), with ``N`` and ``M`` the prime-vertical and
+meridional radii of curvature at the geodetic latitude of the particle: a velocity in
+m/s moves the particle by the same number of metres as on the ellipsoid (tested against
+``pyproj.Geod``). The radius of the Parcels sphere cancels out. The start cells are
+chosen with geodesic distances on the ellipsoid and the cell lookup of the result is
+done with ``healpix_geo`` on the ellipsoid of the leaf set.
 
 What the result is *not*: the particle cloud is a model of the drift, not a measured
 position. Its width is dominated by the unknown stranding date and by the windage,
@@ -56,9 +60,7 @@ def _find_coord(ds, names, what):
     for name in names:
         if name in ds.coords or name in ds.dims:
             return name
-    raise ValueError(
-        f"{what}: none of {names} found in the coordinates {list(ds.coords)}"
-    )
+    raise ValueError(f"{what}: none of {names} found in the coordinates {list(ds.coords)}")
 
 
 def _horizontal(da, depth_index=0):
@@ -239,14 +241,8 @@ def prepare_drift_forcing(
         out["Uw"], out["Vw"] = xr.zeros_like(out["U"]), xr.zeros_like(out["V"])
     ds = xr.Dataset({k: v.astype("float32") for k, v in out.items()})
     ds["water"] = water
-    ds["U"].attrs = {
-        "long_name": "eastward current plus Stokes drift",
-        "units": "m s-1",
-    }
-    ds["V"].attrs = {
-        "long_name": "northward current plus Stokes drift",
-        "units": "m s-1",
-    }
+    ds["U"].attrs = {"long_name": "eastward current plus Stokes drift", "units": "m s-1"}
+    ds["V"].attrs = {"long_name": "northward current plus Stokes drift", "units": "m s-1"}
     ds["Uw"].attrs = {"long_name": "eastward wind at 10 m", "units": "m s-1"}
     ds["Vw"].attrs = {"long_name": "northward wind at 10 m", "units": "m s-1"}
     return ds
@@ -260,7 +256,9 @@ def _geod(ellipsoid):
     return pyproj.Geod(ellps="WGS84")
 
 
-def start_cells(forcing, lon, lat, *, radius_km=15.0, sigma_km=5.0, ellipsoid="WGS84"):
+def start_cells(
+    forcing, lon, lat, *, radius_km=15.0, sigma_km=5.0, ellipsoid="WGS84"
+):
     """Water cells of the forcing near a (coastal) position, with their weights.
 
     A tag is found on a beach, which a coarse model grid calls land. The start of the
@@ -305,26 +303,42 @@ def _kernels():
         particles.state = np.where(out, StatusCode.Delete, particles.state)
 
     def WindDrift(particles, fieldset):  # pragma: no cover
-        uw, vw = fieldset.UVw[
-            particles.t, particles.z, particles.y, particles.x, particles
-        ]
+        uw, vw = fieldset.UVw[particles.t, particles.z, particles.y, particles.x, particles]
         particles.dx += particles.windage * uw * particles.dt
         particles.dy += particles.windage * vw * particles.dt
 
-    def StayInWater(particles, fieldset):  # pragma: no cover
-        # a step into a land cell is not taken: the particle slides along the coast
-        wet = fieldset.Water[
-            particles.t,
-            particles.z,
-            particles.y + particles.dy,
-            particles.x + particles.dx,
-            particles,
-        ]
-        stay = wet < 0.5
-        particles.dx = np.where(stay, 0.0, particles.dx)
-        particles.dy = np.where(stay, 0.0, particles.dy)
+    def EllipsoidScale(particles, fieldset):  # pragma: no cover
+        # Parcels turns metres into degrees on a sphere of radius R (u / (R cos(lat))
+        # for longitude, v / R for latitude). On the ellipsoid one degree of longitude
+        # is N cos(lat) * pi / 180 metres and one degree of latitude is M * pi / 180,
+        # with N the prime-vertical and M the meridional radius of curvature at the
+        # (geodetic) latitude of the particle. The factors R/N and R/M turn the
+        # spherical displacement of the whole step (advection, windage and random
+        # walk) into the ellipsoidal one.
+        sin2 = np.sin(particles.y * np.pi / 180.0) ** 2
+        w = np.sqrt(1.0 - fieldset.ecc2 * sin2)
+        n_radius = fieldset.sma / w
+        m_radius = fieldset.sma * (1.0 - fieldset.ecc2) / w**3
+        particles.dx = particles.dx * (fieldset.sphere_radius / n_radius)
+        particles.dy = particles.dy * (fieldset.sphere_radius / m_radius)
 
-    return DeleteOutside, WindDrift, StayInWater
+    def SlideAlongCoast(particles, fieldset):  # pragma: no cover
+        # A tag does not come from the land. If the step ends in a land cell, keep the
+        # component of the step that stays in water (the along-shore one, the
+        # cross-shore one is blocked); if both components alone are in water keep the
+        # larger one; if neither is, the particle does not move.
+        x, y, t, z = particles.x, particles.y, particles.t, particles.z
+        dx, dy = particles.dx, particles.dy
+        wet_both = fieldset.Water[t, z, y + dy, x + dx, particles] >= 0.5
+        wet_x = fieldset.Water[t, z, y, x + dx, particles] >= 0.5
+        wet_y = fieldset.Water[t, z, y + dy, x, particles] >= 0.5
+        x_larger = np.abs(dx) * np.cos(y * np.pi / 180.0) >= np.abs(dy)
+        keep_x = wet_x & (~wet_y | x_larger)
+        keep_y = wet_y & ~keep_x
+        particles.dx = np.where(wet_both | keep_x, dx, 0.0)
+        particles.dy = np.where(wet_both | keep_y, dy, 0.0)
+
+    return DeleteOutside, WindDrift, EllipsoidScale, SlideAlongCoast
 
 
 def backtrack_drift(
@@ -350,10 +364,13 @@ def backtrack_drift(
     Each particle is released at one of ``release_times`` (the unknown date of the
     stranding), at a water cell near ``(lon, lat)`` (:py:func:`start_cells`), and moved
     backward to ``end_time`` with ``current + Stokes drift + windage * wind`` (fourth
-    order Runge-Kutta, ``dt`` backward) and a random walk of uniform diffusivity. A
-    step into a land cell of the currents is not taken (the particle slides along the
-    coast: a tag does not come from the land), and a particle that leaves the domain of
-    the forcing (less ``margin_cells``) is deleted and counted in ``lost``.
+    order Runge-Kutta, ``dt`` backward) and a random walk of uniform diffusivity; the
+    displacement is converted from metres to degrees on the ellipsoid (see the module
+    docstring). A step that would end in a land cell of the currents is not taken as it
+    is: the particle keeps the component of the step that stays in water (it slides
+    along the coast, the cross-shore component is blocked) and does not move if neither
+    component does (a tag does not come from the land). A particle that leaves the
+    domain of the forcing (less ``margin_cells``) is deleted and counted in ``lost``.
 
     Parameters
     ----------
@@ -384,6 +401,7 @@ def backtrack_drift(
     -------
     xarray.Dataset
         On the dimension ``particle`` (survivors): ``lon``, ``lat`` at ``end_time``,
+        ``start_lon``, ``start_lat`` (the found position, jittered in its cell),
         ``release_time``, ``windage``, ``weight`` (sums to ``1 - lost``),
         ``on_land`` (the end cell is land of the currents). Attributes: ``lost`` (the
         weight of the deleted particles), ``end_time``, ``ellipsoid``.
@@ -401,9 +419,7 @@ def backtrack_drift(
     release_times = pd.DatetimeIndex(pd.to_datetime(np.atleast_1d(release_times)))
     end_time = pd.Timestamp(end_time)
     if (release_times <= end_time).any():
-        raise ValueError(
-            "every release time must be after end_time (the backtrack runs backward)"
-        )
+        raise ValueError("every release time must be after end_time (the backtrack runs backward)")
     ftimes = pd.DatetimeIndex(forcing["time"].values)
     if ftimes[0] > end_time or ftimes[-1] < release_times.max():
         raise ValueError(
@@ -418,21 +434,12 @@ def backtrack_drift(
     release_weights = release_weights / release_weights.sum()
     lo, hi = (windage, windage) if np.isscalar(windage) else windage
     if not 0 <= lo <= hi:
-        raise ValueError(
-            f"windage must be a fraction or an ordered range, got {windage}"
-        )
+        raise ValueError(f"windage must be a fraction or an ordered range, got {windage}")
 
     rng = np.random.default_rng(seed)
-    np.random.seed(
-        int(rng.integers(2**31 - 1))
-    )  # parcels draws its random walk from numpy
+    np.random.seed(int(rng.integers(2**31 - 1)))  # parcels draws its random walk from numpy
     c_lon, c_lat, c_w = start_cells(
-        forcing,
-        lon,
-        lat,
-        radius_km=start_radius_km,
-        sigma_km=start_sigma_km,
-        ellipsoid=ellipsoid,
+        forcing, lon, lat, radius_km=start_radius_km, sigma_km=start_sigma_km, ellipsoid=ellipsoid
     )
     n_rel = release_times.size
     cell = rng.choice(c_lon.size, size=(n_rel, n_particles), p=c_w)
@@ -453,19 +460,17 @@ def backtrack_drift(
     ds["lon"].attrs.update(units="degrees_east", standard_name="longitude", axis="X")
     ds["time"].attrs.update(axis="T", standard_name="time")
     sgrid = copernicusmarine_to_sgrid(
-        fields={
-            "U": ds["U"],
-            "V": ds["V"],
-            "Uw": ds["Uw"],
-            "Vw": ds["Vw"],
-            "Water": ds["Water"],
-        }
+        fields={"U": ds["U"], "V": ds["V"], "Uw": ds["Uw"], "Vw": ds["Vw"], "Water": ds["Water"]}
     )
     fieldset = FieldSet.from_sgrid_conventions(
         sgrid, vector_fields={"UV": ("U", "V"), "UVw": ("Uw", "Vw")}
     )
     fieldset.add_constant_field("Kh_zonal", float(diffusivity))
     fieldset.add_constant_field("Kh_meridional", float(diffusivity))
+    geod = _geod(ellipsoid)
+    fieldset.add_context("sma", float(geod.a))
+    fieldset.add_context("ecc2", float(geod.es))
+    fieldset.add_context("sphere_radius", float(fieldset.mesh.radius))
     fieldset.add_context("x_min", float(forcing["lon"].min()) + margin_cells * dlon)
     fieldset.add_context("x_max", float(forcing["lon"].max()) - margin_cells * dlon)
     fieldset.add_context("y_min", float(forcing["lat"].min()) + margin_cells * dlat)
@@ -482,9 +487,16 @@ def backtrack_drift(
         windage=wind_fraction.ravel().astype("float32"),
         particle_ids=np.arange(x0.size),
     )
-    DeleteOutside, WindDrift, StayInWater = _kernels()
+    DeleteOutside, WindDrift, EllipsoidScale, SlideAlongCoast = _kernels()
     pset.execute(
-        [DeleteOutside, AdvectionRK4, WindDrift, DiffusionUniformKh, StayInWater],
+        [
+            DeleteOutside,
+            AdvectionRK4,
+            WindDrift,
+            DiffusionUniformKh,
+            EllipsoidScale,
+            SlideAlongCoast,
+        ],
         dt=-pd.Timedelta(dt).to_timedelta64(),
         endtime=np.datetime64(end_time.to_datetime64(), "ns"),
         verbose_progress=False,
@@ -502,6 +514,8 @@ def backtrack_drift(
         {
             "lon": ("particle", x),
             "lat": ("particle", y),
+            "start_lon": ("particle", x0.ravel()[ids]),
+            "start_lat": ("particle", y0.ravel()[ids]),
             "release_time": ("particle", t0.ravel()[ids]),
             "windage": ("particle", wind_fraction.ravel()[ids]),
             "weight": ("particle", w_all[ids]),
@@ -523,9 +537,7 @@ def backtrack_drift(
 def _leaf_area(zuniq, ellipsoid):
     import healpix_analyse
 
-    return np.asarray(
-        healpix_analyse.leaf_area(zuniq=zuniq, ellipsoid=ellipsoid), dtype="float64"
-    )
+    return np.asarray(healpix_analyse.leaf_area(zuniq=zuniq, ellipsoid=ellipsoid), dtype="float64")
 
 
 def particles_on_leaves(grid, lon, lat, weight=None, *, level=9):
@@ -562,11 +574,7 @@ def particles_on_leaves(grid, lon, lat, weight=None, *, level=9):
     """
     import healpix_geo.nested as hgn
 
-    leaves = (
-        grid
-        if hasattr(grid, "zuniq") and hasattr(grid, "levels")
-        else read_leaf_set(grid)
-    )
+    leaves = grid if hasattr(grid, "zuniq") and hasattr(grid, "levels") else read_leaf_set(grid)
     if int(leaves.levels.min()) < level:
         raise ValueError(
             f"level={level} is finer than the coarsest leaf (level {int(leaves.levels.min())}):"
@@ -577,13 +585,10 @@ def particles_on_leaves(grid, lon, lat, weight=None, *, level=9):
         raise ValueError("lon and lat must be 1-D arrays of the same length")
     w = np.ones(lon.size) if weight is None else np.asarray(weight, dtype="float64")
     if w.shape != lon.shape or (w < 0).any() or not w.sum() > 0:
-        raise ValueError(
-            "weight must be non-negative, one per particle, with a positive sum"
-        )
+        raise ValueError("weight must be non-negative, one per particle, with a positive sum")
     w = w / w.sum()
     cells = np.asarray(
-        hgn.lonlat_to_healpix(lon, lat, level, ellipsoid=leaves.ellipsoid),
-        dtype="uint64",
+        hgn.lonlat_to_healpix(lon, lat, level, ellipsoid=leaves.ellipsoid), dtype="uint64"
     )
     uniq, inverse = np.unique(cells, return_inverse=True)
     cell_mass = np.bincount(inverse, weights=w)
