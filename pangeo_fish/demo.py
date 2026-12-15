@@ -902,6 +902,28 @@ class DemoRun:
             dataset, self.target_root, name, storage_options=self.config.storage_options
         )
 
+    def write_tag_record(self, tag):
+        """Write the tag's own record (``tag_time``, ``tag_temperature``, ``tag_depth``).
+
+        A viewer such as GridLook shows it next to the run. The step is kept when
+        the run already has it (``redo_from`` of a later step), as a run is only
+        added to.
+        """
+        from pangeo_fish import runstore
+
+        s = self.config
+        stored = runstore.open_step(
+            self.target_root, "tag_record", storage_options=s.storage_options
+        )
+        if stored is not None:
+            return None
+        return runstore.write_tag_record(
+            tag["dst"].to_dataset(),
+            self.target_root,
+            source=f"{s.tag_name}/dst.csv",
+            storage_options=s.storage_options,
+        )
+
     def open_model_difference(self):
         from pangeo_fish.helpers import open_diff_dataset
 
@@ -1009,6 +1031,7 @@ class DemoRun:
         self.authenticate()
         self.prepare()
         tag, tag_log, time_slice = self.load_tag()
+        self.write_tag_record(tag)
         model = self.load_model(tag_log, time_slice)
         difference = self.temperature_difference(model, tag_log)
         runstore.write_source(

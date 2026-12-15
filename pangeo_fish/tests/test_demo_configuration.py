@@ -1134,3 +1134,49 @@ def test_papermill_check_cell_follows_the_base_demo(monkeypatch, tmp_path):
     )
     assert namespace["target_root"] == expected
     exec(CHECK_CELL, namespace)
+
+
+def test_run_writes_the_tag_record(tmp_path, monkeypatch):
+    """The run store gets tag_time, tag_temperature and tag_depth (issue 469)."""
+    from pangeo_fish import runstore
+
+    time = pd.date_range("2024-01-01", periods=20, freq="1h")
+    dst = xr.Dataset(
+        {
+            "temperature": ("time", np.linspace(10.0, 12.0, 20)),
+            "pressure": ("time", np.linspace(1.0, 5.0, 20)),
+        },
+        coords={"time": time},
+    )
+    tag = {"dst": dst.to_array().to_dataset("variable")}
+    tag = {"dst": SimpleNamespace(to_dataset=lambda: dst)}
+
+    class Stop(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Stop
+
+    run = DemoRun(
+        DemoConfig(
+            "base",
+            scratch_root=str(tmp_path),
+            project_name="p",
+            tag_name="T1",
+            experiment="e1",
+        )
+    )
+    monkeypatch.setattr(run, "authenticate", lambda: None)
+    monkeypatch.setattr(run, "load_tag", lambda: (tag, dst, slice(None)))
+    monkeypatch.setattr(run, "load_model", stop)
+    with pytest.raises(Stop):
+        run.run()
+    stored = runstore.open_run(run.target_root)
+    np.testing.assert_allclose(
+        stored["tag_temperature"], dst["temperature"], rtol=1e-6
+    )
+    np.testing.assert_allclose(stored["tag_depth"], dst["pressure"], rtol=1e-6)
+    assert stored["tag_time"].size == 20
+    # a run resumed after the record keeps it instead of failing
+    with pytest.raises(Stop):
+        run.run()
