@@ -46,6 +46,9 @@ from pangeo_fish.hmm.prediction import (
     Foscat1DHealpix,
     Gaussian1DHealpix,
     UpDownGaussian1DHealpix,
+    DiffusionHealpix,
+    get_neighbours,
+    DiffusionHealpixConv
 )
 from pangeo_fish.io import (
     open_copernicus_catalog,
@@ -1543,7 +1546,20 @@ def _get_predictor_factory(
                 cell_ids=ds["cell_ids"].data,
                 grid_info=ds.dggs.grid_info,
             )
-
+        elif conv_method == "DiffusionHealpixConv":
+            predictor = curry(
+                DiffusionHealpixConv,
+                cell_ids=ds["cell_ids"].data,
+                grid_info=ds.dggs.grid_info,
+                ellipsoid=ellipsoid,
+            )
+        elif conv_method == "DiffusionHealpix":
+            predictor = curry(
+                DiffusionHealpix,
+                cell_ids=ds["cell_ids"].data,
+                grid_info=ds.dggs.grid_info,
+                
+            )
         else:
             raise ValueError(
                 f'Unknown helper "{conv_method}". Expected "HealpixConv", "LargeHealpixConv" or "FoscatConv".'
@@ -1941,6 +1957,7 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             ellipsoid = getattr(info, "ellipsoid", None) or emission[
                 "cell_ids"
             ].attrs.get("ellipsoid")
+    print(ellipsoid)
 
     with fsspec.open(
         f"{target_root}/parameters.json", mode="r", **(storage_options or {})
@@ -2017,6 +2034,22 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             emission,
             truncate=truncate,
             conv_method="FoscatConv",
+            dims=["cells"],
+            ellipsoid=ellipsoid,
+        )
+    elif "DiffusionHealpixConv" in cls_name:
+        predictor_factory = _get_predictor_factory(
+            emission,
+            truncate=None,
+            conv_method="DiffusionHealpixConv",
+            dims=["cells"],
+            ellipsoid=ellipsoid,
+        )
+    elif "DiffusionHealpix" in cls_name:
+        predictor_factory = _get_predictor_factory(
+            emission,
+            truncate=None,
+            conv_method="DiffusionHealpix",
             dims=["cells"],
             ellipsoid=ellipsoid,
         )
@@ -2177,11 +2210,11 @@ def decode_trajectories(
     from pangeo_fish import tracks
 
     emission = _load_emission(ds, target_root, storage_options, chunks)
+    print(f"ellipsoid is{ellipsoid}")
     estimator, emission, _ = _build_estimator(
         emission, target_root, storage_options, ellipsoid
     )
-    print(emission)
-    needs_states = not set(track_modes) <= {"viterbi", "viterbi_healpix"}
+    needs_states = not set(track_modes) <= {"viterbi", "viterbi_healpix","viterbi_diffusion"}
     print(needs_states)
     if states is None and needs_states:
         if target_root is None:
@@ -2191,7 +2224,6 @@ def decode_trajectories(
         states = xr.open_zarr(
             f"{target_root}/states.zarr", storage_options=storage_options
         ).chunk(chunks)
-
     trajectories = estimator.decode(
         emission,
         states.fillna(0) if states is not None else None,
@@ -2199,7 +2231,7 @@ def decode_trajectories(
         progress=False,
         additional_quantities=additional_track_quantities,
     )
-
+    print(trajectories.trajectories[0].df.head())
     # --- FIX longitude [0, 360] -> [-180, 180] ---
     def _wrap_lon(traj):
         gdf = traj.df.copy()
@@ -2918,6 +2950,8 @@ def create_parameters(
         "Foscat1DHealpix",
         "UpDownGaussian1DHealpix",
         "Gaussian1DHealpix",
+        "DiffusionHealpix",
+        "DiffusionHealpixConv"
     ]:
         raise ValueError(
             f'Unknown class_name "{class_name}". Expected "Gaussian1DHealpix", "Foscat1DHealpix" or "UpDownGaussian1DHealpix".'

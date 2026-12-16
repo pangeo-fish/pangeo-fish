@@ -72,3 +72,9 @@ viterbi_complete.py
 .gitignore
 viterbi2_complete.py
 notebooks/DEV_TESTER.ipynb
+compute_states_complete.py
+forward_complete.py
+.gitignore
+optimize_V1_complete.py
+predict_complete.py
+predict_proba_complete.py

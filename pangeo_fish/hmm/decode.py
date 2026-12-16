@@ -562,3 +562,364 @@ def viterbi_healpix(emission, sigmas, truncate=4.0, ellipsoid="sphere", level=No
         },
         coords={"time": emission["time"].values},
     )
+
+import numpy as np
+import scipy.sparse as sp
+import xarray as xr
+import healpix_geo.nested as hgn
+
+def get_neighbours(cell_ids, level):
+    """
+    Retourne un tableau (N, 8) d'indices dans cell_ids.
+    -1 si le voisin n'est pas dans cell_ids (terre ou hors bbox).
+    """
+    cell_ids = np.asarray(cell_ids, dtype=np.uint64)
+
+    # kth_neighbourhood renvoie [centre, 8 voisins] : on retire le centre
+    nb_ids = hgn.kth_neighbourhood(cell_ids, level, 1, num_threads=0)[:, 1:]
+
+    order = np.argsort(cell_ids)
+    sorted_ids = cell_ids[order]
+
+    pos = np.searchsorted(sorted_ids, nb_ids)
+    pos = np.clip(pos, 0, len(sorted_ids) - 1)
+    found = sorted_ids[pos] == nb_ids
+
+    return np.where(found, order[pos], -1).astype(np.int64)
+
+
+def kappa_steps(sigma, level, c=6.0):
+    """
+    Number of sub-steps and per-neighbour weight for a Gaussian of std `sigma`.
+
+    Same parametrisation as DiffusionHealpix: variance per sub-step is c * kappa,
+    with kappa <= 1/8 and a 20 % safety margin on n.
+    """
+    pix = np.sqrt(4 * np.pi / (12 * (2**level) ** 2))
+    s_cell = sigma / pix  # sigma in cell units
+    n = max(1, int(np.ceil(1.2 * 8 * s_cell**2 / c)))
+    kappa = s_cell**2 / (n * c)
+    return kappa, n
+
+
+def predecessor_table(cell_ids, level, kappa):
+    """
+    One diffusion sub-step (flux-free, water cells only).
+
+    For each water cell i, returns its 9 candidate predecessors: itself and its
+    8 water neighbours, with log-weights. Land neighbours are absent, so mass
+    stays in place at the coast. M is symmetric: predecessors equal neighbours.
+    Padding entries point to i itself with weight -inf.
+    """
+    nb = get_neighbours(cell_ids, level)  # (N, 8), -1 for land or outside domain
+    N = nb.shape[0]
+    self_idx = np.arange(N)[:, None]
+    valid = nb >= 0
+    deg = valid.sum(axis=1)
+
+    P9 = np.hstack([self_idx, np.where(valid, nb, self_idx)])
+    with np.errstate(divide="ignore"):
+        L9 = np.hstack([
+            np.log(1.0 - kappa * deg)[:, None],  # self: mass not sent to water neighbours
+            np.where(valid, np.log(kappa), -np.inf),
+        ])
+    return P9, L9
+
+def adaptive_edges(cell_ids, level, sigma, max_rowsum=0.5, safety=1.2, ellipsoid="sphere"):
+    """
+    Edge weights from the true distance between neighbouring cells:
+    K_ij = alpha * exp(-d_ij² / (2 sigma²)), with alpha chosen so that the
+    per-axis variance after n sub-steps equals sigma².
+    Returns neighbours (N, 8), water mask (N, 8), edge weights K (N, 8) and n.
+    """
+    cell_ids = np.asarray(cell_ids, dtype=np.uint64)
+
+    nb = get_neighbours(cell_ids, level)  # (N, 8), -1 outside the domain
+    valid = nb >= 0
+    interior = valid.all(axis=1)
+
+    # neighbour identifiers without the centre, same order as get_neighbours
+    ring = hgn.kth_neighbourhood(cell_ids, level, 1, num_threads=0)[:, 1:]
+    d = _angular_distances(cell_ids, ring, level, ellipsoid=ellipsoid)  # (N, 8), rad
+    d = np.nan_to_num(d)
+
+    g = np.where(valid, np.exp(-(d**2) / (2 * sigma**2)), 0.0)
+
+    # mean over interior cells of sum_j g_ij d_ij²
+    S = np.where(valid, g * d**2, 0.0).sum(axis=1)[interior].mean()
+
+    alpha1 = 2 * sigma**2 / S             # scale for n = 1
+    rowsum1 = alpha1 * g.sum(axis=1)
+    n = max(1, int(np.ceil(safety * rowsum1.max() / max_rowsum)))
+
+    K = (alpha1 / n) * g
+    print(f"sigma={sigma:.4g} | n={n} | max rowsum={K.sum(axis=1).max():.3f}")
+
+    return nb, valid, K, n
+
+
+def predecessor_table_adaptive(nb, valid, K):
+    """
+    Predecessor table (N, 9): the cell itself, then its 8 water neighbours,
+    with log-weights. The self-weight is the complement 1 - row sum.
+    """
+    N = nb.shape[0]
+    self_idx = np.arange(N)[:, None]
+    rowsum = K.sum(axis=1)
+    if rowsum.max() > 1:
+        raise ValueError("row sum > 1: negative diagonal, increase n")
+
+    P9 = np.hstack([self_idx, np.where(valid, nb, self_idx)])
+    with np.errstate(divide="ignore"):
+        L9 = np.hstack([
+            np.log(1.0 - rowsum)[:, None],
+            np.where(valid, np.log(K), -np.inf),
+        ])
+    return P9, L9
+
+def sparse_from_table(P9, L9):
+    """Sparse N x N matrix M built from the predecessor table (weights = exp(L9))."""
+    N, K = P9.shape
+    m = np.isfinite(L9).ravel()
+    rows = np.repeat(np.arange(N), K)[m]
+    cols = P9.ravel()[m]
+    vals = np.exp(L9.ravel()[m])
+    return sp.csr_matrix((vals, (rows, cols)), shape=(N, N))
+
+def transition_table(M, n, eps):
+    """
+    Multi-step transition A = M^n, pruned and column-normalised.
+
+    Entries below `eps` are set to zero at each power to keep A sparse.
+    Columns are renormalised so that each source keeps unit mass on water.
+    Returns, for each destination i, its K predecessors j with A[i, j] > 0,
+    as arrays of shape (N, K) and log-weights (padding: -inf).
+    """
+    A = sp.identity(M.shape[0], format="csr")
+    for _ in range(n):
+        A = (M @ A).tocsr()
+        A.data[A.data < eps] = 0.0  # prune: drop negligible probabilities
+        A.eliminate_zeros()
+
+    colsum = np.asarray(A.sum(axis=0)).ravel()
+    A = (A @ sp.diags(1.0 / np.maximum(colsum, 1e-300))).tocsr()
+
+    N = A.shape[0]
+    lens = np.diff(A.indptr)
+    K = max(int(lens.max()), 1)  # widest row, used as padded width
+    rows = np.repeat(np.arange(N), lens)
+    k = np.arange(A.nnz) - A.indptr[rows]
+
+    pred = np.tile(np.arange(N)[:, None], (1, K))  # padding: self
+    logA = np.full((N, K), -np.inf)
+    pred[rows, k] = A.indices
+    with np.errstate(divide="ignore"):
+        logA[rows, k] = np.log(A.data)
+    return pred, logA
+
+# def bridge(start, end, P9, L9, n):
+#     """
+#     Most probable path from `start` to `end` in exactly `n` sub-steps.
+
+#     Viterbi on M without emission: the bridge is pinned at both ends, so the
+#     intermediate cells are chosen by max-product only. Returns n + 1 indices,
+#     from `start` to `end`. Raises if no path of length n exists.
+#     """
+#     N = P9.shape[0]
+#     rows = np.arange(N)
+#     score = np.full(N, -np.inf)
+#     score[start] = 0.0
+#     back = np.zeros((n, N), dtype=np.uint8)  # index in 0..8 into the 9 candidates
+
+#     for s in range(n):
+#         cand = score[P9] + L9
+#         k = np.argmax(cand, axis=1)
+#         back[s] = k
+#         score = cand[rows, k]
+
+#     if not np.isfinite(score[end]):
+#         raise ValueError(f"no bridge from {start} to {end} in {n} sub-steps")
+
+#     path = [end]
+#     cur = end
+#     for s in range(n - 1, -1, -1):
+#         cur = P9[cur, back[s, cur]]
+#         path.append(cur)
+#     return path[::-1]
+
+def bridge_marginal(start, end, P9, L9, n):
+    """
+    Most probable position at each sub-step, given start and end, via
+    forward-backward (sum-product) on M without emission.
+
+    Returns n + 1 indices, from `start` to `end`. The first and last entries
+    are forced to `start` and `end`.
+    """
+    N = P9.shape[0]
+    W = np.exp(L9)  # transition weights, (N, 9), 0 for padding
+
+    # forward: alpha[s] = P(at cell i at sub-step s | start)
+    alpha = np.zeros((n + 1, N))
+    alpha[0, start] = 1.0
+    for s in range(n):
+        a = alpha[s][P9] * W          # (N, 9)
+        tot = a.sum(axis=1)
+        alpha[s + 1] = tot
+        alpha[s + 1] /= max(alpha[s + 1].sum(), 1e-300)  # scale to avoid underflow
+
+    if alpha[n, end] <= 0:
+        raise ValueError(f"no bridge from {start} to {end} in {n} sub-steps")
+
+    # backward: beta[s] = P(reach end from cell i at sub-step s)
+    beta = np.zeros((n + 1, N))
+    beta[n, end] = 1.0
+    for s in range(n - 1, -1, -1):
+        b = W * beta[s + 1][P9]       # (N, 9)
+        beta[s] = b.sum(axis=1)
+        beta[s] /= max(beta[s].max(), 1e-300)
+
+    # marginal: gamma[s] ∝ alpha[s] * beta[s]
+    gamma = alpha * beta
+    path = np.argmax(gamma, axis=1)
+    path[0], path[-1] = start, end
+    return list(path)
+
+
+def viterbi_diffusion(emission, sigmas, c=6.0, eps=1e-8, level=None):
+    """
+    Viterbi decoding with flux-free diffusion transitions on water cells.
+
+    Two stages:
+      1. Coarse Viterbi, one step per day, with A = M^n (multi-step diffusion,
+         pruned at `eps`) and the daily emission.
+      2. Bridges between consecutive days, Viterbi on M over n sub-steps with
+         no emission, pinned at the coarse positions.
+
+    Parameters
+    ----------
+    emission : xarray.Dataset
+        'pdf' (time, cells), 'initial' (cells), 'mask' (cells, True = water),
+        'predictor_index' (time), 'cell_ids'.
+    sigmas : sequence of float
+        Standard deviations in radians, indexed by 'predictor_index'.
+    c : float, default 6.0
+        Variance per unit kappa per sub-step, from the diffusion calibration.
+    eps : float, default 1e-8
+        Pruning threshold for the multi-step transition A = M^n.
+
+    Returns
+    -------
+    xarray.Dataset
+        Track on sub-steps ('cell_ids', 'longitude', 'latitude'), with
+        'day_substep' giving the index of each day in that sequence.
+    """
+    if level is None:
+        level = emission.dggs.grid_info.level
+
+    sigmas = np.atleast_1d(np.asarray(sigmas, dtype=float))
+    cell_ids_all = np.asarray(emission["cell_ids"].values, dtype=np.uint64)
+    ocean = np.asarray(emission["mask"].transpose("cells").values, dtype=bool)
+    water = np.where(ocean)[0]  # restrict everything to water cells
+    cell_ids = cell_ids_all[water]
+    N = cell_ids.size
+
+    pdf = emission["pdf"].transpose("time", "cells").values[:, water]
+    initial = emission["initial"].transpose("cells").values[water]
+    sig_idx = np.asarray(emission["predictor_index"].values, dtype=int)
+    T = pdf.shape[0]
+    print(f"[init] T={T} jours, N={N} cellules d'eau, sigmas={sigmas}")
+    print(f"[init] sig_idx uniques={np.unique(sig_idx)}")
+
+    # log-emissions; the first day uses the initial distribution
+    with np.errstate(divide="ignore"):
+        logE = np.log(np.nan_to_num(pdf, nan=0.0))
+        logE[0] = np.log(np.nan_to_num(initial, nan=0.0))
+    print(f"[init] logE[0] fini={np.isfinite(logE[0]).sum()}/{N}")
+    # one transition table per sigma actually used
+    cache = {}
+    # for s in np.unique(sig_idx):
+    #     kappa, n = kappa_steps(sigmas[s], level, c)
+    #     P9, L9 = predecessor_table(cell_ids, level, kappa)
+    #     M = sparse_from_table(P9, L9)
+    #     pred, logA = transition_table(M, n, eps)
+    #     print(f"[table] sigma={sigmas[s]:.4g} n={n} "
+    #       f"K={pred.shape[1]} nnz_moyen={np.mean(np.isfinite(logA).sum(axis=1)):.1f}")
+    #     cache[s] = dict(n=n, P9=P9, L9=L9, pred=pred, logA=logA)
+    #     print(f"sigma={sigmas[s]:.4g} | kappa={kappa:.3e} | n={n} | K={pred.shape[1]}")
+    for s in np.unique(sig_idx):
+        nb, valid, K, n = adaptive_edges(cell_ids, level, sigmas[s])
+        P9, L9 = predecessor_table_adaptive(nb, valid, K)
+        M = sparse_from_table(P9, L9)
+        pred, logA = transition_table(M, n, eps)
+        cache[s] = dict(n=n, P9=P9, L9=L9, pred=pred, logA=logA)
+        print(f"sigma={sigmas[s]:.4g} | n={n} | K={pred.shape[1]}")
+    # Stage 1: coarse Viterbi, one step per day on A = M^n
+    rows = np.arange(N)
+    delta = logE[0].copy()
+    back = np.zeros((T, N), dtype=np.int32)
+    for t in range(1, T):
+        cc = cache[sig_idx[t]]
+        cand = delta[cc["pred"]] + cc["logA"]
+        k = np.argmax(cand, axis=1)
+        back[t] = cc["pred"][rows, k]
+        delta = cand[rows, k] + logE[t]
+        if t % 10 == 0:
+            print(f"[coarse] t={t}/{T} | max delta={np.max(delta[np.isfinite(delta)]):.2f} "
+              f"| cellules finies={np.isfinite(delta).sum()}/{N}")
+
+    if not np.isfinite(delta).any():
+        raise ValueError("no feasible path: all final scores are zero")
+
+    x = np.empty(T, dtype=np.int64)
+    x[-1] = np.argmax(delta)
+    for t in range(T - 1, 0, -1):
+        x[t - 1] = back[t, x[t]]
+    print(f"[coarse] terminé | positions x[0..4]={x[:5]} | x[-1]={x[-1]}")
+    # # Stage 2: bridges between consecutive coarse positions, on M
+    # full = [x[0]]
+    # day_pos = [0]
+    # for t in range(1, T):
+    #     cc = cache[sig_idx[t]]
+    #     # seg = bridge(x[t - 1], x[t], cc["P9"], cc["L9"], cc["n"])
+    #     seg = bridge_marginal(x[t - 1], x[t], cc["P9"], cc["L9"], cc["n"])
+    #     full.extend(seg[1:])  # drop the start point, already in `full`
+    #     day_pos.append(len(full) - 1)
+    #     if t % 10 == 0:
+    #         print(f"[bridge] t={t}/{T} | n={cc['n']} | sous-pas cumulés={len(full)}")
+    # sub_idx = np.asarray(full, dtype=np.int64)
+    # cells = cell_ids[sub_idx]
+    # lon, lat = hgn.healpix_to_lonlat(cells, level, ellipsoid="sphere")
+
+    # # Linear interpolation of timestamps between consecutive days, so that
+    # # every sub-step gets a datetime and the output has a single dimension.
+    # days = np.asarray(emission["time"].values).astype("datetime64[s]")
+    # day_seconds = days.astype(np.int64)
+    # sub_seconds = np.interp(np.arange(len(full)), day_pos, day_seconds)
+    # sub_time = sub_seconds.astype(np.int64).astype("datetime64[s]")
+
+    # # Mark the coarse daily positions (the Viterbi nodes, not the bridge nodes)
+    # is_day = np.zeros(len(full), dtype=bool)
+    # is_day[day_pos] = True
+
+    # return xr.Dataset(
+    #     {
+    #         "cell_ids": ("time", cells),
+    #         "longitude": ("time", np.asarray(lon)),
+    #         "latitude": ("time", np.asarray(lat)),
+    #         "is_day": ("time", is_day),
+    #     },
+    #     coords={"time": sub_time},
+    # )
+        # Stage 2 désactivée : on ne garde que les positions journalières
+    cells = cell_ids[x]  # x indexe déjà les cellules d'eau
+    lon, lat = hgn.healpix_to_lonlat(cells, level, ellipsoid="sphere")
+
+    return xr.Dataset(
+        {
+            "cell_ids": ("time", cells),
+            "longitude": ("time", np.asarray(lon)),
+            "latitude": ("time", np.asarray(lat)),
+            "is_day": ("time", np.ones(T, dtype=bool)),
+        },
+        coords={"time": emission["time"].values},
+    )

@@ -364,3 +364,174 @@ class UpDownGaussian1DHealpix(Predictor):
         if mask is not None:
             filtered = np.where(mask, filtered, 0)
         return filtered
+
+
+import numpy as np
+import scipy.sparse as sp
+import healpix_geo.nested as hgn
+from dataclasses import dataclass
+
+from pangeo_fish.hmm.decode import get_neighbours
+
+
+
+def build_diffusion_operator(neighbours, kappa):
+    """
+    Matrice creuse symétrique, colonnes et lignes sommant à 1 (flux nul).
+    """
+    if not 0 < kappa <= 1 / 8:
+        raise ValueError(f"kappa doit être dans ]0, 1/8], reçu {kappa}")
+
+    n, k = neighbours.shape
+    flat = neighbours.ravel()
+    valid = flat >= 0
+    rows = np.repeat(np.arange(n), k)[valid]
+    cols = flat[valid]
+
+    off = sp.csr_matrix((np.full(rows.size, kappa), (rows, cols)), shape=(n, n))
+    degree = np.bincount(rows, minlength=n)
+    diag = sp.diags(1.0 - kappa * degree)
+
+    return (off + diag).tocsr()
+
+def build_diffusion_operator_adaptive(neighbours, K):
+    """
+    Sparse symmetric operator from per-edge weights K (N, 8).
+    neighbours: (N, 8) indices in cell_ids, -1 outside the domain.
+    K: (N, 8) edge weights, zero where neighbours is -1.
+    """
+    N = neighbours.shape[0]
+    valid = neighbours >= 0
+    rows = np.repeat(np.arange(N), 8)[valid.ravel()]
+    cols = neighbours.ravel()[valid.ravel()]
+    vals = K.ravel()[valid.ravel()]
+
+    diag = 1.0 - K.sum(axis=1)
+    if diag.min() < 0:
+        raise ValueError("row sum > 1: increase n")
+
+    rows = np.concatenate([rows, np.arange(N)])
+    cols = np.concatenate([cols, np.arange(N)])
+    vals = np.concatenate([vals, diag])
+
+    return sp.csr_matrix((vals, (rows, cols)), shape=(N, N))
+
+@dataclass
+class DiffusionHealpix:
+    cell_ids: np.ndarray
+    grid_info: object
+    sigma: float                      # en radians
+    variance_per_kappa: float = 7.9   # en unités de cellules, mesuré sur HEALPix niveau 10
+    adaptive: bool = False            # expérimental, sans gain pour l'instant
+    n_steps: int = field(init=False)
+    kappa: float = field(init=False)
+
+    def __post_init__(self):
+        level = self.grid_info.level
+        self.neighbours = get_neighbours(self.cell_ids, level)
+
+        if self.adaptive:
+            from pangeo_fish.hmm.decode import adaptive_edges
+            nb, valid, K, n = adaptive_edges(self.cell_ids, level, self.sigma, ellipsoid="sphere")
+            self.n_steps = n
+            self.kappa = None
+            self.operator = build_diffusion_operator_adaptive(nb, K)
+            return
+
+        pix_rad = np.sqrt(4 * np.pi / (12 * (2**level) ** 2))
+        sigma_cells = self.sigma / pix_rad
+
+        self.n_steps = int(np.ceil(1.2 * 8 * sigma_cells**2 / self.variance_per_kappa))
+        self.kappa = sigma_cells**2 / (self.n_steps * self.variance_per_kappa)
+        if not 0 < self.kappa <= 1 / 8:
+            raise ValueError(f"kappa doit être dans ]0, 1/8], reçu {self.kappa}")
+        self.operator = build_diffusion_operator(self.neighbours, self.kappa)
+
+    def predict(self, X, *, mask=None):
+        # mask ignoré : les murs sont dans la matrice (flux nul)
+        state = np.asarray(X, dtype=float)
+        for _ in range(self.n_steps):
+            state = self.operator @ state
+        return state
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import scipy.sparse as sp
+import torch
+from healpix_analyse.convol import HealPixConv  
+
+
+@dataclass
+class DiffusionHealpixConv:
+    cell_ids: np.ndarray
+    grid_info: object
+    sigma: float                      # en radians
+    variance_per_kappa: float = 7.98  # provisoire, à recalibrer pour HealPixConv
+    n_steps: int = field(init=False)
+    kappa: float = field(init=False)
+    ellipsoid : str = "sphere"
+    def __post_init__(self):
+        level = self.grid_info.level
+        nside = 2**level
+        pix_rad = np.sqrt(4 * np.pi / (12 * nside**2))
+        sigma_cells = self.sigma / pix_rad
+
+        self.n_steps = int(np.ceil(1.2 * 8 * sigma_cells**2 / self.variance_per_kappa))
+        self.kappa = sigma_cells**2 / (self.n_steps * self.variance_per_kappa)
+        if not 0 < self.kappa <= 1 / 8:
+            raise ValueError(f"kappa doit être dans ]0, 1/8], reçu {self.kappa}")
+
+        self.conv = HealPixConv(
+            level=level,
+            in_channels=1,
+            out_channels=1,
+            kernel_sz=3,
+            n_gauges=1,
+            gauge_type="phi",
+            cell_ids=self.cell_ids,
+            nest=True,
+            use_norm=False,
+            ellipsoid=self.ellipsoid,
+            dtype=torch.float64,
+            cache_dir=None,
+        )
+
+        # Noyau fixe : 1 - 8κ au centre, κ sur les 8 voisins (ordre p = ligne*3 + colonne)
+        W = np.full((3, 3), self.kappa)
+        W[1, 1] = 1 - 8 * self.kappa
+        with torch.no_grad():
+            self.conv.weight.copy_(torch.as_tensor(W.reshape(1, 1, 1, 9), dtype=torch.float64))
+            self.conv.bias.zero_()
+        self.conv.weight.requires_grad_(False)
+        self.conv.bias.requires_grad_(False)
+
+        self.col_sum = self._column_sums()
+
+    def _column_sums(self):
+        """Masse totale envoyée par chaque pixel, calculée à partir des buffers réels."""
+        conv = self.conv
+        K, P = conv.K, conv.P
+
+        so = conv._sort_order.cpu().numpy()                      # position triée -> indice cell_ids
+        pos = conv._pos_safe[:, 0, :].cpu().numpy()              # [4, K*P]
+        wn = conv._w_norm[:, 0, :].cpu().numpy()                 # [4, K*P]
+        kern = np.tile(conv.weight.detach()[0, 0, 0, :].cpu().numpy(), K)  # [K*P]
+
+        vals = (wn * kern[None, :]).ravel()
+        rows = np.tile(np.repeat(np.arange(K), P), 4)            # sortie k
+        cols = so[pos.ravel()]                                   # source j
+
+        M = sp.csr_matrix((vals, (rows, cols)), shape=(K, K))
+        c = np.asarray(M.sum(axis=0)).ravel()
+        if np.any(c <= 0):
+            raise ValueError("pixel sans masse sortante : vérifier cell_ids et le noyau")
+        return c
+
+    def predict(self, X, mask=None):
+        # mask ignoré : les murs sont traités par la convolution et les colonnes normalisées
+        x = np.asarray(X, dtype=np.float64).reshape(-1)
+        with torch.no_grad():
+            for _ in range(self.n_steps):
+                x = self.conv(x / self.col_sum)
+        return x
