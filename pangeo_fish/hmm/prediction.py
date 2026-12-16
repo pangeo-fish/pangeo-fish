@@ -637,7 +637,7 @@ class FFTGaussian1DHealpix(Predictor):
     max_kernel_size: int | None = None
     pixel_size_rad: float | None = None  # projected pixel size; None = nominal
     ellipsoid: str | None = None
-    max_patch_radius_deg: float = 10.0
+    max_patch_radius_deg: float = 60#10.0
     device: str = "cpu"
     dtype: torch.dtype = torch.float64
     # "conservative" (default: a normalised kernel keeps the sum over the
@@ -952,3 +952,85 @@ class DiffusionHealpix:
         for _ in range(self.n_steps):
             state = self.operator @ state
         return state
+
+import numpy as np
+import scipy.sparse as sp
+import torch
+from healpix_analyse.convol import HealPixConv  
+
+
+@dataclass
+class DiffusionHealpixConv:
+    cell_ids: np.ndarray
+    grid_info: object
+    sigma: float                      # en radians
+    variance_per_kappa: float = 7.98  # provisoire, à recalibrer pour HealPixConv
+    n_steps: int = field(init=False)
+    kappa: float = field(init=False)
+    ellipsoid : str = "sphere"
+    def __post_init__(self):
+        level = self.grid_info.level
+        nside = 2**level
+        pix_rad = np.sqrt(4 * np.pi / (12 * nside**2))
+        sigma_cells = self.sigma / pix_rad
+
+        self.n_steps = int(np.ceil(1.2 * 8 * sigma_cells**2 / self.variance_per_kappa))
+        self.kappa = sigma_cells**2 / (self.n_steps * self.variance_per_kappa)
+        if not 0 < self.kappa <= 1 / 8:
+            raise ValueError(f"kappa doit être dans ]0, 1/8], reçu {self.kappa}")
+        self.conv = HealPixConv(
+            level=level,
+            in_channels=1,
+            out_channels=1,
+            kernel_sz=3,
+            n_gauges=1,
+            gauge_type="phi",
+            cell_ids=self.cell_ids,
+            nest=True,
+            use_norm=False,
+            ellipsoid=self.ellipsoid,
+            dtype=torch.float64,
+            cache_dir=None,
+        )
+
+        # Noyau fixe : 1 - 8κ au centre, κ sur les 8 voisins (ordre p = ligne*3 + colonne)
+        W = np.full((3, 3), self.kappa)
+        W[1, 1] = 1 - 8 * self.kappa
+        with torch.no_grad():
+            self.conv.weight.copy_(torch.as_tensor(W.reshape(1, 1, 1, 9), dtype=torch.float64))
+            self.conv.bias.zero_()
+        self.conv.weight.requires_grad_(False)
+        self.conv.bias.requires_grad_(False)
+
+        self.col_sum = self._column_sums()
+
+    def _column_sums(self):
+        """Masse totale envoyée par chaque pixel, calculée à partir des buffers réels."""
+        conv = self.conv
+        K, P = conv.K, conv.P
+
+        so = conv._sort_order.cpu().numpy()                      # position triée -> indice cell_ids
+        pos = conv._pos_safe[:, 0, :].cpu().numpy()              # [4, K*P]
+        wn = conv._w_norm[:, 0, :].cpu().numpy()                 # [4, K*P]
+        kern = np.tile(conv.weight.detach()[0, 0, 0, :].cpu().numpy(), K)  # [K*P]
+
+        vals = (wn * kern[None, :]).ravel()
+        rows = np.tile(np.repeat(np.arange(K), P), 4)            # sortie k
+        cols = so[pos.ravel()]                                   # source j
+
+        M = sp.csr_matrix((vals, (rows, cols)), shape=(K, K))
+        c = np.asarray(M.sum(axis=0)).ravel()
+        if np.any(c <= 0):
+            # raise ValueError("pixel sans masse sortante : vérifier cell_ids et le noyau")
+            bad = np.flatnonzero(c <= 0)
+            warnings.warn(f"{bad.size} pixel(s) sans masse sortante, indices {bad[:20]}, sommes {c[bad[:20]]}")
+            print(self.cell_ids[bad])
+        return c
+
+    def predict(self, X, mask=None):
+        # mask ignoré : les murs sont traités par la convolution et les colonnes normalisées
+        x = np.asarray(X, dtype=np.float64).reshape(-1)
+        with torch.no_grad():
+            for _ in range(self.n_steps):
+                x = self.conv(x / self.col_sum)
+        return x

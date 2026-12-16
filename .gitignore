@@ -63,6 +63,8 @@ notebooks/exemples_usage.py
 notebooks/healpix_analyse_fft.py
 predict_positions_complete.py
 notebooks/pour_clement_cell_ids
+notebooks/viterbi_diffusion_attrs.zarr
+notebooks/viterbi_diffusion.zarr
 .gitignore
 notebooks/pour_clement_lat
 notebooks/pour_clement_lon
@@ -75,3 +77,18 @@ notebooks/DEV_TESTER.ipynb
 notebooks/test_largeconv.ipynb
 notebooks/notebook_test_base.ipynb
 notebooks/notebook_test_complete.ipynb
+notebooks/viterbi_deltas.npz
+notebooks/donnee_locale/A18828/tagging_events.csv
+.gitignore
+notebooks/donnee_locale/A18828/dst.csv
+notebooks/donnee_locale/A18828/acoustic.csv
+notebooks/donnee_locale/A18828/metadata.json
+optimize_V2_complete.py
+notebooks/donnee_locale/L1215/dst.csv
+.gitignore
+notebooks/viterbi_deltas_prod.npz
+.gitignore
+notebooks/donnee_locale/L1215/metadata.json
+notebooks/donnee_locale/L1215/L1215.parquet
+notebooks/donnee_locale/L1215/tagging_events.csv
+notebooks/donnee_locale/L1215/trajectories.html

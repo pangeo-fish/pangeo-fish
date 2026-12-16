@@ -663,8 +663,8 @@ def adaptive_edges(cell_ids, level, sigma, max_rowsum=0.5, safety=1.2, ellipsoid
     d = _angular_distances(cell_ids, ring, level, ellipsoid=ellipsoid)  # (N, 8), rad
     d = np.nan_to_num(d)
 
-    g = np.where(valid, np.exp(-(d**2) / (2 * sigma**2)), 0.0)
-
+    #g = np.where(valid, np.exp(-(d**2) / (2 * sigma**2)), 0.0)
+    g = np.exp(-(d**2) / (2 * sigma**2))
     # mean over interior cells of sum_j g_ij d_ij²
     S = np.where(valid, g * d**2, 0.0).sum(axis=1)[interior].mean()
 
@@ -672,20 +672,23 @@ def adaptive_edges(cell_ids, level, sigma, max_rowsum=0.5, safety=1.2, ellipsoid
     rowsum1 = alpha1 * g.sum(axis=1)
     n = max(1, int(np.ceil(safety * rowsum1.max() / max_rowsum)))
 
-    K = (alpha1 / n) * g
+    # K = (alpha1 / n) * g
+    K = np.where(valid, (alpha1 / n) * g, 0.0)
+    diag = 1.0 - (alpha1 / n) * g.sum(axis=1)
     print(f"sigma={sigma:.4g} | n={n} | max rowsum={K.sum(axis=1).max():.3f}")
 
-    return nb, valid, K, n
+    return nb, valid, K, n , diag
 
 
-def predecessor_table_adaptive(nb, valid, K):
+def predecessor_table_adaptive(nb, valid, K, diag):
     """
     Predecessor table (N, 9): the cell itself, then its 8 water neighbours,
     with log-weights. The self-weight is the complement 1 - row sum.
     """
     N = nb.shape[0]
     self_idx = np.arange(N)[:, None]
-    rowsum = K.sum(axis=1)
+    # rowsum = K.sum(axis=1)
+    rowsum = 1.0 - diag
     if rowsum.max() > 1:
         raise ValueError("row sum > 1: negative diagonal, increase n")
 
@@ -693,7 +696,9 @@ def predecessor_table_adaptive(nb, valid, K):
     with np.errstate(divide="ignore"):
         L9 = np.hstack([
             np.log(1.0 - rowsum)[:, None],
+            # np.full((N, 1), -np.inf),
             np.where(valid, np.log(K), -np.inf),
+            # np.where(valid, np.log(K / K.sum(axis=1, keepdims=True)), -np.inf),
         ])
     return P9, L9
 
@@ -722,7 +727,7 @@ def transition_table(M, n, eps):
         A.eliminate_zeros()
 
     colsum = np.asarray(A.sum(axis=0)).ravel()
-    A = (A @ sp.diags(1.0 / np.maximum(colsum, 1e-300))).tocsr()
+    # A = (A @ sp.diags(1.0 / np.maximum(colsum, 1e-300))).tocsr()
 
     N = A.shape[0]
     lens = np.diff(A.indptr)
@@ -805,7 +810,7 @@ def bridge_marginal(start, end, P9, L9, n):
     return list(path)
 
 
-def viterbi_diffusion(emission, sigmas, c=6.0, eps=1e-8, level=None):
+def viterbi_diffusion(emission, sigmas, c=6.0, eps=1e-12, level=None, ellipsoid=None):
     """
     Viterbi decoding with flux-free diffusion transitions on water cells.
 
@@ -835,7 +840,8 @@ def viterbi_diffusion(emission, sigmas, c=6.0, eps=1e-8, level=None):
     """
     if level is None:
         level = emission.dggs.grid_info.level
-
+    if ellipsoid is None:
+        ellipsoid = emission.dggs.grid_info.ellipsoid
     sigmas = np.atleast_1d(np.asarray(sigmas, dtype=float))
     cell_ids_all = np.asarray(emission["cell_ids"].values, dtype=np.uint64)
     ocean = np.asarray(emission["mask"].transpose("cells").values, dtype=bool)
@@ -867,26 +873,35 @@ def viterbi_diffusion(emission, sigmas, c=6.0, eps=1e-8, level=None):
     #     cache[s] = dict(n=n, P9=P9, L9=L9, pred=pred, logA=logA)
     #     print(f"sigma={sigmas[s]:.4g} | kappa={kappa:.3e} | n={n} | K={pred.shape[1]}")
     for s in np.unique(sig_idx):
-        nb, valid, K, n = adaptive_edges(cell_ids, level, sigmas[s])
-        P9, L9 = predecessor_table_adaptive(nb, valid, K)
+        # nb, valid, K, n = adaptive_edges(cell_ids, level, sigmas[s],ellipsoid=ellipsoid)
+        nb, valid, K, n, diag = adaptive_edges(cell_ids, level, sigmas[s], ellipsoid=ellipsoid)
+        P9, L9 = predecessor_table_adaptive(nb, valid, K, diag)
         M = sparse_from_table(P9, L9)
+        # M = (M @ sp.diags(1.0 / np.maximum(np.asarray(M.sum(axis=0)).ravel(), 1e-300))).tocsr()
         pred, logA = transition_table(M, n, eps)
         cache[s] = dict(n=n, P9=P9, L9=L9, pred=pred, logA=logA)
         print(f"sigma={sigmas[s]:.4g} | n={n} | K={pred.shape[1]}")
     # Stage 1: coarse Viterbi, one step per day on A = M^n
     rows = np.arange(N)
-    delta = logE[0].copy()
+    delta = logE[0].copy()    
+    deltas = np.full((T, N), -np.inf)
+    deltas[0] = delta
     back = np.zeros((T, N), dtype=np.int32)
     for t in range(1, T):
         cc = cache[sig_idx[t]]
         cand = delta[cc["pred"]] + cc["logA"]
         k = np.argmax(cand, axis=1)
         back[t] = cc["pred"][rows, k]
+        # deltas[t] = delta
         delta = cand[rows, k] + logE[t]
+        # from scipy.special import logsumexp
+        # delta = logsumexp(cand, axis=1) + logE[t]
+        deltas[t] = delta
+
         if t % 10 == 0:
             print(f"[coarse] t={t}/{T} | max delta={np.max(delta[np.isfinite(delta)]):.2f} "
               f"| cellules finies={np.isfinite(delta).sum()}/{N}")
-
+    deltas[T - 1] = delta
     if not np.isfinite(delta).any():
         raise ValueError("no feasible path: all final scores are zero")
 
@@ -932,9 +947,22 @@ def viterbi_diffusion(emission, sigmas, c=6.0, eps=1e-8, level=None):
     # )
         # Stage 2 désactivée : on ne garde que les positions journalières
     cells = cell_ids[x]  # x indexe déjà les cellules d'eau
-    lon, lat = hgn.healpix_to_lonlat(cells, level, ellipsoid="sphere")
-
-    return xr.Dataset(
+    cells_path = cell_ids[x]
+    lon, lat = hgn.healpix_to_lonlat(cells, level, ellipsoid=ellipsoid)
+    d = _angular_distances(
+        cells_path[:-1].astype(np.int64),
+        cells_path[1:, None].astype(np.int64),
+        level,
+        ellipsoid=ellipsoid,
+    )[:, 0]
+    sigma0 = sigmas[0]
+    print(f"[dist] sigma={sigma0:.4g} rad ({np.degrees(sigma0):.3f} deg), 3 sigma={3 * sigma0:.4g} rad")
+    print(f"[dist] max={np.nanmax(d):.4g} rad, médiane={np.nanmedian(d):.4g} rad")
+    print(f"[dist] max d/sigma={np.nanmax(d) / sigma0:.2f}")
+    print(f"[dist] pas > 3 sigma : {np.sum(d > 3 * sigma0)}/{d.size}")
+    print(f"[dist] indices des sauts > 3 sigma : {np.where(d > 3 * sigma0)[0][:20]}")
+    print(ellipsoid)
+    result = xr.Dataset(
         {
             "cell_ids": ("time", cells),
             "longitude": ("time", np.asarray(lon)),
@@ -943,3 +971,68 @@ def viterbi_diffusion(emission, sigmas, c=6.0, eps=1e-8, level=None):
         },
         coords={"time": emission["time"].values},
     )
+    np.savez("viterbi_deltas_prod.npz", deltas=deltas, cell_ids=cell_ids)
+    result.to_zarr("viterbi_diffusion.zarr",     
+                    mode="w",
+                    consolidated=True,
+                    storage_options=None,
+                    zarr_format=2,)
+    return result
+
+import numpy as np
+import healpix_geo.nested as hpg_n
+
+
+def measure_spread(predict, cell_ids, level, ellipsoid="sphere",
+                   centre_index=None, n_directions=16,
+                   threshold=1e-6, sigma_requested=None):
+    cell_ids = np.asarray(cell_ids)
+    n = len(cell_ids)
+    c = n // 2 if centre_index is None else int(centre_index)
+
+    # 1. Dirac au centre
+    x = np.zeros(n, dtype=np.float32)
+    x[c] = 1.0
+
+    # 2. Convolution
+    resp = np.clip(np.asarray(predict(x)).ravel(), 0.0, None)
+
+    # 3. Nettoyage, avec suivi de la masse retirée
+    mass_total = float(resp.sum())
+    small = resp < threshold * resp.max()
+    mass_removed = float(resp[small].sum())
+    resp[small] = 0.0
+
+    # 4. Positions dans un repère local centré sur la source
+    lon, lat = hpg_n.healpix_to_lonlat(cell_ids, level, ellipsoid=ellipsoid)
+    lo, la = np.radians(lon), np.radians(lat)
+    lo_c, la_c = lo[c], la[c]
+    dlo = lo - lo_c
+    cosc = np.sin(la_c) * np.sin(la) + np.cos(la_c) * np.cos(la) * np.cos(dlo)
+    sel = (resp > 0) & (cosc > 0)
+    w = resp[sel] / resp[sel].sum()
+    xs = np.cos(la[sel]) * np.sin(dlo[sel]) / cosc[sel]
+    ys = (np.cos(la_c) * np.sin(la[sel])
+          - np.sin(la_c) * np.cos(la[sel]) * np.cos(dlo[sel])) / cosc[sel]
+    xs -= np.sum(w * xs)
+    ys -= np.sum(w * ys)
+
+    # 5. Écart-type par direction
+    thetas = np.linspace(0, np.pi, n_directions, endpoint=False)
+    var = np.array([np.sum(w * (xs * np.cos(t) + ys * np.sin(t)) ** 2)
+                    for t in thetas])
+    sig_dir = np.sqrt(var)
+
+    # 6. Résumé
+    sigma_real = float(np.sqrt(var.mean()))
+    out = {
+        "sigma_directions": sig_dir,
+        "isotropy_index": float(sig_dir.max() / sig_dir.min()),
+        "sigma_real": sigma_real,          # radians
+        "mass_total": mass_total,
+        "mass_removed": mass_removed,      # à regarder : doit être négligeable
+    }
+    if sigma_requested is not None:
+        out["sigma_requested"] = sigma_requested
+        out["ratio"] = sigma_real / sigma_requested
+    return out

@@ -6,7 +6,7 @@ from tlz.functoolz import compose_left, curry, pipe
 from tlz.itertoolz import first
 
 from pangeo_fish import tracks, utils
-from pangeo_fish.hmm.decode import mean_track, modal_track, viterbi, viterbi_healpix
+from pangeo_fish.hmm.decode import mean_track, modal_track, viterbi, viterbi_healpix,viterbi_diffusion
 from pangeo_fish.hmm.filter import forward_backward, score, score_final_pos
 from pangeo_fish.hmm.prediction import Predictor
 
@@ -334,8 +334,11 @@ class EagerEstimator:
                     sigmas=self.sigma,
                     ellipsoid=self._viterbi_ellipsoid(),
                 ),
-            ),
-        }
+                ),
+            "viterbi_diffusion": compose_left(
+                first, curry(viterbi_diffusion, sigmas=self.sigma, ellipsoid=self._viterbi_ellipsoid())),
+
+            }
         if not isinstance(mode, list):
             modes = [mode]
         else:

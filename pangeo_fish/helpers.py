@@ -51,6 +51,7 @@ from pangeo_fish.hmm.prediction import (
     LargeGaussianHealpixAnalyse,
     UpDownGaussian1DHealpix,
     DiffusionHealpix,
+    DiffusionHealpixConv,
     get_neighbours,
 
 )
@@ -2087,6 +2088,13 @@ def _get_predictor_factory(
                 grid_info=ds.dggs.grid_info,
                 device=device,
             )
+        elif conv_method == "DiffusionHealpixConv":
+            predictor = curry(
+                DiffusionHealpixConv,
+                cell_ids=ds["cell_ids"].data,
+                grid_info=ds.dggs.grid_info,
+                ellipsoid=ellipsoid,
+            )
         elif conv_method == "DiffusionHealpix":
             predictor = curry(
                 DiffusionHealpix,
@@ -2108,7 +2116,15 @@ def _get_predictor_factory(
         raise ValueError(f'Unknown dims "{dims}".')
 
     return predictor
-
+def _ellipsoid_params(ellipsoid=None) -> dict:
+    """Parameters of a HEALPix ``ellipsoid`` (name, mapping or xdggs object)."""
+    if ellipsoid is None:
+        ellipsoid = "sphere"
+    if isinstance(ellipsoid, str):
+        return hg.ellipsoid.resolve(ellipsoid)
+    elif hasattr(ellipsoid, "to_dict"):
+        return ellipsoid.to_dict()
+    return dict(ellipsoid)
 
 def earth_radius_from_ellipsoid(ellipsoid=None) -> pint.Quantity:
     """Return the Earth radius (in km) implied by a HEALPix ``ellipsoid``.
@@ -2128,7 +2144,14 @@ def earth_radius_from_ellipsoid(ellipsoid=None) -> pint.Quantity:
         can span on the ellipsoid, so the result is a conservative bound for
         converting displacements into angular sigma.
     """
-    return ureg.Quantity(ellipsoid_radius(ellipsoid), "m").to("km")
+    params = _ellipsoid_params(ellipsoid)
+
+    radius_m = params.get("radius", params.get("semimajor_axis"))
+    if radius_m is None:
+        raise ValueError(f"cannot determine the Earth radius from {ellipsoid!r}")
+
+    return ureg.Quantity(float(radius_m), "m").to("km")
+
 
 
 def _earth_radius_from_grid(ds: xr.Dataset) -> pint.Quantity:
@@ -2723,6 +2746,14 @@ def _build_estimator(emission, target_root, storage_options, ellipsoid=None):
             dims=["cells"],
             ellipsoid=ellipsoid,
         )
+    elif "DiffusionHealpixConv" in cls_name:
+        predictor_factory = _get_predictor_factory(
+            emission,
+            truncate=None,
+            conv_method="DiffusionHealpixConv",
+            dims=["cells"],
+            ellipsoid=ellipsoid,
+        )
     elif "DiffusionHealpix" in cls_name:
         predictor_factory = _get_predictor_factory(
             emission,
@@ -2891,7 +2922,7 @@ def decode_trajectories(
     estimator, emission, _ = _build_estimator(
         emission, target_root, storage_options, ellipsoid
     )
-    needs_states = not set(track_modes) <= {"viterbi", "viterbi_healpix"}
+    needs_states = not set(track_modes) <= {"viterbi", "viterbi_healpix", "viterbi_diffusion"}
     print(needs_states)
     if states is None and needs_states:
         if target_root is None:
@@ -3665,10 +3696,11 @@ def create_parameters(
         "FFTGaussian1DHealpix",
         "GaussianHealpixAnalyse",
         "LargeGaussianHealpixAnalyse",
-        "DiffusionHealpix"
+        "DiffusionHealpix",
+        "DiffusionHealpixConv"
     ]:
         raise ValueError(
-            f'Unknown class_name "{class_name}". Expected "Gaussian1DHealpix", "FFTGaussian1DHealpix", "UpDownGaussian1DHealpix", "GaussianHealpixAnalyse" or "LargeGaussianHealpixAnalyse".'
+            f'Unknown class_name "{class_name}". Expected "Gaussian1DHealpix", "FFTGaussian1DHealpix", "UpDownGaussian1DHealpix", "GaussianHealpixAnalyse", "DiffusionHealpixConv", "DiffusionHealpix" or "LargeGaussianHealpixAnalyse".'
         )
     if predictor_factory is None:
         predictor_factory = {
