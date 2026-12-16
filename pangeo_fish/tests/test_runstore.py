@@ -1395,7 +1395,9 @@ def _two_runs(tmp_path):
 
 def test_copy_run_renames_and_keeps_everything(tmp_path):
     runs = _two_runs(tmp_path)
-    new = runstore.run_path(tmp_path / "project.zarr", "T1", "zone_v4__nws__temperature")
+    new = runstore.run_path(
+        tmp_path / "project.zarr", "T1", "zone_v4__nws__temperature"
+    )
     out = runstore.copy_run(
         runs["T1"], new, attrs={"former_experiment_name": "mixed_zone4__nws"}
     )
@@ -1416,7 +1418,9 @@ def test_copy_run_resumes_a_copy_that_stopped(tmp_path):
     runstore.copy_run(runs["T1"], new)
     # the copy stopped: no run metadata yet, one file lost, one cut short
     target = tmp_path / "project.zarr" / "T1" / "e"
-    files = sorted(p for p in target.rglob("*") if p.is_file() and p.name != "zarr.json")
+    files = sorted(
+        p for p in target.rglob("*") if p.is_file() and p.name != "zarr.json"
+    )
     files[0].unlink()
     files[-1].write_bytes(b"x")
     (target / "zarr.json").unlink()
@@ -1427,7 +1431,9 @@ def test_copy_run_resumes_a_copy_that_stopped(tmp_path):
 def test_copy_run_refuses_what_is_not_a_finished_run(tmp_path):
     (tmp_path / "plain").mkdir()
     with pytest.raises(runstore.RunStoreError):
-        runstore.copy_run(tmp_path / "plain", runstore.run_path(tmp_path / "p.zarr", "T", "e"))
+        runstore.copy_run(
+            tmp_path / "plain", runstore.run_path(tmp_path / "p.zarr", "T", "e")
+        )
     runs = _two_runs(tmp_path)
     with pytest.raises(runstore.RunStoreError, match="project store"):
         runstore.copy_run(runs["T1"], tmp_path / "just_a_folder")
@@ -1439,7 +1445,9 @@ def test_runs_copied_by_parallel_jobs_into_one_store(tmp_path):
 
     runs = _two_runs(tmp_path)
     project = tmp_path / "project.zarr"
-    jobs = [(runs[t], runstore.run_path(project, t, e)) for t in runs for e in ("a", "b")]
+    jobs = [
+        (runs[t], runstore.run_path(project, t, e)) for t in runs for e in ("a", "b")
+    ]
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda j: runstore.copy_run(*j, workers=2), jobs))
     runstore.index_project(project)
