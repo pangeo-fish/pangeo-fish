@@ -1,4 +1,4 @@
-"""Interactive map of decoded tracks and their credible regions (HoloViews / Bokeh).
+"""Interactive map of decoded tracks and their credible regions (GeoViews / Bokeh).
 
 :py:func:`plot_credible_tracks` draws one or more collections of
 :py:func:`pangeo_fish.credible_region.credible_track_layers` on one map: the track
@@ -7,9 +7,13 @@
 same tag with several ocean models, for example) are drawn on top of each other; a
 click on a legend entry hides or shows everything of that collection.
 
-The module needs only ``numpy``, ``pandas`` and ``holoviews`` (no grid library), so the
-collections can be computed where the run is and drawn elsewhere, in a browser with
-Pyodide for example.
+The data stay in longitude and latitude (``cartopy.crs.PlateCarree``); GeoViews projects
+them to Web Mercator, the projection of the background tiles, when the Bokeh figure is
+built. The module needs ``numpy``, ``pandas``, ``holoviews``, ``geoviews`` and
+``cartopy`` (no grid library), so the collections can be computed where the run is and
+drawn elsewhere. Drawing them in a browser with Pyodide has not been tried: cartopy,
+shapely and pyproj are in the Pyodide distribution and geoviews is pure Python, but
+nothing here was run in a browser.
 """
 
 from __future__ import annotations
@@ -18,22 +22,21 @@ import json
 
 import numpy as np
 import pandas as pd
-import pyproj
 
 __all__ = ["plot_credible_tracks", "read_layers", "hide_on_click"]
 
 #: Colours of the collections, in order (no green).
 COLLECTION_COLOURS = ["#1f2d6b", "#e0457b", "#f28e2b", "#6fb1e0"]
 
-_TO_WEB_MERCATOR = pyproj.Transformer.from_crs(4326, 3857, always_xy=True)
+#: Gap between a date label and its dot, in screen pixels (so it holds at any zoom).
+LABEL_OFFSET_PIXELS = 6
 
 
-def _mercator(lon, lat):
-    """Longitude and latitude (degrees) to Web Mercator (EPSG:3857), for the tiles."""
-    lon = np.asarray(lon, dtype="float64")
-    lat = np.clip(np.asarray(lat, dtype="float64"), -85.06, 85.06)
-    x, y = _TO_WEB_MERCATOR.transform(lon, lat)
-    return np.asarray(x), np.asarray(y)
+def _offset_labels(plot, element):
+    """Bokeh hook: move the date labels a few pixels up and to the right of their dots."""
+    glyph = plot.handles["glyph"]
+    glyph.x_offset = LABEL_OFFSET_PIXELS
+    glyph.y_offset = LABEL_OFFSET_PIXELS
 
 
 def read_layers(source):
@@ -85,7 +88,6 @@ def _steps(layers):
     if frame.empty:
         return frame
     frame["time"] = pd.to_datetime(frame["time"])
-    frame["x"], frame["y"] = _mercator(frame["lon"], frame["lat"])
     frame["when"] = frame["time"].dt.strftime("%Y-%m-%d %H:%M")
     if "area_km2" not in frame:
         frame["area_km2"] = np.nan
@@ -94,7 +96,7 @@ def _steps(layers):
 
 
 def _polygons(layers):
-    """Region outlines as HoloViews polygon dicts (one per part, with its holes)."""
+    """Region outlines (longitude, latitude) as polygon dicts (one per part, with its holes)."""
     out = []
     for f in layers["features"]:
         props = f["properties"]
@@ -107,15 +109,12 @@ def _polygons(layers):
             else [geom["coordinates"]]
         )
         for rings in parts:
-            x, y = _mercator(*np.asarray(rings[0], dtype="float64").T)
-            holes = [
-                np.column_stack(_mercator(*np.asarray(r, dtype="float64").T))
-                for r in rings[1:]
-            ]
+            lon, lat = np.asarray(rings[0], dtype="float64").T[:2]
+            holes = [np.asarray(r, dtype="float64")[:, :2] for r in rings[1:]]
             out.append(
                 {
-                    "x": x,
-                    "y": y,
+                    "lon": lon,
+                    "lat": lat,
                     "holes": [holes],
                     "date": props["label"],
                     "colour": props["colour"],
@@ -167,8 +166,12 @@ def plot_credible_tracks(
     -------
     holoviews.Overlay
     """
+    import cartopy.crs as ccrs
+    import geoviews as gv
     import holoviews as hv
 
+    crs = ccrs.PlateCarree()
+    kdims = ["lon", "lat"]
     if isinstance(layers, dict) and layers.get("type") == "FeatureCollection":
         layers = {layers["properties"].get("name") or "track": layers}
     elif not isinstance(layers, dict):
@@ -192,8 +195,8 @@ def plot_credible_tracks(
             for p in polys:
                 p["c"] = p["colour"] if colour_by == "date" else own
             elements.append(
-                hv.Polygons(
-                    polys, kdims=["x", "y"], vdims=["date", "c"], label=name
+                gv.Polygons(
+                    polys, kdims=kdims, vdims=["date", "c"], crs=crs, label=name
                 ).opts(
                     color="c",
                     line_color="c",
@@ -205,20 +208,22 @@ def plot_credible_tracks(
                 )
             )
         elements.append(
-            hv.Path([steps[["x", "y"]].to_numpy()], kdims=["x", "y"], label=name).opts(
+            gv.Path(
+                [steps[["lon", "lat"]].to_numpy()], kdims=kdims, crs=crs, label=name
+            ).opts(
                 color=own if colour_by == "collection" else "#7f7f7f", line_width=1.5
             )
         )
         vdims = ["name", "when", "area", "c"]
         elements.append(
-            hv.Points(steps, kdims=["x", "y"], vdims=vdims, label=name).opts(
+            gv.Points(steps, kdims=kdims, vdims=vdims, crs=crs, label=name).opts(
                 color="c", size=3, alpha=0.6, tools=["hover"], hover_tooltips=hover
             )
         )
         labelled = steps[steps["label"] != ""]
         if not labelled.empty:
             elements.append(
-                hv.Points(labelled, kdims=["x", "y"], vdims=vdims, label=name).opts(
+                gv.Points(labelled, kdims=kdims, vdims=vdims, crs=crs, label=name).opts(
                     color="c",
                     size=9,
                     line_color="white",
@@ -226,17 +231,17 @@ def plot_credible_tracks(
                     hover_tooltips=hover,
                 )
             )
-            span = max(np.ptp(steps["x"]), np.ptp(steps["y"]), 1000.0)
             text = labelled.assign(text=labelled["label"])
             elements.append(
-                hv.Labels(text, kdims=["x", "y"], vdims=["text", "c"], label=name).opts(
+                gv.Labels(
+                    text, kdims=kdims, vdims=["text", "c"], crs=crs, label=name
+                ).opts(
                     text_color="c",
                     text_font_size="9pt",
                     text_font_style="bold",
                     text_align="left",
                     text_baseline="bottom",
-                    xoffset=0.01 * span,
-                    yoffset=0.01 * span,
+                    hooks=[_offset_labels],
                 )
             )
     for pos, label, colour, marker in (
@@ -244,15 +249,14 @@ def plot_credible_tracks(
         (recapture, "recapture", "#e0457b", "star"),
     ):
         if pos is not None and np.all(np.isfinite(pos)):
-            x, y = _mercator([pos[0]], [pos[1]])
             elements.append(
-                hv.Points((x, y), kdims=["x", "y"], label=label).opts(
+                gv.Points(([pos[0]], [pos[1]]), kdims=kdims, crs=crs, label=label).opts(
                     color=colour, size=13, marker=marker, line_color="black"
                 )
             )
     overlay = hv.Overlay(elements)
     if tiles:
-        overlay = hv.Tiles(tiles, name="tiles") * overlay
+        overlay = gv.WMTS(tiles, name="tiles") * overlay
     mass = next(iter(layers.values()))["properties"].get("mass")
     pct = f"{mass:.0%} " if mass else ""
     return overlay.opts(
