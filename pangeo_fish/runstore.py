@@ -2440,6 +2440,124 @@ def delete_run(target_root, *, storage_options=None):
     _consolidate_ancestors(loc, group, storage_options)
 
 
+def copy_run(
+    source_root,
+    target_root,
+    *,
+    source_storage_options=None,
+    storage_options=None,
+    attrs=None,
+    workers=16,
+):
+    """Copy a finished run to another group or store, e.g. to publish it.
+
+    ``source_root`` and ``target_root`` are runs of a project store
+    (``<project>.zarr/<tag>/<experiment>``) or a plain run folder as the source;
+    the target may have another store, another tag and another experiment id (a
+    rename), on any fsspec filesystem (local, ``s3://``). The files are copied as
+    they are (data, attributes, consolidated metadata, ``provenance``). On one
+    object store the copy is made by the server (no data goes through the
+    caller); otherwise the files are streamed.
+
+    Runs are append-only: an existing target run raises :py:class:`RunExistsError`.
+    The run's own ``zarr.json`` is copied last, so a copy that stopped is not a
+    run; call ``copy_run`` again with the same arguments and it sends only the
+    files that are missing or of another size. The parent groups of the target
+    are created only where missing, so different runs can be copied by parallel
+    jobs into one store; run :py:func:`index_project` once when they are done.
+
+    ``attrs`` are added to the target run with :py:func:`write_run_attrs` (e.g.
+    ``{"former_experiment_name": "<old id>"}``). Returns ``{"files", "bytes"}``.
+    Refuses a source that is not a finished run (no run marker, a deletion or a
+    redo that stopped, an interrupted write).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    import fsspec
+
+    src, dst = run_location(source_root), run_location(target_root)
+    sgroup, dgroup = _group(src), _group(dst)
+    if not dgroup:
+        raise RunStoreError(
+            f"{target_root} is not a run of a project store"
+            " (<project>.zarr/<tag>/<experiment>)"
+        )
+    if sgroup and not _group_exists(src, sgroup, source_storage_options):
+        raise FileNotFoundError(f"no run at {source_root}")
+    sattrs = storage.get_group_attrs(
+        src.store, group=sgroup, storage_options=source_storage_options
+    )
+    if RUN_ATTR not in sattrs:
+        raise RunStoreError(
+            f"{source_root} is not a run written by pangeo_fish.runstore (no"
+            f" {RUN_ATTR!r} attribute): copy_run refuses it"
+        )
+    marks = (DELETING_ATTR, REDO_ATTR, INCOMPLETE_ATTR, PENDING_ATTR)
+    unfinished = [k for k in marks if k in sattrs]
+    if unfinished:
+        raise RunStoreError(
+            f"{source_root} is not finished ({unfinished}): copy_run refuses it"
+        )
+    sfs, spath = fsspec.core.url_to_fs(src.path, **(source_storage_options or {}))
+    dfs, dpath = fsspec.core.url_to_fs(dst.path, **(storage_options or {}))
+    spath, dpath = spath.rstrip("/"), dpath.rstrip("/")
+    if dfs.exists(f"{dpath}/zarr.json"):
+        raise RunExistsError(
+            f"{target_root} already exists: runs are append-only, use another"
+            " experiment id or delete_run it first"
+        )
+    parent = dgroup.rpartition("/")[0]
+    _ensure_group(dst, parent or None, storage_options)  # only where missing
+
+    found = sfs.find(spath, detail=True)
+    sizes = {
+        name[len(spath) :].lstrip("/"): info["size"]
+        for name, info in found.items()
+        if info["type"] == "file"
+    }
+    own = sizes.pop("zarr.json", None)
+    if own is None:
+        raise RunStoreError(f"{source_root} has no zarr.json: not a finished run")
+    stored = (
+        {
+            name[len(dpath) :].lstrip("/"): info["size"]
+            for name, info in dfs.find(dpath, detail=True).items()
+        }
+        if dfs.exists(dpath)
+        else {}
+    )
+    same = sfs is dfs
+
+    def send(rel):
+        s, d = f"{spath}/{rel}", f"{dpath}/{rel}"
+        if _is_local(dfs):
+            dfs.makedirs(d.rpartition("/")[0], exist_ok=True)
+        if same:
+            dfs.cp_file(s, d)
+        else:
+            with sfs.open(s, "rb") as i, dfs.open(d, "wb") as o:
+                while block := i.read(2**24):
+                    o.write(block)
+
+    todo = [rel for rel, size in sizes.items() if stored.get(rel) != size]
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(send, todo))
+    after = {
+        name[len(dpath) :].lstrip("/"): info["size"]
+        for name, info in dfs.find(dpath, detail=True).items()
+    }
+    wrong = [rel for rel, size in sizes.items() if after.get(rel) != size]
+    if wrong:
+        raise RuntimeError(
+            f"{len(wrong)} files missing or of the wrong size in {target_root}"
+            f" (first: {wrong[0]}); call copy_run again to retry"
+        )
+    send("zarr.json")  # the run exists only from here
+    if attrs:
+        write_run_attrs(target_root, attrs, storage_options=storage_options)
+    return {"files": len(sizes) + 1, "bytes": sum(sizes.values()) + own}
+
+
 def _symlinks(path):
     if os.path.islink(path):
         return [path]

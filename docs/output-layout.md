@@ -195,6 +195,17 @@ run, {py:func}`~pangeo_fish.runstore.open_project` leaves it out, and
 touched (the consolidated metadata of the parents that list the run is
 rewritten); the files folder of the run is kept.
 
+### Copying a run (publish, rename)
+
+{py:func}`~pangeo_fish.runstore.copy_run` copies a finished run to another group or store: from a
+local folder to `s3://<bucket>/<project>.zarr/<tag>/<experiment>` (publishing), or to another experiment id (a
+rename, with `attrs={"former_experiment_name": "<old id>"}`). The files are copied as they are, so the data, the
+attributes, the consolidated metadata and `provenance` stay. On one object store the server makes the copy. An
+existing target run is refused; the run's own `zarr.json` is copied last, so a copy that stopped is not a run and the
+same call finishes it, sending only the files missing. The parent groups are created only where missing: runs of
+different tags or experiments can be copied by parallel jobs into one store; call
+{py:func}`~pangeo_fish.runstore.index_project` once at the end.
+
 ### Redoing a part of a run
 
 `overwrite` deletes the whole run. To recompute only a part (another sigma, another
