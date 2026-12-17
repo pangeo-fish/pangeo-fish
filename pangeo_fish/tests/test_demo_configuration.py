@@ -1069,9 +1069,7 @@ def test_harmonic_settings_are_passed_on(monkeypatch, with_pyfes):
 def test_harmonic_settings_cannot_change_the_steps(monkeypatch, with_pyfes, key):
     tag_test = four_hours_without_flags()
     with pytest.raises(ValueError, match="fixed steps"):
-        run_harmonic_tide_stage(
-            monkeypatch, tag_test, tide_harmonic_kwargs={key: "1h"}
-        )
+        run_harmonic_tide_stage(monkeypatch, tag_test, tide_harmonic_kwargs={key: "1h"})
 
 
 def test_harmonic_settings_warn_with_another_method(monkeypatch, with_pyfes):
