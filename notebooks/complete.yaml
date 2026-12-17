@@ -193,6 +193,7 @@ bathy_batch_size: 10000
 # Allowed values for tide_method:
 #   healpix: tide shape on each cell, unknown mean depth per day, error tide_sigma_m
 #   pedersen: Gaussian likelihood of the depth around water depth + predicted tide (Pedersen et al. 2008)
+#   harmonic: swimming fish: M2 phase of multi-day harmonic constants of the depth (settings in tide_harmonic_kwargs)
 # Its error parameters (pedersen) follow the MATLAB code and are not calibrated yet.
 tide_method: healpix
 # Allowed values for tide_model:
@@ -219,6 +220,10 @@ tide_constituents: null
 # of valid hourly samples in a day.
 tide_sigma_m: 2.0
 tide_min_samples: 6
+# tide_method harmonic only: options of tide_healpix.harmonic_tide_likelihood, for
+# example {window: 7D, max_gain: 1.5}; null uses its defaults (window 5D, no limit
+# on the gain). time_step and steps are fixed by the demo (daily).
+tide_harmonic_kwargs: null
 
 # ---------------------------------------------------------------- movement (sigma)
 # The movement parameter sigma is a distance in km per time step.

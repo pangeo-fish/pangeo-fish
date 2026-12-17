@@ -13,12 +13,15 @@ Choose ``tide_method`` in **Study settings** at the top of the
         "healpix"  # Tide shape on each cell, model error tide_sigma_m (default)
     )
     # tide_method = "pedersen"  # Pedersen et al. (2008) tide likelihood
+    # tide_method = "harmonic"  # swimming fish (multi-day harmonic constants)
 
-Both methods predict the tide on the HMM cells from local harmonic constants and
-use the depth-based tide flags of :func:`pangeo_fish.tide.detect_tide`. TPXO9
+``healpix`` and ``pedersen`` predict the tide on the HMM cells from local
+harmonic constants and use the depth-based tide flags of
+:func:`pangeo_fish.tide.detect_tide`; ``harmonic`` (see `Swimming fish:
+multi-day harmonic constants`_) uses all the depth samples. TPXO9
 [Egbert2002]_ is the default tide model. Section 7 downloads it from Ifremer, and
 ``tide_model_source`` can point to a local copy of the same TMD3 NetCDF file.
-Both methods need `pyfes <https://github.com/CNES/aviso-fes>`_ [PyFES]_ in the
+All the methods need `pyfes <https://github.com/CNES/aviso-fes>`_ [PyFES]_ in the
 notebook kernel's environment. Install it from conda-forge:
 
 .. code-block:: console
@@ -237,6 +240,19 @@ when they are set there and not already in ``harmonic_kwargs``: otherwise it kee
 its own ``time_step`` (``"1h"``; the still-tag default is ``"1D"``). It does not
 take the ``window``: its own default is ``"5D"``, set it in ``harmonic_kwargs``.
 
+In the Complete demo, ``tide_method = "harmonic"`` computes it on the daily
+steps of the tide store, from all the depth samples (not only the windows that
+``detect_tide`` flags). Its other options go in ``tide_harmonic_kwargs``, for
+example:
+
+.. code-block:: python
+
+    tide_method = "harmonic"
+    tide_harmonic_kwargs = {"window": "7D", "max_gain": 1.5}
+
+``time_step`` and ``steps`` cannot be set there: the demo's tide store has
+fixed daily steps. ``tide_sigma_m`` and ``tide_min_samples`` are not used.
+
 Where the tide phase grows along a coast, one phase can match places far
 apart: the movement model, not this term, separates them. A fish that stays
 near the surface carries no tide in its depth, and the term then gives no
@@ -291,8 +307,13 @@ Which method should I use?
   `Comparing the outputs`_).
 - Both methods rely on ``detect_tide`` to find the windows in which the fish is
   lying still on the bottom. For a fish that does not do so, no window is
-  flagged, the tide PDF is uniform on every day, and the choice of method makes
-  no difference. Check ``tide_found`` first.
+  flagged, the tide PDF is uniform on every day, and the choice between them
+  makes no difference. Check ``tide_found`` first.
+- Use ``harmonic`` for a fish that swims up and down and rarely lies on the
+  bottom (see `Swimming fish: multi-day harmonic constants`_). It does not use
+  ``detect_tide`` and does not suffer from the small-amplitude bias of
+  ``healpix``, but it uses the phase only, so it cannot separate places with
+  the same M2 phase.
 
 Tide detection
 --------------

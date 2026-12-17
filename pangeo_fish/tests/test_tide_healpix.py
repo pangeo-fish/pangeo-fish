@@ -1013,6 +1013,26 @@ def test_harmonic_likelihood_peaks_at_true_cell(
     assert (lik["pdf"].isel(time=0).values == 1.0 / phases.size).all()
 
 
+def test_harmonic_likelihood_is_a_daily_tide_store(
+    synthetic_astronomy, synthetic_frequencies
+):
+    # what the Complete demo writes with tide_method="harmonic": the daily store
+    # of write_tide_pdf_healpix, with the evidence of the found windows
+    phases = np.arange(0, 360, 30.0)
+    const = _constants_from_phases(phases, np.full(phases.size, 1.5))
+    record = _swimming_record(const, 3)
+    lik = th.harmonic_tide_likelihood(
+        record, const, time_step="1D", constituents=("M2", "K1")
+    )
+    behav = xr.DataArray(
+        np.zeros(lik.sizes["time"]), dims="time", coords={"time": lik["time"]}
+    )
+    daily = th.daily_tide_dataset(lik, behav)
+    assert {"pdf", "ocean_mask", "tide_found", "has_likelihood"} <= set(daily)
+    assert daily["tide_found"].sum() > 0
+    np.testing.assert_array_equal(daily["has_likelihood"], daily["tide_found"])
+
+
 def test_harmonic_likelihood_uniform_without_tide(
     synthetic_astronomy, synthetic_frequencies
 ):

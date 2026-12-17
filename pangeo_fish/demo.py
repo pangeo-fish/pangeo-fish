@@ -96,6 +96,7 @@ CHOICES = {
     "tide_method": {
         "healpix": "tide shape on each cell, unknown mean depth per day, error tide_sigma_m",
         "pedersen": "Gaussian likelihood of the depth around water depth + predicted tide (Pedersen et al. 2008)",
+        "harmonic": "swimming fish: M2 phase of multi-day harmonic constants of the depth (settings in tide_harmonic_kwargs)",
     },
     "tide_model": {
         "tpxo9": "TPXO9 demo dataset from Ifremer",
@@ -234,6 +235,7 @@ class DemoConfig:
     tide_constituents: list[str] | None = None
     tide_sigma_m: float = 2.0
     tide_min_samples: int = 6
+    tide_harmonic_kwargs: dict | None = None
 
     def __post_init__(self):
         # None = the default of the variant: Complete uses bathymetry and tide and a
@@ -703,6 +705,7 @@ class DemoRun:
         from pangeo_fish.tide import check_tide_method, check_tide_sigma
         from pangeo_fish.tide_healpix import (
             cell_bathymetry,
+            harmonic_tide_likelihood,
             pedersen_tide_likelihood,
             still_tag_tide_likelihood,
             write_tide_pdf_healpix,
@@ -711,8 +714,31 @@ class DemoRun:
         s = self.config
         check_tide_method(s.tide_method)
         check_tide_sigma(s.tide_method, s.tide_sigma_m)
+        if s.tide_harmonic_kwargs and s.tide_method != "harmonic":
+            warnings.warn(
+                f"tide_harmonic_kwargs is ignored by tide_method={s.tide_method!r}",
+                UserWarning,
+                stacklevel=2,
+            )
         constants = self.tide_constants(tide_file, cell_ids)
-        if s.tide_method == "pedersen":
+        if s.tide_method == "harmonic":
+            # A swimming fish: all the depth samples, not only the windows that
+            # detect_tide flags for a fish lying still on the bottom. The output
+            # steps are the daily HMM steps (the method's own default is hourly).
+            kwargs = dict(s.tide_harmonic_kwargs or {})
+            fixed = sorted({"time_step", "steps"} & set(kwargs))
+            if fixed:
+                raise ValueError(
+                    f"tide_harmonic_kwargs cannot set {fixed}: the tide store of the"
+                    f" demo has fixed steps of {TIDE_TIME_STEP}"
+                )
+            likelihood = harmonic_tide_likelihood(
+                tag_test.depth.to_series(),
+                constants,
+                time_step=TIDE_TIME_STEP,
+                **kwargs,
+            )
+        elif s.tide_method == "pedersen":
             bathy_cells = cell_bathymetry(subset_bathy.elevation, cell_ids)
             likelihood = pedersen_tide_likelihood(
                 tag_test.depth.to_series(),
