@@ -413,6 +413,7 @@ Outputs of a run
    variant_path
    prepare_run
    delete_run
+   copy_run
    delete_from_step
    RunStoreError
    RunExistsError

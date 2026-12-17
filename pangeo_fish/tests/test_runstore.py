@@ -1380,3 +1380,99 @@ def test_real_workflow_attributes_never_refuse_a_step(tmp_path, monkeypatch):
         "relative_depth_threshold",
     } <= set(attrs)
     assert "comment" not in attrs and "history" not in attrs
+
+
+def _two_runs(tmp_path):
+    source = tmp_path / "old"
+    runs = {}
+    for tag in ("T1", "T2"):
+        run = runstore.run_path(source / f"{tag}.zarr", tag, "mixed_zone4__nws")
+        runstore.write_step(_healpix(["diff"]), run, "diff")
+        runstore.write_run_attrs(run, {"provenance": {"commit": "abc"}})
+        runs[tag] = run
+    return runs
+
+
+def test_copy_run_renames_and_keeps_everything(tmp_path):
+    runs = _two_runs(tmp_path)
+    new = runstore.run_path(
+        tmp_path / "project.zarr", "T1", "zone_v4__nws__temperature"
+    )
+    out = runstore.copy_run(
+        runs["T1"], new, attrs={"former_experiment_name": "mixed_zone4__nws"}
+    )
+    assert out["files"] > 1
+    copy, original = runstore.open_run(new), runstore.open_run(runs["T1"])
+    xr.testing.assert_equal(copy, original)
+    attrs = runstore.read_run_attrs(new)
+    assert attrs["provenance"] == {"commit": "abc"}
+    assert attrs["former_experiment_name"] == "mixed_zone4__nws"
+    assert "former_experiment_name" not in runstore.read_run_attrs(runs["T1"])
+    with pytest.raises(runstore.RunExistsError):
+        runstore.copy_run(runs["T1"], new)
+
+
+def test_copy_run_resumes_a_copy_that_stopped(tmp_path):
+    runs = _two_runs(tmp_path)
+    new = runstore.run_path(tmp_path / "project.zarr", "T1", "e")
+    runstore.copy_run(runs["T1"], new)
+    # the copy stopped: no run metadata yet, one file lost, one cut short
+    target = tmp_path / "project.zarr" / "T1" / "e"
+    files = sorted(
+        p for p in target.rglob("*") if p.is_file() and p.name != "zarr.json"
+    )
+    files[0].unlink()
+    files[-1].write_bytes(b"x")
+    (target / "zarr.json").unlink()
+    runstore.copy_run(runs["T1"], new)
+    xr.testing.assert_identical(runstore.open_run(new), runstore.open_run(runs["T1"]))
+
+
+def test_copy_run_refuses_what_is_not_a_finished_run(tmp_path):
+    (tmp_path / "plain").mkdir()
+    with pytest.raises(runstore.RunStoreError):
+        runstore.copy_run(
+            tmp_path / "plain", runstore.run_path(tmp_path / "p.zarr", "T", "e")
+        )
+    runs = _two_runs(tmp_path)
+    with pytest.raises(runstore.RunStoreError, match="project store"):
+        runstore.copy_run(runs["T1"], tmp_path / "just_a_folder")
+
+
+def test_runs_copied_by_parallel_jobs_into_one_store(tmp_path):
+    # different runs (also of one tag) into one store at the same time, then one index
+    from concurrent.futures import ThreadPoolExecutor
+
+    runs = _two_runs(tmp_path)
+    project = tmp_path / "project.zarr"
+    jobs = [
+        (runs[t], runstore.run_path(project, t, e)) for t in runs for e in ("a", "b")
+    ]
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda j: runstore.copy_run(*j, workers=2), jobs))
+    runstore.index_project(project)
+    for consolidated in (False, True):
+        tree = runstore.open_project(project, consolidated=consolidated)
+        assert {t: set(tree[t].children) for t in ("T1", "T2")} == {
+            "T1": {"a", "b"},
+            "T2": {"a", "b"},
+        }
+
+
+def test_parent_group_created_by_another_job_in_the_meantime(tmp_path, monkeypatch):
+    """Two jobs starting an empty project store both find the root missing; the second one must go on, not fail."""
+    loc = runstore.run_location(str(tmp_path / "p.zarr"))
+    real = zarr.open_group
+    state = {"raised": False}
+
+    def racing_open_group(store, *args, **kwargs):
+        if not state["raised"] and kwargs.get("path") == "":
+            state["raised"] = True
+            real(store, *args, **kwargs)  # the other job creates the group first ...
+            raise zarr.errors.ContainsGroupError("", "")  # ... and ours finds it there
+        return real(store, *args, **kwargs)
+
+    monkeypatch.setattr(zarr, "open_group", racing_open_group)
+    runstore._ensure_group(loc, "tag", None)
+    assert state["raised"]
+    assert runstore._group_exists(loc, "tag", None)
