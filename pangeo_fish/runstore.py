@@ -475,12 +475,17 @@ def _ensure_group(loc, group, storage_options, *, run=False):
             store = storage.zarr_store(loc.store, storage_options)
             parts = (group or "").split("/") if group else []
             for i in range(len(parts) + 1):
-                zarr.open_group(
-                    store,
-                    path="/".join(parts[:i]),
-                    mode="a",
-                    zarr_format=storage.ZARR_FORMAT,
-                )
+                try:
+                    zarr.open_group(
+                        store,
+                        path="/".join(parts[:i]),
+                        mode="a",
+                        zarr_format=storage.ZARR_FORMAT,
+                    )
+                except zarr.errors.ContainsGroupError:
+                    # another job created the same (empty) parent group
+                    # between the check and the creation: nothing to do
+                    pass
     if run and RUN_ATTR not in storage.get_group_attrs(
         loc.store, group=group, storage_options=storage_options
     ):

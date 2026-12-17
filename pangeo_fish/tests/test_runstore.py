@@ -1457,3 +1457,22 @@ def test_runs_copied_by_parallel_jobs_into_one_store(tmp_path):
             "T1": {"a", "b"},
             "T2": {"a", "b"},
         }
+
+
+def test_parent_group_created_by_another_job_in_the_meantime(tmp_path, monkeypatch):
+    """Two jobs starting an empty project store both find the root missing; the second one must go on, not fail."""
+    loc = runstore.run_location(str(tmp_path / "p.zarr"))
+    real = zarr.open_group
+    state = {"raised": False}
+
+    def racing_open_group(store, *args, **kwargs):
+        if not state["raised"] and kwargs.get("path") == "":
+            state["raised"] = True
+            real(store, *args, **kwargs)  # the other job creates the group first ...
+            raise zarr.errors.ContainsGroupError("", "")  # ... and ours finds it there
+        return real(store, *args, **kwargs)
+
+    monkeypatch.setattr(zarr, "open_group", racing_open_group)
+    runstore._ensure_group(loc, "tag", None)
+    assert state["raised"]
+    assert runstore._group_exists(loc, "tag", None)
