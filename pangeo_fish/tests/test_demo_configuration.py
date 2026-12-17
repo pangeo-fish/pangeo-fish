@@ -1072,21 +1072,27 @@ def test_harmonic_settings_cannot_change_the_steps(monkeypatch, with_pyfes, key)
         run_harmonic_tide_stage(monkeypatch, tag_test, tide_harmonic_kwargs={key: "1h"})
 
 
-def test_harmonic_settings_warn_with_another_method(monkeypatch, with_pyfes):
-    tag_test = four_hours_without_flags()
-    from pangeo_fish import tide_healpix
-
-    monkeypatch.setattr(
-        tide_healpix, "still_tag_tide_likelihood", lambda *a, **k: "likelihood"
-    )
-    monkeypatch.setattr(tide_healpix, "write_tide_pdf_healpix", lambda *a, **k: None)
+def test_harmonic_settings_warn_with_another_method(with_pyfes):
     config = DemoConfig(
         "complete", tide_method="healpix", tide_harmonic_kwargs={"window": "7D"}
     )
-    run = DemoRun(config)
-    monkeypatch.setattr(run, "tide_constants", lambda path, cell_ids: "constants")
     with pytest.warns(UserWarning, match="tide_harmonic_kwargs is ignored"):
-        run.tide(tag_test, None, None, None)
+        config.validate()
+
+
+def test_harmonic_settings_must_be_a_dict(with_pyfes):
+    config = DemoConfig("complete", tide_method="harmonic", tide_harmonic_kwargs="7D")
+    with pytest.raises(ValueError, match="must be a dict"):
+        config.validate()
+
+
+def test_bad_harmonic_settings_fail_before_any_computation(with_pyfes):
+    # refused by validate(), i.e. when the run is made, not in the tide stage
+    config = DemoConfig(
+        "complete", tide_method="harmonic", tide_harmonic_kwargs={"steps": None}
+    )
+    with pytest.raises(ValueError, match="fixed steps"):
+        DemoRun(config)
 
 
 def test_tpxo9_file_comes_from_the_setting(monkeypatch):

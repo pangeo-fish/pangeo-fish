@@ -253,6 +253,15 @@ example:
 ``time_step`` and ``steps`` cannot be set there: the demo's tide store has
 fixed daily steps. ``tide_sigma_m`` and ``tide_min_samples`` are not used.
 
+- A record shorter than the window (5 days by default) has no full window: the
+  tide term is then uniform on every day and ``tide_found`` is 0, without any
+  other message. Check ``tide_found`` (or shorten ``window``) for short records.
+- Only the tide term ignores ``detect_tide``. The behaviour flags
+  ``behav_found``, and with them the second sigma of
+  ``sigma_split = "tide_behaviour"``, still come from ``detect_tide``, whatever
+  the tide method. A fish that never rests on the bottom may get no day with
+  the second sigma.
+
 Where the tide phase grows along a coast, one phase can match places far
 apart: the movement model, not this term, separates them. A fish that stays
 near the surface carries no tide in its depth, and the term then gives no
@@ -384,8 +393,8 @@ The tide helpers stop or warn instead of silently changing the evidence:
   without a ``units`` attribute in a unit of a similar magnitude (for example
   kPa) is not detected.
 - ``tide_sigma_m`` is only used by ``tide_method = "healpix"``. With
-  ``"pedersen"`` the demo warns (via ``check_tide_sigma``) when it differs from
-  the default of 2.0, which that method does not read.
+  ``"pedersen"`` or ``"harmonic"`` the demo warns (via ``check_tide_sigma``)
+  when it differs from the default of 2.0, which these methods do not read.
 
 References
 ----------

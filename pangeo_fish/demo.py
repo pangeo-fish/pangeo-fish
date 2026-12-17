@@ -260,6 +260,25 @@ class DemoConfig:
             },
         )
 
+    def _check_tide_harmonic_kwargs(self):
+        kwargs = self.tide_harmonic_kwargs
+        if kwargs is None:
+            return
+        if not isinstance(kwargs, dict):
+            raise ValueError("tide_harmonic_kwargs must be a dict or None")
+        fixed = sorted({"time_step", "steps"} & set(kwargs))
+        if fixed:
+            raise ValueError(
+                f"tide_harmonic_kwargs cannot set {fixed}: the tide store of the"
+                f" demo has fixed steps of {TIDE_TIME_STEP}"
+            )
+        if kwargs and self.tide_method != "harmonic":
+            warnings.warn(
+                f"tide_harmonic_kwargs is ignored by tide_method={self.tide_method!r}",
+                UserWarning,
+                stacklevel=3,
+            )
+
     def _chunk_memory_limit_bytes(self):
         """``chunk_memory_limit`` in bytes; a ``ValueError`` if it is not a size."""
         from dask.utils import parse_bytes
@@ -350,6 +369,7 @@ class DemoConfig:
         if not self.use_tide:
             return
         _check_choice("tide_method", self.tide_method)
+        self._check_tide_harmonic_kwargs()
         _check_choice("tide_model", self.tide_model)
         if self.tide_model == "tpxo9" and not (
             self.tide_model_source or self.tpxo9_url
@@ -714,29 +734,17 @@ class DemoRun:
         s = self.config
         check_tide_method(s.tide_method)
         check_tide_sigma(s.tide_method, s.tide_sigma_m)
-        if s.tide_harmonic_kwargs and s.tide_method != "harmonic":
-            warnings.warn(
-                f"tide_harmonic_kwargs is ignored by tide_method={s.tide_method!r}",
-                UserWarning,
-                stacklevel=2,
-            )
         constants = self.tide_constants(tide_file, cell_ids)
         if s.tide_method == "harmonic":
             # A swimming fish: all the depth samples, not only the windows that
             # detect_tide flags for a fish lying still on the bottom. The output
-            # steps are the daily HMM steps (the method's own default is hourly).
-            kwargs = dict(s.tide_harmonic_kwargs or {})
-            fixed = sorted({"time_step", "steps"} & set(kwargs))
-            if fixed:
-                raise ValueError(
-                    f"tide_harmonic_kwargs cannot set {fixed}: the tide store of the"
-                    f" demo has fixed steps of {TIDE_TIME_STEP}"
-                )
+            # steps are the daily HMM steps (the method's own default is hourly);
+            # validate() refuses time_step and steps in tide_harmonic_kwargs.
             likelihood = harmonic_tide_likelihood(
                 tag_test.depth.to_series(),
                 constants,
                 time_step=TIDE_TIME_STEP,
-                **kwargs,
+                **(s.tide_harmonic_kwargs or {}),
             )
         elif s.tide_method == "pedersen":
             bathy_cells = cell_bathymetry(subset_bathy.elevation, cell_ids)
