@@ -47,6 +47,7 @@ def test_common_defaults_are_identical():
     assert complete.pop("tide_constituents") is None
     assert complete.pop("tide_sigma_m") == 2.0
     assert complete.pop("tide_min_samples") == 6
+    assert complete.pop("tide_harmonic_kwargs") is None
     assert complete.pop("bathy_url") == DemoConfig("complete").bathy_url
     assert complete.pop("bathy_storage_options") is None
     assert base == complete
@@ -995,6 +996,103 @@ def test_tide_flag_times_are_the_labels_of_the_likelihood(monkeypatch, with_pyfe
     expected = tag_test.behav_found.to_series().groupby(hours.floor("D")).max()
     assert list(flags.values) == list(expected.values)
     assert list(expected.values) == [1, 0, 1, 0, 0]
+
+
+def run_harmonic_tide_stage(monkeypatch, tag_test, **settings):
+    """``DemoRun.tide`` with ``tide_method="harmonic"`` and recording replacements."""
+    from pangeo_fish import tide_healpix
+
+    seen = {}
+
+    def fake_harmonic(depth, constants, **kwargs):
+        seen["depth"] = depth
+        seen["harmonic"] = kwargs
+        return "likelihood"
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("only the harmonic likelihood may be computed")
+
+    def fake_write(likelihood, root, behav_found, storage_options=None):
+        seen["written"] = likelihood
+        seen["behav"] = behav_found
+
+    monkeypatch.setattr(tide_healpix, "harmonic_tide_likelihood", fake_harmonic)
+    monkeypatch.setattr(tide_healpix, "still_tag_tide_likelihood", refuse)
+    monkeypatch.setattr(tide_healpix, "pedersen_tide_likelihood", refuse)
+    monkeypatch.setattr(tide_healpix, "write_tide_pdf_healpix", fake_write)
+    run = DemoRun(DemoConfig("complete", tide_method="harmonic", **settings))
+    monkeypatch.setattr(run, "tide_constants", lambda path, cell_ids: "constants")
+    run.tide(tag_test, None, None, None)
+    return seen
+
+
+def four_hours_without_flags():
+    return tag_with_flags(pd.date_range("2022-06-01", periods=4, freq="h"), [0] * 4)
+
+
+def test_harmonic_is_a_demo_tide_method(with_pyfes):
+    assert "harmonic" in CHOICES["tide_method"]
+    config = DemoConfig("complete", tide_method="harmonic")
+    config.validate()
+
+
+def test_harmonic_tide_uses_every_depth_sample_on_the_daily_steps(
+    monkeypatch, with_pyfes
+):
+    # the samples not flagged by detect_tide (tide_found 0) are used too: the
+    # harmonic method is for a fish that swims
+    times = pd.date_range("2022-06-01", periods=6, freq="6h")
+    tag_test = tag_with_flags(times, [0, 1, 0, 0, 0, 0])
+    tag_test["tide_found"] = ("time", np.zeros(times.size))
+    seen = run_harmonic_tide_stage(monkeypatch, tag_test)
+    assert seen["harmonic"] == {"time_step": demo_module.TIDE_TIME_STEP}
+    assert seen["depth"].index.equals(times)
+    assert seen["written"] == "likelihood"
+    assert list(seen["behav"].values) == [1, 0]
+
+
+def test_harmonic_settings_are_passed_on(monkeypatch, with_pyfes):
+    tag_test = four_hours_without_flags()
+    seen = run_harmonic_tide_stage(
+        monkeypatch,
+        tag_test,
+        tide_harmonic_kwargs={"window": "7D", "max_gain": 1.5},
+    )
+    assert seen["harmonic"] == {
+        "time_step": demo_module.TIDE_TIME_STEP,
+        "window": "7D",
+        "max_gain": 1.5,
+    }
+
+
+@pytest.mark.parametrize("key", ["time_step", "steps"])
+def test_harmonic_settings_cannot_change_the_steps(monkeypatch, with_pyfes, key):
+    tag_test = four_hours_without_flags()
+    with pytest.raises(ValueError, match="fixed steps"):
+        run_harmonic_tide_stage(monkeypatch, tag_test, tide_harmonic_kwargs={key: "1h"})
+
+
+def test_harmonic_settings_warn_with_another_method(with_pyfes):
+    config = DemoConfig(
+        "complete", tide_method="healpix", tide_harmonic_kwargs={"window": "7D"}
+    )
+    with pytest.warns(UserWarning, match="tide_harmonic_kwargs is ignored"):
+        config.validate()
+
+
+def test_harmonic_settings_must_be_a_dict(with_pyfes):
+    config = DemoConfig("complete", tide_method="harmonic", tide_harmonic_kwargs="7D")
+    with pytest.raises(ValueError, match="must be a dict"):
+        config.validate()
+
+
+def test_bad_harmonic_settings_fail_before_any_computation(with_pyfes):
+    # refused by validate(), i.e. when the run is made, not in the tide stage
+    config = DemoConfig(
+        "complete", tide_method="harmonic", tide_harmonic_kwargs={"steps": None}
+    )
+    with pytest.raises(ValueError, match="fixed steps"):
+        DemoRun(config)
 
 
 def test_tpxo9_file_comes_from_the_setting(monkeypatch):

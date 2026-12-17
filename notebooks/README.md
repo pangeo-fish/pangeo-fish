@@ -51,8 +51,10 @@ compares the shape of the tide with the depth record, with a model error
 [Pedersen et al. (2008)](https://doi.org/10.1139/f08-144)
 (_Can. J. Fish. Aquat. Sci._ 65:2367), ported from the
 [DTU / HMM geolocation MATLAB code](https://github.com/cliu3/hmm_smast/blob/dev/datalik/datalikelihood.m);
-its error parameters are not calibrated yet. Both predict tides from local
-harmonic constants directly on the HMM grid: install `.[notebooks,tide]`. See the
+its error parameters are not calibrated yet. `tide_method = "harmonic"` is for a
+fish that swims: it compares the M2 phase of multi-day harmonic constants of the
+depth with each cell (options in `tide_harmonic_kwargs`). All three predict tides
+from local harmonic constants directly on the HMM grid: install `.[notebooks,tide]`. See the
 [tide methods guide](../docs/tide.rst) for when to use each.
 
 The Complete demo also includes bathymetry and a two-sigma model. The
