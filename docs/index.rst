@@ -8,6 +8,7 @@ Welcome to pangeo-fish's documentation!
     pangeo-notebook
     format
     segments
+    drift-backtrack
     how-likelihoods-are-built
     time-steps
     ellipsoid

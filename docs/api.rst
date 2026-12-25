@@ -129,6 +129,20 @@ Behaviour Segments
    open_segments
 
 
+Drift backtrack of a floating tag
+---------------------------------
+
+.. currentmodule:: pangeo_fish.drift
+.. autosummary::
+   :toctree: generated
+
+   fetch_drift_forcing
+   prepare_drift_forcing
+   start_cells
+   backtrack_drift
+   particles_on_leaves
+
+
 ETN Archival Data
 -----------------
 
